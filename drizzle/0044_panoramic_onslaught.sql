@@ -1,0 +1,1 @@
+ALTER TABLE "ibrahim"."services_deploy" ADD COLUMN "drain" jsonb;

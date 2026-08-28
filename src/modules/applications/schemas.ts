@@ -1,0 +1,410 @@
+import { z } from 'zod'
+import { drainSchema } from '../deployments/schemas.js'
+
+/**
+ * PLAN_6 A0 — zod for the Application façade. Every jsonb column on
+ * `applications` is validated here rather than in the DB (§3 convention).
+ */
+
+export const APP_KINDS = ['web', 'api', 'static', 'docker', 'worker', 'k8s'] as const
+export const APP_ENV_SLOTS = ['dev', 'staging', 'production'] as const
+export const APP_STATUSES = ['never_deployed', 'deploying', 'healthy', 'failed'] as const
+
+export type AppKind = (typeof APP_KINDS)[number]
+export type AppEnvSlot = (typeof APP_ENV_SLOTS)[number]
+export type AppStatus = (typeof APP_STATUSES)[number]
+
+/** A1 detection output, stored verbatim so the wizard can show what was found. */
+export const detectedSchema = z
+  .object({
+    stack: z.array(z.string()).optional(),
+    framework: z.string().nullable().optional(),
+    language: z.string().nullable().optional(),
+    kind: z.enum(APP_KINDS).optional(),
+    packageManager: z.string().nullable().optional(),
+    installCommand: z.string().nullable().optional(),
+    buildCommand: z.string().nullable().optional(),
+    startCommand: z.string().nullable().optional(),
+    testCommand: z.string().nullable().optional(),
+    port: z.number().int().min(1).max(65535).nullable().optional(),
+    rootDir: z.string().optional(),
+    dockerfilePath: z.string().nullable().optional(),
+    nodeVersion: z.string().nullable().optional(),
+    monorepo: z.boolean().optional(),
+    monorepoPackages: z.array(z.string()).optional(),
+    monorepoNote: z.string().nullable().optional(),
+    confidence: z.number().min(0).max(1).optional(),
+    needsReview: z.boolean().optional(),
+    evidence: z.array(z.string()).optional(),
+    probedAt: z.string().optional(),
+  })
+  .passthrough()
+
+/**
+ * A1 — `POST /applications/detect`. Creates nothing: connection + repo + ref in,
+ * a recommendation out. `rootDir` re-runs detection inside a monorepo package.
+ */
+export const detectRequestSchema = z.object({
+  connectionId: z.string().uuid(),
+  repo: z.string().regex(/^[^/\s]+\/[^/\s]+$/, 'repo must be "org/name"'),
+  ref: z.string().min(1).max(200).optional(),
+  rootDir: z.string().max(512).optional(),
+  /**
+   * PLAN_11 R5 §9 — what the user said they are deploying. It BIASES the answer,
+   * it does not decide it: a tie between rules is broken toward the kind the
+   * user picked, and the recommended kind stays theirs. Evidence still wins,
+   * because the repository is the thing that knows.
+   */
+  kind: z.enum(APP_KINDS).optional(),
+})
+
+/**
+ * The repository binding a new Application is created with. Creating it writes a
+ * CI `projects` row through the shipped pipeline conventions — the Application
+ * points at it, exactly as an adopted one does.
+ */
+export const applicationSourceSchema = z.object({
+  connectionId: z.string().uuid(),
+  repo: z.string().regex(/^[^/\s]+\/[^/\s]+$/, 'repo must be "org/name"'),
+  defaultBranch: z.string().min(1).max(200).default('main'),
+})
+
+/** The reviewed config A2 provisions a pipeline + deploy service from. */
+export const appConfigSchema = z
+  .object({
+    buildCommand: z.string().max(2000).nullable().optional(),
+    startCommand: z.string().max(2000).nullable().optional(),
+    installCommand: z.string().max(2000).nullable().optional(),
+    port: z.number().int().min(1).max(65535).nullable().optional(),
+    rootDir: z.string().max(512).optional(),
+    dockerfilePath: z.string().max(512).nullable().optional(),
+    nodeVersion: z.string().max(32).nullable().optional(),
+    /** which A7 template generates this app's pipeline definition */
+    template: z.enum(['simple', 'automatic', 'safe', 'enterprise']).optional(),
+  })
+  .passthrough()
+
+export type AppConfig = z.infer<typeof appConfigSchema>
+export type AppDetected = z.infer<typeof detectedSchema>
+
+const envBase = {
+  name: z.string().min(1).max(80),
+  slot: z.enum(APP_ENV_SLOTS),
+  branchPattern: z.string().min(1).max(200).default('main'),
+  autoDeploy: z.boolean().default(false),
+  targetId: z.string().uuid().nullable().optional(),
+  requiresApproval: z.boolean().default(false),
+  order: z.number().int().min(0).max(999).default(0),
+}
+
+export const createEnvironmentSchema = z.object(envBase)
+
+export const patchEnvironmentSchema = z.object({
+  name: envBase.name.optional(),
+  slot: z.enum(APP_ENV_SLOTS).optional(),
+  branchPattern: z.string().min(1).max(200).optional(),
+  autoDeploy: z.boolean().optional(),
+  targetId: z.string().uuid().nullable().optional(),
+  requiresApproval: z.boolean().optional(),
+  order: z.number().int().min(0).max(999).optional(),
+})
+
+/**
+ * Which default environments to create with the app. `production` always exists —
+ * an application with nowhere to deploy is not an application.
+ */
+export const environmentSlotsSchema = z.array(z.enum(APP_ENV_SLOTS)).default(['production'])
+
+export const createApplicationSchema = z.object({
+  name: z.string().min(1).max(120),
+  slug: z
+    .string()
+    .min(1)
+    .max(64)
+    .regex(/^[a-z0-9][a-z0-9-]*$/, 'slug must be lowercase alphanumeric with dashes')
+    .optional(),
+  description: z.string().max(2000).default(''),
+  kind: z.enum(APP_KINDS).default('web'),
+  projectId: z.string().uuid().nullable().optional(),
+  serviceId: z.string().uuid().nullable().optional(),
+  detected: detectedSchema.optional(),
+  config: appConfigSchema.default({}),
+  labels: z.array(z.string().max(60)).max(20).default([]),
+  /** convenience: default env rows created alongside the app */
+  environments: environmentSlotsSchema,
+  /** applied to every default environment created above */
+  targetId: z.string().uuid().nullable().optional(),
+  /** A1 — bind a repository at create time; mutually exclusive with `projectId` */
+  source: applicationSourceSchema.optional(),
+})
+
+export const patchApplicationSchema = z.object({
+  name: z.string().min(1).max(120).optional(),
+  description: z.string().max(2000).optional(),
+  kind: z.enum(APP_KINDS).optional(),
+  projectId: z.string().uuid().nullable().optional(),
+  serviceId: z.string().uuid().nullable().optional(),
+  detected: detectedSchema.optional(),
+  config: appConfigSchema.optional(),
+  labels: z.array(z.string().max(60)).max(20).optional(),
+  archived: z.boolean().optional(),
+})
+
+/**
+ * Adoption (§A0). Wraps rows the user already has instead of migrating them:
+ * nothing is copied, nothing is deleted, and the CI/deploy pages keep working.
+ */
+export const adoptApplicationSchema = z
+  .object({
+    projectId: z.string().uuid().optional(),
+    serviceId: z.string().uuid().optional(),
+    name: z.string().min(1).max(120).optional(),
+    kind: z.enum(APP_KINDS).optional(),
+    environments: environmentSlotsSchema,
+  })
+  .refine((v) => v.projectId || v.serviceId, {
+    message: 'projectId or serviceId is required',
+  })
+
+/**
+ * A2 — `POST /applications/:id/deploy`. Everything is optional: the whole point
+ * of Magic Deploy is that pressing the button with no arguments works.
+ */
+export const deployRequestSchema = z
+  .object({
+    environmentId: z.string().uuid().optional(),
+    branch: z.string().min(1).max(200).optional(),
+    sha: z.string().min(7).max(64).optional(),
+  })
+  .default({})
+
+export const timelineQuerySchema = z.object({
+  deploymentId: z.string().uuid().optional(),
+  runId: z.string().uuid().optional(),
+  limit: z.coerce.number().int().min(1).max(500).default(100),
+})
+
+/**
+ * A3 — "Fix Automatically" (§14). The ACTION is never in the request: it is
+ * read off the stored failure row. The caller may only supply what a human has
+ * to (the variable's value) and the production confirmation §38 Rule 8 demands.
+ */
+export const autofixRequestSchema = z
+  .object({
+    value: z.string().max(8192).optional(),
+    isSecret: z.boolean().optional(),
+    /** must equal the environment's name for production changes */
+    confirmEnvironment: z.string().max(80).optional(),
+  })
+  .default({})
+
+/** A3 §15 — two-mode logs. `simple` summarizes; `technical` is the raw stream. */
+export const appLogsQuerySchema = z.object({
+  mode: z.enum(['simple', 'technical']).default('simple'),
+  deploymentId: z.string().uuid().optional(),
+  runId: z.string().uuid().optional(),
+  limit: z.coerce.number().int().min(1).max(5000).default(500),
+})
+
+export const failuresQuerySchema = z.object({
+  limit: z.coerce.number().int().min(1).max(100).default(20),
+})
+
+export const listApplicationsQuerySchema = z.object({
+  limit: z.coerce.number().int().min(1).max(200).default(50),
+  cursor: z.string().optional(),
+  status: z.enum(APP_STATUSES).optional(),
+  kind: z.enum(APP_KINDS).optional(),
+  label: z.string().max(60).optional(),
+  q: z.string().max(120).optional(),
+  /** archived apps are hidden unless asked for */
+  includeArchived: z.coerce.boolean().default(false),
+})
+
+// ---- A4: variables, secrets, promotion (§16) ------------------------------------------------
+
+const ENV_KEY = z
+  .string()
+  .min(1)
+  .max(256)
+  .regex(/^[A-Za-z_][A-Za-z0-9_]*$/, 'variable names are letters, digits and underscores, not starting with a digit')
+
+/**
+ * A variable write. `value` is optional ONLY to allow flipping an existing plain
+ * variable to secret without retyping it — every other path needs the value,
+ * and the route says so rather than silently storing an empty string.
+ */
+export const appVarsPutSchema = z.object({
+  vars: z
+    .array(
+      z.object({
+        key: ENV_KEY,
+        value: z.string().max(65536).optional(),
+        isSecret: z.boolean().default(false),
+      }),
+    )
+    .min(1)
+    .max(200),
+  /** §38 Rule 8 — production writes want the environment name typed back */
+  confirmEnvironment: z.string().max(80).optional(),
+  /** §16 — offer to redeploy immediately instead of leaving a "pending restart" badge */
+  redeploy: z.boolean().default(false),
+})
+
+export const appVarDeleteSchema = z.object({
+  confirmEnvironment: z.string().max(80).optional(),
+})
+
+export const appVarsDiffQuerySchema = z.object({
+  fromEnvironmentId: z.string().uuid(),
+})
+
+/**
+ * Copy Development → Staging → Production. `keys` narrows it to what the user
+ * ticked in the diff; `prune` is off by default because deleting a variable the
+ * target has and the source does not is the one irreversible move here.
+ */
+export const appVarsCopySchema = z.object({
+  fromEnvironmentId: z.string().uuid(),
+  keys: z.array(ENV_KEY).max(500).optional(),
+  overwrite: z.boolean().default(true),
+  prune: z.boolean().default(false),
+  confirmEnvironment: z.string().max(80).optional(),
+  redeploy: z.boolean().default(false),
+})
+
+// ---- A5: domains + SSL (§17) ------------------------------------------------------------------
+
+export const APP_DOMAIN_PROVIDERS = ['manual', 'cloudflare'] as const
+
+export const createDomainSchema = z
+  .object({
+    domain: z.string().min(3).max(253),
+    environmentId: z.string().uuid().optional(),
+    /** `manual` prints the record; `cloudflare` publishes it through a cloud account */
+    provider: z.enum(APP_DOMAIN_PROVIDERS).default('manual'),
+    cloudAccountId: z.string().uuid().nullable().optional(),
+  })
+  .refine((v) => v.provider !== 'cloudflare' || !!v.cloudAccountId, {
+    message: 'cloudAccountId is required when the provider publishes the record',
+    path: ['cloudAccountId'],
+  })
+
+// ---- A5: scaling (§18) ------------------------------------------------------------------------
+
+export const scalingQuerySchema = z.object({
+  environmentId: z.string().uuid().optional(),
+})
+
+/**
+ * ONE row, TWO renderings (§3): the simple UI sends `instances`/`autoscale`,
+ * Advanced sends the same body plus the CPU/memory targets. There is no second
+ * "advanced" endpoint to drift from this one.
+ */
+export const scalingPutSchema = z.object({
+  environmentId: z.string().uuid().optional(),
+  instances: z.number().int().min(0).max(100).default(1),
+  autoscale: z.boolean().default(false),
+  minInstances: z.number().int().min(1).max(100).default(1),
+  maxInstances: z.number().int().min(1).max(100).default(3),
+  cpuTargetPct: z.number().int().min(1).max(100).default(70),
+  memoryTargetPct: z.number().int().min(1).max(100).nullable().optional(),
+  /**
+   * PLAN_11 R3 §29 — graceful shutdown for the app's workload. Omitted leaves it
+   * as it is; explicit `null` clears it back to the cluster's own defaults.
+   */
+  drain: drainSchema.optional(),
+  confirmEnvironment: z.string().max(80).optional(),
+})
+
+// ---- A6: metrics (§21) + infrastructure summary (§20) ---------------------------------------
+
+export const appMetricsQuerySchema = z.object({
+  environmentId: z.string().uuid().optional(),
+  range: z.enum(['15m', '1h', '6h', '24h', '7d']).default('1h'),
+})
+
+// ---- A7: pipeline builder + templates (§10, §11, §12) ---------------------------------------
+
+export const APP_PIPELINE_TEMPLATES = ['simple', 'automatic', 'safe', 'enterprise'] as const
+
+export const pipelineQuerySchema = z.object({
+  environmentId: z.string().uuid().optional(),
+})
+
+/**
+ * Switching a template REGENERATES the definition, so `apply` defaults to false:
+ * the first call previews the diff, the second one commits to it (§11).
+ */
+export const switchTemplateSchema = z.object({
+  template: z.enum(APP_PIPELINE_TEMPLATES),
+  environmentId: z.string().uuid().optional(),
+  apply: z.boolean().default(false),
+  /** enterprise promotes through this slot before the target environment */
+  stagingSlot: z.enum(APP_ENV_SLOTS).nullable().optional(),
+})
+
+/**
+ * PLAN_11 R5 §38 — `POST /applications/detect/pipeline`. Creates nothing unless
+ * `apply` says so, and `apply` needs an application to apply TO.
+ *
+ * `definition` is how a proposal the user already reviewed gets applied: it is
+ * re-validated and re-pinned against the real project rather than re-generated,
+ * so what ships is what was on screen.
+ */
+export const generatePipelineSchema = z
+  .object({
+    appId: z.string().uuid().optional(),
+    environmentId: z.string().uuid().optional(),
+    /** used before the app exists — the wizard has no environment row yet */
+    environmentSlot: z.enum(APP_ENV_SLOTS).default('production'),
+    stagingSlot: z.enum(APP_ENV_SLOTS).nullable().optional(),
+    branch: z.string().min(1).max(200).optional(),
+    kind: z.enum(APP_KINDS).optional(),
+    detected: detectedSchema.optional(),
+    config: appConfigSchema.optional(),
+    template: z.enum(APP_PIPELINE_TEMPLATES).optional(),
+    /** false produces the deterministic template without spending a model call */
+    useModel: z.boolean().default(true),
+    definition: z.unknown().optional(),
+    apply: z.boolean().default(false),
+  })
+  .refine((v) => !v.apply || Boolean(v.appId), {
+    message: 'apply requires an appId — there is nothing to save a pipeline onto without one',
+    path: ['appId'],
+  })
+
+export type GeneratePipelineInput = z.infer<typeof generatePipelineSchema>
+
+/** The canvas saves the whole definition; the shipped pipeline schema validates it. */
+export const savePipelineSchema = z.object({
+  definition: z.unknown(),
+})
+
+export const changesQuerySchema = z.object({
+  environmentId: z.string().uuid().optional(),
+  limit: z.coerce.number().int().min(1).max(50).default(10),
+})
+
+export const approvalDecisionSchema = z
+  .object({
+    reason: z.string().max(1000).optional(),
+  })
+  .default({})
+
+export const approvalsQuerySchema = z.object({
+  limit: z.coerce.number().int().min(1).max(100).default(20),
+})
+
+export type SwitchTemplateInput = z.infer<typeof switchTemplateSchema>
+
+export type AppVarsPutInput = z.infer<typeof appVarsPutSchema>
+export type AppVarsCopyInput = z.infer<typeof appVarsCopySchema>
+export type CreateDomainInput = z.infer<typeof createDomainSchema>
+export type ScalingPutInput = z.infer<typeof scalingPutSchema>
+
+export type DetectRequest = z.infer<typeof detectRequestSchema>
+export type ApplicationSource = z.infer<typeof applicationSourceSchema>
+export type CreateApplicationInput = z.infer<typeof createApplicationSchema>
+export type PatchApplicationInput = z.infer<typeof patchApplicationSchema>
+export type AdoptApplicationInput = z.infer<typeof adoptApplicationSchema>

@@ -1,0 +1,81 @@
+import { pathToFileURL } from 'node:url'
+import Fastify, { type FastifyInstance } from 'fastify'
+import { serializerCompiler, validatorCompiler } from 'fastify-type-provider-zod'
+import { bindHost, config, isTest } from './config.js'
+import { closeDb, pingDb } from './db/index.js'
+import { bootstrapEventStore } from './events/index.js'
+import { newId } from './lib/ids.js'
+import { registerErrorHandler } from './plugins/error-handler.js'
+import { closeQueues } from './queue/index.js'
+import { telemetryIngestRoutes } from './modules/telemetry/ingest-routes.js'
+import { telemetryQueueDepth } from './modules/telemetry/queue.js'
+
+/**
+ * PLAN_7 T0 (decision D5) — the ingest entrypoint.
+ *
+ * Same codebase, same plugins, same queue; a *separate process*. That is the whole
+ * point: "do not mix CRUD and ingestion" without a second repo, a second deploy
+ * pipeline or a microservice. A telemetry flood costs this process's event loop and
+ * nothing else, and ingest scales independently because it already is independent.
+ *
+ * Notably absent: cookies, sessions, workspace scoping, rate-limit, swagger, the
+ * realtime hub and the module registry. Ingest authenticates with an agent token or a
+ * scoped API token and writes to a queue — every one of those plugins would be an
+ * attack surface and a startup dependency for something ingest never does.
+ *
+ * In dev and test the same routes are ALSO registered on the API process
+ * (`INGEST_INLINE`), so a laptop runs one server.
+ */
+export async function buildIngestApp(): Promise<FastifyInstance> {
+  const app = Fastify({
+    logger: isTest ? false : { level: config.LOG_LEVEL },
+    genReqId: () => newId(),
+    bodyLimit: config.TELEMETRY_BODY_MAX_BYTES,
+  })
+
+  app.setValidatorCompiler(validatorCompiler)
+  app.setSerializerCompiler(serializerCompiler)
+  registerErrorHandler(app)
+
+  // same /api/v1 prefix as the API process, so one telemetryIngestUrl() shape serves
+  // both the inline (dev) and split (production) deployments
+  await app.register(telemetryIngestRoutes, { prefix: '/api/v1' })
+
+  // Liveness is deliberately independent of Elasticsearch: ingest stays healthy
+  // through an ES outage by design — the backlog is the queue's problem, not a
+  // reason for an orchestrator to restart the process.
+  app.get('/healthz', async () => ({ ok: true }))
+  app.get('/readyz', async (_req, reply) => {
+    const [dbOk, depth] = await Promise.all([pingDb(), telemetryQueueDepth().catch(() => -1)])
+    const saturated = depth >= config.TELEMETRY_QUEUE_MAX
+    return reply.status(dbOk ? 200 : 503).send({
+      ready: dbOk,
+      // surfaced, not fatal: a saturated queue means shed-and-retry, not "take me out"
+      checks: { db: dbOk, queueDepth: depth, saturated },
+    })
+  })
+
+  return app
+}
+
+async function main(): Promise<void> {
+  const app = await buildIngestApp()
+  await bootstrapEventStore()
+  await app.listen({ port: config.INGEST_PORT, host: bindHost })
+  app.log.info(`ibrahim ingest listening on ${bindHost}:${config.INGEST_PORT}`)
+
+  for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+    process.on(signal, async () => {
+      app.log.info({ signal }, 'ingest shutting down')
+      await app.close()
+      await closeQueues()
+      await closeDb()
+      process.exit(0)
+    })
+  }
+}
+
+// Importing this file (tests, the inline registration in app.ts) must never bind a port.
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  await main()
+}

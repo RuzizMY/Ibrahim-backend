@@ -1,0 +1,160 @@
+/** Typed job payload contracts. Every payload carries meta for trace propagation (§21). */
+
+export interface JobMeta {
+  workspaceId: string
+  requestId?: string
+  enqueuedAt: string
+}
+
+export interface QueuePayloads {
+  'workflow-runs': {
+    meta: JobMeta
+    workflowId: string
+    /** absent on scheduler-produced jobs — the runner creates the run row itself */
+    runId?: string
+    trigger: string
+    dryRun?: boolean
+    ctx?: unknown
+    /** workflow-level retry counter (§8.3) — queue-level retries stay off */
+    attempt?: number
+    /**
+     * WORKFLOW_DAG W1 resume: seed this run with the successful task outputs of
+     * `retryOfRunId`, re-running only `fromTaskId` (or every task that did not
+     * succeed) and its descendants.
+     */
+    retryOfRunId?: string
+    fromTaskId?: string
+  }
+  /**
+   * WORKFLOW_DAG W3: retention sweep for spilled task outputs. One job IS the
+   * sweep (a bounded batch of expired datasets), not one job per dataset.
+   */
+  'workflow-dataset-sweep': { meta: JobMeta }
+  /**
+   * WORKFLOW_DAG W6: one dispatch tick for ONE backfill. The tick re-arms itself
+   * while intervals remain, so the pacing is per backfill rather than a global
+   * sweep that would have to know every backfill's throttle at once.
+   */
+  'workflow-backfills': { meta: JobMeta; backfillId: string }
+  'alert-evals': {
+    meta: JobMeta
+    ruleId: string
+    /** present on delayed escalation jobs (§9.3) — skips evaluation, fires secondary channels once */
+    escalateAlertId?: string
+  }
+  /** one queue job per RUN — the runner orchestrates the job DAG itself (§12.3) */
+  'pipeline-jobs': { meta: JobMeta; runId: string; projectId: string }
+  deployments: { meta: JobMeta; deploymentId: string }
+  'app-installs': { meta: JobMeta; installId: string }
+  notifications: {
+    meta: JobMeta
+    channelSourceId: string
+    alertId: string
+    ruleId: string
+    kind: 'fire' | 'escalate' | 'resolve'
+    /** channel template override — null uses the default alert message */
+    template?: string | null
+    /** 1-based; retried up to 3 attempts with exponential backoff (§9.3) */
+    attempt: number
+  }
+  'health-checks': { meta: JobMeta; dataSourceId: string }
+  /** plan 15: per-service metric scrape (prometheus | elasticsearch driver) */
+  'metric-scrapes': { meta: JobMeta; serviceId: string }
+  'machine-actions': { meta: JobMeta; historyId: string; actionIndex: number }
+  /** plan 16: periodic sweep marking nodes offline past the heartbeat timeout */
+  'infra-node-sweep': { meta: JobMeta }
+  /**
+   * PLAN_2 P4: two shapes on one queue — `{ policyId }` is an evaluation tick for
+   * a metric-triggered policy, `{ policyId, nodeId }` executes it on that host.
+   */
+  'remediation-runs': {
+    meta: JobMeta
+    policyId: string
+    nodeId?: string
+    /** what set it off: { kind: 'alert' | 'metric' | 'manual', ... } */
+    trigger?: Record<string, unknown>
+    /** force shadow mode for one run even when the policy is live */
+    dryRunOverride?: boolean
+  }
+  /** PLAN_2 P5: one fleet tick — the controller walks every node with shedding enabled */
+  'shedding-ticks': { meta: JobMeta }
+  /**
+   * PLAN_5 K0/K1: one fleet tick on a shared queue. `health` probes every cluster's
+   * API server; `cache` refreshes the resource cache by polling (watch is deferred
+   * to a dedicated worker — see PLAN_5_IMPLT §8).
+   */
+  'k8s-sync': { meta: JobMeta; task: 'health' | 'cache' }
+  /**
+   * PLAN_6 A5/A6: one fleet tick per task. `domains` walks every domain due a
+   * DNS/certificate check; `metrics` (A6) samples each app's runtime gauges into
+   * the shared metric datastream. One job for the fleet, not one per row — a slow
+   * resolver or an unreachable cluster then costs the sweep, never the queue.
+   * Absent task = `domains`, so schedulers written before A6 keep working.
+   */
+  'app-domain-checks': { meta: JobMeta; task?: 'domains' | 'metrics' }
+  /**
+   * PLAN_7 T0: one bulk-write of already-normalized telemetry documents. The HTTP
+   * ingest path normalizes and enqueues; this job is the only thing that talks to
+   * Elasticsearch, so an ES outage is a queue backlog rather than a 5xx at the door.
+   */
+  'telemetry-ingest': {
+    meta: JobMeta
+    signal: 'logs' | 'traces' | 'metrics'
+    docs: unknown[]
+  }
+  /**
+   * PLAN_7 T4: one drain of the service-discovery window. The job IS the sweep for
+   * the whole fleet — the window is a single Redis key every workspace's ingest
+   * writes into, so a per-workspace job would only race it.
+   */
+  'telemetry-discovery': { meta: JobMeta }
+  /**
+   * PLAN_9 N4/N5: two shapes on one queue. `index` is one documentation pass for
+   * ONE workspace (per workspace, not per document — the chunk-level hash check
+   * makes a full pass cheap when nothing moved, and per-document jobs would each
+   * pay a model resolve). `retention` (N5) is one fleet-wide purge sweep; absent
+   * task = `index`.
+   */
+  'assistant-jobs': { meta: JobMeta; task?: 'index' | 'retention' }
+  /**
+   * PLAN_10 Phase 5: one fleet tick of the SLA breach sweep. The job IS the
+   * sweep — it stamps each breached clock once, so retries and overlapping
+   * ticks cannot double-fire `sla.breached` workflows.
+   */
+  'support-sla-sweep': { meta: JobMeta }
+  /**
+   * PLAN_10 Phase 8: support housekeeping that is not the per-minute SLA tick.
+   * Its own queue rather than a `task` field on the sweep above, because the two
+   * run at wildly different cadences and a retention pass must never be delayed
+   * behind a minute-by-minute backlog.
+   */
+  'support-jobs': { meta: JobMeta; task: 'retention' }
+  'system-test': { meta: JobMeta; echo: string }
+}
+
+export type QueueName = keyof QueuePayloads
+
+export const QUEUE_NAMES: QueueName[] = [
+  'workflow-runs',
+  'workflow-dataset-sweep',
+  'workflow-backfills',
+  'alert-evals',
+  'pipeline-jobs',
+  'deployments',
+  'app-installs',
+  'notifications',
+  'health-checks',
+  'metric-scrapes',
+  'machine-actions',
+  'infra-node-sweep',
+  'remediation-runs',
+  'shedding-ticks',
+  'k8s-sync',
+  'app-domain-checks',
+  'telemetry-ingest',
+  'telemetry-discovery',
+  'assistant-jobs',
+  'support-sla-sweep',
+  'support-jobs',
+  'system-test',
+]

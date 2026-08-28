@@ -1,0 +1,127 @@
+# PLAN_7 T5 — the agent on every node, supervising Fluent Bit and the OTel Collector.
+#
+# One container, three programs (see deploy/docker/Dockerfile): splitting the collectors
+# into sidecars would give them a lifecycle the agent does not control, and "the agent
+# supervises them" is the whole design (PLAN_7 D3).
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ include "ibrahim-agent.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "ibrahim-agent.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels: {{- include "ibrahim-agent.selectorLabels" . | nindent 6 }}
+  updateStrategy: {{- toYaml .Values.updateStrategy | nindent 4 }}
+  template:
+    metadata:
+      labels:
+        {{- include "ibrahim-agent.labels" . | nindent 8 }}
+        {{- with .Values.podLabels }}{{- toYaml . | nindent 8 }}{{- end }}
+      annotations:
+        # the config lives in the plane, so a ConfigMap change must still restart the
+        # pod that reads it at startup (the URL and cluster name, not the collectors)
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        # our own stdout would otherwise become log lines about shipping log lines
+        fluentbit.io/exclude: "true"
+        {{- with .Values.podAnnotations }}{{- toYaml . | nindent 8 }}{{- end }}
+    spec:
+      serviceAccountName: {{ include "ibrahim-agent.serviceAccountName" . }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: agent
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          envFrom:
+            - configMapRef:
+                name: {{ include "ibrahim-agent.fullname" . }}
+          env:
+            - name: IBRAHIM_JOIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "ibrahim-agent.secretName" . }}
+                  key: {{ .Values.ibrahim.existingSecretKey }}
+            # scopes the collector's k8sattributes processor to THIS node — without it
+            # every DaemonSet member lists every pod, and a big cluster melts its API server
+            - name: KUBE_NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: IBRAHIM_HOST_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: IBRAHIM_ALLOW_SCRIPT
+              value: {{ .Values.allowScript | ternary "1" "0" | quote }}
+            - name: IBRAHIM_ALLOW_TERMINAL
+              value: {{ .Values.allowTerminal | ternary "1" "0" | quote }}
+          {{- if .Values.ibrahim.otlp.enabled }}
+          ports:
+            # reachable at the node's IP so pods on this node can export to it. This is
+            # the one place the collector is not loopback-only — see values.yaml.
+            - name: otlp-grpc
+              containerPort: {{ .Values.ibrahim.otlp.grpcPort }}
+              hostPort: {{ .Values.ibrahim.otlp.grpcPort }}
+              protocol: TCP
+            - name: otlp-http
+              containerPort: {{ .Values.ibrahim.otlp.httpPort }}
+              hostPort: {{ .Values.ibrahim.otlp.httpPort }}
+              protocol: TCP
+          {{- end }}
+          resources: {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            # container logs are root-owned on most distributions, and this pod only
+            # ever READS them — no capabilities are added and the root filesystem is not written
+            runAsUser: 0
+            privileged: false
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: containerlogs
+              mountPath: {{ .Values.hostPaths.containerLogs }}
+              readOnly: true
+            # /var/log/containers is a tree of symlinks INTO /var/log/pods — mounting
+            # only the first gives Fluent Bit dangling links and no logs at all
+            - name: podlogs
+              mountPath: {{ .Values.hostPaths.podLogs }}
+              readOnly: true
+            - name: dockercontainers
+              mountPath: {{ .Values.hostPaths.dockerContainers }}
+              readOnly: true
+            - name: hostproc
+              mountPath: /host/proc
+              readOnly: true
+            - name: state
+              mountPath: /var/lib/ibrahim
+            - name: collectorconfig
+              mountPath: /etc/ibrahim/collectors
+      tolerations: {{- toYaml .Values.tolerations | nindent 8 }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      volumes:
+        - name: containerlogs
+          hostPath: { path: {{ .Values.hostPaths.containerLogs }} }
+        - name: podlogs
+          hostPath: { path: {{ .Values.hostPaths.podLogs }} }
+        - name: dockercontainers
+          hostPath: { path: {{ .Values.hostPaths.dockerContainers }}, type: DirectoryOrCreate }
+        - name: hostproc
+          hostPath: { path: /proc }
+        # the node's identity and its collectors' offset DBs. A hostPath, not emptyDir:
+        # a restarted pod must resume where it stopped tailing instead of re-shipping
+        # every file it can see — and must keep the agent token it enrolled with.
+        - name: state
+          hostPath: { path: /var/lib/ibrahim, type: DirectoryOrCreate }
+        - name: collectorconfig
+          emptyDir: {}

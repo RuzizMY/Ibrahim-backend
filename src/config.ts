@@ -1,0 +1,444 @@
+import { z } from 'zod'
+
+// Load .env into process.env for local dev/prod runs (Node ≥20.12). Skipped
+// under test (vitest sets NODE_ENV=test + its own env) and when DATABASE_URL is
+// already exported, so an explicit environment always wins over the file.
+if (process.env.NODE_ENV !== 'test' && !process.env.DATABASE_URL) {
+  try {
+    process.loadEnvFile()
+  } catch {
+    /* no .env file — rely on the ambient process env */
+  }
+}
+
+/**
+ * Boolean env var. `z.coerce.boolean()` is wrong here — it reads the string "false"
+ * as true, which turns a deliberate opt-out into an opt-in.
+ */
+const envFlag = (fallback: boolean) =>
+  z
+    .string()
+    .optional()
+    .transform((v) => (v === undefined || v === '' ? fallback : /^(1|true|yes|on)$/i.test(v)))
+
+const envSchema = z.object({
+  NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
+  PORT: z.coerce.number().default(3000),
+  /**
+   * Interface to bind. Unset means loopback in dev — a laptop on an untrusted network
+   * should not be a listener — and 0.0.0.0 in production, where a container has to be
+   * reachable. Binding wider in dev is then a deliberate `HOST=0.0.0.0`, not a default.
+   */
+  HOST: z.string().optional(),
+  DATABASE_URL: z.string().default('postgres://localhost:5432/ibrahim'),
+  /** Postgres schema all app tables live in (Supabase). Set on connection search_path. */
+  DB_SCHEMA: z.string().default('ibrahim'),
+  /**
+   * Connections *per process*, and there is more than one process: `npm start` runs
+   * the API and the worker side by side, `dev:split` adds ingest and the edge proxy.
+   * The ceiling that matters is the pooler's, not ours — Supabase's session-mode
+   * pooler defaults to 15 clients, so a per-process 10 oversubscribes it with two
+   * processes and the extra connections are refused with `EMAXCONNSESSION` (a 500 on
+   * whichever request drew the short straw) rather than queued. 4 keeps `start`
+   * inside the default with room for a dev-watch restart overlapping itself, a
+   * drizzle migration and a psql session; raise it alongside the pooler's own
+   * pool_size, never past it. Pair it with DB_POOL_IDLE_TIMEOUT: the cap is what we
+   * may hold, the idle timeout is what makes us stop holding it.
+   */
+  DB_POOL_MAX: z.coerce.number().int().min(1).default(4),
+  /** Seconds an unused connection is kept before it is handed back to the pooler. */
+  DB_POOL_IDLE_TIMEOUT: z.coerce.number().int().min(1).default(20),
+  SUPABASE_URL: z.string().optional(),
+  SUPABASE_PUBLISHABLE_KEY: z.string().optional(),
+  SUPABASE_SECRET_KEY: z.string().optional(),
+  SUPABASE_JWKS_URL: z.string().optional(),
+  REDIS_URL: z.string().default('redis://localhost:6379'),
+  ES_URL: z.string().default('http://localhost:9200'),
+  S3_ENDPOINT: z.string().optional(),
+  S3_ACCESS_KEY: z.string().optional(),
+  S3_SECRET_KEY: z.string().optional(),
+  S3_BUCKET: z.string().default('ibrahim'),
+  VAULT_MASTER_KEY: z.string().optional(),
+  VAULT_MASTER_KEY_PREVIOUS: z.string().optional(),
+  VAULT_KEY_VERSION: z.coerce.number().int().min(1).default(1),
+  HEALTH_CHECK_INTERVAL_MS: z.coerce.number().default(60_000),
+  /** worker's own /healthz listener (NFR 7.3 — alerting independent of api) */
+  WORKER_HEALTH_PORT: z.coerce.number().default(3001),
+  /** overridable so tests can point the telegram dispatcher at a mock server */
+  TELEGRAM_API_BASE: z.string().default('https://api.telegram.org'),
+  /** PLAN_10 Phase 3 — same override seam for the slack / whatsapp senders */
+  SLACK_API_BASE: z.string().default('https://slack.com/api'),
+  WHATSAPP_API_BASE: z.string().default('https://graph.facebook.com/v20.0'),
+  WORKFLOW_MAX_OUTPUT_BYTES: z.coerce.number().int().default(256 * 1024),
+  /**
+   * WORKFLOW_DAG W3 — a task output past WORKFLOW_MAX_OUTPUT_BYTES spills to
+   * object storage as a dataset; these bound what that costs.
+   * MATERIALIZE_BYTES is the ceiling on reading a spilled dataset back INTO
+   * memory (retry seeding, sandbox `data.read`) — past it the consumer must
+   * stream it in chunks instead.
+   */
+  WORKFLOW_DATASET_TTL_DAYS: z.coerce.number().int().min(1).default(14),
+  WORKFLOW_MAX_MATERIALIZE_BYTES: z.coerce.number().int().default(64 * 1024 * 1024),
+  /** multipart part size for a spilled dataset — also the writer's flush threshold */
+  WORKFLOW_DATASET_PART_BYTES: z.coerce.number().int().min(5 * 1024 * 1024).default(8 * 1024 * 1024),
+  /** overridable so tests can point git provider drivers at mock servers (plan 09) */
+  GITHUB_API_BASE: z.string().default('https://api.github.com'),
+  GITLAB_API_BASE: z.string().default('https://gitlab.com/api/v4'),
+  BITBUCKET_API_BASE: z.string().default('https://api.bitbucket.org/2.0'),
+  /** §12.3 runner: wall-clock cap per pipeline job (container killed past it) */
+  PIPELINE_JOB_TIMEOUT_MS: z.coerce.number().int().min(1000).default(15 * 60_000),
+  PIPELINE_LOG_MAX_LINES: z.coerce.number().int().default(5000),
+  /**
+   * PLAN_11 R1 §16 — the ceiling a job definition's `resources` block is clamped
+   * to. A pipeline definition is user input; without a ceiling one job could ask
+   * for the whole runner host and starve every other build on it.
+   */
+  PIPELINE_MAX_JOB_CPUS: z.coerce.number().min(0.1).default(4),
+  PIPELINE_MAX_JOB_MEMORY_MB: z.coerce.number().int().min(64).default(8192),
+  PIPELINE_MAX_JOB_DISK_MB: z.coerce.number().int().min(256).default(20480),
+  /**
+   * PLAN_11 R2 §12 — the `scan` step's scanner. Pinned rather than `:latest`,
+   * so a build that passed yesterday is not failed today by a scanner upgrade
+   * nobody asked for; the vulnerability database inside it still updates.
+   */
+  PIPELINE_SCANNER_IMAGE: z.string().default('aquasec/trivy:0.58.1'),
+  /** named docker volume for the vuln DB — a download per host, not per build */
+  PIPELINE_SCAN_CACHE_VOLUME: z.string().default('ibrahim-scan-cache'),
+  PIPELINE_SCAN_TIMEOUT_SECONDS: z.coerce.number().int().min(30).max(3600).default(600),
+  /** a container scan exports the image to a temp file first; this bounds that */
+  PIPELINE_MAX_SCAN_IMAGE_MB: z.coerce.number().int().min(64).default(8192),
+  /** PLAN_11 R2 §42 — image signing container (used only when a cosign key is stored) */
+  PIPELINE_COSIGN_IMAGE: z.string().default('gcr.io/projectsigstore/cosign:v2.4.1'),
+  /** PLAN_11 R4 — hosted deploy targets; overridable so tests can point at mock servers */
+  VERCEL_API_BASE: z.string().default('https://api.vercel.com'),
+  RAILWAY_API_BASE: z.string().default('https://backboard.railway.app'),
+  /** wall clock for one hosted-provider call (a deploy is POLLED, not held open) */
+  DEPLOY_PROVIDER_TIMEOUT_MS: z.coerce.number().int().min(1000).default(30_000),
+  /**
+   * Publish each signature to the public Rekor transparency log. Off by
+   * default: a private image's repository name and digest are not ours to
+   * publish on a build's behalf.
+   */
+  PIPELINE_COSIGN_TLOG_UPLOAD: envFlag(false),
+  /** docker image used when a job's runsOn has no alias mapping and no "/" */
+  PIPELINE_DEFAULT_IMAGE: z.string().default('node:20-bookworm'),
+  /** §23 per-panel data timeout — one slow source 504s its own panel only */
+  PANEL_TIMEOUT_MS: z.coerce.number().int().min(100).default(10_000),
+  /** §16 model provider proxies — overridable so tests can point drivers at mock servers */
+  OPENAI_API_BASE: z.string().default('https://api.openai.com'),
+  ANTHROPIC_API_BASE: z.string().default('https://api.anthropic.com'),
+  HF_API_BASE: z.string().default('https://api-inference.huggingface.co'),
+  REPLICATE_API_BASE: z.string().default('https://api.replicate.com'),
+  BEDROCK_API_BASE: z.string().default('https://bedrock-runtime.us-east-1.amazonaws.com'),
+  VERTEX_API_BASE: z.string().default('https://aiplatform.googleapis.com'),
+  /** §16 self-hosted + OpenAI-compatible providers (a per-model `baseUrl` overrides these) */
+  OLLAMA_API_BASE: z.string().default('http://localhost:11434'),
+  /**
+   * Ollama's runtime context defaults to ~2-4k tokens regardless of what the model
+   * supports, and it truncates the prompt *from the front* — which silently deletes
+   * the system prompt and tool definitions on assistant turns. Sent as
+   * `options.num_ctx` on every chat call.
+   */
+  OLLAMA_NUM_CTX: z.coerce.number().int().min(2_048).default(16_384),
+  GEMINI_API_BASE: z.string().default('https://generativelanguage.googleapis.com'),
+  GROQ_API_BASE: z.string().default('https://api.groq.com/openai'),
+  TOGETHER_API_BASE: z.string().default('https://api.together.xyz'),
+  OPENROUTER_API_BASE: z.string().default('https://openrouter.ai/api'),
+  DEEPSEEK_API_BASE: z.string().default('https://api.deepseek.com'),
+  MISTRAL_API_BASE: z.string().default('https://api.mistral.ai'),
+  XAI_API_BASE: z.string().default('https://api.x.ai'),
+  COHERE_API_BASE: z.string().default('https://api.cohere.com'),
+  /** azure_openai / openai_compatible have no sensible default — the model carries `baseUrl` */
+  AZURE_OPENAI_API_BASE: z.string().default(''),
+  AZURE_OPENAI_API_VERSION: z.string().default('2024-10-21'),
+  /** §16.2 provider connectivity test / model listing wall-clock cap */
+  MODEL_PROVIDER_TEST_TIMEOUT_MS: z.coerce.number().int().min(100).default(10_000),
+  /** §14.2 cloud-account provider drivers — overridable so tests can point them at mock servers */
+  DO_API_BASE: z.string().default('https://api.digitalocean.com'),
+  LINODE_API_BASE: z.string().default('https://api.linode.com'),
+  CLOUDFLARE_API_BASE: z.string().default('https://api.cloudflare.com'),
+  /** AWS: blank → real regional endpoints (sts/ec2/rds/ce.<region>.amazonaws.com); set to one base to redirect all AWS calls (tests) */
+  AWS_API_BASE: z.string().default(''),
+  GCP_API_BASE: z.string().default('https://www.googleapis.com'),
+  GCP_OAUTH_BASE: z.string().default('https://oauth2.googleapis.com'),
+  AZURE_API_BASE: z.string().default('https://management.azure.com'),
+  AZURE_LOGIN_BASE: z.string().default('https://login.microsoftonline.com'),
+  /** §14.2 cloud provider call wall-clock cap (ping/resources/cost) */
+  CLOUD_PROVIDER_TIMEOUT_MS: z.coerce.number().int().min(100).default(10_000),
+  /** CLOUDFLARE C0 — read cache TTL for the Cloudflare REST API (per account + path) */
+  CLOUDFLARE_CACHE_TTL_MS: z.coerce.number().int().min(0).default(60_000),
+  /** CLOUDFLARE C0 — self-imposed ceiling per account per 5 min. Cloudflare's own
+   *  limit is 1200/5min per TOKEN, and the shipped app-domain DNS writes share that
+   *  token, so we stop below it rather than letting a UI sweep throttle publishing. */
+  CLOUDFLARE_RATE_LIMIT: z.coerce.number().int().min(0).default(900),
+  /** CLOUDFLARE C0 — capability probe result lifetime (probes cost one call each) */
+  CLOUDFLARE_CAPABILITY_TTL_MS: z.coerce.number().int().min(0).default(5 * 60_000),
+  /** CLOUDFLARE C3 — analytics queries scan far more than a config read, so they get
+   *  their own wall-clock cap rather than the 10s REST one */
+  CLOUDFLARE_GRAPHQL_TIMEOUT_MS: z.coerce.number().int().min(100).default(20_000),
+  /** §16.2 provider predict: upstream wall-clock cap */
+  MODEL_PREDICT_TIMEOUT_MS: z.coerce.number().int().min(100).default(30_000),
+  MODEL_UPLOAD_MAX_BYTES: z.coerce.number().int().min(1).default(100 * 1024 * 1024),
+  /** §16.2 prediction log payload sampling: store inputs on every Nth prediction (PII) */
+  MODEL_LOG_SAMPLE_EVERY: z.coerce.number().int().min(1).default(10),
+  /** PLAN_9 N0 — chat wall-clock cap. Deliberately not MODEL_PREDICT_TIMEOUT_MS: a
+   *  local 8B on CPU routinely runs past 30s on a long answer (PLAN_9_IMPLT G4). */
+  ASSISTANT_CHAT_TIMEOUT_MS: z.coerce.number().int().min(100).default(120_000),
+  /** PLAN_9 N1 — prior messages replayed into a turn (oldest are dropped, not summarized) */
+  ASSISTANT_HISTORY_MESSAGES: z.coerce.number().int().min(2).max(200).default(20),
+  /** PLAN_9 N3 — hard ceiling on rows any one read tool may return, whatever it was asked for */
+  ASSISTANT_MAX_TOOL_RESULTS: z.coerce.number().int().min(1).max(1_000).default(100),
+  /** PLAN_9 N3 — total tool-output bytes allowed into one turn's prompt */
+  ASSISTANT_MAX_TOOL_OUTPUT_BYTES: z.coerce.number().int().min(1_000).default(24_000),
+  /** PLAN_9 N3 — any single string in a tool result is truncated to this, with a marker */
+  ASSISTANT_TOOL_STRING_LIMIT: z.coerce.number().int().min(100).default(2_000),
+  /** PLAN_9 N4 — embedding calls batch many chunks, so they get their own cap */
+  ASSISTANT_EMBED_TIMEOUT_MS: z.coerce.number().int().min(100).default(60_000),
+  /** PLAN_9 N4 — chunks per embedding request; a local Ollama chokes well before a hosted API does */
+  ASSISTANT_EMBED_BATCH: z.coerce.number().int().min(1).max(256).default(16),
+  /** PLAN_9 N4 — target chunk size, in characters (~1 000 tokens at 4 chars/token) */
+  ASSISTANT_CHUNK_CHARS: z.coerce.number().int().min(200).default(4_000),
+  /** PLAN_9 N4 — characters repeated from the previous chunk so a definition split across a boundary survives */
+  ASSISTANT_CHUNK_OVERLAP_CHARS: z.coerce.number().int().min(0).default(400),
+  /** PLAN_9 N4 — total retrieved-context bytes allowed into one turn's prompt */
+  ASSISTANT_MAX_CONTEXT_BYTES: z.coerce.number().int().min(1_000).default(16_000),
+  /**
+   * PLAN_9 N4 — where the repo-source indexer reads project docs from. Blank means
+   * "no filesystem docs in this deployment": indexing then covers user notes only,
+   * and says so rather than silently indexing nothing.
+   */
+  ASSISTANT_DOCS_DIR: z.string().default(''),
+  /** PLAN_9 N4 — per-file ceiling; a doc past this is truncated, never partially skipped */
+  ASSISTANT_DOC_MAX_BYTES: z.coerce.number().int().min(1_000).default(512 * 1024),
+  /** PLAN_9 N5 — how often the conversation-retention sweep runs (workspaces that set a window) */
+  ASSISTANT_RETENTION_INTERVAL_MS: z.coerce.number().int().min(60_000).default(6 * 3600_000),
+  /** plan 18 page attachments: images + small docs, not datasets */
+  PAGE_UPLOAD_MAX_BYTES: z.coerce.number().int().min(1).default(25 * 1024 * 1024),
+  /** plan 18: autosaves within this window by the same author coalesce into one snapshot */
+  PAGE_SNAPSHOT_INTERVAL_MS: z.coerce.number().int().min(0).default(10 * 60_000),
+  /** plan 18: auto snapshots retained per page (manual ones are never pruned) */
+  PAGE_VERSION_KEEP: z.coerce.number().int().min(1).default(50),
+  /** plan 18: bounds page-document materialization cost on every save */
+  PAGE_MAX_BLOCKS: z.coerce.number().int().min(1).default(5000),
+  /** plan 18: attachment download token lifetime — the URL is persisted in block props */
+  PAGE_ATTACHMENT_TOKEN_TTL_SECONDS: z.coerce.number().int().min(60).default(30 * 24 * 3600),
+  /**
+   * PLAN_6 A2 managed registry. Blank REGISTRY_SERVER = no managed registry:
+   * Magic Deploy then refuses to provision rather than building an image that
+   * can never be pulled. BYO registry (project secrets) keeps working either way.
+   */
+  REGISTRY_SERVER: z.string().default(''),
+  REGISTRY_DRIVER: z.enum(['static', 'harbor']).default('static'),
+  /** static driver: one account, per-workspace namespaces. harbor: admin used only to mint robots */
+  REGISTRY_USERNAME: z.string().default(''),
+  REGISTRY_PASSWORD: z.string().default(''),
+  REGISTRY_HARBOR_API: z.string().default(''),
+  /** namespace prefix — the tenant boundary in the image name */
+  REGISTRY_NAMESPACE_PREFIX: z.string().default('ws-'),
+  /**
+   * PLAN_6 A5 domains + SSL. Blank issuer = no ACME: domains still route, and
+   * their certificate state reads `unsupported` instead of pretending a
+   * certificate is on its way that nothing will ever issue.
+   */
+  APP_ACME_CLUSTER_ISSUER: z.string().default(''),
+  /** ingressClassName for generated Ingresses — blank uses the cluster default */
+  APP_INGRESS_CLASS: z.string().default(''),
+  /** base interval of the DNS check sweep; per-domain backoff multiplies it */
+  APP_DOMAIN_CHECK_INTERVAL_MS: z.coerce.number().int().min(10_000).default(60_000),
+  /**
+   * PLAN_6 A6: how often app runtime gauges (cpu / memory / instances /
+   * restarts) are sampled into the shared metric datastream. This is the chart
+   * resolution — lowering it costs one cluster read per environment per tick.
+   */
+  APP_METRIC_SAMPLE_INTERVAL_MS: z.coerce.number().int().min(15_000).default(60_000),
+  /** §13.3 deploy driver: wall-clock cap on rollout watch / ssh script */
+  DEPLOY_ROLLOUT_TIMEOUT_MS: z.coerce.number().int().min(1000).default(5 * 60_000),
+  /** §13.3 health-check monitor: single probe timeout */
+  DEPLOY_PROBE_TIMEOUT_MS: z.coerce.number().int().min(100).default(5_000),
+  DEPLOY_LOG_MAX_LINES: z.coerce.number().int().default(5000),
+  /** §14.1 agent push interval (advertised to agents on register) */
+  INFRA_AGENT_INTERVAL_SECONDS: z.coerce.number().int().min(5).max(300).default(15),
+  /** §14.1 node goes `offline` when lastSeenAt is older than this (heartbeat timeout) */
+  INFRA_HEARTBEAT_TIMEOUT_MS: z.coerce.number().int().min(5000).default(45_000),
+  /** §14.1 SSH terminal session ticket lifetime — WS must connect within it */
+  INFRA_TERMINAL_TTL_SECONDS: z.coerce.number().int().min(10).max(3600).default(120),
+  /** §14.1 command channel entry TTL (commands queued in Redis for the agent poll) */
+  INFRA_COMMAND_TTL_SECONDS: z.coerce.number().int().min(5).max(600).default(60),
+  /** PLAN_2 §3.2 per-command execution budget when the caller does not set one */
+  INFRA_COMMAND_DEFAULT_TIMEOUT_MS: z.coerce.number().int().min(1000).max(600_000).default(30_000),
+  /** PLAN_2 §3.2 envelope validity — the agent refuses a command issued longer ago than this */
+  INFRA_COMMAND_EXPIRY_SECONDS: z.coerce.number().int().min(10).max(3600).default(60),
+  /** grace past expiry before the sweep settles a command as `timeout` */
+  INFRA_COMMAND_GRACE_MS: z.coerce.number().int().min(0).default(30_000),
+  /** inline stdout/stderr cap on a command result; larger transcripts go to object storage */
+  INFRA_COMMAND_OUTPUT_MAX_BYTES: z.coerce.number().int().min(1024).default(64 * 1024),
+  /** PLAN_2 §2.3 node client credential lifetime — short-lived, agent rotates before expiry */
+  INFRA_CREDENTIAL_TTL_SECONDS: z.coerce.number().int().min(300).default(7 * 24 * 3600),
+  /** window for the agent to answer the WS nonce challenge before the socket is dropped */
+  INFRA_HANDSHAKE_TTL_SECONDS: z.coerce.number().int().min(2).max(120).default(10),
+  /** WS keepalive ping; a peer that misses one round is treated as half-open and terminated */
+  INFRA_AGENT_WS_PING_MS: z.coerce.number().int().min(1000).default(20_000),
+  /** per-socket inbound frame budget: sustained rate and burst (PLAN_2 P1 rate limits) */
+  INFRA_AGENT_WS_RATE_PER_SECOND: z.coerce.number().min(0.1).default(20),
+  INFRA_AGENT_WS_BURST: z.coerce.number().int().min(1).default(60),
+  /** single-frame cap — a metric/log batch far above this is a bug or an attack */
+  INFRA_AGENT_WS_MAX_PAYLOAD_BYTES: z.coerce.number().int().min(1024).default(2 * 1024 * 1024),
+  /** outbound buffer ceiling before the socket is dropped rather than buffered into the heap */
+  INFRA_AGENT_WS_MAX_BUFFER_BYTES: z.coerce.number().int().min(1024).default(4 * 1024 * 1024),
+  /** PLAN_2 P5: fleet shedding tick interval — the per-node dwell timers do the real pacing */
+  SHEDDING_TICK_SECONDS: z.coerce.number().int().min(5).max(3600).default(30),
+  /** a metric point older than this is "no data" — the controller idles rather than shedding blind */
+  SHEDDING_METRIC_STALE_MS: z.coerce.number().int().min(1000).default(5 * 60_000),
+  /** how long a shed/restore waits for the host to answer before the stack is left unchanged */
+  SHEDDING_COMMAND_WAIT_SECONDS: z.coerce.number().int().min(1).max(600).default(20),
+  /** PLAN_2 P6: inline file-browser read cap — larger reads go through a presigned transfer */
+  INFRA_FILE_INLINE_MAX_BYTES: z.coerce.number().int().min(1024).default(1024 * 1024),
+  /** how long a file-* browser command waits for the agent before the route gives up */
+  INFRA_FILE_COMMAND_WAIT_SECONDS: z.coerce.number().int().min(1).max(600).default(30),
+  /** multipart part size for chunked transfers — S3 requires >= 5 MiB on all but the last part */
+  INFRA_TRANSFER_PART_SIZE_BYTES: z.coerce.number().int().min(5 * 1024 * 1024).default(8 * 1024 * 1024),
+  INFRA_TRANSFER_MAX_BYTES: z.coerce.number().int().min(1024).default(5 * 1024 * 1024 * 1024),
+  /** presigned URL lifetime — long enough to survive a resumed upload, short enough to expire */
+  INFRA_TRANSFER_URL_TTL_SECONDS: z.coerce.number().int().min(60).max(24 * 3600).default(3600),
+  /** PLAN_4 P1: ceiling on a single specification document (raw blob lives in Postgres) */
+  API_CATALOG_MAX_BYTES: z.coerce.number().int().min(1024).default(5 * 1024 * 1024),
+  /** how long a url/git spec fetch may take before the import gives up */
+  API_CATALOG_FETCH_TIMEOUT_MS: z.coerce.number().int().min(100).default(15_000),
+  /** PLAN_5 K0: how long a resolved KubeConfig is reused before it is rebuilt from source */
+  K8S_CLIENT_CACHE_SECONDS: z.coerce.number().int().min(0).max(3600).default(300),
+  /** cluster health probe cadence — the fleet dashboard reads the newest snapshot, not the API server */
+  K8S_HEALTH_INTERVAL_SECONDS: z.coerce.number().int().min(15).max(3600).default(60),
+  /** K1 poll-sync cadence for the resource cache. Watch/informers stay off until a dedicated worker exists (§8). */
+  K8S_SYNC_INTERVAL_SECONDS: z.coerce.number().int().min(30).max(3600).default(120),
+  /** per (cluster, kind) ceiling on cached objects — a runaway namespace must not become a runaway table */
+  K8S_SYNC_MAX_ITEMS_PER_KIND: z.coerce.number().int().min(50).max(20_000).default(2000),
+  /** health snapshots older than this are trimmed by the probe that writes the newest one */
+  K8S_HEALTH_RETENTION_HOURS: z.coerce.number().int().min(1).max(24 * 90).default(72),
+  /** ceiling on a single log read — the UI tails, it does not archive */
+  K8S_LOG_MAX_BYTES: z.coerce.number().int().min(1024).default(2 * 1024 * 1024),
+  /** PLAN_5 K2: how long an exec/kubectl session ticket stays redeemable before the socket must open */
+  K8S_EXEC_TTL_SECONDS: z.coerce.number().int().min(10).max(3600).default(120),
+  // ---- PLAN_7 T0/T1: telemetry data plane -------------------------------------------
+  /**
+   * Register the ingest routes on the API process as well. Dev/test run one process;
+   * production runs `src/ingest.ts` on its own port so an ingest flood degrades to a
+   * queue backlog instead of a 500 on /applications (PLAN_7_IMPLT §0, D5).
+   */
+  INGEST_INLINE: envFlag(process.env.NODE_ENV !== 'production'),
+  /** port the standalone ingest entrypoint binds — 4318 is the OTLP/HTTP convention */
+  INGEST_PORT: z.coerce.number().default(4318),
+  /** queue depth past which ingest answers 429 + Retry-After instead of enqueuing */
+  TELEMETRY_QUEUE_MAX: z.coerce.number().int().min(100).default(50_000),
+  /** documents per queue job — a larger POST is split across several jobs */
+  TELEMETRY_BATCH_MAX_DOCS: z.coerce.number().int().min(100).default(5_000),
+  /** ceiling on one ingest request body (gzip is measured after inflation) */
+  TELEMETRY_BODY_MAX_BYTES: z.coerce.number().int().min(1024).default(16 * 1024 * 1024),
+  /** a timestamp further from now than this is flagged `late`, never dropped */
+  TELEMETRY_MAX_SKEW_MS: z.coerce.number().int().min(60_000).default(24 * 3600_000),
+  /**
+   * Where collectors ship telemetry. Blank = PUBLIC_URL, which is correct while
+   * INGEST_INLINE is on; a split deployment sets this to the ingest host explicitly.
+   */
+  TELEMETRY_INGEST_URL: z.string().default(''),
+  /** T1: host paths the agent writes collector config and buffers into */
+  TELEMETRY_COLLECTOR_CONFIG_DIR: z.string().default('/etc/ibrahim/collectors'),
+  TELEMETRY_COLLECTOR_STATE_DIR: z.string().default('/var/lib/ibrahim/collectors'),
+  /** bounded on-disk buffer per collector — a week-long outage drops the oldest chunk */
+  TELEMETRY_BUFFER_LIMIT: z.string().default('1G'),
+  /**
+   * T2 live tail: sampled lines per second, per workspace, onto the realtime hub.
+   * The tail is a view — dropping past this costs a watcher scrollback, never a
+   * document, because the durable copy went to Elasticsearch through the queue.
+   * 0 disables the tail entirely.
+   */
+  TELEMETRY_TAIL_MAX_PER_SECOND: z.coerce.number().int().min(0).default(50),
+  /**
+   * PLAN_7 T4 — how often the discovery window is drained into `telemetry_services`,
+   * and (in the ingest worker) how long one observed service is suppressed before it
+   * is written to the window again. One value on purpose: suppressing for longer than
+   * the flush interval would drop a service out of the rollup between two flushes.
+   */
+  TELEMETRY_DISCOVERY_INTERVAL_MS: z.coerce.number().int().min(5_000).default(30_000),
+  /**
+   * PLAN_7 T5 — the Windows feature flag (PLAN_7 §55.18). Off by default: Linux and
+   * Kubernetes are where the users are, and a half-exercised Windows path enrolling
+   * silently is worse than one that says "not yet" at the door.
+   */
+  AGENT_WINDOWS_ENABLED: envFlag(false),
+  /** T5: Windows has no /etc — the rendered files and buffers go under ProgramData. */
+  TELEMETRY_COLLECTOR_CONFIG_DIR_WINDOWS: z.string().default('C:/ProgramData/ibrahim/collectors'),
+  TELEMETRY_COLLECTOR_STATE_DIR_WINDOWS: z.string().default('C:/ProgramData/ibrahim/collector-state'),
+  LOG_LEVEL: z.string().default('info'),
+  PUBLIC_URL: z.string().default('http://localhost:3000'),
+  /**
+   * PLAN_10 Phase 8 — the browser diagnostics door. `bodyLimit` is the hard stop
+   * Fastify enforces before the payload is ever parsed; the schema's own caps
+   * (500 console lines, 300 requests, a 4 MB screenshot data URL) sit inside it.
+   * A hostile page holds an ingest token, so this is a real boundary, not a
+   * courtesy.
+   */
+  SUPPORT_DIAGNOSTIC_MAX_BYTES: z.coerce.number().int().min(64 * 1024).max(64 * 1024 * 1024).default(8 * 1024 * 1024),
+  /**
+   * Redacted evidence payloads larger than this are written to object storage and
+   * the row keeps a bounded excerpt. Separating evidence from transactional case
+   * data is PLAN_10 §41.10 — a report from a chatty page is read rarely and never
+   * queried into, so it has no business inflating every `select *` on the case.
+   */
+  SUPPORT_EVIDENCE_INLINE_MAX_BYTES: z.coerce.number().int().min(16 * 1024).max(8 * 1024 * 1024).default(256 * 1024),
+  /** requests per minute, per ingest token, on the browser diagnostics door */
+  SUPPORT_DIAGNOSTIC_RATE_LIMIT: z.coerce.number().int().min(1).max(10_000).default(120),
+  /** requests per minute, per caller, on the case AI routes — each one costs a model call */
+  SUPPORT_AI_RATE_LIMIT: z.coerce.number().int().min(1).max(1_000).default(20),
+  /** how often the support retention sweep runs */
+  SUPPORT_RETENTION_INTERVAL_MS: z.coerce.number().int().min(60_000).default(6 * 3600 * 1000),
+  /**
+   * PLAN_10 Phase 7 — where the *browser* reaches the frontend. The customer
+   * portal's sign-in link is clicked in an email client, so it has to be an
+   * absolute URL to the web app, not to this API. Defaults to the first
+   * configured CORS origin's usual dev host.
+   */
+  PORTAL_URL: z.string().default('http://localhost:3003'),
+  SESSION_TTL_SECONDS: z.coerce.number().default(7 * 24 * 3600),
+  REALTIME_HEARTBEAT_MS: z.coerce.number().int().min(50).default(15_000),
+  REALTIME_TICKET_TTL_SECONDS: z.coerce.number().int().min(1).default(60),
+  COOKIE_SECRET: z.string().default('dev-cookie-secret-change-me'),
+  /** Allowed browser origins for credentialed CORS (comma-separated). Exact origins only — no '*' with credentials. */
+  CORS_ORIGINS: z
+    .string()
+    .default('http://localhost:5173,http://localhost:3003')
+    .transform((s) => s.split(',').map((o) => o.trim()).filter(Boolean)),
+  /**
+   * Bearer token `/metrics` demands. Unset, the endpoint answers loopback only in dev
+   * and is refused outright in production: a Prometheus dump names every route and
+   * exposes heap and event-loop shape, so reaching it is always a deliberate act.
+   */
+  METRICS_TOKEN: z.string().optional(),
+  /** Self-serve signup. Off → `/auth/register` is refused and accounts arrive by invite. */
+  ALLOW_REGISTRATION: envFlag(true),
+  /** Gate `/api/v1/openapi.json` behind auth in production (the schema names every route). */
+  PUBLIC_OPENAPI: envFlag(false),
+  OIDC_GOOGLE_CLIENT_ID: z.string().optional(),
+  OIDC_GOOGLE_CLIENT_SECRET: z.string().optional(),
+  OIDC_GITHUB_CLIENT_ID: z.string().optional(),
+  OIDC_GITHUB_CLIENT_SECRET: z.string().optional(),
+})
+
+export type Config = z.infer<typeof envSchema>
+
+export const config: Config = envSchema.parse(process.env)
+
+export const isProd = config.NODE_ENV === 'production'
+export const isTest = config.NODE_ENV === 'test'
+
+/** Resolved bind interface — see HOST above for why the dev default is loopback. */
+export const bindHost = config.HOST ?? (isProd ? '0.0.0.0' : '127.0.0.1')
+
+/**
+ * Base URL collectors POST telemetry to (PLAN_7 T1 rendered config). Never the
+ * query proxy and never a data_sources row — platform telemetry has its own path.
+ * Ingest routes are mounted under /api/v1 like every other route, so the prefix is
+ * appended here — TELEMETRY_INGEST_URL / PUBLIC_URL stay host-only.
+ */
+export const telemetryIngestUrl = (): string =>
+  `${(config.TELEMETRY_INGEST_URL || config.PUBLIC_URL).replace(/\/$/, '')}/api/v1`
+

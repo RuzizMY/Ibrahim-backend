@@ -1,0 +1,1 @@
+ALTER TABLE "ibrahim"."workflows" ADD COLUMN "tasks_updated_by" uuid;

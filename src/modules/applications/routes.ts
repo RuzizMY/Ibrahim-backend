@@ -1,0 +1,1122 @@
+import type { FastifyInstance, preHandlerHookHandler } from 'fastify'
+import { and, desc, eq, ilike, isNull, lt, or, sql } from 'drizzle-orm'
+import { db } from '../../db/index.js'
+import { appEnvironments, applications } from '../../db/schema/applications.js'
+import { writeAudit } from '../../lib/audit.js'
+import { errors } from '../../lib/errors.js'
+import { decodeCursor, toPage } from '../../lib/pagination.js'
+import {
+  approveDeploy,
+  checkApproval,
+  consumeApproval,
+  listApprovals,
+  loadApproval,
+  rejectDeploy,
+  serializeApproval,
+} from './approvals.js'
+import { applyAutofix } from './autofix.js'
+import { detectRepo } from './detect.js'
+import { proposePipeline, recommendTemplate } from './generate.js'
+import { addDomain, listDomains, loadDomain, removeDomain, verifyDomain } from './domains.js'
+import {
+  assertAppWritable,
+  assertEnvironmentConfirmed,
+  copyVars,
+  deleteVar,
+  diffEnvironments,
+  listVarRows,
+  pendingRestart,
+  putVars,
+  serializeVar,
+} from './environments.js'
+import {
+  applyScaling,
+  intentOf,
+  loadDrain,
+  loadScaling,
+  markApplied,
+  readLiveScaling,
+  saveDrain,
+  saveScaling,
+} from './scaling.js'
+import { appMetrics, infrastructureSummary } from './metrics.js'
+import {
+  applyGeneratedDefinition,
+  environmentUrl,
+  latestChanges,
+  pipelineView,
+  saveDefinition,
+  switchTemplate,
+  templateInputFor,
+} from './pipeline.js'
+import { enqueueDomainCheck } from './scheduling.js'
+import { findFailureByRef, listFailures, loadFailure, seedBuiltinFailureRules, serializeFailure } from './explain.js'
+import { latestAttempt, loadLogs, simplify } from './logs.js'
+import { deployApplication, provisionApplication, resolveEnvironment } from './provision.js'
+import { getMemberRole } from '../../plugins/auth.js'
+import {
+  appChannel,
+  eventsForDeployments,
+  groupAttempts,
+  listAppEvents,
+  phaseOf,
+  serializeAppEvent,
+} from './timeline.js'
+import {
+  adoptApplicationSchema,
+  appLogsQuerySchema,
+  appMetricsQuerySchema,
+  approvalDecisionSchema,
+  approvalsQuerySchema,
+  changesQuerySchema,
+  appVarDeleteSchema,
+  appVarsCopySchema,
+  appVarsDiffQuerySchema,
+  appVarsPutSchema,
+  autofixRequestSchema,
+  createApplicationSchema,
+  createDomainSchema,
+  createEnvironmentSchema,
+  deployRequestSchema,
+  detectRequestSchema,
+  failuresQuerySchema,
+  generatePipelineSchema,
+  listApplicationsQuerySchema,
+  pipelineQuerySchema,
+  savePipelineSchema,
+  switchTemplateSchema,
+  scalingPutSchema,
+  scalingQuerySchema,
+  timelineQuerySchema,
+  patchApplicationSchema,
+  patchEnvironmentSchema,
+  type AppKind,
+} from './schemas.js'
+import type { TemplateInput } from './templates.js'
+import {
+  assertLinksInWorkspace,
+  createDefaultEnvironments,
+  createProjectForApplication,
+  driverForWorkspaceConnection,
+  findExistingAdoption,
+  listAdoptable,
+  listAppDeployments,
+  listEnvironments,
+  loadApplication,
+  loadEnvironment,
+  loadRepos,
+  persistRollups,
+  resolveAdoption,
+  rollupApplications,
+  serializeApplication,
+  serializeEnvironment,
+  uniqueAppSlug,
+  type ApplicationRow,
+  type AppEnvironmentRow,
+} from './service.js'
+
+/**
+ * PLAN_6 A0 API — `/applications/*`.
+ *
+ * A façade over rows that already exist: nothing here executes a build or a
+ * deploy, and `/pipelines/*` + `/deployments/*` keep behaving exactly as before.
+ * Access is the workspace role and nothing below it (PLAN_6_IMPLT H2 removed) —
+ * reads Viewer+, writes Editor+, matching the deployment module it wraps.
+ */
+
+export async function applicationRoutes(app: FastifyInstance): Promise<void> {
+  const read: preHandlerHookHandler[] = [app.requireRole('viewer'), app.requireScope('read:deployments')]
+  const write: preHandlerHookHandler[] = [app.requireRole('editor'), app.requireScope('write:deployments')]
+  // detection reads a repository through a stored git connection — same grade as
+  // the repo browser it follows in the wizard, not a deployment read
+  const readRepo: preHandlerHookHandler[] = [app.requireRole('viewer'), app.requireScope('read:pipelines')]
+
+  /**
+   * A2 live timeline. An unregistered prefix is a hard 403; a wrongly-written one
+   * is a cross-tenant stream. The channel carries an APP id, not a workspace id,
+   * so authorization loads the app and checks ITS workspace against the caller's
+   * membership — never the id in the string.
+   */
+  app.realtime.registerAuthorizer('app', async (channel, ctx) => {
+    const appId = channel.slice('app:'.length)
+    if (!/^[0-9a-f-]{36}$/i.test(appId)) return false
+    const [row] = await db
+      .select({ workspaceId: applications.workspaceId })
+      .from(applications)
+      .where(eq(applications.id, appId))
+      .limit(1)
+    if (!row) return false
+    return (await getMemberRole(row.workspaceId, ctx.userId)) !== null
+  })
+
+  // A3 — the failure catalog ships as rows, not code. Idempotent, best-effort:
+  // the in-code catalog classifies regardless, so a failed seed costs editability,
+  // never explanations.
+  void seedBuiltinFailureRules()
+
+  const audit = (
+    req: { workspaceId?: string | null; auth: { userId: string } | null; ip: string },
+    action: string,
+    id: string,
+    metadata?: Record<string, unknown>,
+  ) =>
+    writeAudit({
+      workspaceId: req.workspaceId!,
+      actorId: req.auth!.userId,
+      action,
+      resourceType: 'application',
+      resourceId: id,
+      metadata,
+      ip: req.ip,
+    })
+
+  // ---- applications ---------------------------------------------------------------------
+
+  app.get('/applications', { preHandler: read }, async (req) => {
+    const query = listApplicationsQuerySchema.parse(req.query ?? {})
+    const conds = [eq(applications.workspaceId, req.workspaceId!)]
+    if (!query.includeArchived) conds.push(isNull(applications.archivedAt))
+    if (query.kind) conds.push(eq(applications.kind, query.kind))
+    if (query.q) conds.push(ilike(applications.name, `%${query.q}%`))
+    if (query.label) conds.push(sql`${applications.labels} @> ARRAY[${query.label}]::text[]`)
+    if (query.cursor) {
+      const c = decodeCursor(query.cursor)
+      conds.push(
+        or(
+          lt(applications.createdAt, c.createdAt),
+          and(eq(applications.createdAt, c.createdAt), lt(applications.id, c.id)),
+        )!,
+      )
+    }
+    const rows = await db
+      .select()
+      .from(applications)
+      .where(and(...conds))
+      .orderBy(desc(applications.createdAt), desc(applications.id))
+      .limit(query.limit + 1)
+
+    const page = toPage(rows, query.limit)
+    const rollups = await rollupApplications(req.workspaceId!, page.items)
+    void persistRollups(rollups, page.items)
+    const repos = await loadRepos(page.items.map((a) => a.projectId).filter((v): v is string => !!v))
+
+    // status is a projection, so filtering happens after the rollup — a stale
+    // cached column must never hide a live app from its own filter
+    const items = page.items
+      .map((row) =>
+        serializeApplication(row, {
+          rollup: rollups.get(row.id),
+          repo: row.projectId ? (repos.get(row.projectId) ?? null) : null,
+        }),
+      )
+      .filter((item) => !query.status || item.status === query.status)
+
+    return { items, nextCursor: page.nextCursor }
+  })
+
+  app.post('/applications', { preHandler: write }, async (req, reply) => {
+    const body = createApplicationSchema.parse(req.body)
+    if (body.source && body.projectId) {
+      throw errors.badRequest('source_conflict', 'Pass either `source` (bind a new repository) or `projectId`')
+    }
+    await assertLinksInWorkspace(req.workspaceId!, { projectId: body.projectId, serviceId: body.serviceId })
+
+    const slug = body.slug
+      ? await uniqueAppSlug(req.workspaceId!, body.slug)
+      : await uniqueAppSlug(req.workspaceId!, body.name)
+
+    // A1 — binding a repository writes the CI project row first, so the
+    // Application never exists pointing at a project that failed to create
+    const project = body.source
+      ? await createProjectForApplication(
+          req.workspaceId!,
+          req.auth!.userId,
+          body.source,
+          body.name,
+          body.detected?.framework ?? null,
+        )
+      : null
+
+    const [row] = await db
+      .insert(applications)
+      .values({
+        workspaceId: req.workspaceId!,
+        slug,
+        name: body.name,
+        description: body.description,
+        kind: body.kind,
+        projectId: project?.id ?? body.projectId ?? null,
+        serviceId: body.serviceId ?? null,
+        detected: body.detected ?? {},
+        config: body.config,
+        labels: body.labels,
+        createdBy: req.auth!.userId,
+      })
+      .returning()
+    if (!row) throw errors.internal('application insert failed')
+
+    const envs = await createDefaultEnvironments(req.workspaceId!, row.id, body.environments, {
+      defaultBranch: project?.defaultBranch,
+      targetId: body.targetId ?? null,
+    })
+    await audit(req, 'application.create', row.id, {
+      name: row.name,
+      kind: row.kind,
+      slug: row.slug,
+      projectId: row.projectId,
+      repo: project?.repo,
+    })
+    return reply.status(201).send(serializeApplication(row, { environments: envs }))
+  })
+
+  /**
+   * Adoption (§A0) — wrap an existing CI project and/or deploy service. This is
+   * the whole upgrade path for current users: no row is copied, moved or deleted,
+   * they just gain an Application view over what they already run.
+   */
+  app.post('/applications/adopt', { preHandler: write }, async (req, reply) => {
+    const body = adoptApplicationSchema.parse(req.body)
+    const source = await resolveAdoption(req.workspaceId!, body)
+
+    const existing = await findExistingAdoption(req.workspaceId!, source)
+    if (existing) {
+      throw errors.conflict('already_adopted', `Already wrapped by application "${existing.name}"`, {
+        applicationId: existing.id,
+      })
+    }
+
+    const slug = await uniqueAppSlug(req.workspaceId!, source.name)
+    const [row] = await db
+      .insert(applications)
+      .values({
+        workspaceId: req.workspaceId!,
+        slug,
+        name: source.name,
+        kind: body.kind ?? 'web',
+        projectId: source.projectId,
+        serviceId: source.serviceId,
+        createdBy: req.auth!.userId,
+      })
+      .returning()
+    if (!row) throw errors.internal('application insert failed')
+
+    const envs = await createDefaultEnvironments(req.workspaceId!, row.id, body.environments, {
+      defaultBranch: source.defaultBranch,
+      targetId: source.targetId,
+    })
+    await audit(req, 'application.adopt', row.id, {
+      projectId: source.projectId,
+      serviceId: source.serviceId,
+    })
+
+    const rollups = await rollupApplications(req.workspaceId!, [row])
+    return reply
+      .status(201)
+      .send(serializeApplication(row, { environments: envs, rollup: rollups.get(row.id) }))
+  })
+
+  /** CI projects and deploy services no Application wraps yet. */
+  app.get('/applications/adoptable', { preHandler: read }, async (req) => listAdoptable(req.workspaceId!))
+
+  // ---- A1 detection (§8) -----------------------------------------------------------------
+
+  /**
+   * Scan a repository and recommend a configuration. Creates nothing — the wizard
+   * calls this while the user watches, and calls it again with a `rootDir` when
+   * the repo turns out to be a monorepo.
+   */
+  app.post('/applications/detect', { preHandler: readRepo }, async (req) => {
+    const body = detectRequestSchema.parse(req.body)
+    const driver = await driverForWorkspaceConnection(req.workspaceId!, body.connectionId)
+
+    let ref = body.ref
+    if (!ref) {
+      // no branch given — ask the provider for the repo's own default rather than
+      // guessing "main" and detecting an empty tree
+      const repos = await driver.listRepos(body.repo.split('/')[1]).catch(() => [])
+      ref = repos.find((r) => r.fullName === body.repo)?.defaultBranch ?? 'main'
+    }
+
+    const detection = await detectRepo(driver, body.repo, ref, { rootDir: body.rootDir, kind: body.kind })
+    return { ref, ...detection, recommendedTemplate: recommendTemplate(body.kind ?? detection.kind, detection) }
+  })
+
+  /**
+   * PLAN_11 R5 §38 — propose a pipeline for what was detected.
+   *
+   * Preview by default and before the application exists; `apply` needs an
+   * `appId` and saves through the same `saveDefinition` the canvas uses, so the
+   * model's graph is validated by the shipped schema on the way in exactly like
+   * a hand-drawn one. Writing is why this needs the write role even to preview:
+   * a preview spends a model call on the workspace's credential.
+   */
+  app.post('/applications/detect/pipeline', { preHandler: write }, async (req) => {
+    const body = generatePipelineSchema.parse(req.body ?? {})
+
+    let row: ApplicationRow | null = null
+    let environment: AppEnvironmentRow | null = null
+    let input: TemplateInput
+
+    if (body.appId) {
+      row = await loadApplication(req.workspaceId!, body.appId)
+      environment = await resolveEnvironment(req.workspaceId!, row.id, body.environmentId)
+      const stagingSlot = body.stagingSlot ?? null
+      const stagingUrl = await environmentUrl(row, stagingSlot).catch(() => null)
+      input = templateInputFor(row, environment, stagingSlot, stagingUrl)
+    } else {
+      // pre-create: the wizard has a detection and nothing else. The image
+      // reference is a placeholder because the app has no slug yet — which is
+      // exactly why `apply` refuses this path: the definition is re-pinned
+      // against the real project when it is applied.
+      const cfg = body.config ?? {}
+      input = {
+        imageRef: 'app:{version}',
+        config: cfg,
+        detected: body.detected ?? {},
+        environment: body.environmentSlot,
+        branches: [body.branch ?? 'main'],
+        rootDir: cfg.rootDir ?? '',
+        stagingEnvironment: body.stagingSlot ?? null,
+        stagingUrl: null,
+        assetPrefix: null,
+      }
+    }
+
+    const kind = body.kind ?? (row?.kind as AppKind | undefined)
+    const template = body.template ?? recommendTemplate(kind, input.detected)
+    const proposal = await proposePipeline({
+      workspaceId: req.workspaceId!,
+      template,
+      kind,
+      input,
+      useModel: body.useModel,
+      definition: body.definition,
+    })
+
+    if (!body.apply) return { ...proposal, applied: false }
+
+    await applyGeneratedDefinition(row!, environment!, proposal.definition, {
+      autoDeploy: proposal.environment.autoDeploy,
+    })
+    // the template the app is configured with follows what was actually applied,
+    // so a later regeneration starts from the same place
+    await db
+      .update(applications)
+      .set({ config: { ...((row!.config ?? {}) as Record<string, unknown>), template: proposal.template } })
+      .where(and(eq(applications.id, row!.id), eq(applications.workspaceId, req.workspaceId!)))
+    await audit(req, 'application.pipeline_generate', row!.id, {
+      template: proposal.template,
+      source: proposal.source,
+      modelId: proposal.model?.id ?? null,
+    })
+    return { ...proposal, applied: true }
+  })
+
+  app.get('/applications/:id', { preHandler: read }, async (req) => {
+    const { id } = req.params as { id: string }
+    const row = await loadApplication(req.workspaceId!, id)
+    const [envs, rollups, repos] = await Promise.all([
+      listEnvironments(req.workspaceId!, row.id),
+      rollupApplications(req.workspaceId!, [row]),
+      loadRepos(row.projectId ? [row.projectId] : []),
+    ])
+    void persistRollups(rollups, [row])
+    return serializeApplication(row, {
+      environments: envs,
+      rollup: rollups.get(row.id),
+      repo: row.projectId ? (repos.get(row.projectId) ?? null) : null,
+    })
+  })
+
+  app.patch('/applications/:id', { preHandler: write }, async (req) => {
+    const { id } = req.params as { id: string }
+    const body = patchApplicationSchema.parse(req.body ?? {})
+    const existing = await loadApplication(req.workspaceId!, id)
+    await assertLinksInWorkspace(req.workspaceId!, { projectId: body.projectId, serviceId: body.serviceId })
+
+    const patch: Partial<typeof applications.$inferInsert> = {}
+    for (const key of ['name', 'description', 'kind', 'projectId', 'serviceId', 'detected', 'config', 'labels'] as const) {
+      if (body[key] !== undefined) (patch as Record<string, unknown>)[key] = body[key]
+    }
+    if (body.archived !== undefined) patch.archivedAt = body.archived ? new Date().toISOString() : null
+
+    let row = existing
+    if (Object.keys(patch).length > 0) {
+      const [updated] = await db
+        .update(applications)
+        .set(patch)
+        .where(and(eq(applications.id, id), eq(applications.workspaceId, req.workspaceId!)))
+        .returning()
+      row = updated ?? existing
+    }
+    await audit(req, 'application.update', id, { fields: Object.keys(body) })
+    const envs = await listEnvironments(req.workspaceId!, id)
+    return serializeApplication(row, { environments: envs })
+  })
+
+  /**
+   * Deletes the Application ONLY. The CI project, the deploy service, the
+   * deployments and the env vars it pointed at are untouched — un-adopting must
+   * never destroy the thing that is actually running.
+   */
+  app.delete('/applications/:id', { preHandler: write }, async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const row = await loadApplication(req.workspaceId!, id)
+    await db.delete(appEnvironments).where(eq(appEnvironments.appId, id))
+    await db.delete(applications).where(and(eq(applications.id, id), eq(applications.workspaceId, req.workspaceId!)))
+    await audit(req, 'application.delete', id, { name: row.name, projectId: row.projectId, serviceId: row.serviceId })
+    return reply.status(204).send()
+  })
+
+  /** Deployment history behind the app — the A6 version list, available already. */
+  app.get('/applications/:id/deployments', { preHandler: read }, async (req) => {
+    const { id } = req.params as { id: string }
+    const { limit } = req.query as { limit?: string }
+    const row = await loadApplication(req.workspaceId!, id)
+    const parsed = Math.min(Math.max(Number(limit ?? 20) || 20, 1), 100)
+    const rows = await listAppDeployments(row, parsed)
+    // §33's phase per deployment, projected from the event stream rather than
+    // read off a column — `deployments.status` stays the durable 6-value truth
+    const events = await eventsForDeployments(
+      req.workspaceId!,
+      rows.map((d) => d.id),
+    )
+    return {
+      items: rows.map((d) => ({ ...d, phase: phaseOf(events.get(d.id) ?? []) })),
+    }
+  })
+
+  // ---- A2 Magic Deploy (§9) + timeline (§13, §33) ------------------------------------------
+
+  /**
+   * The Deploy button. Provisions on first use — pipeline definition, deploy
+   * service, registry pull secret, repo webhook — then hands off to the shipped
+   * pipeline runner (with a repo) or the shipped deploy runner (image-only).
+   */
+  app.post('/applications/:id/deploy', { preHandler: write }, async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const body = deployRequestSchema.parse(req.body ?? {})
+    const row = await loadApplication(req.workspaceId!, id)
+    if (row.archivedAt) throw errors.conflict('application_archived', 'Un-archive the application before deploying')
+
+    const environment = await resolveEnvironment(req.workspaceId!, row.id, body.environmentId)
+
+    // A7 §11 — a gated environment turns the Deploy button into a request. The
+    // same gate covers pipeline deploys and branch rules, so there is no path
+    // that reaches production around it.
+    const verdict = await checkApproval({
+      app: row,
+      environment,
+      sha: body.sha,
+      branch: body.branch,
+      actorId: req.auth!.userId,
+    })
+    if (!verdict.allow) {
+      await audit(req, 'application.deploy_blocked', row.id, {
+        environment: environment.slot,
+        approvalId: verdict.approval?.id,
+      })
+      return reply.status(202).send({
+        runId: null,
+        deploymentId: null,
+        environmentId: environment.id,
+        phase: 'awaiting_approval',
+        approval: verdict.approval ? serializeApproval(verdict.approval) : null,
+        message: verdict.reason,
+      })
+    }
+
+    const result = await deployApplication(row, environment, {
+      actorId: req.auth!.userId,
+      branch: body.branch,
+      sha: body.sha,
+    })
+    if (verdict.approval) await consumeApproval(verdict.approval.id, result.deploymentId)
+    await audit(req, 'application.deploy', row.id, {
+      environment: environment.slot,
+      runId: result.runId,
+      deploymentId: result.deploymentId,
+    })
+    return reply.status(202).send(result)
+  })
+
+  /** Provision without deploying — lets the UI show what Magic Deploy would create. */
+  app.post('/applications/:id/provision', { preHandler: write }, async (req) => {
+    const { id } = req.params as { id: string }
+    const body = deployRequestSchema.parse(req.body ?? {})
+    const row = await loadApplication(req.workspaceId!, id)
+    const environment = await resolveEnvironment(req.workspaceId!, row.id, body.environmentId)
+    const result = await provisionApplication(row, environment, req.auth!.userId)
+    await audit(req, 'application.provision', row.id, { environment: environment.slot, created: result.created })
+    return { serviceId: result.serviceId, imageBase: result.imageBase, created: result.created }
+  })
+
+  app.get('/applications/:id/timeline', { preHandler: read }, async (req) => {
+    const { id } = req.params as { id: string }
+    const query = timelineQuerySchema.parse(req.query ?? {})
+    await loadApplication(req.workspaceId!, id)
+    const rows = await listAppEvents(req.workspaceId!, id, query)
+    return {
+      phase: phaseOf(rows),
+      attempts: groupAttempts(rows),
+      events: rows.map(serializeAppEvent),
+      channel: appChannel(id),
+    }
+  })
+
+  // ---- A3 failure UX (§14) + two-mode logs (§15) --------------------------------------------
+
+  /** Explanations for this app, newest first — the "what has been going wrong" list. */
+  app.get('/applications/:id/failures', { preHandler: read }, async (req) => {
+    const { id } = req.params as { id: string }
+    const { limit } = failuresQuerySchema.parse(req.query ?? {})
+    await loadApplication(req.workspaceId!, id)
+    const rows = await listFailures(req.workspaceId!, id, limit)
+    return { items: rows.map(serializeFailure) }
+  })
+
+  /**
+   * One attempt's explanation. `ref` is a deployment id, a run id, a failure id
+   * or `latest` — every screen that links here holds a different one of those,
+   * and none of them should have to know which.
+   */
+  app.get('/applications/:id/failures/:ref', { preHandler: read }, async (req) => {
+    const { id, ref } = req.params as { id: string; ref: string }
+    const row = await loadApplication(req.workspaceId!, id)
+    if (ref === 'latest') {
+      const [latest] = await listFailures(req.workspaceId!, id, 1)
+      if (!latest) return { failure: null }
+      return { failure: serializeFailure(latest) }
+    }
+    if (!/^[0-9a-f-]{36}$/i.test(ref)) throw errors.badRequest('invalid_ref', 'Expected a uuid or "latest"')
+    const failure = await findFailureByRef(row.workspaceId, row.id, ref)
+    return { failure: failure ? serializeFailure(failure) : null }
+  })
+
+  /**
+   * "Fix Automatically". Executes the action STORED ON THE FAILURE — the body
+   * carries only what a human must supply (a value, the production
+   * confirmation), never the action itself.
+   */
+  app.post('/applications/:id/failures/:failureId/autofix', { preHandler: write }, async (req) => {
+    const { id, failureId } = req.params as { id: string; failureId: string }
+    const body = autofixRequestSchema.parse(req.body ?? {})
+    const row = await loadApplication(req.workspaceId!, id)
+    const failure = await loadFailure(req.workspaceId!, id, failureId)
+    if (!failure) throw errors.notFound('failure', failureId)
+
+    const result = await applyAutofix({
+      app: row,
+      failure,
+      actorId: req.auth!.userId,
+      value: body.value,
+      isSecret: body.isSecret,
+      confirmEnvironment: body.confirmEnvironment,
+    })
+    await audit(req, 'application.autofix', id, {
+      failureId,
+      cause: failure.cause,
+      action: result.action,
+      // NOT `applied`: the event store already maps `payload.applied` as a long
+      // (apps/routes.ts counts statements with it), and a boolean there makes
+      // Elasticsearch reject the whole audit document
+      outcome: result.applied ? 'applied' : 'skipped',
+    })
+    const updated = await loadFailure(req.workspaceId!, id, failureId)
+    return { ...result, failure: updated ? serializeFailure(updated) : null }
+  })
+
+  /**
+   * §15 — the same stream, two readings. Simple mode is rule-based extraction
+   * over the technical lines (no model, no cost, no invention); technical mode
+   * is exactly what the runner wrote, plus the channel to keep streaming it.
+   */
+  app.get('/applications/:id/logs', { preHandler: read }, async (req) => {
+    const { id } = req.params as { id: string }
+    const query = appLogsQuerySchema.parse(req.query ?? {})
+    const row = await loadApplication(req.workspaceId!, id)
+
+    const attempt =
+      query.deploymentId || query.runId
+        ? { deploymentId: query.deploymentId ?? null, runId: query.runId ?? null }
+        : await latestAttempt(row)
+
+    const logs = await loadLogs({
+      workspaceId: req.workspaceId!,
+      deploymentId: attempt.deploymentId,
+      runId: attempt.runId,
+      limit: query.limit,
+    })
+
+    const base = {
+      mode: query.mode,
+      origin: logs.origin,
+      sourceId: logs.sourceId,
+      deploymentId: attempt.deploymentId,
+      runId: attempt.runId,
+      status: logs.status,
+      live: logs.live,
+      channel: logs.channel,
+    }
+    if (query.mode === 'technical') return { ...base, lines: logs.lines }
+
+    const summary = simplify(logs.lines, {
+      source: logs.origin ?? 'unknown',
+      status: logs.status,
+      error: logs.error,
+    })
+    return { ...base, ...summary, lineCount: logs.lines.length }
+  })
+
+  // ---- environments ---------------------------------------------------------------------
+
+  app.get('/applications/:id/environments', { preHandler: read }, async (req) => {
+    const { id } = req.params as { id: string }
+    await loadApplication(req.workspaceId!, id)
+    const rows = await listEnvironments(req.workspaceId!, id)
+    return { items: rows.map(serializeEnvironment) }
+  })
+
+  app.post('/applications/:id/environments', { preHandler: write }, async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const body = createEnvironmentSchema.parse(req.body)
+    await loadApplication(req.workspaceId!, id)
+    const existing = await listEnvironments(req.workspaceId!, id)
+    if (existing.some((e) => e.name.toLowerCase() === body.name.toLowerCase())) {
+      throw errors.conflict('environment_exists', `Environment "${body.name}" already exists`)
+    }
+    const [row] = await db
+      .insert(appEnvironments)
+      .values({
+        workspaceId: req.workspaceId!,
+        appId: id,
+        name: body.name,
+        slot: body.slot,
+        branchPattern: body.branchPattern,
+        autoDeploy: body.autoDeploy,
+        targetId: body.targetId ?? null,
+        requiresApproval: body.requiresApproval,
+        order: body.order,
+      })
+      .returning()
+    if (!row) throw errors.internal('app environment insert failed')
+    await audit(req, 'application.environment_create', id, { environmentId: row.id, name: row.name, slot: row.slot })
+    return reply.status(201).send(serializeEnvironment(row))
+  })
+
+  app.patch('/applications/:id/environments/:envId', { preHandler: write }, async (req) => {
+    const { id, envId } = req.params as { id: string; envId: string }
+    const body = patchEnvironmentSchema.parse(req.body ?? {})
+    await loadApplication(req.workspaceId!, id)
+    const existing = await loadEnvironment(req.workspaceId!, id, envId)
+
+    const patch: Partial<typeof appEnvironments.$inferInsert> = {}
+    for (const key of [
+      'name',
+      'slot',
+      'branchPattern',
+      'autoDeploy',
+      'targetId',
+      'requiresApproval',
+      'order',
+    ] as const) {
+      if (body[key] !== undefined) (patch as Record<string, unknown>)[key] = body[key]
+    }
+
+    let row = existing
+    if (Object.keys(patch).length > 0) {
+      const [updated] = await db
+        .update(appEnvironments)
+        .set(patch)
+        .where(and(eq(appEnvironments.id, envId), eq(appEnvironments.workspaceId, req.workspaceId!)))
+        .returning()
+      row = updated ?? existing
+    }
+    await audit(req, 'application.environment_update', id, { environmentId: envId, fields: Object.keys(body) })
+    return serializeEnvironment(row)
+  })
+
+  app.delete('/applications/:id/environments/:envId', { preHandler: write }, async (req, reply) => {
+    const { id, envId } = req.params as { id: string; envId: string }
+    await loadApplication(req.workspaceId!, id)
+    const row = await loadEnvironment(req.workspaceId!, id, envId)
+    // env vars are keyed on (serviceId, slot) and shared by every environment on
+    // that slot — deleting the last row for a slot would orphan them silently
+    const siblings = await listEnvironments(req.workspaceId!, id)
+    if (siblings.length <= 1) {
+      throw errors.conflict('last_environment', 'An application must keep at least one environment')
+    }
+    await db
+      .delete(appEnvironments)
+      .where(and(eq(appEnvironments.id, envId), eq(appEnvironments.workspaceId, req.workspaceId!)))
+    await audit(req, 'application.environment_delete', id, { environmentId: envId, name: row.name })
+    return reply.status(204).send()
+  })
+
+  // ---- A4 variables, secrets, promotion (§16) ---------------------------------------------
+
+  /**
+   * Variables for one environment. Secret values are NEVER in the response —
+   * `set: true` and nothing else (§28) — so this endpoint is safe to hand to a
+   * Viewer who can see that the app is configured without seeing its keys.
+   */
+  app.get('/applications/:id/environments/:envId/vars', { preHandler: read }, async (req) => {
+    const { id, envId } = req.params as { id: string; envId: string }
+    const row = await loadApplication(req.workspaceId!, id)
+    const environment = await loadEnvironment(req.workspaceId!, id, envId)
+    const [rows, pending] = await Promise.all([
+      listVarRows(row, environment.slot),
+      pendingRestart(row, environment.slot),
+    ])
+    return {
+      environment: serializeEnvironment(environment),
+      items: rows.map(serializeVar),
+      ...pending,
+    }
+  })
+
+  app.put('/applications/:id/environments/:envId/vars', { preHandler: write }, async (req) => {
+    const { id, envId } = req.params as { id: string; envId: string }
+    const body = appVarsPutSchema.parse(req.body)
+    const row = await loadApplication(req.workspaceId!, id)
+    assertAppWritable(row)
+    const environment = await loadEnvironment(req.workspaceId!, id, envId)
+    assertEnvironmentConfirmed(environment, body.confirmEnvironment)
+
+    const result = await putVars(row, environment.slot, body.vars)
+    await audit(req, 'application.env_vars_set', id, {
+      environmentId: envId,
+      environment: environment.slot,
+      // values never enter the audit trail, keys do
+      keys: body.vars.map((v) => v.key),
+    })
+
+    // §16 — a var change without a deploy is stored but not running; the caller
+    // either takes the redeploy now or gets the badge that says so
+    const deployed = body.redeploy
+      ? await deployApplication(row, environment, { actorId: req.auth!.userId })
+      : null
+    const pending = await pendingRestart(row, environment.slot)
+    return { ...result, ...pending, deploy: deployed }
+  })
+
+  app.delete('/applications/:id/environments/:envId/vars/:key', { preHandler: write }, async (req, reply) => {
+    const { id, envId, key } = req.params as { id: string; envId: string; key: string }
+    const query = appVarDeleteSchema.parse(req.query ?? {})
+    const row = await loadApplication(req.workspaceId!, id)
+    assertAppWritable(row)
+    const environment = await loadEnvironment(req.workspaceId!, id, envId)
+    assertEnvironmentConfirmed(environment, query.confirmEnvironment)
+
+    const removed = await deleteVar(row, environment.slot, key)
+    if (!removed) throw errors.notFound('variable', key)
+    await audit(req, 'application.env_var_delete', id, { environmentId: envId, environment: environment.slot, key })
+    return reply.status(204).send()
+  })
+
+  /**
+   * The promotion preview. Compares values — including secrets, server-side —
+   * and returns only what CHANGED, never a secret's contents on either side.
+   */
+  app.get('/applications/:id/environments/:envId/vars/diff', { preHandler: read }, async (req) => {
+    const { id, envId } = req.params as { id: string; envId: string }
+    const query = appVarsDiffQuerySchema.parse(req.query ?? {})
+    const row = await loadApplication(req.workspaceId!, id)
+    const [to, from] = await Promise.all([
+      loadEnvironment(req.workspaceId!, id, envId),
+      loadEnvironment(req.workspaceId!, id, query.fromEnvironmentId),
+    ])
+    return diffEnvironments(row, from, to)
+  })
+
+  /**
+   * Copy Development → Staging → Production. Secrets move vault → vault inside
+   * this process: a promotion never puts a secret value on the wire, in either
+   * direction, and production still demands its name typed back.
+   */
+  app.post('/applications/:id/environments/:envId/copy-from', { preHandler: write }, async (req) => {
+    const { id, envId } = req.params as { id: string; envId: string }
+    const body = appVarsCopySchema.parse(req.body)
+    const row = await loadApplication(req.workspaceId!, id)
+    assertAppWritable(row)
+    const [to, from] = await Promise.all([
+      loadEnvironment(req.workspaceId!, id, envId),
+      loadEnvironment(req.workspaceId!, id, body.fromEnvironmentId),
+    ])
+    assertEnvironmentConfirmed(to, body.confirmEnvironment)
+
+    const result = await copyVars(row, from, to, {
+      keys: body.keys,
+      overwrite: body.overwrite,
+      prune: body.prune,
+    })
+    await audit(req, 'application.env_vars_promote', id, {
+      from: from.name,
+      to: to.name,
+      added: result.added.length,
+      updated: result.updated.length,
+      removed: result.removed.length,
+    })
+    const deployed = body.redeploy ? await deployApplication(row, to, { actorId: req.auth!.userId }) : null
+    const pending = await pendingRestart(row, to.slot)
+    return { ...result, ...pending, deploy: deployed }
+  })
+
+  // ---- A5 domains + SSL (§17) ---------------------------------------------------------------
+
+  app.get('/applications/:id/domains', { preHandler: read }, async (req) => {
+    const { id } = req.params as { id: string }
+    const row = await loadApplication(req.workspaceId!, id)
+    return { items: await listDomains(row) }
+  })
+
+  /**
+   * Add a hostname. Routes it (Service + Ingress), publishes the DNS record when
+   * the workspace connected a provider, and hands it to the check loop — the
+   * request never blocks on DNS propagation.
+   */
+  app.post('/applications/:id/domains', { preHandler: write }, async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const body = createDomainSchema.parse(req.body)
+    const row = await loadApplication(req.workspaceId!, id)
+    assertAppWritable(row)
+    const environment = await resolveEnvironment(req.workspaceId!, row.id, body.environmentId)
+
+    const result = await addDomain({
+      app: row,
+      environment,
+      domain: body.domain,
+      provider: body.provider,
+      cloudAccountId: body.cloudAccountId ?? null,
+      actorId: req.auth!.userId,
+    })
+    await audit(req, 'application.domain_add', id, {
+      domain: result.domain,
+      provider: result.provider,
+      environment: environment.slot,
+    })
+    // a record we just published often resolves within seconds — ask for a
+    // second look without making the user press anything
+    await enqueueDomainCheck(req.workspaceId!).catch(() => undefined)
+    return reply.status(201).send(result)
+  })
+
+  /** "Check now" — the same code path the background sweep runs. */
+  app.post('/applications/:id/domains/:domainId/verify', { preHandler: write }, async (req) => {
+    const { id, domainId } = req.params as { id: string; domainId: string }
+    const row = await loadApplication(req.workspaceId!, id)
+    return verifyDomain(row, domainId)
+  })
+
+  app.delete('/applications/:id/domains/:domainId', { preHandler: write }, async (req, reply) => {
+    const { id, domainId } = req.params as { id: string; domainId: string }
+    const row = await loadApplication(req.workspaceId!, id)
+    const { row: domain } = await loadDomain(row, domainId)
+    await removeDomain(row, domainId)
+    await audit(req, 'application.domain_remove', id, { domain: domain.domain })
+    return reply.status(204).send()
+  })
+
+  // ---- A6 metrics (§21) + infrastructure summary (§20) --------------------------------------
+
+  /**
+   * §21's seven series for one environment. Every series is present even when
+   * nothing collects it yet, with a `source` saying so — "not measured" and
+   * "measured as zero" are different facts and the chart has to tell them apart.
+   */
+  app.get('/applications/:id/metrics', { preHandler: read }, async (req) => {
+    const { id } = req.params as { id: string }
+    const query = appMetricsQuerySchema.parse(req.query ?? {})
+    const row = await loadApplication(req.workspaceId!, id)
+    const environment = await resolveEnvironment(req.workspaceId!, row.id, query.environmentId)
+    const metrics = await appMetrics(row, environment, query.range)
+    return { environment: serializeEnvironment(environment), ...metrics }
+  })
+
+  /** §20 — the one-screen rollup over clusters, nodes, apps and deploys. */
+  app.get('/applications/summary', { preHandler: read }, async (req) => infrastructureSummary(req.workspaceId!))
+
+  // ---- A7 pipeline builder + templates (§10, §11, §12) ---------------------------------------
+
+  app.get('/applications/:id/pipeline', { preHandler: read }, async (req) => {
+    const { id } = req.params as { id: string }
+    const query = pipelineQuerySchema.parse(req.query ?? {})
+    const row = await loadApplication(req.workspaceId!, id)
+    const environment = await resolveEnvironment(req.workspaceId!, row.id, query.environmentId)
+    return pipelineView(row, environment)
+  })
+
+  /** Save the canvas. Validated by the shipped pipeline schema + DAG check. */
+  app.put('/applications/:id/pipeline', { preHandler: write }, async (req) => {
+    const { id } = req.params as { id: string }
+    const body = savePipelineSchema.parse(req.body)
+    const row = await loadApplication(req.workspaceId!, id)
+    assertAppWritable(row)
+    const definition = await saveDefinition(row, body.definition)
+    await audit(req, 'application.pipeline_update', id, { jobs: definition.jobs.length })
+    return { definition }
+  })
+
+  /**
+   * §11 — switch template. Previews by default: regenerating over a hand-edited
+   * canvas is destructive, so the diff comes first and `apply` is a second call.
+   */
+  app.post('/applications/:id/pipeline/template', { preHandler: write }, async (req) => {
+    const { id } = req.params as { id: string }
+    const body = switchTemplateSchema.parse(req.body)
+    const row = await loadApplication(req.workspaceId!, id)
+    const environment = await resolveEnvironment(req.workspaceId!, row.id, body.environmentId)
+    if (body.apply) assertAppWritable(row)
+
+    const result = await switchTemplate(row, environment, body.template, {
+      apply: body.apply,
+      stagingSlot: body.stagingSlot ?? null,
+    })
+
+    if (body.apply) {
+      // the template's intent lands on the app and the environment together —
+      // a "Safe" pipeline whose environment never asked for approval is not Safe
+      await db
+        .update(applications)
+        .set({ config: { ...((row.config ?? {}) as Record<string, unknown>), template: body.template } })
+        .where(and(eq(applications.id, row.id), eq(applications.workspaceId, req.workspaceId!)))
+      await db
+        .update(appEnvironments)
+        .set({
+          autoDeploy: result.environment.autoDeploy,
+          requiresApproval: result.environment.requiresApproval,
+        })
+        .where(eq(appEnvironments.id, environment.id))
+      await audit(req, 'application.template_switch', id, {
+        template: body.template,
+        environment: environment.slot,
+        requiresApproval: result.environment.requiresApproval,
+      })
+    }
+    return result
+  })
+
+  /** §12 — the commits on this environment's branch, with their pipeline stages. */
+  app.get('/applications/:id/changes', { preHandler: read }, async (req) => {
+    const { id } = req.params as { id: string }
+    const query = changesQuerySchema.parse(req.query ?? {})
+    const row = await loadApplication(req.workspaceId!, id)
+    const environment = await resolveEnvironment(req.workspaceId!, row.id, query.environmentId)
+    return { items: await latestChanges(row, environment, query.limit) }
+  })
+
+  // ---- A7 approvals -------------------------------------------------------------------------
+
+  app.get('/applications/:id/approvals', { preHandler: read }, async (req) => {
+    const { id } = req.params as { id: string }
+    const { limit } = approvalsQuerySchema.parse(req.query ?? {})
+    const row = await loadApplication(req.workspaceId!, id)
+    return { items: (await listApprovals(row, limit)).map(serializeApproval) }
+  })
+
+  /**
+   * Approve and release. The image for the commit is already built and pushed by
+   * the time the gate stops it, so approving deploys THAT image instead of
+   * rebuilding the same commit.
+   */
+  app.post('/applications/:id/approvals/:approvalId/approve', { preHandler: write }, async (req) => {
+    const { id, approvalId } = req.params as { id: string; approvalId: string }
+    const body = approvalDecisionSchema.parse(req.body ?? {})
+    const row = await loadApplication(req.workspaceId!, id)
+    const approval = await loadApproval(row, approvalId)
+    const result = await approveDeploy(row, approval, req.auth!.userId, body.reason)
+    await audit(req, 'application.approval_grant', id, {
+      approvalId,
+      environmentId: approval.environmentId,
+      sha: approval.commitSha,
+    })
+    return { ...result, approval: serializeApproval(result.approval) }
+  })
+
+  app.post('/applications/:id/approvals/:approvalId/reject', { preHandler: write }, async (req) => {
+    const { id, approvalId } = req.params as { id: string; approvalId: string }
+    const body = approvalDecisionSchema.parse(req.body ?? {})
+    const row = await loadApplication(req.workspaceId!, id)
+    const approval = await loadApproval(row, approvalId)
+    const updated = await rejectDeploy(row, approval, req.auth!.userId, body.reason)
+    await audit(req, 'application.approval_reject', id, { approvalId, environmentId: approval.environmentId })
+    return serializeApproval(updated)
+  })
+
+  // ---- A5 scaling (§18) ---------------------------------------------------------------------
+
+  /**
+   * The intent, plus what the cluster is actually running. Both, always: a
+   * stepper showing "3" over a cluster running 1 is worse than no stepper.
+   */
+  app.get('/applications/:id/scaling', { preHandler: read }, async (req) => {
+    const { id } = req.params as { id: string }
+    const query = scalingQuerySchema.parse(req.query ?? {})
+    const row = await loadApplication(req.workspaceId!, id)
+    const environment = await resolveEnvironment(req.workspaceId!, row.id, query.environmentId)
+    const stored = await loadScaling(row, environment.id)
+    return {
+      environment: serializeEnvironment(environment),
+      ...intentOf(stored),
+      appliedAt: stored?.appliedAt ?? null,
+      lastError: stored?.lastError ?? null,
+      // PLAN_11 R3 §29 — a property of the workload, not of this environment's
+      // replica count, but this is where someone asking "why did my deploy drop
+      // requests" comes looking
+      drain: await loadDrain(row),
+      live: await readLiveScaling(row, environment),
+    }
+  })
+
+  app.put('/applications/:id/scaling', { preHandler: write }, async (req) => {
+    const { id } = req.params as { id: string }
+    const body = scalingPutSchema.parse(req.body)
+    const row = await loadApplication(req.workspaceId!, id)
+    assertAppWritable(row)
+    const environment = await resolveEnvironment(req.workspaceId!, row.id, body.environmentId)
+    assertEnvironmentConfirmed(environment, body.confirmEnvironment)
+
+    const intent = {
+      instances: body.instances,
+      autoscale: body.autoscale,
+      minInstances: body.minInstances,
+      maxInstances: body.maxInstances,
+      cpuTargetPct: body.cpuTargetPct,
+      memoryTargetPct: body.memoryTargetPct ?? null,
+    }
+    const stored = await saveScaling(row, environment, intent)
+    // takes effect on the NEXT deploy: it is rendered into the workload spec by
+    // the deploy driver, not patched onto a running Deployment behind the user
+    if (body.drain !== undefined) await saveDrain(row, body.drain)
+
+    // the row is the intent and is saved either way — a cluster that refuses the
+    // change must not also lose what the user asked for
+    let result: Awaited<ReturnType<typeof applyScaling>>
+    try {
+      result = await applyScaling(row, environment, intent)
+      await markApplied(stored.id, result)
+    } catch (err) {
+      const message = (err as Error).message
+      await markApplied(stored.id, { applied: false, mode: 'none', message }, message)
+      throw err
+    }
+
+    await audit(req, 'application.scaling_set', id, {
+      environment: environment.slot,
+      instances: intent.instances,
+      autoscale: intent.autoscale,
+      mode: result.mode,
+    })
+    return {
+      environment: serializeEnvironment(environment),
+      ...intent,
+      drain: await loadDrain(row),
+      appliedAt: result.applied ? new Date().toISOString() : null,
+      lastError: null,
+      applied: result.applied,
+      mode: result.mode,
+      message: result.message,
+      live: await readLiveScaling(row, environment),
+    }
+  })
+}

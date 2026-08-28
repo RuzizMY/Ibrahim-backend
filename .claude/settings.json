@@ -1,0 +1,22 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(go version *)",
+      "Bash(brew list *)",
+      "Bash(echo \"go install started pid $!\")",
+      "Read(//opt/homebrew/bin/**)",
+      "Read(//opt/homebrew/**)",
+      "Bash(brew install *)",
+      "Bash(/opt/homebrew/bin/go version *)",
+      "Bash(node testdata/gen_fixture.mjs)",
+      "Bash(node -e \"const f=require\\('./testdata/fixture.json'\\); console.log\\('canonical bytes:', Buffer.byteLength\\(f.canonical\\)\\); console.log\\(f.canonical\\)\")",
+      "Bash(node -e \"const f=require\\('./testdata/fixture.json'\\); console.log\\('bytes:', Buffer.byteLength\\(f.canonical\\)\\); console.log\\(f.canonical\\)\")",
+      "Bash(perl -i -pe 's/^\\\\t\\\\t\\\\{\"\\\\\\\\x01\".*$/\\\\t\\\\t{\"\\\\\\\\x01\", \"\\\\\\\\\"\\\\\\\\\\\\\\\\u0001\\\\\\\\\"\"},/ if $. == 70' canonical_test.go)",
+      "Bash(perl -0pi -e 's/\\\\n\\\\nvar _ = io\\\\.EOF\\\\n//' logs.go)"
+    ],
+    "additionalDirectories": [
+      "/Users/haqim/asolution/backend-service/agent-go/testdata",
+      "/Users/haqim/asolution/backend-service/agent-go"
+    ]
+  }
+}

@@ -1,0 +1,358 @@
+/**
+ * PLAN_6 A3 — the failure catalog (§14).
+ *
+ * DATA, NOT CODE. Every entry here is seeded into `app_failure_rules` as a
+ * builtin row, so a new cause is a row a workspace can add or override without
+ * a deploy. Nothing in this file executes; `explain.ts` matches it and
+ * `autofix` is a bounded action the route interprets, never a shell command.
+ *
+ * Ordering: `priority` decides, highest first. Specific causes (OOM, image
+ * pull) must outrank generic ones (build failed) or the generic rule wins the
+ * race and the user reads a worse sentence than the platform actually knows.
+ */
+
+export type FailurePhase =
+  | 'pending'
+  | 'queued'
+  | 'building'
+  | 'testing'
+  | 'packaging'
+  | 'deploying'
+  | 'health_check'
+  | 'failed'
+
+export type FailureSource = 'pipeline' | 'deployment' | 'k8s' | 'unknown'
+
+/** The bounded set of things "Fix Automatically" may do. Nothing else is executable. */
+export type FixAction =
+  | 'add_env_var'
+  | 'change_port'
+  | 'raise_memory'
+  | 'set_registry_credentials'
+  | 'retry'
+
+export interface FailureMatcher {
+  /** matched against the log tail, the error string and the k8s reason */
+  pattern: string
+  flags?: string
+  /** restrict to these §33 phases; empty = any */
+  phases?: FailurePhase[]
+  sources?: FailureSource[]
+  /** process exit codes that also imply this cause (137 = OOM kill) */
+  exitCodes?: number[]
+}
+
+export interface FailureCopy {
+  /** §14 "What happened" — one sentence, no jargon. `$1`..`$9` = regex captures. */
+  what: string
+  /** §14 "Why it happened" */
+  why: string
+  /** §14 "Recommended fix" — always present, even when nothing is automatable */
+  fixText: string
+  /** §15 simple-mode line for this cause; falls back to `what` */
+  simple?: string
+}
+
+export interface FailureAutofix {
+  action: FixAction
+  /** which row the action writes: the app config, the deploy service, the env vars */
+  target: 'app' | 'service' | 'env_var' | 'registry' | 'deployment'
+  /** static params; `$1` placeholders are filled from the match before storing */
+  params?: Record<string, string | number | boolean>
+  /** button label — "Add DATABASE_URL", not "Run action" */
+  label: string
+  /** what the user still has to supply, if anything */
+  needs?: ('value' | 'confirmation')[]
+}
+
+export interface FailureRuleDef {
+  cause: string
+  priority: number
+  matcher: FailureMatcher
+  copy: FailureCopy
+  autofix: FailureAutofix | null
+  /** 0..100 — how sure this pattern is when it fires */
+  confidence: number
+}
+
+export const BUILTIN_FAILURE_RULES: FailureRuleDef[] = [
+  // ---- runtime configuration --------------------------------------------------------
+  {
+    cause: 'missing_env_var',
+    priority: 100,
+    confidence: 90,
+    matcher: {
+      pattern:
+        String.raw`(?:environment variable|env var|config(?:uration)? (?:key|value))\s+["'\`]?([A-Z][A-Z0-9_]{2,})["'\`]?\s+(?:is\s+)?(?:missing|not set|required|undefined)` +
+        String.raw`|(?:missing|no)\s+(?:required\s+)?(?:environment variable|env var)\s+["'\`]?([A-Z][A-Z0-9_]{2,})` +
+        String.raw`|([A-Z][A-Z0-9_]{2,})\s+(?:is\s+)?(?:not defined|is not set|must be set|is required)` +
+        String.raw`|process\.env\.([A-Z][A-Z0-9_]{2,})\s+is\s+(?:not defined|undefined)`,
+      flags: 'i',
+      sources: ['deployment', 'k8s', 'pipeline'],
+    },
+    copy: {
+      what: '$1 is missing.',
+      why: 'The application started but could not read $1, so it stopped before it could serve traffic.',
+      fixText: 'Add $1 to this environment’s variables and deploy again.',
+      simple: 'The application is missing a required setting: $1.',
+    },
+    autofix: { action: 'add_env_var', target: 'env_var', label: 'Add $1', needs: ['value'] },
+  },
+  {
+    cause: 'db_connection_refused',
+    priority: 95,
+    confidence: 85,
+    matcher: {
+      pattern:
+        String.raw`ECONNREFUSED[^\n]*:(?:5432|3306|27017|6379)` +
+        String.raw`|PSQLException[^\n]*Connection refused` +
+        String.raw`|could not connect to (?:server|database)` +
+        String.raw`|connection to server at [^\n]+ failed` +
+        String.raw`|MongoNetworkError|SequelizeConnectionRefusedError|Can't connect to MySQL server`,
+      flags: 'i',
+    },
+    copy: {
+      what: 'The application could not reach its database.',
+      why: 'The database refused the connection — usually a wrong host or port, a database that is not running, or a firewall between the two.',
+      fixText:
+        'Check the database connection string for this environment, then confirm the database accepts connections from this deployment.',
+      simple: 'Database connection failed. The database server rejected the connection.',
+    },
+    autofix: null,
+  },
+  {
+    cause: 'port_mismatch',
+    priority: 92,
+    confidence: 80,
+    matcher: {
+      pattern:
+        String.raw`(?:listening|server (?:is )?(?:running|started)|bound)\s+(?:on|at)\s+(?:[^\s]*:)?(\d{2,5})` +
+        String.raw`|EADDRINUSE[^\n]*:(\d{2,5})`,
+      flags: 'i',
+      phases: ['deploying', 'health_check'],
+    },
+    copy: {
+      what: 'The application is listening on port $1, but the platform is checking a different port.',
+      why: 'Health checks probe the port configured for this application. When the app binds another port the check never passes, so the deployment is rolled back even though the app is alive.',
+      fixText: 'Set the application port to $1, or make the app listen on the configured port.',
+      simple: 'The application started on the wrong port, so the health check failed.',
+    },
+    autofix: { action: 'change_port', target: 'app', label: 'Use port $1', needs: [] },
+  },
+
+  // ---- capacity ---------------------------------------------------------------------
+  {
+    cause: 'oom_killed',
+    priority: 90,
+    confidence: 95,
+    matcher: {
+      pattern: String.raw`OOMKilled|out of memory|Killed process|JavaScript heap out of memory|MemoryError`,
+      flags: 'i',
+      exitCodes: [137],
+    },
+    copy: {
+      what: 'The application ran out of memory and was stopped.',
+      why: 'The container asked for more memory than its limit allows, so the system killed it.',
+      fixText: 'Raise the memory limit for this application, or reduce what it loads at start-up.',
+      simple: 'The application used more memory than it is allowed and was stopped.',
+    },
+    autofix: { action: 'raise_memory', target: 'service', params: { factor: 2 }, label: 'Double the memory limit', needs: ['confirmation'] },
+  },
+  {
+    cause: 'node_capacity',
+    priority: 88,
+    confidence: 90,
+    matcher: {
+      pattern: String.raw`FailedScheduling|Insufficient (?:cpu|memory)|0/\d+ nodes are available`,
+      flags: 'i',
+      sources: ['deployment', 'k8s'],
+    },
+    copy: {
+      what: 'There is no machine with room to run this application.',
+      why: 'Every node in the cluster is already using its CPU or memory, so the scheduler has nowhere to place the new container.',
+      fixText: 'Free capacity by scaling something down, add a node, or lower this application’s resource request.',
+      simple: 'The cluster has no free capacity to start the application.',
+    },
+    autofix: null,
+  },
+  {
+    cause: 'disk_full',
+    priority: 87,
+    confidence: 90,
+    matcher: { pattern: String.raw`ENOSPC|no space left on device|disk quota exceeded`, flags: 'i' },
+    copy: {
+      what: 'The build or the host ran out of disk space.',
+      why: 'Writing the workspace, the image layers or the logs needed more space than the machine had left.',
+      fixText: 'Free disk space on the build host (old images and build caches are usually the bulk of it), then run the deploy again.',
+      simple: 'The machine ran out of disk space.',
+    },
+    autofix: { action: 'retry', target: 'deployment', label: 'Try again', needs: [] },
+  },
+
+  // ---- registry / image -------------------------------------------------------------
+  {
+    cause: 'registry_auth_failed',
+    priority: 86,
+    confidence: 92,
+    matcher: {
+      pattern:
+        String.raw`denied: requested access to the resource is denied|unauthorized: authentication required|no basic auth credentials|401 Unauthorized[^\n]*registry|docker login`,
+      flags: 'i',
+    },
+    copy: {
+      what: 'The container registry rejected the credentials.',
+      why: 'Pushing or pulling the image needs registry credentials, and the ones this workspace uses were refused.',
+      fixText: 'Re-apply the registry credentials for this application, or fix them in the platform’s registry settings.',
+      simple: 'The container registry rejected the login.',
+    },
+    autofix: {
+      action: 'set_registry_credentials',
+      target: 'registry',
+      label: 'Re-apply registry credentials',
+      needs: [],
+    },
+  },
+  {
+    cause: 'image_pull_failed',
+    priority: 85,
+    confidence: 90,
+    matcher: {
+      pattern: String.raw`ImagePullBackOff|ErrImagePull|manifest unknown|manifest for [^\s]+ not found|pull access denied`,
+      flags: 'i',
+    },
+    copy: {
+      what: 'The cluster could not download the application image.',
+      why: 'The image name does not exist in the registry, or the cluster has no credentials to pull it.',
+      fixText: 'Confirm the build pushed the image, then check the pull credentials for this environment.',
+      simple: 'The image for this application could not be downloaded.',
+    },
+    autofix: {
+      action: 'set_registry_credentials',
+      target: 'registry',
+      label: 'Re-apply pull credentials',
+      needs: [],
+    },
+  },
+
+  // ---- build ------------------------------------------------------------------------
+  {
+    cause: 'build_script_missing',
+    priority: 80,
+    confidence: 90,
+    matcher: {
+      pattern: String.raw`(?:npm ERR!\s*)?[Mm]issing script:\s*["']?([\w:-]+)|Unknown command "?([\w:-]+)"?|command not found: ([\w:-]+)`,
+      flags: '',
+      phases: ['building', 'packaging'],
+    },
+    copy: {
+      what: 'The build command "$1" does not exist in this repository.',
+      why: 'The configured build step runs "$1", but the project defines no such script, so the build stopped immediately.',
+      fixText: 'Change the build command for this application, or add the script to the repository.',
+      simple: 'The build stopped: the configured build command does not exist.',
+    },
+    autofix: null,
+  },
+  {
+    cause: 'dependency_install_failed',
+    priority: 78,
+    confidence: 85,
+    matcher: {
+      pattern:
+        String.raw`npm ERR!\s*code\s*(?:E404|ERESOLVE|ENOTFOUND)` +
+        String.raw`|ERROR: No matching distribution found` +
+        String.raw`|Could not find a version that satisfies` +
+        String.raw`|go: [^\n]*: module [^\n]* not found` +
+        String.raw`|error: failed to (?:select a version|download)` +
+        String.raw`|Could not resolve dependencies`,
+      flags: 'i',
+      phases: ['building'],
+    },
+    copy: {
+      what: 'Installing the project dependencies failed.',
+      why: 'A package could not be downloaded or resolved — a wrong version, a private package with no credentials, or a registry that was unreachable.',
+      fixText: 'Check the failing package in the log below, then fix the version or the access it needs.',
+      simple: 'The application’s dependencies could not be installed.',
+    },
+    autofix: { action: 'retry', target: 'deployment', label: 'Try again', needs: [] },
+  },
+  {
+    cause: 'test_failed',
+    priority: 76,
+    confidence: 85,
+    matcher: {
+      pattern:
+        String.raw`Tests?:\s+\d+ failed|\d+ (?:test|spec)s? failed|FAIL\s+[^\s]+|AssertionError|FAILED \(failures=\d+\)|--- FAIL:`,
+      flags: '',
+      phases: ['testing', 'building'],
+    },
+    copy: {
+      what: 'The tests failed, so nothing was deployed.',
+      why: 'The pipeline runs the project’s tests before building an image. A failing test stops the deploy on purpose — the running version is untouched.',
+      fixText: 'Fix the failing test in the repository and push again.',
+      simple: 'The tests failed, so this version was not deployed.',
+    },
+    autofix: null,
+  },
+
+  // ---- runtime ----------------------------------------------------------------------
+  {
+    cause: 'crash_on_boot',
+    priority: 74,
+    confidence: 80,
+    matcher: {
+      pattern:
+        String.raw`CrashLoopBackOff|Error: Cannot find module ['"]?([^'"\n]+)|ModuleNotFoundError: No module named ['"]?([^'"\n]+)|Back-off restarting failed container`,
+      flags: '',
+    },
+    copy: {
+      what: 'The application crashed as soon as it started.',
+      why: 'The container starts, throws, and exits, so the platform keeps restarting it. This is almost always a missing file, a missing dependency or a bad start command.',
+      fixText: 'Read the first error in the technical log below — it is the real cause — then fix the start command or the missing dependency.',
+      simple: 'The application crashed immediately after starting.',
+    },
+    autofix: null,
+  },
+  {
+    cause: 'health_check_timeout',
+    priority: 70,
+    confidence: 80,
+    matcher: {
+      pattern:
+        String.raw`rollout of [^\n]* timed out|health check[^\n]*(?:failed|timed out)|readiness probe failed|liveness probe failed|progress deadline exceeded`,
+      flags: 'i',
+    },
+    copy: {
+      what: 'The new version never became healthy.',
+      why: 'The application was started but never answered its health check in time, so the deployment was stopped and the previous version kept serving traffic.',
+      fixText: 'Check that the app listens on the configured port and finishes starting within the health-check window.',
+      simple: 'The new version never passed its health check, so the previous version is still running.',
+    },
+    autofix: null,
+  },
+]
+
+/** Every cause the catalog can produce, plus the honest fallback. */
+export const UNKNOWN_CAUSE = 'unknown'
+
+/**
+ * The patterns above are alternations, so the capture that fired is whichever
+ * group is defined — group 1 for the first branch, group 3 for the third. Copy
+ * templates say `$1` and mean "the thing this rule captured".
+ */
+export function firstCapture(match: RegExpMatchArray | null | undefined): string | null {
+  if (!match) return null
+  for (let i = 1; i < match.length; i++) {
+    const value = match[i]
+    if (value !== undefined && value !== '') return value
+  }
+  return null
+}
+
+/** Fill `$1`..`$9` in a copy template from a match; missing captures degrade to plain wording. */
+export function fillCopy(template: string, match: RegExpMatchArray | null | undefined): string {
+  const fallback = firstCapture(match)
+  return template.replace(/\$(\d)/g, (_, digit: string) => {
+    const exact = match?.[Number(digit)]
+    return (exact && exact !== '' ? exact : fallback) ?? 'the value'
+  })
+}

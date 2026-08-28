@@ -1,0 +1,114 @@
+import { describe, expect, it } from 'vitest'
+import { scaleMemory } from '../src/modules/applications/autofix.js'
+import { BUILTIN_FAILURE_RULES, fillCopy, firstCapture } from '../src/modules/applications/explain.rules.js'
+import { simplify, type LogLine } from '../src/modules/applications/logs.js'
+
+/**
+ * PLAN_6 A3 acceptance — the failure catalog and simple-mode logs.
+ *
+ * These run without a database on purpose: the catalog is pure data and the
+ * summarizer is pure text, so the thing a beginner actually reads is testable
+ * without a deploy, a cluster or a queue. Route-level behaviour (persistence,
+ * autofix) is covered by `applications.test.ts`'s harness.
+ */
+
+const lines = (...text: string[]): LogLine[] =>
+  text.map((line, i) => ({ stream: 'stdout', line, t: new Date(1700000000000 + i).toISOString() }))
+
+describe('failure catalog', () => {
+  it('has unique causes and a fix sentence for every rule', () => {
+    const causes = new Set<string>()
+    for (const rule of BUILTIN_FAILURE_RULES) {
+      expect(causes.has(rule.cause), `duplicate cause ${rule.cause}`).toBe(false)
+      causes.add(rule.cause)
+      expect(rule.copy.what.length).toBeGreaterThan(0)
+      expect(rule.copy.fixText.length).toBeGreaterThan(0)
+      // a rule that cannot compile would silently never fire
+      expect(() => new RegExp(rule.matcher.pattern, rule.matcher.flags ?? '')).not.toThrow()
+    }
+  })
+
+  it('only offers the bounded fix actions', () => {
+    const allowed = new Set(['add_env_var', 'change_port', 'raise_memory', 'set_registry_credentials', 'retry'])
+    for (const rule of BUILTIN_FAILURE_RULES) {
+      if (rule.autofix) expect(allowed.has(rule.autofix.action)).toBe(true)
+    }
+  })
+
+  it('fills copy from whichever alternation branch captured', () => {
+    const match = 'DATABASE_URL is not defined'.match(
+      new RegExp(BUILTIN_FAILURE_RULES.find((r) => r.cause === 'missing_env_var')!.matcher.pattern, 'i'),
+    )
+    expect(firstCapture(match)).toBe('DATABASE_URL')
+    expect(fillCopy('Add $1 to this environment.', match)).toBe('Add DATABASE_URL to this environment.')
+  })
+})
+
+describe('simple mode (§15)', () => {
+  it('names the missing environment variable', () => {
+    const out = simplify(
+      lines('npm start', 'Error: DATABASE_URL is not defined', '    at Object.<anonymous> (/app/db.js:4:11)'),
+      { status: 'failed', source: 'deployment' },
+    )
+    expect(out.cause).toBe('missing_env_var')
+    expect(out.sentences[0]).toContain('DATABASE_URL')
+    expect(out.sentences.join(' ')).not.toMatch(/at Object/)
+  })
+
+  it('reads a database refusal as a database problem, not a stack trace', () => {
+    const out = simplify(
+      lines('org.postgresql.util.PSQLException: Connection refused', 'FATAL: startup failed'),
+      { status: 'failed' },
+    )
+    expect(out.cause).toBe('db_connection_refused')
+    expect(out.sentences[0]).toBe('Database connection failed. The database server rejected the connection.')
+  })
+
+  it('recognises OOM kills and image pull failures', () => {
+    expect(simplify(lines('container was OOMKilled'), { status: 'failed' }).cause).toBe('oom_killed')
+    expect(simplify(lines('Failed to pull image: ImagePullBackOff'), { status: 'failed' }).cause).toBe(
+      'image_pull_failed',
+    )
+  })
+
+  it('prefers the specific cause when a generic one also matches', () => {
+    // "no space left on device" during a build would also match nothing else,
+    // but the registry line below must not steal it
+    const out = simplify(lines('write /var/lib/docker: no space left on device', 'build failed'), {
+      status: 'failed',
+      phase: 'building',
+    })
+    expect(out.cause).toBe('disk_full')
+  })
+
+  it('degrades honestly when nothing matches', () => {
+    const out = simplify(lines('weird internal thing exploded', 'Error: boom'), {
+      status: 'failed',
+      phase: 'building',
+    })
+    expect(out.cause).toBeNull()
+    expect(out.sentences[0]).toBe('The application failed during the build.')
+    // no invented cause, but the evidence is carried through
+    expect(out.evidence.join(' ')).toContain('boom')
+  })
+
+  it('says so plainly when the deploy worked', () => {
+    const out = simplify(lines('rollout complete: shop (2 available)'), { status: 'healthy' })
+    expect(out.cause).toBeNull()
+    expect(out.sentences[0]).toContain('running')
+  })
+
+  it('never returns more than three sentences', () => {
+    const out = simplify(lines('Error: DATABASE_URL is not defined'), { status: 'failed' })
+    expect(out.sentences.length).toBeLessThanOrEqual(3)
+  })
+})
+
+describe('autofix arithmetic', () => {
+  it('doubles a k8s memory quantity, keeping the unit', () => {
+    expect(scaleMemory('512Mi', 2)).toBe('1024Mi')
+    expect(scaleMemory('1Gi', 2)).toBe('2Gi')
+    expect(scaleMemory('1.5Gi', 2)).toBe('3Gi')
+    expect(scaleMemory('nonsense', 2)).toBe('nonsense')
+  })
+})

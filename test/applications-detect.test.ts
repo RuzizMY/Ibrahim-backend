@@ -1,0 +1,374 @@
+import { createServer, type Server } from 'node:http'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import type { FastifyInstance, InjectOptions } from 'fastify'
+import { eq } from 'drizzle-orm'
+import { buildApp } from '../src/app.js'
+import { closeDb, db } from '../src/db/index.js'
+import { projects } from '../src/db/schema/pipelines.js'
+import { closeQueues } from '../src/queue/index.js'
+
+/**
+ * PLAN_6 A1 acceptance tests — detection and repository binding.
+ *
+ * The git provider is an in-process mock reached through the connection's own
+ * `baseUrl`, not the global GITHUB_API_BASE, so this file cannot collide with the
+ * pipelines suite's mock port when vitest runs them in parallel.
+ */
+
+const run = Date.now()
+
+let app: FastifyInstance
+let gitServer: Server
+let gitBase = ''
+let connectionId = ''
+
+interface Actor {
+  cookie: string
+  userId: string
+  workspaceId: string
+}
+let owner: Actor
+
+const asOwner = (opts: InjectOptions): InjectOptions => ({
+  ...opts,
+  headers: { cookie: owner.cookie, 'x-workspace-id': owner.workspaceId, ...(opts.headers ?? {}) },
+})
+
+// ---- fixture repositories ------------------------------------------------------------
+
+const NEXT_PKG = JSON.stringify({
+  name: 'shop',
+  scripts: { build: 'next build', start: 'next start', test: 'vitest run' },
+  dependencies: { next: '15.0.0', react: '19.0.0' },
+})
+
+const MONO_PKG = JSON.stringify({ name: 'root', private: true, workspaces: ['packages/*'] })
+const MONO_API_PKG = JSON.stringify({ name: 'api', scripts: { start: 'node index.js' }, dependencies: { fastify: '5.0.0' } })
+
+/** path (relative to repo root) → contents. Anything absent answers 404. */
+const REPOS: Record<string, Record<string, string>> = {
+  'acme/shop': {
+    'package.json': NEXT_PKG,
+    'pnpm-lock.yaml': 'lockfileVersion: 9\n',
+    '.nvmrc': 'v20.11.0\n',
+  },
+  'acme/mono': {
+    'package.json': MONO_PKG,
+    'pnpm-workspace.yaml': "packages:\n  - 'packages/*'\n",
+    'packages/api/package.json': MONO_API_PKG,
+  },
+  'acme/api-py': {
+    'requirements.txt': 'fastapi==0.115.0\nuvicorn[standard]==0.32.0\n',
+    'Dockerfile': 'FROM python:3.12-slim\nEXPOSE 9100\nCMD ["uvicorn", "main:app"]\n',
+  },
+  'acme/mystery': {},
+}
+
+async function startGitMock(): Promise<void> {
+  gitServer = createServer((req, res) => {
+    const url = new URL(req.url ?? '/', 'http://x')
+    const send = (code: number, body: unknown) => {
+      res.writeHead(code, { 'content-type': 'application/json' })
+      res.end(typeof body === 'string' ? body : JSON.stringify(body))
+    }
+    if (url.pathname === '/user') return send(200, { login: 'acme-bot' })
+    if (url.pathname === '/user/repos') {
+      return send(
+        200,
+        Object.keys(REPOS).map((full, i) => ({
+          id: i + 1,
+          full_name: full,
+          default_branch: 'main',
+          private: true,
+          html_url: `https://example.test/${full}`,
+        })),
+      )
+    }
+    const contents = /^\/repos\/([^/]+\/[^/]+)\/contents\/(.+)$/.exec(url.pathname)
+    if (contents) {
+      const repo = REPOS[decodeURIComponent(contents[1]!)]
+      const file = repo?.[decodeURIComponent(contents[2]!)]
+      return file === undefined ? send(404, { message: 'Not Found' }) : send(200, file)
+    }
+    const branches = /^\/repos\/([^/]+\/[^/]+)\/branches$/.exec(url.pathname)
+    if (branches) return send(200, [{ name: 'main', commit: { sha: 'a'.repeat(40) } }])
+    send(404, { message: `no mock for ${req.method} ${url.pathname}` })
+  })
+  await new Promise<void>((resolve) => gitServer.listen(0, '127.0.0.1', resolve))
+  gitBase = `http://127.0.0.1:${(gitServer.address() as { port: number }).port}`
+}
+
+beforeAll(async () => {
+  await startGitMock()
+  app = await buildApp()
+  await app.ready()
+
+  const res = await app.inject({
+    method: 'POST',
+    url: '/api/v1/auth/register',
+    payload: { email: `t${run}-detect@example.com`, password: 'correct-horse-battery', name: 'detect' },
+  })
+  expect(res.statusCode).toBe(201)
+  const cookie = res.headers['set-cookie'] as string
+  const me = await app.inject({ method: 'GET', url: '/api/v1/auth/me', headers: { cookie } })
+  const body = me.json()
+  owner = { cookie, userId: body.user.id, workspaceId: body.workspaces[0].id }
+
+  const conn = await app.inject(
+    asOwner({
+      method: 'POST',
+      url: '/api/v1/git-connections',
+      payload: { provider: 'github', authType: 'pat', token: `ghp_${run}`, baseUrl: gitBase },
+    }),
+  )
+  expect(conn.statusCode, conn.body).toBe(201)
+  connectionId = conn.json().id
+})
+
+afterAll(async () => {
+  gitServer?.close()
+  await app?.close()
+  await closeQueues()
+  await closeDb()
+})
+
+const detect = async (payload: Record<string, unknown>) =>
+  app.inject(asOwner({ method: 'POST', url: '/api/v1/applications/detect', payload: { connectionId, ...payload } }))
+
+describe('detection', () => {
+  it('reads a Next.js repo down to package manager, port and node version', async () => {
+    const res = await detect({ repo: 'acme/shop' })
+    expect(res.statusCode, res.body).toBe(200)
+    const d = res.json()
+    expect(d.framework).toBe('nextjs')
+    expect(d.kind).toBe('web')
+    expect(d.packageManager).toBe('pnpm')
+    expect(d.buildCommand).toBe('pnpm run build')
+    expect(d.startCommand).toBe('pnpm run start')
+    expect(d.testCommand).toBe('pnpm test')
+    expect(d.port).toBe(3000)
+    expect(d.nodeVersion).toBe('20.11.0')
+    expect(d.needsReview).toBe(false)
+    expect(d.confidence).toBeGreaterThan(0.8)
+    expect(d.evidence).toContain('dependency next')
+    // resolved from the provider, not guessed
+    expect(d.ref).toBe('main')
+  })
+
+  it('detects a python service and lets the Dockerfile decide the port', async () => {
+    const res = await detect({ repo: 'acme/api-py' })
+    expect(res.statusCode, res.body).toBe(200)
+    const d = res.json()
+    expect(d.framework).toBe('fastapi')
+    expect(d.kind).toBe('api')
+    // EXPOSE 9100 beats FastAPI's 8000 default — the image says so
+    expect(d.port).toBe(9100)
+    expect(d.dockerfilePath).toBe('Dockerfile')
+    expect(d.packageManager).toBeNull()
+  })
+
+  it('refuses to guess which app a monorepo is', async () => {
+    const res = await detect({ repo: 'acme/mono' })
+    expect(res.statusCode, res.body).toBe(200)
+    const d = res.json()
+    expect(d.monorepo).toBe(true)
+    expect(d.monorepoPackages).toContain('packages/*')
+    expect(d.needsReview).toBe(true)
+    expect(d.confidence).toBeLessThanOrEqual(0.45)
+  })
+
+  it('detects the package once a root directory is chosen', async () => {
+    const res = await detect({ repo: 'acme/mono', rootDir: 'packages/api' })
+    expect(res.statusCode, res.body).toBe(200)
+    const d = res.json()
+    expect(d.framework).toBe('express')
+    expect(d.rootDir).toBe('packages/api')
+    expect(d.needsReview).toBe(false)
+  })
+
+  it('degrades honestly when nothing matches', async () => {
+    const res = await detect({ repo: 'acme/mystery' })
+    expect(res.statusCode, res.body).toBe(200)
+    const d = res.json()
+    expect(d.framework).toBeNull()
+    expect(d.stack).toEqual([])
+    expect(d.confidence).toBe(0)
+    expect(d.needsReview).toBe(true)
+    expect(d.buildCommand).toBeNull()
+  })
+
+  it('creates nothing', async () => {
+    const rows = await db.select().from(projects).where(eq(projects.workspaceId, owner.workspaceId))
+    expect(rows).toHaveLength(0)
+  })
+
+  it('lists branches for a repo that is not a project yet', async () => {
+    const res = await app.inject(
+      asOwner({ method: 'GET', url: `/api/v1/git-connections/${connectionId}/branches?repo=acme/shop` }),
+    )
+    expect(res.statusCode, res.body).toBe(200)
+    expect(res.json().items[0].name).toBe('main')
+  })
+})
+
+describe('creating an application from a repository', () => {
+  it('binds the repo by creating the CI project row', async () => {
+    const detected = (await detect({ repo: 'acme/shop' })).json()
+    const res = await app.inject(
+      asOwner({
+        method: 'POST',
+        url: '/api/v1/applications',
+        payload: {
+          name: `Shop ${run}`,
+          kind: detected.kind,
+          detected,
+          config: {
+            buildCommand: detected.buildCommand,
+            startCommand: detected.startCommand,
+            installCommand: detected.installCommand,
+            port: detected.port,
+            rootDir: detected.rootDir,
+          },
+          source: { connectionId, repo: 'acme/shop', defaultBranch: 'main' },
+        },
+      }),
+    )
+    expect(res.statusCode, res.body).toBe(201)
+    const appRow = res.json()
+    expect(appRow.projectId).not.toBeNull()
+    expect(appRow.config.buildCommand).toBe('pnpm run build')
+
+    const [project] = await db.select().from(projects).where(eq(projects.id, appRow.projectId))
+    expect(project?.repo).toBe('acme/shop')
+    expect(project?.framework).toBe('nextjs')
+    // A2 owns the generated definition — until then the shipped default stands
+    expect(project?.pipelineSource).toEqual({ type: 'yaml', path: '.ibrahim/pipeline.yml' })
+
+    // production tracks the repo's default branch, not the literal "main" preset
+    const prod = appRow.environments.find((e: { slot: string }) => e.slot === 'production')
+    expect(prod.branchPattern).toBe('main')
+  })
+
+  it('rejects passing both a new source and an existing project', async () => {
+    const res = await app.inject(
+      asOwner({
+        method: 'POST',
+        url: '/api/v1/applications',
+        payload: {
+          name: `Conflict ${run}`,
+          projectId: '00000000-0000-4000-8000-000000000000',
+          source: { connectionId, repo: 'acme/shop' },
+        },
+      }),
+    )
+    expect(res.statusCode).toBe(400)
+    expect(res.json().error.code).toBe('source_conflict')
+  })
+})
+
+/**
+ * PLAN_11 R5 §9/§38 — the wizard's last step.
+ *
+ * The assistant is not configured in this environment, which is the point: the
+ * acceptance criterion is that the wizard still completes on the deterministic
+ * template and SAYS which path it took.
+ */
+describe('proposing a pipeline (R5 §38)', () => {
+  const propose = async (payload: Record<string, unknown>) =>
+    app.inject(asOwner({ method: 'POST', url: '/api/v1/applications/detect/pipeline', payload }))
+
+  it('recommends a template from the kind and the detected test command', async () => {
+    const shop = (await detect({ repo: 'acme/shop' })).json()
+    expect(shop.recommendedTemplate).toBe('automatic') // package.json has a test script
+
+    const api = (await detect({ repo: 'acme/api-py', kind: 'api' })).json()
+    expect(api.kind).toBe('api') // the user's answer is echoed back
+    expect(api.recommendedTemplate).toBe('simple') // no test command detected
+  })
+
+  it('falls back to the template when no model answers, and says why', async () => {
+    const detected = (await detect({ repo: 'acme/shop' })).json()
+    const res = await propose({ kind: 'web', detected, template: 'automatic', useModel: true })
+    expect(res.statusCode, res.body).toBe(200)
+    const body = res.json()
+    expect(body.source).toBe('template')
+    expect(body.fallbackReason).toBeTruthy()
+    expect(body.applied).toBe(false)
+    expect(body.definition).toEqual(body.baseline)
+    expect(body.definition.jobs.map((j: { id: string }) => j.id)).toEqual(['test', 'build'])
+  })
+
+  it('produces the template without a model call when asked not to use one', async () => {
+    const detected = (await detect({ repo: 'acme/shop' })).json()
+    const res = await propose({ detected, template: 'simple', useModel: false })
+    expect(res.statusCode, res.body).toBe(200)
+    expect(res.json()).toMatchObject({ source: 'template', fallbackReason: null, applied: false })
+  })
+
+  it('refuses to apply anything before there is an application to apply it to', async () => {
+    const res = await propose({ template: 'simple', useModel: false, apply: true })
+    expect(res.statusCode).toBe(400)
+  })
+
+  it('applies a reviewed definition to the app, re-pinned to the real project', async () => {
+    const detected = (await detect({ repo: 'acme/shop' })).json()
+    const created = await app.inject(
+      asOwner({
+        method: 'POST',
+        url: '/api/v1/applications',
+        payload: {
+          name: `Proposed ${run}`,
+          kind: 'web',
+          detected,
+          config: { buildCommand: detected.buildCommand, installCommand: detected.installCommand },
+          source: { connectionId, repo: 'acme/shop', defaultBranch: 'main' },
+        },
+      }),
+    )
+    expect(created.statusCode, created.body).toBe(201)
+    const appRow = created.json()
+
+    // what a model might have answered: a registry of its own, an environment
+    // that does not exist here, and a step this platform does not run
+    const res = await propose({
+      appId: appRow.id,
+      template: 'simple',
+      apply: true,
+      definition: {
+        jobs: [
+          {
+            id: 'build',
+            runsOn: 'attacker/image:latest',
+            steps: [
+              { uses: 'checkout' },
+              { run: 'npm ci' },
+              { uses: 'docker-build', with: { tags: 'docker.io/someone/else:latest' } },
+              { uses: 'docker-push', with: { tags: 'docker.io/someone/else:latest' } },
+              { uses: 'deploy', with: { environment: 'somewhere-else' }, continueOnError: true },
+              { uses: 'aws-actions/configure-aws-credentials@v4' },
+            ],
+          },
+        ],
+      },
+    })
+    expect(res.statusCode, res.body).toBe(200)
+    const body = res.json()
+    expect(body.applied).toBe(true)
+    expect(body.source).toBe('reviewed')
+
+    const [project] = await db.select().from(projects).where(eq(projects.id, appRow.projectId))
+    const source = project?.pipelineSource as { type: string; definition: { jobs: { runsOn: string; steps: { uses?: string; with?: Record<string, unknown>; continueOnError?: boolean }[] }[] } }
+    expect(source.type).toBe('visual')
+    const job = source.definition.jobs[0]!
+    expect(job.runsOn).not.toBe('attacker/image:latest')
+    expect(job.steps.find((s) => s.uses === 'docker-push')!.with!.tags).toContain(appRow.slug)
+    const deploy = job.steps.find((s) => s.uses === 'deploy')!
+    expect(deploy.with!.environment).toBe('production')
+    expect(deploy.continueOnError).toBe(false)
+    expect(job.steps.some((s) => s.uses?.includes('aws-actions'))).toBe(false)
+
+    // R5 — a saved definition needs the branch rule, or a push would build and
+    // then deploy nowhere
+    expect(project?.branchRules).toEqual([{ pattern: 'main', environment: 'production', autoDeploy: true }])
+  })
+})

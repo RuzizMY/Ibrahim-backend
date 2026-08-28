@@ -1,0 +1,250 @@
+import type { FastifyInstance, preHandlerHookHandler } from 'fastify'
+import { and, desc, eq, inArray, lt, or } from 'drizzle-orm'
+import { db } from '../../db/index.js'
+import { appInstalls } from '../../db/schema/apps.js'
+import { dataSources } from '../../db/schema/data-sources.js'
+import { writeAudit } from '../../lib/audit.js'
+import { errors } from '../../lib/errors.js'
+import { decodeCursor, toPage } from '../../lib/pagination.js'
+import { loadSource } from '../data-sources/service.js'
+import { queryProxy } from '../query-proxy/service.js'
+import { getApp, listApps, type AppDef, type TableDef } from './catalog.js'
+import { diffUpgrade, generateDDL } from './ddl.js'
+import {
+  removeInstallCollection,
+  removeInstallEndpoints,
+  seedInstallCollection,
+  seedInstallEndpoints,
+} from './endpoints.js'
+import { catalogDdlQuerySchema, installSchema, installsQuerySchema, uninstallSchema } from './schemas.js'
+import {
+  createInstall,
+  dialectForSourceType,
+  findConflictingInstall,
+  loadInstall,
+  type AppInstallRow,
+} from './service.js'
+
+/** Applications marketplace API (§18, plan 14). */
+
+const serializeApp = (app: AppDef) => ({
+  id: app.id,
+  name: app.name,
+  description: app.description,
+  category: app.category,
+  version: app.version,
+  tables: app.tables,
+  endpoints: app.endpoints.map((e) => ({
+    method: e.method,
+    path: e.path,
+    summary: e.summary,
+    mode: e.mode,
+    params: e.params ?? [],
+  })),
+})
+
+const serializeInstall = (row: AppInstallRow, sourceName?: string) => ({
+  id: row.id,
+  appId: row.appId,
+  appVersion: row.appVersion,
+  dataSourceId: row.dataSourceId,
+  dataSourceName: sourceName ?? null,
+  schemaName: row.schemaName,
+  status: row.status,
+  error: row.error,
+  installedAt: row.installedAt,
+  createdAt: row.createdAt,
+})
+
+export async function appsRoutes(app: FastifyInstance): Promise<void> {
+  const read: preHandlerHookHandler[] = [app.requireRole('viewer'), app.requireScope('read:apps')]
+  const write: preHandlerHookHandler[] = [app.requireRole('editor'), app.requireScope('write:apps')]
+  const admin: preHandlerHookHandler[] = [app.requireRole('admin'), app.requireScope('write:apps')]
+
+  const audit = (
+    req: { workspaceId?: string | null; auth: { userId: string } | null; ip: string },
+    action: string,
+    id: string,
+    metadata?: Record<string, unknown>,
+  ) =>
+    writeAudit({
+      workspaceId: req.workspaceId!,
+      actorId: req.auth!.userId,
+      action,
+      resourceType: 'app_install',
+      resourceId: id,
+      metadata,
+      ip: req.ip,
+    })
+
+  const sourceNames = async (workspaceId: string, ids: string[]): Promise<Map<string, string>> => {
+    if (ids.length === 0) return new Map()
+    const rows = await db
+      .select({ id: dataSources.id, name: dataSources.name })
+      .from(dataSources)
+      .where(and(eq(dataSources.workspaceId, workspaceId), inArray(dataSources.id, [...new Set(ids)])))
+    return new Map(rows.map((r) => [r.id, r.name]))
+  }
+
+  // ---- catalog (server-owned, versioned) --------------------------------------------
+
+  app.get('/apps/catalog', { preHandler: read }, async () => ({ apps: listApps().map(serializeApp) }))
+
+  app.get('/apps/catalog/:appId/ddl', { preHandler: read }, async (req) => {
+    const { appId } = req.params as { appId: string }
+    const query = catalogDdlQuerySchema.parse(req.query)
+    const appDef = getApp(appId)
+    if (!appDef) throw errors.notFound('app', appId)
+    const schema = query.schema ?? appDef.id.replaceAll('-', '_')
+    const ddl = generateDDL(appDef.tables, query.dialect, schema)
+    return { appId, dialect: query.dialect, schema, statements: ddl.statements, sql: ddl.sql }
+  })
+
+  // ---- install ----------------------------------------------------------------------
+
+  app.post('/apps/install', { preHandler: write }, async (req, reply) => {
+    const body = installSchema.parse(req.body)
+    const appDef = getApp(body.appId)
+    if (!appDef) throw errors.notFound('app', body.appId)
+
+    const source = await loadSource(req.workspaceId!, body.dataSourceId)
+    dialectForSourceType(source.type) // 400 if not postgresql|mysql
+
+    const conflict = await findConflictingInstall(req.workspaceId!, body.dataSourceId, body.schemaName)
+    if (conflict) {
+      throw errors.conflict('install_conflict', `Schema "${body.schemaName}" already has an app installed`, {
+        installId: conflict.id,
+        appId: conflict.appId,
+      })
+    }
+
+    const install = (await createInstall({
+      workspaceId: req.workspaceId!,
+      appId: appDef.id,
+      appVersion: appDef.version,
+      dataSourceId: body.dataSourceId,
+      schemaName: body.schemaName,
+      catalog: appDef.tables,
+      createdBy: req.auth!.userId,
+    })) as AppInstallRow & { jobId?: string }
+
+    await audit(req, 'app_install.create', install.id, {
+      appId: appDef.id,
+      dataSourceId: body.dataSourceId,
+      schemaName: body.schemaName,
+    })
+    return reply.status(202).send({ installId: install.id, jobId: install.jobId ?? null, ...serializeInstall(install, source.name) })
+  })
+
+  app.get('/apps/installs', { preHandler: read }, async (req) => {
+    const query = installsQuerySchema.parse(req.query)
+    const conds = [eq(appInstalls.workspaceId, req.workspaceId!)]
+    if (query.status) conds.push(eq(appInstalls.status, query.status))
+    if (query.cursor) {
+      const c = decodeCursor(query.cursor)
+      conds.push(
+        or(lt(appInstalls.createdAt, c.createdAt), and(eq(appInstalls.createdAt, c.createdAt), lt(appInstalls.id, c.id)))!,
+      )
+    }
+    const rows = await db
+      .select()
+      .from(appInstalls)
+      .where(and(...conds))
+      .orderBy(desc(appInstalls.createdAt), desc(appInstalls.id))
+      .limit(query.limit + 1)
+    const page = toPage(rows, query.limit)
+    const names = await sourceNames(req.workspaceId!, page.items.map((r) => r.dataSourceId))
+    return { items: page.items.map((r) => serializeInstall(r, names.get(r.dataSourceId))), nextCursor: page.nextCursor }
+  })
+
+  app.get('/apps/installs/:id', { preHandler: read }, async (req) => {
+    const { id } = req.params as { id: string }
+    const row = await loadInstall(req.workspaceId!, id)
+    const names = await sourceNames(req.workspaceId!, [row.dataSourceId])
+    return serializeInstall(row, names.get(row.dataSourceId))
+  })
+
+  // ---- uninstall (Admin+, audit-logged) ---------------------------------------------
+
+  app.delete('/apps/installs/:id', { preHandler: admin }, async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const body = uninstallSchema.parse(req.body ?? {})
+    const install = await loadInstall(req.workspaceId!, id)
+    if (install.status === 'installing') {
+      throw errors.conflict('install_active', 'Install is still in progress')
+    }
+    if (install.status === 'removed') {
+      throw errors.conflict('already_removed', 'App install is already removed')
+    }
+    if (body.dropSchema) {
+      // best-effort: source may be gone/unreachable — still mark removed
+      await queryProxy.sql.installer
+        .dropSchema(req.workspaceId!, install.dataSourceId, install.schemaName)
+        .catch((err: unknown) => {
+          throw errors.badRequest('drop_failed', `DROP SCHEMA failed: ${(err as Error).message}`)
+        })
+    }
+    await db.update(appInstalls).set({ status: 'removed', error: null }).where(eq(appInstalls.id, id))
+    await removeInstallEndpoints(req.workspaceId!, id) // tear down the seeded API
+    await removeInstallCollection(req.workspaceId!, id) // and its mirror collection
+    await audit(req, 'app_install.remove', id, {
+      appId: install.appId,
+      schemaName: install.schemaName,
+      dropSchema: body.dropSchema,
+    })
+    return reply.status(200).send({ id, status: 'removed', dropSchema: body.dropSchema })
+  })
+
+  // ---- upgrade (additive migrations; destructive rejected) --------------------------
+
+  app.post('/apps/installs/:id/upgrade', { preHandler: write }, async (req) => {
+    const { id } = req.params as { id: string }
+    const install = await loadInstall(req.workspaceId!, id)
+    if (install.status !== 'installed') {
+      throw errors.conflict('not_installed', 'Only an installed app can be upgraded')
+    }
+    const appDef = getApp(install.appId)
+    if (!appDef) throw errors.notFound('app', install.appId)
+    if (appDef.version === install.appVersion) {
+      return { upgraded: false, fromVersion: install.appVersion, toVersion: appDef.version, additions: [] }
+    }
+
+    const source = await loadSource(req.workspaceId!, install.dataSourceId)
+    const dialect = dialectForSourceType(source.type)
+    // throws destructive_upgrade (400) with the offending change list when unsafe
+    const diff = diffUpgrade(install.catalog as TableDef[], appDef.tables, dialect, install.schemaName)
+
+    await queryProxy.sql.installer.runStatements(req.workspaceId!, install.dataSourceId, diff.statements)
+    await db
+      .update(appInstalls)
+      .set({ appVersion: appDef.version, catalog: appDef.tables })
+      .where(eq(appInstalls.id, id))
+
+    // re-seed the API from the new catalog version (endpoints may have changed)
+    const seedInput = {
+      workspaceId: req.workspaceId!,
+      appInstallId: id,
+      dataSourceId: install.dataSourceId,
+      schemaName: install.schemaName,
+      dialect,
+      createdBy: install.createdBy,
+    }
+    await removeInstallEndpoints(req.workspaceId!, id)
+    await removeInstallCollection(req.workspaceId!, id)
+    await seedInstallEndpoints(appDef, seedInput)
+    await seedInstallCollection(appDef, seedInput)
+    await audit(req, 'app_install.upgrade', id, {
+      appId: appDef.id,
+      fromVersion: install.appVersion,
+      toVersion: appDef.version,
+      additions: diff.additions,
+    })
+    return {
+      upgraded: true,
+      fromVersion: install.appVersion,
+      toVersion: appDef.version,
+      additions: diff.additions,
+      applied: diff.statements.length,
+    }
+  })
+}

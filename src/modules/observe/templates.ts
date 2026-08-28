@@ -1,0 +1,1063 @@
+import {
+  PANEL_GRID_COLUMNS,
+  type DashboardConfig,
+  type MetricDef,
+  type PanelColor,
+  type PanelConfig,
+  type PanelType,
+  type ScrapeConfig,
+  type SloConfig,
+} from './schemas.js'
+
+/**
+ * Built-in dashboard templates (§11.3, plan 15b). A template is a ready-made
+ * `{ mapping, panels }` pair for a well-known exporter: pick one, point it at a
+ * URL, and the service comes up with charts already laid out instead of an empty
+ * dashboard and six placeholder metric names.
+ *
+ * Templates are seed data, not a live link — applying one copies its mapping and
+ * panels onto the service, after which both are freely editable. `templateId` is
+ * recorded on the dashboard purely for provenance in the UI.
+ *
+ * PromQL expressions are written to work against a stock exporter with no
+ * relabeling. They aggregate across every instance the query API returns; add a
+ * job/instance selector after applying to scope one target.
+ */
+
+export type TemplateCategory =
+  | 'application'
+  | 'infrastructure'
+  | 'database'
+  | 'messaging'
+  | 'web'
+  | 'probe'
+  | 'logs'
+
+export interface ObserveTemplate {
+  id: string
+  name: string
+  description: string
+  category: TemplateCategory
+  driver: ScrapeConfig['type']
+  /** what has to be running on the other end for the expressions to resolve */
+  requires: string
+  /** example target, shown as the URL placeholder when the template is picked */
+  urlHint: string
+  intervalSeconds: number
+  slo: SloConfig
+  mapping: Record<string, MetricDef>
+  panels: PanelConfig[]
+}
+
+// ---- authoring helpers ---------------------------------------------------------------
+
+type MetricInput = Omit<MetricDef, 'unit' | 'agg'> & Partial<Pick<MetricDef, 'unit' | 'agg'>>
+
+const m = (input: MetricInput): MetricDef => ({ unit: 'none', agg: 'avg', ...input })
+
+interface PanelInput {
+  id: string
+  title: string
+  description?: string
+  type?: PanelType
+  series: Array<{ key: string; label?: string; color?: PanelColor }>
+  unit?: MetricDef['unit']
+  min?: number
+  max?: number
+  stacked?: boolean
+  percentiles?: boolean
+  thresholds?: PanelConfig['thresholds']
+  /** grid columns out of 12; defaults to half width */
+  w?: number
+  h?: number
+}
+
+/**
+ * Flow panels left-to-right across the 12-column grid, wrapping when the next
+ * panel no longer fits. Saves every template from hand-computing x/y, and keeps
+ * the generated layouts gap-free.
+ */
+function flow(inputs: PanelInput[]): PanelConfig[] {
+  let x = 0
+  let y = 0
+  let rowHeight = 0
+  return inputs.map((input) => {
+    const w = Math.min(input.w ?? 6, PANEL_GRID_COLUMNS)
+    const h = input.h ?? 8
+    if (x + w > PANEL_GRID_COLUMNS) {
+      x = 0
+      y += rowHeight
+      rowHeight = 0
+    }
+    const layout = { x, y, w, h }
+    x += w
+    rowHeight = Math.max(rowHeight, h)
+    return {
+      id: input.id,
+      title: input.title,
+      ...(input.description ? { description: input.description } : {}),
+      type: input.type ?? 'line',
+      series: input.series,
+      ...(input.unit ? { unit: input.unit } : {}),
+      ...(input.min != null ? { min: input.min } : {}),
+      ...(input.max != null ? { max: input.max } : {}),
+      stacked: input.stacked ?? false,
+      percentiles: input.percentiles ?? false,
+      thresholds: input.thresholds ?? [],
+      layout,
+    }
+  })
+}
+
+/** Percent panels share the same 0–100 axis and warn/critical bands. */
+const PCT_THRESHOLDS: PanelConfig['thresholds'] = [
+  { value: 70, color: 'amber' },
+  { value: 85, color: 'red' },
+]
+
+const DEFAULT_SLO: SloConfig = { p95LatencyMs: 500, errorRatePct: 1, uptimePct: 99.9 }
+
+// ---- catalog -------------------------------------------------------------------------
+
+const TEMPLATE_LIST: ObserveTemplate[] = [
+  {
+    id: 'website-uptime',
+    name: 'Website / frontend uptime',
+    description:
+      'Point it at a URL and get availability, response time, status code and page weight. Nothing needs to be installed on the target — the platform makes the request itself.',
+    category: 'probe',
+    driver: 'http',
+    requires: 'a reachable public URL',
+    urlHint: 'https://example.com',
+    intervalSeconds: 60,
+    slo: { p95LatencyMs: 1500, errorRatePct: 1, uptimePct: 99.9 },
+    mapping: {
+      // `requests`/`errors`/`latency` keep their reserved meaning so the SLO
+      // summary and computed status work without extra configuration
+      requests: m({ expr: 'probe.checks', label: 'Checks', unit: 'count', agg: 'sum' }),
+      errors: m({ expr: 'probe.down', label: 'Failed checks', unit: 'count', agg: 'sum' }),
+      latency: m({ expr: 'probe.latency_ms', label: 'Response time', unit: 'ms', agg: 'p95' }),
+      up: m({ expr: 'probe.up', label: 'Availability', unit: 'percent', agg: 'avg' }),
+      status_code: m({ expr: 'probe.status', label: 'HTTP status', unit: 'none', agg: 'last' }),
+      page_bytes: m({ expr: 'probe.bytes', label: 'Page size', unit: 'bytes', agg: 'avg' }),
+    },
+    panels: flow([
+      {
+        id: 'availability',
+        title: 'Availability',
+        type: 'area',
+        series: [{ key: 'up', color: 'emerald' }],
+        min: 0,
+        max: 1,
+        description: '1 = the check passed, 0 = it failed',
+      },
+      {
+        id: 'latency',
+        title: 'Response time',
+        type: 'line',
+        series: [{ key: 'latency', color: 'primary' }],
+        unit: 'ms',
+        percentiles: true,
+      },
+      { id: 'failures', title: 'Failed checks', type: 'bar', series: [{ key: 'errors', color: 'red' }], unit: 'count', w: 4, h: 6 },
+      { id: 'status', title: 'Last HTTP status', type: 'stat', series: [{ key: 'status_code', color: 'slate' }], w: 4, h: 6 },
+      { id: 'weight', title: 'Page size', type: 'area', series: [{ key: 'page_bytes', color: 'violet' }], unit: 'bytes', w: 4, h: 6 },
+    ]),
+  },
+
+  {
+    id: 'json-api',
+    name: 'JSON API endpoint',
+    description:
+      'Probes an endpoint and charts numbers out of its JSON response. Mapping values are dotted paths into the body (`data.orders.total`) alongside the probe built-ins — rename them to match your payload.',
+    category: 'application',
+    driver: 'http',
+    requires: 'an endpoint returning a JSON object',
+    urlHint: 'https://api.example.com/stats',
+    intervalSeconds: 60,
+    slo: { p95LatencyMs: 1000, errorRatePct: 1, uptimePct: 99.9 },
+    mapping: {
+      requests: m({ expr: 'probe.checks', label: 'Checks', unit: 'count', agg: 'sum' }),
+      errors: m({ expr: 'probe.down', label: 'Failed checks', unit: 'count', agg: 'sum' }),
+      latency: m({ expr: 'probe.latency_ms', label: 'Response time', unit: 'ms', agg: 'p95' }),
+      up: m({ expr: 'probe.up', label: 'Availability', unit: 'percent' }),
+      value_total: m({ expr: 'data.total', label: 'Total', unit: 'count' }),
+      value_active: m({ expr: 'data.active', label: 'Active', unit: 'count' }),
+    },
+    panels: flow([
+      {
+        id: 'business',
+        title: 'Reported values',
+        type: 'line',
+        series: [
+          { key: 'value_total', label: 'total', color: 'primary' },
+          { key: 'value_active', label: 'active', color: 'emerald' },
+        ],
+        unit: 'count',
+      },
+      { id: 'latency', title: 'Response time', type: 'area', series: [{ key: 'latency', color: 'violet' }], unit: 'ms' },
+      { id: 'availability', title: 'Availability', type: 'area', series: [{ key: 'up', color: 'emerald' }], min: 0, max: 1, w: 6, h: 6 },
+      { id: 'failures', title: 'Failed checks', type: 'bar', series: [{ key: 'errors', color: 'red' }], unit: 'count', w: 6, h: 6 },
+    ]),
+  },
+
+  {
+    id: 'http-red',
+    name: 'HTTP service (RED)',
+    description:
+      'Rate, Errors, Duration for any service exposing the Prometheus HTTP client/server histograms. The default starting point for an API.',
+    category: 'application',
+    driver: 'promql',
+    requires: 'http_requests_total and http_request_duration_seconds_bucket',
+    urlHint: 'https://prometheus.internal',
+    intervalSeconds: 60,
+    slo: { p95LatencyMs: 300, errorRatePct: 1, uptimePct: 99.9 },
+    mapping: {
+      requests: m({ expr: 'sum(rate(http_requests_total[5m]))', label: 'Requests/s', unit: 'ops' }),
+      errors: m({
+        expr: 'sum(rate(http_requests_total{status=~"5.."}[5m]))',
+        label: '5xx/s',
+        unit: 'ops',
+      }),
+      error_ratio: m({
+        expr: '100 * sum(rate(http_requests_total{status=~"5.."}[5m])) / clamp_min(sum(rate(http_requests_total[5m])), 1)',
+        label: 'Error ratio',
+        unit: 'percent',
+      }),
+      latency: m({
+        expr: 'histogram_quantile(0.95, sum by (le) (rate(http_request_duration_seconds_bucket[5m]))) * 1000',
+        label: 'p95 latency',
+        unit: 'ms',
+      }),
+      latency_p50: m({
+        expr: 'histogram_quantile(0.50, sum by (le) (rate(http_request_duration_seconds_bucket[5m]))) * 1000',
+        label: 'p50 latency',
+        unit: 'ms',
+      }),
+      inflight: m({ expr: 'sum(http_requests_in_flight)', label: 'In-flight', unit: 'count' }),
+    },
+    panels: flow([
+      { id: 'rate', title: 'Request rate', type: 'area', series: [{ key: 'requests', color: 'primary' }], unit: 'ops' },
+      {
+        id: 'errors',
+        title: 'Errors',
+        type: 'area',
+        series: [
+          { key: 'errors', label: '5xx/s', color: 'red' },
+          { key: 'error_ratio', label: 'Error %', color: 'amber' },
+        ],
+        unit: 'ops',
+      },
+      {
+        id: 'latency',
+        title: 'Latency',
+        type: 'line',
+        series: [
+          { key: 'latency_p50', label: 'p50', color: 'violet' },
+          { key: 'latency', label: 'p95', color: 'primary' },
+        ],
+        unit: 'ms',
+      },
+      { id: 'inflight', title: 'In-flight requests', type: 'line', series: [{ key: 'inflight', color: 'sky' }], unit: 'count' },
+    ]),
+  },
+
+  {
+    id: 'node-exporter',
+    name: 'Host (node_exporter)',
+    description: 'CPU, memory, disk, load and network for a Linux host running node_exporter.',
+    category: 'infrastructure',
+    driver: 'promql',
+    requires: 'prometheus/node_exporter',
+    urlHint: 'https://prometheus.internal',
+    intervalSeconds: 60,
+    slo: { p95LatencyMs: 1000, errorRatePct: 5, uptimePct: 99.5 },
+    mapping: {
+      cpu: m({
+        expr: '100 - (avg(rate(node_cpu_seconds_total{mode="idle"}[5m])) * 100)',
+        label: 'CPU busy',
+        unit: 'percent',
+      }),
+      memory: m({
+        expr: '100 * (1 - avg(node_memory_MemAvailable_bytes) / avg(node_memory_MemTotal_bytes))',
+        label: 'Memory used',
+        unit: 'percent',
+      }),
+      disk_used: m({
+        expr: '100 - 100 * avg(node_filesystem_avail_bytes{fstype!~"tmpfs|overlay|squashfs"}) / avg(node_filesystem_size_bytes{fstype!~"tmpfs|overlay|squashfs"})',
+        label: 'Disk used',
+        unit: 'percent',
+      }),
+      load1: m({ expr: 'avg(node_load1)', label: 'Load 1m', unit: 'none' }),
+      net_rx: m({
+        expr: 'sum(rate(node_network_receive_bytes_total{device!="lo"}[5m]))',
+        label: 'Network in',
+        unit: 'bytes',
+      }),
+      net_tx: m({
+        expr: 'sum(rate(node_network_transmit_bytes_total{device!="lo"}[5m]))',
+        label: 'Network out',
+        unit: 'bytes',
+      }),
+      disk_io: m({
+        expr: 'sum(rate(node_disk_io_time_seconds_total[5m])) * 100',
+        label: 'Disk busy',
+        unit: 'percent',
+      }),
+      uptime_days: m({
+        expr: '(time() - max(node_boot_time_seconds)) / 86400',
+        label: 'Uptime',
+        unit: 'none',
+      }),
+    },
+    panels: flow([
+      {
+        id: 'cpu',
+        title: 'CPU',
+        type: 'area',
+        series: [{ key: 'cpu', color: 'primary' }],
+        unit: 'percent',
+        min: 0,
+        max: 100,
+        thresholds: PCT_THRESHOLDS,
+      },
+      {
+        id: 'memory',
+        title: 'Memory',
+        type: 'area',
+        series: [{ key: 'memory', color: 'emerald' }],
+        unit: 'percent',
+        min: 0,
+        max: 100,
+        thresholds: PCT_THRESHOLDS,
+      },
+      {
+        id: 'disk',
+        title: 'Disk used',
+        type: 'gauge',
+        series: [{ key: 'disk_used', color: 'amber' }],
+        unit: 'percent',
+        min: 0,
+        max: 100,
+        thresholds: [
+          { value: 75, color: 'amber' },
+          { value: 90, color: 'red' },
+        ],
+        w: 4,
+        h: 6,
+      },
+      { id: 'load', title: 'Load average (1m)', type: 'line', series: [{ key: 'load1', color: 'violet' }], w: 4, h: 6 },
+      {
+        id: 'uptime',
+        title: 'Uptime (days)',
+        type: 'stat',
+        series: [{ key: 'uptime_days', color: 'sky' }],
+        w: 4,
+        h: 6,
+      },
+      {
+        id: 'network',
+        title: 'Network throughput',
+        type: 'line',
+        series: [
+          { key: 'net_rx', label: 'in', color: 'sky' },
+          { key: 'net_tx', label: 'out', color: 'pink' },
+        ],
+        unit: 'bytes',
+      },
+      {
+        id: 'diskio',
+        title: 'Disk utilisation',
+        type: 'area',
+        series: [{ key: 'disk_io', color: 'amber' }],
+        unit: 'percent',
+      },
+    ]),
+  },
+
+  {
+    id: 'process-runtime',
+    name: 'Process runtime (direct scrape)',
+    description:
+      'Default process/Go runtime gauges exposed by client_golang, prom-client and friends. Pulls /metrics directly — no Prometheus server needed.',
+    category: 'application',
+    driver: 'prometheus',
+    requires: 'an app exposing /metrics in the Prometheus text format',
+    urlHint: 'http://service:9090/metrics',
+    intervalSeconds: 30,
+    slo: DEFAULT_SLO,
+    mapping: {
+      memory: m({ expr: 'process_resident_memory_bytes', label: 'RSS', unit: 'bytes' }),
+      heap: m({ expr: 'go_memstats_heap_inuse_bytes', label: 'Heap in use', unit: 'bytes' }),
+      open_fds: m({ expr: 'process_open_fds', label: 'Open FDs', unit: 'count' }),
+      max_fds: m({ expr: 'process_max_fds', label: 'FD limit', unit: 'count' }),
+      goroutines: m({ expr: 'go_goroutines', label: 'Goroutines', unit: 'count' }),
+      threads: m({ expr: 'go_threads', label: 'OS threads', unit: 'count' }),
+      cpu_seconds: m({ expr: 'process_cpu_seconds_total', label: 'CPU seconds (cumulative)', unit: 's' }),
+    },
+    panels: flow([
+      {
+        id: 'memory',
+        title: 'Memory',
+        type: 'area',
+        series: [
+          { key: 'memory', label: 'RSS', color: 'emerald' },
+          { key: 'heap', label: 'heap', color: 'primary' },
+        ],
+        unit: 'bytes',
+      },
+      {
+        id: 'fds',
+        title: 'File descriptors',
+        type: 'line',
+        series: [
+          { key: 'open_fds', label: 'open', color: 'sky' },
+          { key: 'max_fds', label: 'limit', color: 'slate' },
+        ],
+        unit: 'count',
+      },
+      { id: 'goroutines', title: 'Goroutines', type: 'line', series: [{ key: 'goroutines', color: 'violet' }], unit: 'count' },
+      { id: 'threads', title: 'OS threads', type: 'stat', series: [{ key: 'threads', color: 'amber' }], unit: 'count' },
+    ]),
+  },
+
+  {
+    id: 'postgres-exporter',
+    name: 'PostgreSQL (postgres_exporter)',
+    description: 'Connections, transaction throughput, cache hit ratio, deadlocks and replication lag.',
+    category: 'database',
+    driver: 'promql',
+    requires: 'prometheus-community/postgres_exporter',
+    urlHint: 'https://prometheus.internal',
+    intervalSeconds: 60,
+    slo: { p95LatencyMs: 200, errorRatePct: 1, uptimePct: 99.9 },
+    mapping: {
+      connections: m({ expr: 'sum(pg_stat_database_numbackends)', label: 'Backends', unit: 'count' }),
+      max_connections: m({ expr: 'max(pg_settings_max_connections)', label: 'Max connections', unit: 'count' }),
+      commits: m({ expr: 'sum(rate(pg_stat_database_xact_commit[5m]))', label: 'Commits/s', unit: 'ops' }),
+      rollbacks: m({ expr: 'sum(rate(pg_stat_database_xact_rollback[5m]))', label: 'Rollbacks/s', unit: 'ops' }),
+      cache_hit: m({
+        expr: '100 * sum(rate(pg_stat_database_blks_hit[5m])) / clamp_min(sum(rate(pg_stat_database_blks_hit[5m])) + sum(rate(pg_stat_database_blks_read[5m])), 1)',
+        label: 'Cache hit ratio',
+        unit: 'percent',
+      }),
+      deadlocks: m({ expr: 'sum(rate(pg_stat_database_deadlocks[5m]))', label: 'Deadlocks/s', unit: 'ops' }),
+      replication_lag: m({ expr: 'max(pg_replication_lag)', label: 'Replication lag', unit: 's' }),
+      db_size: m({ expr: 'sum(pg_database_size_bytes)', label: 'Database size', unit: 'bytes' }),
+    },
+    panels: flow([
+      {
+        id: 'connections',
+        title: 'Connections',
+        type: 'area',
+        series: [
+          { key: 'connections', label: 'active', color: 'primary' },
+          { key: 'max_connections', label: 'limit', color: 'slate' },
+        ],
+        unit: 'count',
+      },
+      {
+        id: 'throughput',
+        title: 'Transactions',
+        type: 'line',
+        series: [
+          { key: 'commits', label: 'commits', color: 'emerald' },
+          { key: 'rollbacks', label: 'rollbacks', color: 'red' },
+        ],
+        unit: 'ops',
+      },
+      {
+        id: 'cache',
+        title: 'Cache hit ratio',
+        type: 'gauge',
+        series: [{ key: 'cache_hit', color: 'emerald' }],
+        unit: 'percent',
+        min: 0,
+        max: 100,
+        w: 4,
+        h: 6,
+      },
+      { id: 'deadlocks', title: 'Deadlocks', type: 'bar', series: [{ key: 'deadlocks', color: 'red' }], unit: 'ops', w: 4, h: 6 },
+      {
+        id: 'replication',
+        title: 'Replication lag',
+        type: 'stat',
+        series: [{ key: 'replication_lag', color: 'amber' }],
+        unit: 's',
+        w: 4,
+        h: 6,
+      },
+      { id: 'size', title: 'Database size', type: 'area', series: [{ key: 'db_size', color: 'violet' }], unit: 'bytes', w: 12 },
+    ]),
+  },
+
+  {
+    id: 'mysql-exporter',
+    name: 'MySQL (mysqld_exporter)',
+    description: 'Query throughput, slow queries, connection usage, InnoDB buffer efficiency and replica lag.',
+    category: 'database',
+    driver: 'promql',
+    requires: 'prometheus/mysqld_exporter',
+    urlHint: 'https://prometheus.internal',
+    intervalSeconds: 60,
+    slo: { p95LatencyMs: 200, errorRatePct: 1, uptimePct: 99.9 },
+    mapping: {
+      connections: m({ expr: 'sum(mysql_global_status_threads_connected)', label: 'Threads connected', unit: 'count' }),
+      max_connections: m({ expr: 'max(mysql_global_variables_max_connections)', label: 'Max connections', unit: 'count' }),
+      queries: m({ expr: 'sum(rate(mysql_global_status_queries[5m]))', label: 'Queries/s', unit: 'ops' }),
+      slow_queries: m({ expr: 'sum(rate(mysql_global_status_slow_queries[5m]))', label: 'Slow queries/s', unit: 'ops' }),
+      buffer_hit: m({
+        expr: '100 * (1 - sum(rate(mysql_global_status_innodb_buffer_pool_reads[5m])) / clamp_min(sum(rate(mysql_global_status_innodb_buffer_pool_read_requests[5m])), 1))',
+        label: 'InnoDB buffer hit',
+        unit: 'percent',
+      }),
+      replication_lag: m({ expr: 'max(mysql_slave_status_seconds_behind_master)', label: 'Seconds behind master', unit: 's' }),
+      aborted_connects: m({ expr: 'sum(rate(mysql_global_status_aborted_connects[5m]))', label: 'Aborted connects/s', unit: 'ops' }),
+    },
+    panels: flow([
+      {
+        id: 'connections',
+        title: 'Connections',
+        type: 'area',
+        series: [
+          { key: 'connections', label: 'connected', color: 'primary' },
+          { key: 'max_connections', label: 'limit', color: 'slate' },
+        ],
+        unit: 'count',
+      },
+      {
+        id: 'queries',
+        title: 'Query throughput',
+        type: 'line',
+        series: [
+          { key: 'queries', label: 'queries', color: 'emerald' },
+          { key: 'slow_queries', label: 'slow', color: 'red' },
+        ],
+        unit: 'ops',
+      },
+      {
+        id: 'buffer',
+        title: 'InnoDB buffer hit',
+        type: 'gauge',
+        series: [{ key: 'buffer_hit', color: 'emerald' }],
+        unit: 'percent',
+        min: 0,
+        max: 100,
+        w: 4,
+        h: 6,
+      },
+      { id: 'lag', title: 'Replica lag', type: 'stat', series: [{ key: 'replication_lag', color: 'amber' }], unit: 's', w: 4, h: 6 },
+      {
+        id: 'aborted',
+        title: 'Aborted connects',
+        type: 'bar',
+        series: [{ key: 'aborted_connects', color: 'red' }],
+        unit: 'ops',
+        w: 4,
+        h: 6,
+      },
+    ]),
+  },
+
+  {
+    id: 'redis-exporter',
+    name: 'Redis (redis_exporter)',
+    description: 'Command throughput, keyspace hit rate, memory pressure, evictions and client connections.',
+    category: 'database',
+    driver: 'promql',
+    requires: 'oliver006/redis_exporter',
+    urlHint: 'https://prometheus.internal',
+    intervalSeconds: 30,
+    slo: { p95LatencyMs: 50, errorRatePct: 1, uptimePct: 99.9 },
+    mapping: {
+      ops: m({ expr: 'sum(rate(redis_commands_processed_total[5m]))', label: 'Commands/s', unit: 'ops' }),
+      hit_rate: m({
+        expr: '100 * sum(rate(redis_keyspace_hits_total[5m])) / clamp_min(sum(rate(redis_keyspace_hits_total[5m])) + sum(rate(redis_keyspace_misses_total[5m])), 1)',
+        label: 'Keyspace hit rate',
+        unit: 'percent',
+      }),
+      memory: m({ expr: 'sum(redis_memory_used_bytes)', label: 'Memory used', unit: 'bytes' }),
+      memory_max: m({ expr: 'sum(redis_memory_max_bytes)', label: 'Memory limit', unit: 'bytes' }),
+      connections: m({ expr: 'sum(redis_connected_clients)', label: 'Connected clients', unit: 'count' }),
+      blocked: m({ expr: 'sum(redis_blocked_clients)', label: 'Blocked clients', unit: 'count' }),
+      evictions: m({ expr: 'sum(rate(redis_evicted_keys_total[5m]))', label: 'Evictions/s', unit: 'ops' }),
+      keys: m({ expr: 'sum(redis_db_keys)', label: 'Keys', unit: 'count' }),
+    },
+    panels: flow([
+      { id: 'ops', title: 'Commands', type: 'area', series: [{ key: 'ops', color: 'primary' }], unit: 'ops' },
+      {
+        id: 'memory',
+        title: 'Memory',
+        type: 'area',
+        series: [
+          { key: 'memory', label: 'used', color: 'violet' },
+          { key: 'memory_max', label: 'limit', color: 'slate' },
+        ],
+        unit: 'bytes',
+      },
+      {
+        id: 'hit',
+        title: 'Hit rate',
+        type: 'gauge',
+        series: [{ key: 'hit_rate', color: 'emerald' }],
+        unit: 'percent',
+        min: 0,
+        max: 100,
+        w: 4,
+        h: 6,
+      },
+      {
+        id: 'clients',
+        title: 'Clients',
+        type: 'line',
+        series: [
+          { key: 'connections', label: 'connected', color: 'sky' },
+          { key: 'blocked', label: 'blocked', color: 'red' },
+        ],
+        unit: 'count',
+        w: 4,
+        h: 6,
+      },
+      { id: 'evictions', title: 'Evictions', type: 'bar', series: [{ key: 'evictions', color: 'red' }], unit: 'ops', w: 4, h: 6 },
+      { id: 'keys', title: 'Keys', type: 'line', series: [{ key: 'keys', color: 'amber' }], unit: 'count', w: 12, h: 6 },
+    ]),
+  },
+
+  {
+    id: 'mongodb-exporter',
+    name: 'MongoDB (mongodb_exporter)',
+    description: 'Operation counters, connection usage, replication lag and WiredTiger cache pressure.',
+    category: 'database',
+    driver: 'promql',
+    requires: 'percona/mongodb_exporter',
+    urlHint: 'https://prometheus.internal',
+    intervalSeconds: 60,
+    slo: { p95LatencyMs: 200, errorRatePct: 1, uptimePct: 99.9 },
+    mapping: {
+      ops: m({ expr: 'sum(rate(mongodb_ss_opcounters[5m]))', label: 'Operations/s', unit: 'ops' }),
+      connections: m({ expr: 'sum(mongodb_ss_connections{conn_type="current"})', label: 'Current connections', unit: 'count' }),
+      available_connections: m({
+        expr: 'sum(mongodb_ss_connections{conn_type="available"})',
+        label: 'Available connections',
+        unit: 'count',
+      }),
+      replication_lag: m({ expr: 'max(mongodb_mongod_replset_member_replication_lag)', label: 'Replica lag', unit: 's' }),
+      cache_used: m({ expr: 'sum(mongodb_ss_wt_cache_bytes_currently_in_the_cache)', label: 'Cache in use', unit: 'bytes' }),
+      queued: m({ expr: 'sum(mongodb_ss_globalLock_currentQueue{count_type="total"})', label: 'Queued ops', unit: 'count' }),
+    },
+    panels: flow([
+      { id: 'ops', title: 'Operations', type: 'area', series: [{ key: 'ops', color: 'primary' }], unit: 'ops' },
+      {
+        id: 'connections',
+        title: 'Connections',
+        type: 'line',
+        series: [
+          { key: 'connections', label: 'current', color: 'sky' },
+          { key: 'available_connections', label: 'available', color: 'slate' },
+        ],
+        unit: 'count',
+      },
+      { id: 'cache', title: 'WiredTiger cache', type: 'area', series: [{ key: 'cache_used', color: 'violet' }], unit: 'bytes' },
+      {
+        id: 'lag',
+        title: 'Replication lag',
+        type: 'stat',
+        series: [{ key: 'replication_lag', color: 'amber' }],
+        unit: 's',
+        w: 3,
+        h: 6,
+      },
+      { id: 'queue', title: 'Queued operations', type: 'line', series: [{ key: 'queued', color: 'red' }], unit: 'count', w: 3, h: 6 },
+    ]),
+  },
+
+  {
+    id: 'nginx-exporter',
+    name: 'NGINX (nginx-prometheus-exporter)',
+    description: 'Request rate and connection state from the stub_status endpoint.',
+    category: 'web',
+    driver: 'promql',
+    requires: 'nginxinc/nginx-prometheus-exporter',
+    urlHint: 'https://prometheus.internal',
+    intervalSeconds: 30,
+    slo: { p95LatencyMs: 200, errorRatePct: 1, uptimePct: 99.9 },
+    mapping: {
+      requests: m({ expr: 'sum(rate(nginx_http_requests_total[5m]))', label: 'Requests/s', unit: 'ops' }),
+      connections: m({ expr: 'sum(nginx_connections_active)', label: 'Active connections', unit: 'count' }),
+      waiting: m({ expr: 'sum(nginx_connections_waiting)', label: 'Waiting', unit: 'count' }),
+      reading: m({ expr: 'sum(nginx_connections_reading)', label: 'Reading', unit: 'count' }),
+      writing: m({ expr: 'sum(nginx_connections_writing)', label: 'Writing', unit: 'count' }),
+      dropped: m({
+        expr: 'sum(rate(nginx_connections_accepted[5m])) - sum(rate(nginx_connections_handled[5m]))',
+        label: 'Dropped/s',
+        unit: 'ops',
+      }),
+    },
+    panels: flow([
+      { id: 'requests', title: 'Request rate', type: 'area', series: [{ key: 'requests', color: 'primary' }], unit: 'ops' },
+      {
+        id: 'connections',
+        title: 'Connection state',
+        type: 'area',
+        stacked: true,
+        series: [
+          { key: 'reading', label: 'reading', color: 'sky' },
+          { key: 'writing', label: 'writing', color: 'violet' },
+          { key: 'waiting', label: 'waiting', color: 'slate' },
+        ],
+        unit: 'count',
+      },
+      { id: 'active', title: 'Active connections', type: 'stat', series: [{ key: 'connections', color: 'emerald' }], unit: 'count', w: 6, h: 6 },
+      { id: 'dropped', title: 'Dropped connections', type: 'bar', series: [{ key: 'dropped', color: 'red' }], unit: 'ops', w: 6, h: 6 },
+    ]),
+  },
+
+  {
+    id: 'jvm-micrometer',
+    name: 'JVM / Spring Boot (Micrometer)',
+    description: 'Heap, GC pause, threads and HTTP server RED metrics from Micrometer/Actuator.',
+    category: 'application',
+    driver: 'promql',
+    requires: 'micrometer-registry-prometheus (Spring Boot Actuator)',
+    urlHint: 'https://prometheus.internal',
+    intervalSeconds: 60,
+    slo: { p95LatencyMs: 400, errorRatePct: 1, uptimePct: 99.9 },
+    mapping: {
+      requests: m({ expr: 'sum(rate(http_server_requests_seconds_count[5m]))', label: 'Requests/s', unit: 'ops' }),
+      errors: m({
+        expr: 'sum(rate(http_server_requests_seconds_count{status=~"5.."}[5m]))',
+        label: '5xx/s',
+        unit: 'ops',
+      }),
+      latency: m({
+        expr: 'histogram_quantile(0.95, sum by (le) (rate(http_server_requests_seconds_bucket[5m]))) * 1000',
+        label: 'p95 latency',
+        unit: 'ms',
+      }),
+      heap: m({ expr: 'sum(jvm_memory_used_bytes{area="heap"})', label: 'Heap used', unit: 'bytes' }),
+      heap_max: m({ expr: 'sum(jvm_memory_max_bytes{area="heap"})', label: 'Heap max', unit: 'bytes' }),
+      gc_pause: m({
+        expr: '1000 * sum(rate(jvm_gc_pause_seconds_sum[5m])) / clamp_min(sum(rate(jvm_gc_pause_seconds_count[5m])), 1)',
+        label: 'Mean GC pause',
+        unit: 'ms',
+      }),
+      threads: m({ expr: 'sum(jvm_threads_live_threads)', label: 'Live threads', unit: 'count' }),
+      cpu: m({ expr: 'avg(process_cpu_usage) * 100', label: 'Process CPU', unit: 'percent' }),
+    },
+    panels: flow([
+      {
+        id: 'red',
+        title: 'Requests & errors',
+        type: 'line',
+        series: [
+          { key: 'requests', label: 'requests', color: 'primary' },
+          { key: 'errors', label: '5xx', color: 'red' },
+        ],
+        unit: 'ops',
+      },
+      { id: 'latency', title: 'p95 latency', type: 'area', series: [{ key: 'latency', color: 'violet' }], unit: 'ms' },
+      {
+        id: 'heap',
+        title: 'Heap',
+        type: 'area',
+        series: [
+          { key: 'heap', label: 'used', color: 'emerald' },
+          { key: 'heap_max', label: 'max', color: 'slate' },
+        ],
+        unit: 'bytes',
+      },
+      { id: 'gc', title: 'GC pause (mean)', type: 'bar', series: [{ key: 'gc_pause', color: 'amber' }], unit: 'ms' },
+      { id: 'threads', title: 'Live threads', type: 'line', series: [{ key: 'threads', color: 'sky' }], unit: 'count', w: 6, h: 6 },
+      {
+        id: 'cpu',
+        title: 'Process CPU',
+        type: 'gauge',
+        series: [{ key: 'cpu', color: 'primary' }],
+        unit: 'percent',
+        min: 0,
+        max: 100,
+        thresholds: PCT_THRESHOLDS,
+        w: 6,
+        h: 6,
+      },
+    ]),
+  },
+
+  {
+    id: 'kubernetes-workload',
+    name: 'Kubernetes workload (cAdvisor + kube-state)',
+    description:
+      'Container CPU/memory, CFS throttling, restarts and replica health. Add a namespace/pod selector after applying to scope one workload.',
+    category: 'infrastructure',
+    driver: 'promql',
+    requires: 'cAdvisor and kube-state-metrics scraped by Prometheus',
+    urlHint: 'https://prometheus.internal',
+    intervalSeconds: 60,
+    slo: { p95LatencyMs: 500, errorRatePct: 1, uptimePct: 99.9 },
+    mapping: {
+      cpu: m({
+        expr: '100 * sum(rate(container_cpu_usage_seconds_total{container!=""}[5m]))',
+        label: 'CPU cores (×100)',
+        unit: 'percent',
+      }),
+      memory: m({ expr: 'sum(container_memory_working_set_bytes{container!=""})', label: 'Working set', unit: 'bytes' }),
+      throttling: m({
+        expr: 'sum(rate(container_cpu_cfs_throttled_seconds_total{container!=""}[5m]))',
+        label: 'Throttled seconds/s',
+        unit: 'ops',
+      }),
+      restarts: m({ expr: 'sum(kube_pod_container_status_restarts_total)', label: 'Restarts', unit: 'count' }),
+      pods_ready: m({ expr: 'sum(kube_pod_status_ready{condition="true"})', label: 'Pods ready', unit: 'count' }),
+      replicas_desired: m({ expr: 'sum(kube_deployment_spec_replicas)', label: 'Replicas desired', unit: 'count' }),
+      replicas_available: m({ expr: 'sum(kube_deployment_status_replicas_available)', label: 'Replicas available', unit: 'count' }),
+      oom_kills: m({ expr: 'sum(rate(container_oom_events_total[15m]))', label: 'OOM kills/s', unit: 'ops' }),
+    },
+    panels: flow([
+      { id: 'cpu', title: 'Container CPU', type: 'area', series: [{ key: 'cpu', color: 'primary' }], unit: 'percent' },
+      { id: 'memory', title: 'Working set memory', type: 'area', series: [{ key: 'memory', color: 'emerald' }], unit: 'bytes' },
+      {
+        id: 'replicas',
+        title: 'Replicas',
+        type: 'line',
+        series: [
+          { key: 'replicas_desired', label: 'desired', color: 'slate' },
+          { key: 'replicas_available', label: 'available', color: 'primary' },
+          { key: 'pods_ready', label: 'pods ready', color: 'emerald' },
+        ],
+        unit: 'count',
+      },
+      { id: 'throttle', title: 'CPU throttling', type: 'bar', series: [{ key: 'throttling', color: 'amber' }], unit: 'ops' },
+      { id: 'restarts', title: 'Container restarts', type: 'stat', series: [{ key: 'restarts', color: 'red' }], unit: 'count', w: 6, h: 6 },
+      { id: 'oom', title: 'OOM kills', type: 'bar', series: [{ key: 'oom_kills', color: 'red' }], unit: 'ops', w: 6, h: 6 },
+    ]),
+  },
+
+  {
+    id: 'rabbitmq-exporter',
+    name: 'RabbitMQ',
+    description: 'Queue depth, publish/deliver rates, consumers and connection counts.',
+    category: 'messaging',
+    driver: 'promql',
+    requires: 'the built-in rabbitmq_prometheus plugin',
+    urlHint: 'https://prometheus.internal',
+    intervalSeconds: 30,
+    slo: { p95LatencyMs: 1000, errorRatePct: 1, uptimePct: 99.9 },
+    mapping: {
+      queue_depth: m({ expr: 'sum(rabbitmq_queue_messages_ready)', label: 'Ready messages', unit: 'count' }),
+      unacked: m({ expr: 'sum(rabbitmq_queue_messages_unacked)', label: 'Unacked messages', unit: 'count' }),
+      published: m({ expr: 'sum(rate(rabbitmq_global_messages_received_total[5m]))', label: 'Published/s', unit: 'ops' }),
+      delivered: m({ expr: 'sum(rate(rabbitmq_global_messages_delivered_total[5m]))', label: 'Delivered/s', unit: 'ops' }),
+      consumers: m({ expr: 'sum(rabbitmq_queue_consumers)', label: 'Consumers', unit: 'count' }),
+      connections: m({ expr: 'sum(rabbitmq_connections)', label: 'Connections', unit: 'count' }),
+      unroutable: m({ expr: 'sum(rate(rabbitmq_global_messages_unroutable_dropped_total[5m]))', label: 'Unroutable/s', unit: 'ops' }),
+    },
+    panels: flow([
+      {
+        id: 'depth',
+        title: 'Queue depth',
+        type: 'area',
+        stacked: true,
+        series: [
+          { key: 'queue_depth', label: 'ready', color: 'primary' },
+          { key: 'unacked', label: 'unacked', color: 'amber' },
+        ],
+        unit: 'count',
+      },
+      {
+        id: 'flow',
+        title: 'Message flow',
+        type: 'line',
+        series: [
+          { key: 'published', label: 'published', color: 'sky' },
+          { key: 'delivered', label: 'delivered', color: 'emerald' },
+        ],
+        unit: 'ops',
+      },
+      { id: 'consumers', title: 'Consumers', type: 'stat', series: [{ key: 'consumers', color: 'violet' }], unit: 'count', w: 4, h: 6 },
+      { id: 'connections', title: 'Connections', type: 'stat', series: [{ key: 'connections', color: 'sky' }], unit: 'count', w: 4, h: 6 },
+      { id: 'unroutable', title: 'Unroutable messages', type: 'bar', series: [{ key: 'unroutable', color: 'red' }], unit: 'ops', w: 4, h: 6 },
+    ]),
+  },
+
+  {
+    id: 'blackbox-probe',
+    name: 'Uptime probe (blackbox_exporter)',
+    description: 'External probe success, response time, DNS resolution and TLS certificate expiry.',
+    category: 'probe',
+    driver: 'promql',
+    requires: 'prometheus/blackbox_exporter with an http_2xx module',
+    urlHint: 'https://prometheus.internal',
+    intervalSeconds: 60,
+    slo: { p95LatencyMs: 2000, errorRatePct: 1, uptimePct: 99.95 },
+    mapping: {
+      up: m({ expr: 'min(probe_success)', label: 'Probe success', unit: 'none' }),
+      latency: m({ expr: 'avg(probe_duration_seconds) * 1000', label: 'Probe duration', unit: 'ms' }),
+      dns_ms: m({ expr: 'avg(probe_dns_lookup_time_seconds) * 1000', label: 'DNS lookup', unit: 'ms' }),
+      tls_ms: m({ expr: 'avg(probe_http_duration_seconds{phase="tls"}) * 1000', label: 'TLS handshake', unit: 'ms' }),
+      status_code: m({ expr: 'max(probe_http_status_code)', label: 'HTTP status', unit: 'none' }),
+      cert_expiry_days: m({
+        expr: '(min(probe_ssl_earliest_cert_expiry) - time()) / 86400',
+        label: 'Cert expiry',
+        unit: 'none',
+      }),
+    },
+    panels: flow([
+      { id: 'up', title: 'Probe success', type: 'area', series: [{ key: 'up', color: 'emerald' }], min: 0, max: 1 },
+      {
+        id: 'duration',
+        title: 'Probe duration',
+        type: 'line',
+        series: [
+          { key: 'latency', label: 'total', color: 'primary' },
+          { key: 'dns_ms', label: 'dns', color: 'sky' },
+          { key: 'tls_ms', label: 'tls', color: 'violet' },
+        ],
+        unit: 'ms',
+      },
+      { id: 'status', title: 'HTTP status', type: 'stat', series: [{ key: 'status_code', color: 'slate' }], w: 6, h: 6 },
+      {
+        id: 'cert',
+        title: 'Certificate expiry (days)',
+        type: 'stat',
+        series: [{ key: 'cert_expiry_days', color: 'amber' }],
+        thresholds: [{ value: 14, color: 'red' }],
+        w: 6,
+        h: 6,
+      },
+    ]),
+  },
+
+  {
+    id: 'elasticsearch-app-metrics',
+    name: 'App metrics from Elasticsearch',
+    description:
+      'For services that already ship metric documents into Elasticsearch. Each metric averages one numeric field over the scrape interval — rename the fields to match your index.',
+    category: 'logs',
+    driver: 'elasticsearch',
+    requires: 'an Elasticsearch data source with a numeric-field metrics index',
+    urlHint: 'metrics-*',
+    intervalSeconds: 60,
+    slo: DEFAULT_SLO,
+    mapping: {
+      requests: m({ expr: 'request_count', label: 'Requests', unit: 'ops', agg: 'sum' }),
+      errors: m({ expr: 'error_count', label: 'Errors', unit: 'ops', agg: 'sum' }),
+      latency: m({ expr: 'response_time_ms', label: 'p95 latency', unit: 'ms', agg: 'p95' }),
+      cpu: m({ expr: 'system.cpu.pct', label: 'CPU', unit: 'percent' }),
+      memory: m({ expr: 'system.memory.pct', label: 'Memory', unit: 'percent' }),
+    },
+    panels: flow([
+      {
+        id: 'traffic',
+        title: 'Traffic',
+        type: 'line',
+        series: [
+          { key: 'requests', label: 'requests', color: 'primary' },
+          { key: 'errors', label: 'errors', color: 'red' },
+        ],
+        unit: 'ops',
+      },
+      { id: 'latency', title: 'Latency', type: 'area', series: [{ key: 'latency', color: 'violet' }], unit: 'ms' },
+      {
+        id: 'cpu',
+        title: 'CPU',
+        type: 'area',
+        series: [{ key: 'cpu', color: 'primary' }],
+        unit: 'percent',
+        min: 0,
+        max: 100,
+        thresholds: PCT_THRESHOLDS,
+      },
+      {
+        id: 'memory',
+        title: 'Memory',
+        type: 'area',
+        series: [{ key: 'memory', color: 'emerald' }],
+        unit: 'percent',
+        min: 0,
+        max: 100,
+        thresholds: PCT_THRESHOLDS,
+      },
+    ]),
+  },
+]
+
+export const OBSERVE_TEMPLATES: ReadonlyArray<ObserveTemplate> = TEMPLATE_LIST
+
+export function findTemplate(id: string): ObserveTemplate | undefined {
+  return TEMPLATE_LIST.find((t) => t.id === id)
+}
+
+/** The dashboard a template seeds — panels plus the provenance marker. */
+export function templateDashboard(template: ObserveTemplate): DashboardConfig {
+  return { panels: template.panels, defaultRange: '1h', refreshSeconds: null, templateId: template.id }
+}
+
+/**
+ * Dashboard for a service created without one. An `http` check that kept the
+ * default probe metrics gets the website-uptime panels, so "paste a URL, press
+ * create" lands on a real dashboard instead of an empty grid. Anything else
+ * starts empty — the UI generates a chart per metric until panels are saved.
+ */
+export function defaultDashboardForScrape(scrape: {
+  type: ScrapeConfig['type']
+  mapping: Record<string, unknown>
+}): DashboardConfig | null {
+  // PLAN_7 T4: a promoted service is created by one click, so it has to arrive with
+  // panels — nobody who never opened the builder is going to open it now. Built from
+  // whichever keys the discovery-chosen mapping actually collects rather than from a
+  // fixed template, because a logs-only service maps fewer of them than a traced one.
+  // a monitored model is created by one click too, and its default mapping uses the
+  // same reserved keys — so it gets the same panels rather than an empty grid
+  if (scrape.type === 'telemetry' || scrape.type === 'model') return telemetryDashboard(Object.keys(scrape.mapping))
+  if (scrape.type !== 'http') return null
+  const template = findTemplate('website-uptime')
+  if (!template) return null
+  const keys = new Set(Object.keys(scrape.mapping))
+  const covered = template.panels.every((p) => p.series.every((s) => keys.has(s.key)))
+  return covered ? templateDashboard(template) : null
+}
+
+/** Panels for a promoted telemetry service, one per mapped key that has a known shape. */
+function telemetryDashboard(keys: string[]): DashboardConfig | null {
+  const has = new Set(keys)
+  const inputs: PanelInput[] = []
+  if (has.has('requests')) {
+    inputs.push({ id: 'throughput', title: 'Throughput', type: 'area', series: [{ key: 'requests', color: 'primary' }], unit: 'count' })
+  }
+  if (has.has('errors')) {
+    inputs.push({ id: 'errors', title: 'Errors', type: 'bar', series: [{ key: 'errors', color: 'red' }], unit: 'count' })
+  }
+  if (has.has('latency')) {
+    inputs.push({
+      id: 'latency',
+      title: 'Latency',
+      description: 'p50 / p95 / p99 over the spans this service reports',
+      type: 'line',
+      series: [{ key: 'latency', color: 'violet' }],
+      unit: 'ms',
+      percentiles: true,
+    })
+  }
+  if (has.has('error_rate')) {
+    inputs.push({
+      id: 'error_rate',
+      title: 'Error log rate',
+      type: 'area',
+      series: [{ key: 'error_rate', color: 'amber' }],
+      unit: 'percent',
+      min: 0,
+      thresholds: PCT_THRESHOLDS,
+      w: 6,
+      h: 6,
+    })
+  }
+  const host = [
+    ...(has.has('cpu') ? [{ key: 'cpu', label: 'CPU', color: 'sky' as PanelColor }] : []),
+    ...(has.has('memory') ? [{ key: 'memory', label: 'Memory', color: 'emerald' as PanelColor }] : []),
+  ]
+  if (host.length) {
+    inputs.push({ id: 'host', title: 'Resource usage', type: 'line', series: host, unit: 'percent', min: 0, max: 100, w: 6, h: 6 })
+  }
+  if (inputs.length === 0) return null
+  return { panels: flow(inputs), defaultRange: '1h', refreshSeconds: 60, templateId: null }
+}

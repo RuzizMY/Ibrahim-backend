@@ -1,0 +1,121 @@
+import Fastify, { type FastifyInstance } from 'fastify'
+import cookie from '@fastify/cookie'
+import cors from '@fastify/cors'
+import rateLimit from '@fastify/rate-limit'
+import swagger from '@fastify/swagger'
+import { serializerCompiler, validatorCompiler, jsonSchemaTransform } from 'fastify-type-provider-zod'
+import type { Redis } from 'ioredis'
+import { config, isProd, isTest } from './config.js'
+import { newId } from './lib/ids.js'
+import { registerAuth } from './plugins/auth.js'
+import { registerErrorHandler } from './plugins/error-handler.js'
+import { registerIdempotency } from './plugins/idempotency.js'
+import { registerWorkspaceScope } from './plugins/workspace.js'
+import { createRedis } from './redis.js'
+import { RealtimeHub } from './realtime/hub.js'
+import { setupTerminalWebSocket } from './modules/infra/terminal.js'
+import { setupK8sExecWebSocket } from './modules/k8s/exec.js'
+import { setupAgentWebSocket } from './modules/infra/agent-ws.js'
+import { apiModules, rootModules } from './modules/index.js'
+import { telemetryIngestRoutes } from './modules/telemetry/ingest-routes.js'
+
+declare module 'fastify' {
+  interface FastifyInstance {
+    redis: Redis
+    realtime: RealtimeHub
+  }
+}
+
+export interface BuildAppOptions {
+  redis?: Redis
+}
+
+export async function buildApp(opts: BuildAppOptions = {}): Promise<FastifyInstance> {
+  const app = Fastify({
+    logger: isTest ? false : { level: config.LOG_LEVEL },
+    genReqId: () => newId(),
+  })
+
+  const redis = opts.redis ?? createRedis('api')
+  app.decorate('redis', redis)
+  app.addHook('onClose', async () => {
+    if (!opts.redis) redis.disconnect()
+  })
+
+  const realtime = new RealtimeHub(redis)
+  app.decorate('realtime', realtime)
+  // registered after the redis hook → runs first on close (LIFO)
+  app.addHook('onClose', async () => {
+    await realtime.close()
+  })
+
+  app.setValidatorCompiler(validatorCompiler)
+  app.setSerializerCompiler(serializerCompiler)
+
+  registerErrorHandler(app)
+  await app.register(cors, (): ((req: any, cb: any) => void) => {
+    return (req, cb) => {
+      // PLAN_10 Phase 2 — the browser-SDK ingest door is called from customer
+      // sites on arbitrary origins. It authenticates with a Bearer token, never
+      // a cookie, so a wildcard origin without credentials grants nothing.
+      if (typeof req.url === 'string' && req.url.startsWith('/api/v1/support/diagnostics/')) {
+        cb(null, { origin: true, credentials: false })
+        return
+      }
+      // exact origins — required for credentials (no '*'); allows session cookie
+      cb(null, { origin: config.CORS_ORIGINS, credentials: true })
+    }
+  })
+  await app.register(cookie, { secret: config.COOKIE_SECRET })
+  registerWorkspaceScope(app)
+  registerAuth(app) // hook added before rate-limit so keyGenerator sees req.auth
+  registerIdempotency(app, redis)
+
+  await app.register(rateLimit, {
+    global: false, // opt-in per route
+    redis,
+    nameSpace: 'rl:',
+    hook: 'preHandler', // after body parse so login can key by email
+    // per-token rate limiting (§4.1): API-token requests share one bucket per token
+    keyGenerator: (req) => (req.auth?.kind === 'token' && req.auth.tokenId ? `token:${req.auth.tokenId}` : req.ip),
+  })
+
+  await app.register(swagger, {
+    openapi: {
+      openapi: '3.1.0',
+      info: { title: 'Ibrahim API', version: '0.1.0' },
+      servers: [{ url: '/api/v1' }],
+    },
+    transform: jsonSchemaTransform,
+  })
+  // The schema dump names every route, parameter and shape. Public in dev because that
+  // is what makes it useful; credentialed in production unless PUBLIC_OPENAPI says the
+  // API is meant to be self-describing to anyone who can reach it.
+  app.get(
+    '/api/v1/openapi.json',
+    { preHandler: isProd && !config.PUBLIC_OPENAPI ? [app.requireAuth] : [] },
+    async () => app.swagger(),
+  )
+
+  for (const plugin of rootModules) await app.register(plugin)
+  // PLAN_7 T0: the ingest routes normally run as their own process (src/ingest.ts).
+  // Inline registration keeps dev and test to one server; production leaves it off so
+  // a telemetry flood cannot cost the CRUD API its event loop (D5).
+  if (config.INGEST_INLINE) await app.register(telemetryIngestRoutes, { prefix: '/api/v1' })
+  await app.register(
+    async (scoped) => {
+      for (const plugin of apiModules) await scoped.register(plugin)
+    },
+    { prefix: '/api/v1' },
+  )
+
+  // plan 16: SSH terminal WS bridge on the underlying http server (bypasses routing)
+  setupTerminalWebSocket(app)
+  // PLAN_2 P1: persistent agent channel — both handlers filter on pathname, so they
+  // coexist on the one `upgrade` event
+  setupAgentWebSocket(app)
+  // PLAN_5 K2: pod exec + kubectl interpreter — third handler on the same event
+  setupK8sExecWebSocket(app)
+
+  return app
+}

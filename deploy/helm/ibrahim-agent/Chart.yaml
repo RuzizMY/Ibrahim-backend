@@ -1,0 +1,12 @@
+apiVersion: v2
+name: ibrahim-agent
+description: Ibrahim telemetry data plane — the agent supervising Fluent Bit and the OpenTelemetry Collector as a DaemonSet (PLAN_7 T5)
+type: application
+version: 0.1.0
+appVersion: "2.3.0"
+home: https://github.com/ibrahim
+keywords:
+  - logging
+  - tracing
+  - observability
+  - opentelemetry

@@ -1,0 +1,325 @@
+import type { Job } from 'bullmq'
+import { eq } from 'drizzle-orm'
+import { pino } from 'pino'
+import { config } from '../../config.js'
+import { db } from '../../db/index.js'
+import { alertNotifications, alertRules, alerts } from '../../db/schema/alerts.js'
+import { monitoredServices } from '../../db/schema/observe.js'
+import { emitEvent } from '../../events/index.js'
+import { getQueue } from '../../queue/index.js'
+import type { QueuePayloads } from '../../queue/types.js'
+import { sendNotification } from '../data-sources/senders.js'
+import { loadSource, loadSourceSecrets } from '../data-sources/service.js'
+import { queryProxy } from '../query-proxy/service.js'
+import { dispatchAction, renderAction } from '../workflows/actions.js'
+import { lookupPath, type TemplateContext } from '../workflows/templates.js'
+import type { AlertChannel } from './schemas.js'
+import { isSilenced, type AlertRow, type AlertRuleRow } from './service.js'
+
+const log = pino({ name: 'alert-notify', level: config.LOG_LEVEL })
+
+/**
+ * Notification fan-out (plan 07 task 4): one `notifications` job per channel,
+ * delivered through the same connectors as workflow actions. Retry 3 attempts
+ * with exponential backoff via delayed re-enqueue; EVERY attempt lands as an
+ * alert_notifications row + event-store doc (§9.3). The processor never throws
+ * — queue-level retries stay off, failures end in rows (NFR 7.3).
+ */
+
+export const MAX_NOTIFY_ATTEMPTS = 3
+const BACKOFF_BASE_MS = 1_000
+
+export type NotificationKind = 'fire' | 'escalate' | 'resolve'
+
+/** Default message: rule name, severity, value vs threshold, link (plan 07 task 4). */
+const DEFAULT_TEMPLATE =
+  '[{{severity}}] {{rule.name}} {{verb}}: value {{value}} (threshold {{operator}} {{threshold}})\n{{link}}'
+
+/** Metric conditions know the service and the metric, so the default says so. */
+const DEFAULT_METRIC_TEMPLATE =
+  '[{{severity}}] {{rule.name}} {{verb}}\n{{service.name}} · {{metric.key}} ({{metric.agg}} over {{metric.window}}) = {{value}}\nthreshold {{operator}} {{threshold}}\n{{link}}'
+
+const VAR_RE = /\{\{\s*([\w.$-]+)\s*\}\}/g
+
+/** What `renderAlertMessage` needs off a rule — a preview has no stored row. */
+export type TemplateRule = Pick<AlertRuleRow, 'id' | 'name' | 'description' | 'labels' | 'condition'> & {
+  severity?: AlertRuleRow['severity']
+}
+export type TemplateAlert = Pick<
+  AlertRow,
+  'id' | 'status' | 'severity' | 'value' | 'threshold' | 'triggeredAt' | 'resolvedAt'
+>
+
+/** The monitored service a metric condition points at, when it resolves. */
+export interface TemplateService {
+  id: string
+  slug: string
+  name: string
+  env: string
+  team: string | null
+  status: string
+}
+
+const stringifyVar = (v: unknown): string => {
+  if (v === undefined || v === null) return ''
+  if (typeof v === 'string') return v
+  if (typeof v === 'number' || typeof v === 'boolean') return String(v)
+  try {
+    return JSON.stringify(v)
+  } catch {
+    return String(v)
+  }
+}
+
+/**
+ * Everything a channel template can reference. Kept in one place because the
+ * UI lists the same variables — see the alert-rule editor's parameter palette.
+ */
+export function buildAlertScope(
+  rule: TemplateRule,
+  alert: TemplateAlert,
+  kind: NotificationKind,
+  service?: TemplateService | null,
+): Record<string, unknown> {
+  const condition = rule.condition as {
+    operator?: string
+    forDuration?: string
+    evaluateEvery?: string
+    query?: {
+      kind?: string
+      metric?: string
+      agg?: string
+      window?: string
+      serviceId?: string
+      // logs / traces conditions (PLAN_7 × alerts)
+      q?: string
+      field?: string
+      check?: string
+      service?: string
+      operation?: string
+    }
+  }
+  const query = condition.query ?? {}
+  return {
+    kind,
+    verb: kind === 'resolve' ? 'resolved' : kind === 'escalate' ? 'escalated' : 'firing',
+    severity: alert.severity,
+    value: alert.value,
+    threshold: alert.threshold,
+    operator: condition.operator ?? '',
+    link: `${config.PUBLIC_URL}/alerts/${alert.id}`,
+    time: alert.status === 'resolved' ? (alert.resolvedAt ?? alert.triggeredAt) : alert.triggeredAt,
+    rule: {
+      id: rule.id,
+      name: rule.name,
+      description: rule.description,
+      labels: rule.labels,
+      for: condition.forDuration ?? '0s',
+      every: condition.evaluateEvery ?? '',
+    },
+    condition: {
+      kind: query.kind ?? '',
+      operator: condition.operator ?? '',
+      threshold: alert.threshold,
+      for: condition.forDuration ?? '0s',
+      every: condition.evaluateEvery ?? '',
+      window: query.window ?? '',
+      check: query.check ?? '',
+    },
+    // what a logs/traces rule was watching. Empty strings elsewhere, same rule as
+    // `metric` below: an unresolved "{{telemetry.query}}" must never reach a channel
+    telemetry: {
+      query: query.q ?? '',
+      field: query.field ?? '',
+      check: query.check ?? '',
+      service: query.service ?? '',
+      operation: query.operation ?? '',
+      window: query.window ?? '',
+      link: `${config.PUBLIC_URL}/${query.kind === 'traces' ? 'traces' : 'logs'}`,
+    },
+    // empty strings on a non-metric rule rather than "{{metric.key}}" leaking through
+    metric: {
+      key: query.metric ?? '',
+      agg: query.agg ?? '',
+      window: query.window ?? '',
+    },
+    service: service
+      ? { ...service, link: `${config.PUBLIC_URL}/observe/${service.id}` }
+      : { id: '', slug: '', name: '', env: '', team: '', status: '', link: '' },
+    alert: {
+      id: alert.id,
+      status: alert.status,
+      severity: alert.severity,
+      value: alert.value,
+      threshold: alert.threshold,
+      triggeredAt: alert.triggeredAt,
+      resolvedAt: alert.resolvedAt,
+    },
+    labels: rule.labels,
+  }
+}
+
+/** The template used when a channel does not override it. */
+export function defaultTemplateFor(rule: Pick<TemplateRule, 'condition'>): string {
+  const kind = (rule.condition as { query?: { kind?: string } }).query?.kind
+  return kind === 'metric' ? DEFAULT_METRIC_TEMPLATE : DEFAULT_TEMPLATE
+}
+
+/** Same {{path}} syntax as workflow templates, alert-shaped scope. */
+export function renderAlertMessage(
+  template: string,
+  rule: TemplateRule,
+  alert: TemplateAlert,
+  kind: NotificationKind,
+  service?: TemplateService | null,
+): string {
+  const scope = buildAlertScope(rule, alert, kind, service)
+  return template.replace(VAR_RE, (_m, path: string) => stringifyVar(lookupPath(scope, path)))
+}
+
+/** Service behind a metric condition — correlation metadata, never fatal. */
+export async function serviceForRule(rule: Pick<TemplateRule, 'condition'>): Promise<TemplateService | null> {
+  const query = (rule.condition as { query?: { kind?: string; serviceId?: string } }).query
+  if (query?.kind !== 'metric' || !query.serviceId) return null
+  const [row] = await db
+    .select({
+      id: monitoredServices.id,
+      slug: monitoredServices.slug,
+      name: monitoredServices.name,
+      env: monitoredServices.env,
+      team: monitoredServices.team,
+      status: monitoredServices.computedStatus,
+    })
+    .from(monitoredServices)
+    .where(eq(monitoredServices.id, query.serviceId))
+    .limit(1)
+    .catch(() => [])
+  return row ?? null
+}
+
+/** Enqueue one delivery job per channel. Silenced alerts get zero notifications (§9.3). */
+export async function enqueueAlertNotifications(
+  rule: AlertRuleRow,
+  alert: AlertRow,
+  kind: NotificationKind,
+  channels: AlertChannel[],
+): Promise<void> {
+  if (isSilenced(alert)) return
+  const queue = getQueue('notifications')
+  for (const channel of channels) {
+    await queue.add('alert-notification', {
+      meta: { workspaceId: rule.workspaceId, enqueuedAt: new Date().toISOString() },
+      channelSourceId: channel.sourceId,
+      alertId: alert.id,
+      ruleId: rule.id,
+      kind,
+      template: channel.template ?? null,
+      attempt: 1,
+    })
+  }
+}
+
+/** Deliver through the plan-06 dispatchers, keyed by the connector's type. */
+async function deliver(workspaceId: string, sourceId: string, message: string, alert: AlertRow): Promise<void> {
+  const source = await loadSource(workspaceId, sourceId)
+  // dispatchAction renders templates itself — pass the pre-rendered message
+  // through a var-free action + empty context so it goes out verbatim
+  const emptyTpl: TemplateContext = {
+    run: { id: alert.id, trigger: 'alert', startedAt: alert.triggeredAt },
+    workflow: { id: alert.ruleId, name: '', slug: '' },
+    rows: [],
+    output: null,
+    ctx: null,
+    tasks: {},
+  }
+  switch (source.type) {
+    case 'telegram': {
+      const action = { type: 'telegram' as const, sourceId, template: message }
+      await dispatchAction(workspaceId, action, renderAction(action, emptyTpl), emptyTpl)
+      return
+    }
+    case 'bearer': {
+      // webhook-style connector: POST the alert payload to the source's baseUrl
+      const res = await queryProxy.http.request(workspaceId, sourceId, {
+        method: 'POST',
+        path: '/',
+        body: {
+          alertId: alert.id,
+          ruleId: alert.ruleId,
+          status: alert.status,
+          severity: alert.severity,
+          value: alert.value,
+          threshold: alert.threshold,
+          message,
+        },
+      })
+      if (res.status >= 400) throw new Error(`webhook channel failed: HTTP ${res.status}`)
+      return
+    }
+    case 'email_smtp':
+    case 'resend': {
+      const secrets = await loadSourceSecrets(source.id)
+      await sendNotification(source.type, source.config as Record<string, string>, secrets, {
+        subject: `[${alert.severity}] alert ${alert.status}`,
+        text: message,
+      })
+      return
+    }
+    case 'slack':
+      // same stub boundary as workflow actions — connectors land in plan 17
+      throw new Error(`${source.type} delivery lands with the connector work (plan 17)`)
+    default:
+      throw new Error(`source type "${source.type}" cannot deliver alert notifications`)
+  }
+}
+
+export async function processAlertNotification(
+  job: Pick<Job<QueuePayloads['notifications']>, 'data'>,
+): Promise<void> {
+  const { channelSourceId, alertId, ruleId, kind, template, attempt } = job.data
+  try {
+    const [alert] = await db.select().from(alerts).where(eq(alerts.id, alertId)).limit(1)
+    const [rule] = await db.select().from(alertRules).where(eq(alertRules.id, ruleId)).limit(1)
+    if (!alert || !rule) return // deleted since enqueue
+    if (isSilenced(alert)) return // silenced between enqueue and delivery (§9.3)
+
+    const service = await serviceForRule(rule)
+    const message = renderAlertMessage(template ?? defaultTemplateFor(rule), rule, alert, kind, service)
+    try {
+      await deliver(rule.workspaceId, channelSourceId, message, alert)
+      await recordAttempt(rule.workspaceId, alertId, channelSourceId, kind, attempt, 'sent', null)
+    } catch (err) {
+      const errorMsg = (err as Error).message
+      await recordAttempt(rule.workspaceId, alertId, channelSourceId, kind, attempt, 'failed', errorMsg)
+      if (attempt < MAX_NOTIFY_ATTEMPTS) {
+        await getQueue('notifications').add(
+          'alert-notification',
+          { ...job.data, attempt: attempt + 1 },
+          { delay: BACKOFF_BASE_MS * 2 ** (attempt - 1) },
+        )
+      }
+    }
+  } catch (err) {
+    // NFR 7.3 backstop — a notification must never crash the worker
+    log.error({ err: (err as Error).message, alertId, channelSourceId }, 'notification pipeline escaped')
+  }
+}
+
+async function recordAttempt(
+  workspaceId: string,
+  alertId: string,
+  channelSourceId: string,
+  kind: NotificationKind,
+  attempt: number,
+  status: 'sent' | 'failed',
+  error: string | null,
+): Promise<void> {
+  await db.insert(alertNotifications).values({ alertId, channelSourceId, kind, status, error, attempt })
+  emitEvent({
+    workspaceId,
+    kind: `alert.notification.${status}`,
+    resourceType: 'alert',
+    resourceId: alertId,
+    payload: { channelSourceId, notificationKind: kind, attempt, error: error ?? undefined },
+  })
+}

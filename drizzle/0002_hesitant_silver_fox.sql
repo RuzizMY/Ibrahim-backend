@@ -1,0 +1,1 @@
+ALTER TABLE "ibrahim"."deployed_endpoints" ADD COLUMN "app_install_id" uuid;

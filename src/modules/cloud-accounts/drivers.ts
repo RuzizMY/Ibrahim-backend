@@ -1,0 +1,657 @@
+import { createSign } from 'node:crypto'
+import { config } from '../../config.js'
+import { listAwsResourcesDeep, resolveAwsCreds } from './aws-deep.js'
+import { signRequest, type AwsCreds } from './aws-sigv4.js'
+import { listDigitalOceanResourcesDeep } from './digitalocean-deep.js'
+import type { Provider } from './registry.js'
+
+/**
+ * §14.2 cloud provider drivers. Uniform interface over each provider's live API
+ * (all JSON — no XML/SDK dependency). `ping` re-validates credentials; the
+ * resource/cost enumerators talk to the provider directly. All calls are
+ * wall-clock bounded and normalize provider errors into `ProviderError` so the
+ * route layer can map them to the documented status codes.
+ */
+
+export type Config = Record<string, string>
+export type Secrets = Record<string, string>
+
+export interface PingResult {
+  ok: boolean
+  latencyMs: number
+  message: string
+}
+
+/** provider-normalized resource type buckets */
+export type ResourceType =
+  | 'compute'
+  | 'database'
+  | 'storage'
+  | 'loadbalancer'
+  | 'network'
+  | 'cdn'
+  | 'serverless'
+  | 'other'
+
+export interface CloudResource {
+  id: string
+  type: ResourceType
+  name: string
+  region: string
+  status: string
+  metadata: Record<string, unknown>
+}
+
+export interface CostItem {
+  service: string
+  sku: string
+  cost: number
+  currency: string
+  unit: string
+}
+
+export interface BudgetInfo {
+  name: string
+  type: string // COST | USAGE | ...
+  timeUnit: string // MONTHLY | QUARTERLY | ANNUALLY | DAILY
+  limit: number
+  actual: number
+  forecast: number | null
+  currency: string
+}
+
+export interface CostReport {
+  provider: Provider
+  currency: string
+  total: number
+  items: CostItem[]
+  period: { from: string; to: string }
+  /** AWS only — configured budgets with actual/forecasted spend (best-effort) */
+  budgets?: BudgetInfo[]
+}
+
+export interface ResourceFilter {
+  type?: string
+  region?: string
+}
+
+export interface CostPeriod {
+  from: string
+  to: string
+}
+
+/** Provider failure kind → route status mapping (§14.2). */
+export type ProviderErrorKind = 'unreachable' | 'wrong_credentials' | 'billing_scope_missing'
+
+export class ProviderError extends Error {
+  constructor(
+    public readonly kind: ProviderErrorKind,
+    message: string,
+  ) {
+    super(message)
+    this.name = 'ProviderError'
+  }
+}
+
+export interface CloudDriver {
+  ping(config: Config, secrets: Secrets): Promise<PingResult>
+  listResources(config: Config, secrets: Secrets, filter: ResourceFilter): Promise<CloudResource[]>
+  getCost(config: Config, secrets: Secrets, period: CostPeriod): Promise<CostReport>
+}
+
+// --- shared helpers -------------------------------------------------------
+
+async function timedFetch(url: string, init: RequestInit): Promise<Response> {
+  const ctrl = new AbortController()
+  const timer = setTimeout(() => ctrl.abort(), config.CLOUD_PROVIDER_TIMEOUT_MS)
+  try {
+    return await fetch(url, { ...init, signal: ctrl.signal })
+  } catch (err) {
+    throw new ProviderError('unreachable', err instanceof Error ? err.message : String(err))
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/** 401/403 → wrong_credentials; other non-2xx → unreachable (carries provider message). */
+async function assertOk(res: Response, provider: Provider): Promise<void> {
+  if (res.ok) return
+  const text = await res.text().catch(() => '')
+  const msg = `${provider} responded ${res.status}${text ? `: ${text.slice(0, 300)}` : ''}`
+  if (res.status === 401 || res.status === 403) throw new ProviderError('wrong_credentials', msg)
+  throw new ProviderError('unreachable', msg)
+}
+
+async function jsonFetch<T>(provider: Provider, url: string, init: RequestInit): Promise<T> {
+  const res = await timedFetch(url, init)
+  await assertOk(res, provider)
+  return (await res.json()) as T
+}
+
+function requireSecrets(secrets: Secrets, keys: string[]): void {
+  const missing = keys.filter((k) => !secrets[k])
+  if (missing.length > 0) {
+    throw new ProviderError('wrong_credentials', `Missing credential(s): ${missing.join(', ')}`)
+  }
+}
+
+/** wrap a ping body: measure latency, translate ProviderError into a failed PingResult. */
+async function measurePing(fn: () => Promise<string>): Promise<PingResult> {
+  const start = Date.now()
+  try {
+    const message = await fn()
+    return { ok: true, latencyMs: Date.now() - start, message }
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err)
+    return { ok: false, latencyMs: Date.now() - start, message }
+  }
+}
+
+const monthStartISO = (): string => {
+  const now = new Date()
+  return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)).toISOString().slice(0, 10)
+}
+const todayISO = (): string => new Date().toISOString().slice(0, 10)
+
+// --- DigitalOcean ---------------------------------------------------------
+
+const doDriver: CloudDriver = {
+  async ping(_config, secrets) {
+    return measurePing(async () => {
+      requireSecrets(secrets, ['token'])
+      const body = await jsonFetch<{ account: { status?: string; email?: string } }>(
+        'digitalocean',
+        `${config.DO_API_BASE}/v2/account`,
+        { headers: { authorization: `Bearer ${secrets.token!}` } },
+      )
+      return `account ${body.account?.email ?? 'ok'} (${body.account?.status ?? 'active'})`
+    })
+  },
+  async listResources(_config, secrets, filter) {
+    requireSecrets(secrets, ['token'])
+    const out = await listDigitalOceanResourcesDeep(secrets.token!)
+    return applyFilter(out, filter)
+  },
+  async getCost(_config, secrets, period) {
+    requireSecrets(secrets, ['token'])
+    const bal = await jsonFetch<{ month_to_date_usage?: string; month_to_date_balance?: string }>(
+      'digitalocean',
+      `${config.DO_API_BASE}/v2/customers/my/balance`,
+      { headers: { authorization: `Bearer ${secrets.token!}` } },
+    )
+    const total = Number(bal.month_to_date_usage ?? bal.month_to_date_balance ?? 0)
+    return {
+      provider: 'digitalocean',
+      currency: 'USD',
+      total,
+      items: [{ service: 'all', sku: 'month-to-date', cost: total, currency: 'USD', unit: 'USD' }],
+      period,
+    }
+  },
+}
+
+// --- Linode ---------------------------------------------------------------
+
+const linodeDriver: CloudDriver = {
+  async ping(_config, secrets) {
+    return measurePing(async () => {
+      requireSecrets(secrets, ['token'])
+      const body = await jsonFetch<{ email?: string; company?: string }>(
+        'linode',
+        `${config.LINODE_API_BASE}/v4/account`,
+        { headers: { authorization: `Bearer ${secrets.token!}` } },
+      )
+      return `account ${body.email ?? body.company ?? 'ok'}`
+    })
+  },
+  async listResources(_config, secrets, filter) {
+    requireSecrets(secrets, ['token'])
+    const h = { authorization: `Bearer ${secrets.token!}` }
+    const base = config.LINODE_API_BASE
+    const out: CloudResource[] = []
+    const linodes = await jsonFetch<{ data: Array<{ id: number; label: string; status: string; region: string; type: string }> }>(
+      'linode',
+      `${base}/v4/linode/instances`,
+      { headers: h },
+    )
+    for (const l of linodes.data ?? []) {
+      out.push({ id: String(l.id), type: 'compute', name: l.label, region: l.region, status: l.status, metadata: { type: l.type } })
+    }
+    const vols = await jsonFetch<{ data: Array<{ id: number; label: string; status: string; region: string; size: number }> }>(
+      'linode',
+      `${base}/v4/volumes`,
+      { headers: h },
+    ).catch(() => ({ data: [] }))
+    for (const v of vols.data ?? []) {
+      out.push({ id: String(v.id), type: 'storage', name: v.label, region: v.region, status: v.status, metadata: { sizeGb: v.size } })
+    }
+    const nbs = await jsonFetch<{ data: Array<{ id: number; label: string; region: string }> }>(
+      'linode',
+      `${base}/v4/nodebalancers`,
+      { headers: h },
+    ).catch(() => ({ data: [] }))
+    for (const n of nbs.data ?? []) {
+      out.push({ id: String(n.id), type: 'loadbalancer', name: n.label, region: n.region, status: 'active', metadata: {} })
+    }
+    return applyFilter(out, filter)
+  },
+  async getCost(_config, secrets, period) {
+    requireSecrets(secrets, ['token'])
+    const inv = await jsonFetch<{ data: Array<{ label: string; total: number }> }>(
+      'linode',
+      `${config.LINODE_API_BASE}/v4/account/invoices`,
+      { headers: { authorization: `Bearer ${secrets.token!}` } },
+    )
+    const items: CostItem[] = (inv.data ?? []).map((i) => ({
+      service: i.label,
+      sku: i.label,
+      cost: Number(i.total ?? 0),
+      currency: 'USD',
+      unit: 'USD',
+    }))
+    return {
+      provider: 'linode',
+      currency: 'USD',
+      total: items.reduce((s, i) => s + i.cost, 0),
+      items,
+      period,
+    }
+  },
+}
+
+// --- Cloudflare -----------------------------------------------------------
+
+const cloudflareDriver: CloudDriver = {
+  async ping(cfg, secrets) {
+    return measurePing(async () => {
+      requireSecrets(secrets, ['apiToken'])
+      const body = await jsonFetch<{ success: boolean; result?: { name?: string } }>(
+        'cloudflare',
+        `${config.CLOUDFLARE_API_BASE}/client/v4/accounts/${encodeURIComponent(cfg.accountId!)}`,
+        { headers: { authorization: `Bearer ${secrets.apiToken!}` } },
+      )
+      if (!body.success) throw new ProviderError('wrong_credentials', 'cloudflare token rejected')
+      return `account ${body.result?.name ?? cfg.accountId}`
+    })
+  },
+  async listResources(cfg, secrets, filter) {
+    requireSecrets(secrets, ['apiToken'])
+    const h = { authorization: `Bearer ${secrets.apiToken!}` }
+    const base = config.CLOUDFLARE_API_BASE
+    const acct = encodeURIComponent(cfg.accountId!)
+    const out: CloudResource[] = []
+    const zones = await jsonFetch<{ result: Array<{ id: string; name: string; status: string }> }>(
+      'cloudflare',
+      `${base}/client/v4/zones?account.id=${acct}&per_page=50`,
+      { headers: h },
+    )
+    for (const z of zones.result ?? []) {
+      out.push({ id: z.id, type: 'cdn', name: z.name, region: 'global', status: z.status, metadata: { kind: 'zone' } })
+    }
+    const workers = await jsonFetch<{ result: Array<{ id: string; created_on?: string }> }>(
+      'cloudflare',
+      `${base}/client/v4/accounts/${acct}/workers/scripts`,
+      { headers: h },
+    ).catch(() => ({ result: [] }))
+    for (const w of workers.result ?? []) {
+      out.push({ id: w.id, type: 'serverless', name: w.id, region: 'global', status: 'active', metadata: { kind: 'worker' } })
+    }
+    const r2 = await jsonFetch<{ result: { buckets?: Array<{ name: string }> } }>(
+      'cloudflare',
+      `${base}/client/v4/accounts/${acct}/r2/buckets`,
+      { headers: h },
+    ).catch(() => ({ result: { buckets: [] } }))
+    for (const b of r2.result?.buckets ?? []) {
+      out.push({ id: b.name, type: 'storage', name: b.name, region: 'global', status: 'active', metadata: { kind: 'r2' } })
+    }
+    return applyFilter(out, filter)
+  },
+  async getCost() {
+    // Cloudflare exposes no per-account cost/billing API on the standard plan.
+    throw new ProviderError('billing_scope_missing', 'Cloudflare does not expose a cost API for this account')
+  },
+}
+
+// --- Azure ----------------------------------------------------------------
+
+async function azureToken(config_: Config, secrets: Secrets): Promise<string> {
+  requireSecrets(secrets, ['tenantId', 'clientId', 'clientSecret'])
+  const params = new URLSearchParams({
+    grant_type: 'client_credentials',
+    client_id: secrets.clientId!,
+    client_secret: secrets.clientSecret!,
+    scope: `${config.AZURE_API_BASE}/.default`,
+  })
+  const res = await timedFetch(`${config.AZURE_LOGIN_BASE}/${encodeURIComponent(secrets.tenantId!)}/oauth2/v2.0/token`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: params.toString(),
+  })
+  await assertOk(res, 'azure')
+  const body = (await res.json()) as { access_token?: string }
+  if (!body.access_token) throw new ProviderError('wrong_credentials', 'azure returned no access_token')
+  return body.access_token
+}
+
+const AZURE_TYPE_MAP: Record<string, ResourceType> = {
+  'microsoft.compute/virtualmachines': 'compute',
+  'microsoft.compute/disks': 'storage',
+  'microsoft.storage/storageaccounts': 'storage',
+  'microsoft.sql/servers': 'database',
+  'microsoft.dbforpostgresql/servers': 'database',
+  'microsoft.network/loadbalancers': 'loadbalancer',
+  'microsoft.network/virtualnetworks': 'network',
+  'microsoft.cdn/profiles': 'cdn',
+}
+
+const azureDriver: CloudDriver = {
+  async ping(cfg, secrets) {
+    return measurePing(async () => {
+      const token = await azureToken(cfg, secrets)
+      await jsonFetch(
+        'azure',
+        `${config.AZURE_API_BASE}/subscriptions/${encodeURIComponent(cfg.subscriptionId!)}?api-version=2020-01-01`,
+        { headers: { authorization: `Bearer ${token}` } },
+      )
+      return `subscription ${cfg.subscriptionId}`
+    })
+  },
+  async listResources(cfg, secrets, filter) {
+    const token = await azureToken(cfg, secrets)
+    const body = await jsonFetch<{ value: Array<{ id: string; name: string; type: string; location: string }> }>(
+      'azure',
+      `${config.AZURE_API_BASE}/subscriptions/${encodeURIComponent(cfg.subscriptionId!)}/resources?api-version=2021-04-01`,
+      { headers: { authorization: `Bearer ${token}` } },
+    )
+    const out: CloudResource[] = (body.value ?? []).map((r) => ({
+      id: r.id,
+      type: AZURE_TYPE_MAP[r.type?.toLowerCase()] ?? 'other',
+      name: r.name,
+      region: r.location,
+      status: 'active',
+      metadata: { azureType: r.type },
+    }))
+    return applyFilter(out, filter)
+  },
+  async getCost(cfg, secrets, period) {
+    const token = await azureToken(cfg, secrets)
+    const body = await jsonFetch<{ properties: { columns: Array<{ name: string }>; rows: Array<Array<string | number>> } }>(
+      'azure',
+      `${config.AZURE_API_BASE}/subscriptions/${encodeURIComponent(cfg.subscriptionId!)}/providers/Microsoft.CostManagement/query?api-version=2023-11-01`,
+      {
+        method: 'POST',
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+        body: JSON.stringify({
+          type: 'ActualCost',
+          timeframe: 'Custom',
+          timePeriod: { from: period.from, to: period.to },
+          dataset: {
+            granularity: 'None',
+            aggregation: { totalCost: { name: 'Cost', function: 'Sum' } },
+            grouping: [{ type: 'Dimension', name: 'ServiceName' }],
+          },
+        }),
+      },
+    )
+    const cols = body.properties?.columns?.map((c) => c.name) ?? []
+    const costIdx = cols.findIndex((c) => /cost/i.test(c))
+    const svcIdx = cols.findIndex((c) => /service/i.test(c))
+    const curIdx = cols.findIndex((c) => /currency/i.test(c))
+    const items: CostItem[] = (body.properties?.rows ?? []).map((row) => ({
+      service: String(svcIdx >= 0 ? row[svcIdx] : 'all'),
+      sku: String(svcIdx >= 0 ? row[svcIdx] : 'all'),
+      cost: Number(costIdx >= 0 ? row[costIdx] : 0),
+      currency: String(curIdx >= 0 ? row[curIdx] : 'USD'),
+      unit: String(curIdx >= 0 ? row[curIdx] : 'USD'),
+    }))
+    return {
+      provider: 'azure',
+      currency: items[0]?.currency ?? 'USD',
+      total: items.reduce((s, i) => s + i.cost, 0),
+      items,
+      period,
+    }
+  },
+}
+
+// --- AWS ------------------------------------------------------------------
+
+// Credential resolution (static keys OR cross-account role assume) lives in
+// aws-deep.ts (resolveAwsCreds) and is shared by ping/resources/cost/metrics.
+
+/** Endpoint for an AWS service+region, honoring the AWS_API_BASE test override. */
+function awsEndpoint(service: string, region: string): string {
+  if (config.AWS_API_BASE) return config.AWS_API_BASE.replace(/\/$/, '')
+  return `https://${service}.${region}.amazonaws.com`
+}
+
+async function awsPost(
+  service: string,
+  region: string,
+  creds: AwsCreds,
+  body: string,
+  extraHeaders: Record<string, string>,
+): Promise<Response> {
+  const url = awsEndpoint(service, region)
+  const headers = signRequest(creds, { method: 'POST', url, region, service, body, headers: extraHeaders })
+  return timedFetch(url, { method: 'POST', headers, body })
+}
+
+/** Caller's AWS account id via STS GetCallerIdentity (XML — regex the <Account> tag). */
+async function awsAccountId(creds: AwsCreds, region: string): Promise<string | null> {
+  const res = await awsPost('sts', region, creds, 'Action=GetCallerIdentity&Version=2011-06-15', {
+    'content-type': 'application/x-www-form-urlencoded; charset=utf-8',
+  })
+  if (!res.ok) return null
+  const text = await res.text()
+  return text.match(/<Account>(\d+)<\/Account>/)?.[1] ?? null
+}
+
+/** AWS Budgets DescribeBudgets → normalized BudgetInfo[] (best-effort; [] on no access). */
+async function awsBudgets(creds: AwsCreds, accountId: string): Promise<BudgetInfo[]> {
+  const res = await awsPost('budgets', 'us-east-1', creds, JSON.stringify({ AccountId: accountId, MaxResults: 100 }), {
+    'content-type': 'application/x-amz-json-1.1',
+    'x-amz-target': 'AWSBudgetServiceGateway.DescribeBudgets',
+  })
+  if (!res.ok) return [] // budgets access not granted → just omit them
+  const body = (await res.json()) as {
+    Budgets?: Array<{
+      BudgetName?: string
+      BudgetType?: string
+      TimeUnit?: string
+      BudgetLimit?: { Amount?: string; Unit?: string }
+      CalculatedSpend?: { ActualSpend?: { Amount?: string; Unit?: string }; ForecastedSpend?: { Amount?: string } }
+    }>
+  }
+  return (body.Budgets ?? []).map((b) => ({
+    name: b.BudgetName ?? '',
+    type: b.BudgetType ?? 'COST',
+    timeUnit: b.TimeUnit ?? 'MONTHLY',
+    limit: Number(b.BudgetLimit?.Amount ?? 0),
+    actual: Number(b.CalculatedSpend?.ActualSpend?.Amount ?? 0),
+    forecast: b.CalculatedSpend?.ForecastedSpend?.Amount ? Number(b.CalculatedSpend.ForecastedSpend.Amount) : null,
+    currency: b.BudgetLimit?.Unit ?? 'USD',
+  }))
+}
+
+const awsDriver: CloudDriver = {
+  async ping(cfg, secrets) {
+    return measurePing(async () => {
+      const region = cfg.region || 'us-east-1'
+      // resolves static keys OR assumes the configured role (both modes)
+      const creds = await resolveAwsCreds(cfg, secrets, region)
+      const res = await awsPost('sts', region, creds, 'Action=GetCallerIdentity&Version=2011-06-15', {
+        'content-type': 'application/x-www-form-urlencoded; charset=utf-8',
+      })
+      await assertOk(res, 'aws')
+      return `sts caller identity ok (${region})`
+    })
+  },
+  async listResources(cfg, secrets, filter) {
+    const region = filter.region || cfg.region || 'us-east-1'
+    // Deep enumeration via the AWS SDK v3 per-service clients + SigV4/fetch
+    // (see aws-deep.ts); resolveAwsCreds handles static-key vs role-assume.
+    const out = await listAwsResourcesDeep(cfg, secrets, region)
+    return applyFilter(out, filter)
+  },
+  async getCost(cfg, secrets, period) {
+    const creds = await resolveAwsCreds(cfg, secrets, cfg.region || 'us-east-1')
+    // Cost Explorer is a global service pinned to us-east-1.
+    const res = await awsPost(
+      'ce',
+      'us-east-1',
+      creds,
+      JSON.stringify({
+        TimePeriod: { Start: period.from, End: period.to },
+        Granularity: 'MONTHLY',
+        Metrics: ['UnblendedCost'],
+        GroupBy: [{ Type: 'DIMENSION', Key: 'SERVICE' }],
+      }),
+      { 'content-type': 'application/x-amz-json-1.1', 'x-amz-target': 'AWSInsightsIndexService.GetCostAndUsage' },
+    )
+    if (res.status === 403) throw new ProviderError('billing_scope_missing', 'AWS Cost Explorer access denied for these credentials')
+    await assertOk(res, 'aws')
+    const body = (await res.json()) as {
+      ResultsByTime?: Array<{ Groups?: Array<{ Keys: string[]; Metrics: { UnblendedCost: { Amount: string; Unit: string } } }> }>
+    }
+    const items: CostItem[] = []
+    for (const window of body.ResultsByTime ?? []) {
+      for (const g of window.Groups ?? []) {
+        const m = g.Metrics.UnblendedCost
+        items.push({ service: g.Keys[0] ?? 'all', sku: g.Keys[0] ?? 'all', cost: Number(m.Amount), currency: m.Unit, unit: m.Unit })
+      }
+    }
+    // budgets are additive context — never let their failure break /cost
+    const budgets = await awsAccountId(creds, cfg.region || 'us-east-1')
+      .then((id) => (id ? awsBudgets(creds, id) : []))
+      .catch(() => [])
+    return {
+      provider: 'aws',
+      currency: items[0]?.currency ?? 'USD',
+      total: items.reduce((s, i) => s + i.cost, 0),
+      items,
+      period,
+      budgets,
+    }
+  },
+}
+
+// --- GCP ------------------------------------------------------------------
+
+interface ServiceAccount {
+  client_email: string
+  private_key: string
+}
+
+function parseServiceAccount(secrets: Secrets): ServiceAccount {
+  requireSecrets(secrets, ['serviceAccountJson'])
+  let sa: ServiceAccount
+  try {
+    sa = JSON.parse(secrets.serviceAccountJson!)
+  } catch {
+    throw new ProviderError('wrong_credentials', 'serviceAccountJson is not valid JSON')
+  }
+  if (!sa.client_email || !sa.private_key) {
+    throw new ProviderError('wrong_credentials', 'serviceAccountJson missing client_email/private_key')
+  }
+  return sa
+}
+
+const b64url = (input: Buffer | string): string =>
+  Buffer.from(input).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+
+async function gcpToken(secrets: Secrets): Promise<string> {
+  const sa = parseServiceAccount(secrets)
+  const now = Math.floor(Date.now() / 1000)
+  const header = b64url(JSON.stringify({ alg: 'RS256', typ: 'JWT' }))
+  const claim = b64url(
+    JSON.stringify({
+      iss: sa.client_email,
+      scope: 'https://www.googleapis.com/auth/cloud-platform.read-only',
+      aud: `${config.GCP_OAUTH_BASE}/token`,
+      iat: now,
+      exp: now + 3600,
+    }),
+  )
+  const signingInput = `${header}.${claim}`
+  let signature: string
+  try {
+    signature = b64url(createSign('RSA-SHA256').update(signingInput).sign(sa.private_key))
+  } catch (err) {
+    throw new ProviderError('wrong_credentials', `GCP JWT sign failed: ${err instanceof Error ? err.message : String(err)}`)
+  }
+  const assertion = `${signingInput}.${signature}`
+  const res = await timedFetch(`${config.GCP_OAUTH_BASE}/token`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer', assertion }).toString(),
+  })
+  await assertOk(res, 'gcp')
+  const body = (await res.json()) as { access_token?: string }
+  if (!body.access_token) throw new ProviderError('wrong_credentials', 'GCP returned no access_token')
+  return body.access_token
+}
+
+const gcpDriver: CloudDriver = {
+  async ping(cfg, secrets) {
+    return measurePing(async () => {
+      const token = await gcpToken(secrets)
+      await jsonFetch(
+        'gcp',
+        `${config.GCP_API_BASE}/compute/v1/projects/${encodeURIComponent(cfg.projectId!)}`,
+        { headers: { authorization: `Bearer ${token}` } },
+      )
+      return `project ${cfg.projectId}`
+    })
+  },
+  async listResources(cfg, secrets, filter) {
+    const token = await gcpToken(secrets)
+    const body = await jsonFetch<{
+      items?: Record<string, { instances?: Array<{ id: string; name: string; status: string; zone: string; machineType: string }> }>
+    }>('gcp', `${config.GCP_API_BASE}/compute/v1/projects/${encodeURIComponent(cfg.projectId!)}/aggregated/instances`, {
+      headers: { authorization: `Bearer ${token}` },
+    })
+    const out: CloudResource[] = []
+    for (const scope of Object.values(body.items ?? {})) {
+      for (const inst of scope.instances ?? []) {
+        const zone = inst.zone?.split('/').pop() ?? ''
+        out.push({
+          id: inst.id,
+          type: 'compute',
+          name: inst.name,
+          region: zone,
+          status: inst.status,
+          metadata: { machineType: inst.machineType?.split('/').pop() },
+        })
+      }
+    }
+    return applyFilter(out, filter)
+  },
+  async getCost() {
+    // GCP billing requires a BigQuery billing-export dataset, not a live API.
+    throw new ProviderError('billing_scope_missing', 'GCP cost requires a BigQuery billing export; no live cost API')
+  },
+}
+
+// --- registry + filter ----------------------------------------------------
+
+function applyFilter(resources: CloudResource[], filter: ResourceFilter): CloudResource[] {
+  return resources.filter(
+    (r) => (!filter.type || r.type === filter.type) && (!filter.region || r.region === filter.region),
+  )
+}
+
+const DRIVERS: Record<Provider, CloudDriver> = {
+  aws: awsDriver,
+  gcp: gcpDriver,
+  azure: azureDriver,
+  digitalocean: doDriver,
+  linode: linodeDriver,
+  cloudflare: cloudflareDriver,
+}
+
+export function driverFor(provider: Provider): CloudDriver {
+  return DRIVERS[provider]
+}
+
+export const defaultCostPeriod = (): CostPeriod => ({ from: monthStartISO(), to: todayISO() })

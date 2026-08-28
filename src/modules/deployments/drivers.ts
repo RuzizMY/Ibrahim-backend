@@ -1,0 +1,626 @@
+import { setTimeout as sleep } from 'node:timers/promises'
+import {
+  AppsV1Api,
+  CoreV1Api,
+  KubeConfig,
+  KubernetesObjectApi,
+  NetworkingV1Api,
+  PatchStrategy,
+  loadAllYaml,
+  setHeaderOptions,
+  VersionApi,
+  type KubernetesObject,
+  type V1Deployment,
+} from '@kubernetes/client-node'
+import { Client, type ConnectConfig } from 'ssh2'
+import { config } from '../../config.js'
+import type { DeploymentRow, DeployTargetRow, ServiceDeployRow } from './service.js'
+import type { DrainConfig, TargetType, TargetSecrets, TrafficRouting } from './schemas.js'
+import { railwayDriver, vercelDriver } from './providers.js'
+import { dockerSwarmDriver } from './swarm.js'
+import { agentDriver } from './agent.js'
+
+/**
+ * §13.1–13.3 deploy target drivers. All five target types are implemented as of
+ * PLAN_11 R4: kubernetes and ssh here, the hosted providers in `providers.ts`
+ * and Swarm in `swarm.ts`, all behind this one interface. Secret material comes
+ * in via `secrets` — read from the vault by the caller, never from target.config.
+ */
+
+export type DeployLogSink = (stream: 'stdout' | 'stderr' | 'system', line: string) => void
+
+export interface DeployContext {
+  target: DeployTargetRow
+  service: ServiceDeployRow
+  deployment: DeploymentRow
+  /** vault secrets of the TARGET (kubeconfig / ssh key / provider token) */
+  secrets: TargetSecrets
+  /** resolved env vars + secret groups for the deployment's environment */
+  env: Record<string, string>
+  /**
+   * PLAN_6 × PLAN_7 — the application identity this workload runs as, when the
+   * service belongs to an Application. `labels` go on the pod template (the only
+   * carrier plain stdout logs have); `env` is the OTLP resource block, and is a
+   * SUBSET of `env` above — repeated here because a driver may write it into a
+   * workload spec, where the rest of `env` (secrets included) must never go.
+   */
+  identity?: { labels: Record<string, string>; env: Record<string, string> }
+  log: DeployLogSink
+  isCanceled?: () => boolean
+  /**
+   * PLAN_11 R4 — the provider's own id for what `deploy()` just created (a Vercel
+   * deployment id, a Railway deployment id). Written by the driver, read by its
+   * own `promote()`.
+   *
+   * Deliberately on the context and not a new column: the only consumer is the
+   * promote step of this same deployment, and a rollback re-creates from the
+   * release's commit rather than reusing an id we would then have to keep true
+   * against someone else's retention policy forever.
+   */
+  providerRef?: string | null
+}
+
+/**
+ * PLAN_11 R3 §27 — what actually happened when a weight was set.
+ *
+ * The UI has been implying a percentage the cluster was not honouring. A driver
+ * now has to say which mechanism carried the shift, so "20%" can be rendered as
+ * a real weight or as an approximation, and never as a claim we cannot back.
+ */
+export interface TrafficShift {
+  weightPct: number
+  routing: TrafficRouting
+  /** true when the number is a real share of requests, not a replica ratio */
+  honored: boolean
+  detail: string
+}
+
+export interface DeployDriver {
+  /** POST /deploy-targets/:id/test — cheap connectivity probe */
+  test(target: DeployTargetRow, secrets: TargetSecrets): Promise<{ ok: boolean; message: string }>
+  /** roll the new version out and block until it is live (rollout watched / script done) */
+  deploy(ctx: DeployContext): Promise<void>
+  /** canary: route weightPct of traffic to the new version */
+  setTrafficWeight?(ctx: DeployContext, weightPct: number): Promise<TrafficShift | void>
+  /** blue_green: switch traffic to the new version after it proved healthy */
+  promote?(ctx: DeployContext): Promise<void>
+  /**
+   * PLAN_11 R3 §27 — which weighted-routing mechanism this target supports.
+   * Probed on connect and cached on `config.trafficRouting`, the way Cloudflare
+   * capabilities are: a capability nobody probed is a capability nobody can
+   * trust.
+   */
+  probeTrafficRouting?(target: DeployTargetRow, secrets: TargetSecrets): Promise<TrafficRouting>
+}
+
+const deployCfg = (service: ServiceDeployRow): Record<string, unknown> =>
+  (service.deployConfig as Record<string, unknown> | null) ?? {}
+
+// ---- kubernetes (@kubernetes/client-node) -------------------------------------------
+
+export function kubeClientFor(target: DeployTargetRow, secrets: TargetSecrets): KubeConfig {
+  if (!secrets.kubeconfig) throw new Error('kubeconfig missing from vault')
+  const kc = new KubeConfig()
+  kc.loadFromString(secrets.kubeconfig)
+  const cfg = (target.config as Record<string, unknown> | null) ?? {}
+  if (typeof cfg.context === 'string' && cfg.context) kc.setCurrentContext(cfg.context)
+  return kc
+}
+
+function rolloutComplete(dep: V1Deployment): boolean {
+  const want = dep.spec?.replicas ?? 1
+  const status = dep.status
+  if (!status) return false
+  if ((status.observedGeneration ?? 0) < (dep.metadata?.generation ?? 0)) return false
+  return (
+    (status.updatedReplicas ?? 0) >= want &&
+    (status.availableReplicas ?? 0) >= want &&
+    (status.unavailableReplicas ?? 0) === 0
+  )
+}
+
+async function watchRollout(apps: AppsV1Api, namespace: string, name: string, ctx: DeployContext): Promise<void> {
+  const deadline = Date.now() + config.DEPLOY_ROLLOUT_TIMEOUT_MS
+  for (;;) {
+    if (ctx.isCanceled?.()) throw new Error('deployment canceled')
+    const dep = await apps.readNamespacedDeployment({ name, namespace })
+    if (rolloutComplete(dep)) {
+      ctx.log('system', `rollout complete: ${name} (${dep.status?.availableReplicas ?? 0} available)`)
+      return
+    }
+    ctx.log(
+      'system',
+      `rollout: updated=${dep.status?.updatedReplicas ?? 0} available=${dep.status?.availableReplicas ?? 0} want=${dep.spec?.replicas ?? 1}`,
+    )
+    if (Date.now() > deadline) throw new Error(`rollout of ${name} timed out after ${config.DEPLOY_ROLLOUT_TIMEOUT_MS}ms`)
+    await sleep(2000)
+  }
+}
+
+/**
+ * The strategic-merge patch one deploy sends: the new image, and — when the service
+ * belongs to an Application — the identity that makes its output findable.
+ *
+ * ONE patch, because the identity is not a separate operation: pod labels for the
+ * DaemonSet's kubernetes filter (a stdout line carries nothing else) and the OTLP
+ * resource block for anything the app sends itself. `env` strategic-merges on
+ * `name`, so a variable the workload already declares is untouched.
+ *
+ * Extracted so it can be asserted without a cluster: this shape is the difference
+ * between an app whose logs land on its own Logs tab and one whose lines sit
+ * unattributed in `/logs`.
+ */
+export function deploymentPatchBody(
+  containerName: string,
+  image: string,
+  identity?: DeployContext['identity'],
+  drain?: DrainConfig,
+): V1Deployment {
+  const env = Object.entries(identity?.env ?? {}).map(([name, value]) => ({ name, value }))
+  // PLAN_11 R3 §29: endpoint removal and SIGTERM are dispatched together and
+  // arrive at different speeds. The preStop sleep is the pod doing nothing while
+  // the kube-proxy rules on every node catch up, which is what stops a rolling
+  // deploy from cutting off requests that were already on their way.
+  const lifecycle =
+    drain && drain.preStopSleepSeconds > 0
+      ? { lifecycle: { preStop: { exec: { command: ['/bin/sh', '-c', `sleep ${drain.preStopSleepSeconds}`] } } } }
+      : {}
+  return {
+    spec: {
+      template: {
+        ...(identity ? { metadata: { labels: identity.labels } } : {}),
+        spec: {
+          ...(drain ? { terminationGracePeriodSeconds: drain.gracePeriodSeconds } : {}),
+          containers: [{ name: containerName, image, ...(env.length ? { env } : {}), ...lifecycle }],
+        },
+      },
+    },
+  } as V1Deployment
+}
+
+async function setDeploymentImage(
+  kc: KubeConfig,
+  namespace: string,
+  name: string,
+  container: string | undefined,
+  image: string,
+  ctx: DeployContext,
+): Promise<void> {
+  const apps = kc.makeApiClient(AppsV1Api)
+  const dep = await apps.readNamespacedDeployment({ name, namespace })
+  const containerName = container ?? dep.spec?.template.spec?.containers[0]?.name
+  if (!containerName) throw new Error(`deployment ${name} has no containers`)
+  const drain = (ctx.service.drain as DrainConfig) ?? null
+  ctx.log(
+    'system',
+    `set image ${namespace}/${name} container=${containerName} → ${image}${
+      drain ? ` (drain: ${drain.preStopSleepSeconds}s preStop, ${drain.gracePeriodSeconds}s grace)` : ''
+    }`,
+  )
+  await apps.patchNamespacedDeployment(
+    { name, namespace, body: deploymentPatchBody(containerName, image, ctx.identity, drain) },
+    setHeaderOptions('Content-Type', PatchStrategy.StrategicMergePatch),
+  )
+  await watchRollout(apps, namespace, name, ctx)
+}
+
+/** server-side apply of a manifest with {version} interpolated (kubectl-apply style). */
+async function applyManifest(kc: KubeConfig, manifest: string, ctx: DeployContext): Promise<void> {
+  const client = KubernetesObjectApi.makeApiClient(kc)
+  const specs = loadAllYaml(manifest).filter(Boolean) as KubernetesObject[]
+  for (const spec of specs) {
+    spec.metadata = spec.metadata ?? {}
+    spec.metadata.annotations = {
+      ...spec.metadata.annotations,
+      'ibrahim.deployment-id': ctx.deployment.id,
+    }
+    try {
+      await client.read(spec as never)
+      ctx.log('system', `apply (patch): ${spec.kind}/${spec.metadata.name}`)
+      await client.patch(spec, undefined, undefined, undefined, undefined, PatchStrategy.MergePatch)
+    } catch {
+      ctx.log('system', `apply (create): ${spec.kind}/${spec.metadata.name}`)
+      await client.create(spec)
+    }
+  }
+}
+
+// ---- PLAN_11 R3 §27: weighted routing -----------------------------------------------
+
+/**
+ * Which controller is installed. Read off IngressClasses, which every controller
+ * registers and which needs no CRD-specific permission to list.
+ *
+ * A cluster we cannot read is `replicas`, not an assumption: claiming a
+ * capability we failed to verify is exactly the state R3 exists to end.
+ */
+export function routingFromControllers(controllers: string[]): TrafficRouting {
+  const all = controllers.map((c) => c.toLowerCase())
+  if (all.some((c) => c.includes('ingress-nginx') || c.includes('nginx.org/ingress-controller'))) return 'ingress-nginx'
+  if (all.some((c) => c.includes('traefik'))) return 'traefik'
+  return 'replicas'
+}
+
+export async function probeKubeRouting(kc: KubeConfig): Promise<TrafficRouting> {
+  try {
+    const classes = await kc.makeApiClient(NetworkingV1Api).listIngressClass()
+    return routingFromControllers(classes.items.map((item) => item.spec?.controller ?? ''))
+  } catch {
+    return 'replicas'
+  }
+}
+
+const configuredRouting = (target: DeployTargetRow): TrafficRouting => {
+  const cfg = (target.config as Record<string, unknown> | null) ?? {}
+  const value = cfg.trafficRouting
+  return value === 'ingress-nginx' || value === 'traefik' ? value : 'replicas'
+}
+
+const namespaceFor = (ctx: DeployContext): string => {
+  const cfg = deployCfg(ctx.service)
+  const targetCfg = (ctx.target.config as Record<string, unknown> | null) ?? {}
+  if (typeof cfg.namespace === 'string' && cfg.namespace) return cfg.namespace
+  if (typeof targetCfg.namespace === 'string' && targetCfg.namespace) return targetCfg.namespace
+  return 'default'
+}
+
+/**
+ * nginx-ingress splits traffic between two Ingresses for the same host: the
+ * stable one, and a second carrying `canary: "true"`. An explicit name wins;
+ * otherwise it is the stable Ingress's name with `-canary`, which is the
+ * convention every nginx canary example uses.
+ */
+export function canaryIngressName(cfg: Record<string, unknown>): string | null {
+  if (typeof cfg.canaryIngress === 'string' && cfg.canaryIngress) return cfg.canaryIngress
+  if (typeof cfg.ingress === 'string' && cfg.ingress) return `${cfg.ingress}-canary`
+  return null
+}
+
+/**
+ * The fallback, and the honest one: approximate a share of traffic with a share
+ * of the pods. It returns `honored: false` and says why in the log, so the UI can
+ * stop rendering a percentage as though the cluster agreed to it.
+ */
+async function replicaWeight(
+  ctx: DeployContext,
+  kc: KubeConfig,
+  weightPct: number,
+  why: string,
+): Promise<TrafficShift> {
+  const cfg = deployCfg(ctx.service)
+  const namespace = namespaceFor(ctx)
+  if (typeof cfg.canaryDeployment !== 'string' || !cfg.canaryDeployment) {
+    ctx.log('system', `canary weight ${weightPct}%: ${why}, and no canaryDeployment to scale — the weight is advisory`)
+    return { weightPct, routing: 'replicas', honored: false, detail: `${why}; nothing to scale` }
+  }
+  const apps = kc.makeApiClient(AppsV1Api)
+  const base = typeof cfg.deployment === 'string' ? cfg.deployment : ''
+  const baseReplicas = base ? ((await apps.readNamespacedDeployment({ name: base, namespace })).spec?.replicas ?? 1) : 1
+  const replicas = Math.max(1, Math.ceil((baseReplicas * weightPct) / 100))
+  ctx.log(
+    'system',
+    `canary weight ${weightPct}%: ${why} — approximating with ${replicas} of ${baseReplicas} replicas on ${cfg.canaryDeployment}`,
+  )
+  await apps.patchNamespacedDeployment(
+    { name: cfg.canaryDeployment, namespace, body: { spec: { replicas } } },
+    setHeaderOptions('Content-Type', PatchStrategy.StrategicMergePatch),
+  )
+  return {
+    weightPct,
+    routing: 'replicas',
+    honored: false,
+    detail: `${replicas} of ${baseReplicas} instances on the new version (${why})`,
+  }
+}
+
+const kubernetesDriver: DeployDriver = {
+  async test(target, secrets) {
+    try {
+      const kc = kubeClientFor(target, secrets)
+      const version = await kc.makeApiClient(VersionApi).getCode()
+      const cfg = (target.config as Record<string, unknown> | null) ?? {}
+      const namespace = typeof cfg.namespace === 'string' ? cfg.namespace : 'default'
+      await kc.makeApiClient(CoreV1Api).readNamespace({ name: namespace })
+      return { ok: true, message: `connected: ${version.gitVersion}, namespace ${namespace} reachable` }
+    } catch (err) {
+      return { ok: false, message: (err as Error).message }
+    }
+  },
+
+  async deploy(ctx) {
+    const kc = kubeClientFor(ctx.target, ctx.secrets)
+    const targetCfg = (ctx.target.config as Record<string, unknown> | null) ?? {}
+    const cfg = deployCfg(ctx.service)
+    const namespace =
+      typeof cfg.namespace === 'string' && cfg.namespace
+        ? cfg.namespace
+        : typeof targetCfg.namespace === 'string' && targetCfg.namespace
+          ? targetCfg.namespace
+          : 'default'
+
+    if (typeof cfg.manifest === 'string' && cfg.manifest) {
+      const manifest = cfg.manifest.replaceAll('{version}', ctx.deployment.version)
+      await applyManifest(kc, manifest, ctx)
+      if (typeof cfg.deployment === 'string' && cfg.deployment) {
+        await watchRollout(kc.makeApiClient(AppsV1Api), namespace, cfg.deployment, ctx)
+      }
+      return
+    }
+
+    if (typeof cfg.deployment !== 'string' || !cfg.deployment || typeof cfg.image !== 'string' || !cfg.image) {
+      throw new Error('kubernetes deployConfig requires { deployment, image } or { manifest }')
+    }
+    const image = cfg.image.replaceAll('{version}', ctx.deployment.version)
+    const container = typeof cfg.container === 'string' && cfg.container ? cfg.container : undefined
+    await setDeploymentImage(kc, namespace, cfg.deployment, container, image, ctx)
+  },
+
+  async probeTrafficRouting(target, secrets) {
+    return probeKubeRouting(kubeClientFor(target, secrets))
+  },
+
+  async setTrafficWeight(ctx, weightPct) {
+    const kc = kubeClientFor(ctx.target, ctx.secrets)
+    const cfg = deployCfg(ctx.service)
+    const namespace = namespaceFor(ctx)
+    const routing = configuredRouting(ctx.target)
+
+    // PLAN_11 R3 §27: a real weight when the cluster can carry one. The
+    // annotation is a single patch and needs nothing installed on the majority
+    // of clusters, which already run nginx-ingress.
+    if (routing === 'ingress-nginx') {
+      const canaryIngress = canaryIngressName(cfg)
+      if (!canaryIngress) {
+        return replicaWeight(ctx, kc, weightPct, 'no deployConfig.ingress to derive a canary Ingress from')
+      }
+      const networking = kc.makeApiClient(NetworkingV1Api)
+      try {
+        await networking.patchNamespacedIngress(
+          {
+            name: canaryIngress,
+            namespace,
+            body: {
+              metadata: {
+                annotations: {
+                  'nginx.ingress.kubernetes.io/canary': 'true',
+                  'nginx.ingress.kubernetes.io/canary-weight': String(weightPct),
+                },
+              },
+            },
+          },
+          setHeaderOptions('Content-Type', PatchStrategy.MergePatch),
+        )
+      } catch (err) {
+        // a missing canary Ingress is a configuration problem, not a cluster
+        // problem — approximate, and say exactly what is missing
+        return replicaWeight(ctx, kc, weightPct, `could not patch Ingress ${canaryIngress}: ${(err as Error).message}`)
+      }
+      ctx.log('system', `canary weight ${weightPct}% → Ingress ${namespace}/${canaryIngress} canary-weight annotation`)
+      return {
+        weightPct,
+        routing,
+        honored: true,
+        detail: `nginx-ingress canary-weight on ${canaryIngress}`,
+      }
+    }
+
+    if (routing === 'traefik') {
+      const weighted = typeof cfg.traefikService === 'string' && cfg.traefikService ? cfg.traefikService : null
+      const stable = typeof cfg.service === 'string' ? cfg.service : null
+      const canaryService = typeof cfg.canaryService === 'string' ? cfg.canaryService : null
+      const port = typeof cfg.servicePort === 'number' ? cfg.servicePort : 80
+      if (!weighted || !stable || !canaryService) {
+        return replicaWeight(
+          ctx,
+          kc,
+          weightPct,
+          'traefik weighting needs deployConfig.traefikService, .service and .canaryService',
+        )
+      }
+      const client = KubernetesObjectApi.makeApiClient(kc)
+      const body = {
+        apiVersion: 'traefik.io/v1alpha1',
+        kind: 'TraefikService',
+        metadata: { name: weighted, namespace },
+        spec: {
+          weighted: {
+            services: [
+              { name: stable, port, weight: 100 - weightPct },
+              { name: canaryService, port, weight: weightPct },
+            ],
+          },
+        },
+      } as unknown as KubernetesObject
+      try {
+        await client.read(body as never)
+        await client.patch(body, undefined, undefined, undefined, undefined, PatchStrategy.MergePatch)
+      } catch {
+        try {
+          await client.create(body)
+        } catch (err) {
+          return replicaWeight(ctx, kc, weightPct, `could not write TraefikService ${weighted}: ${(err as Error).message}`)
+        }
+      }
+      ctx.log('system', `canary weight ${weightPct}% → TraefikService ${namespace}/${weighted}`)
+      return { weightPct, routing, honored: true, detail: `traefik weighted service ${weighted}` }
+    }
+
+    return replicaWeight(ctx, kc, weightPct, 'no canary-capable ingress controller on this target')
+  },
+
+  async promote(ctx) {
+    // blue/green switch: repoint the Service selector at the new version label
+    const cfg = deployCfg(ctx.service)
+    if (typeof cfg.service !== 'string' || !cfg.service) {
+      ctx.log('system', 'promote: no deployConfig.service configured — nothing to switch')
+      return
+    }
+    const kc = kubeClientFor(ctx.target, ctx.secrets)
+    const core = kc.makeApiClient(CoreV1Api)
+    const namespace = typeof cfg.namespace === 'string' && cfg.namespace ? cfg.namespace : 'default'
+    const selectorKey = typeof cfg.selectorKey === 'string' && cfg.selectorKey ? cfg.selectorKey : 'version'
+    ctx.log('system', `promote: ${cfg.service} selector ${selectorKey}=${ctx.deployment.version}`)
+    await core.patchNamespacedService(
+      { name: cfg.service, namespace, body: { spec: { selector: { [selectorKey]: ctx.deployment.version } } } },
+      setHeaderOptions('Content-Type', PatchStrategy.StrategicMergePatch),
+    )
+  },
+}
+
+// ---- ssh (ssh2) ---------------------------------------------------------------------
+
+function sshConnectConfig(target: DeployTargetRow, secrets: TargetSecrets): ConnectConfig {
+  const cfg = (target.config as Record<string, unknown> | null) ?? {}
+  const conn: ConnectConfig = {
+    host: String(cfg.host ?? ''),
+    port: typeof cfg.port === 'number' ? cfg.port : 22,
+    username: String(cfg.user ?? ''),
+    readyTimeout: 15_000,
+  }
+  if (secrets.sshKey) conn.privateKey = secrets.sshKey
+  else if (secrets.sshPassword) conn.password = secrets.sshPassword
+  else throw new Error('ssh credentials missing from vault')
+  return conn
+}
+
+function sshConnect(conn: ConnectConfig): Promise<Client> {
+  return new Promise((resolve, reject) => {
+    const client = new Client()
+    client.on('ready', () => resolve(client))
+    client.on('error', reject)
+    client.connect(conn)
+  })
+}
+
+/** split a byte stream into lines and forward each one to the sink */
+function lineSplitter(onLine: (line: string) => void): { push: (chunk: Buffer) => void; flush: () => void } {
+  let buf = ''
+  return {
+    push(chunk) {
+      buf += chunk.toString('utf8')
+      let nl: number
+      while ((nl = buf.indexOf('\n')) !== -1) {
+        onLine(buf.slice(0, nl).replace(/\r$/, ''))
+        buf = buf.slice(nl + 1)
+      }
+    },
+    flush() {
+      if (buf.length > 0) onLine(buf)
+      buf = ''
+    },
+  }
+}
+
+const shellQuote = (value: string): string => `'${value.replace(/'/g, `'\\''`)}'`
+
+async function sshExec(
+  client: Client,
+  script: string,
+  env: Record<string, string>,
+  log: DeployLogSink,
+): Promise<number> {
+  // env via export prefix — sshd AcceptEnv is usually locked down, inline is portable
+  const exports = Object.entries(env)
+    .map(([k, v]) => `export ${k}=${shellQuote(v)}`)
+    .join('\n')
+  const full = exports ? `${exports}\n${script}` : script
+  return new Promise((resolve, reject) => {
+    client.exec(full, (err, stream) => {
+      if (err) return reject(err)
+      const stdout = lineSplitter((line) => log('stdout', line))
+      const stderr = lineSplitter((line) => log('stderr', line))
+      const timer = setTimeout(() => {
+        log('system', `ssh script timed out after ${config.DEPLOY_ROLLOUT_TIMEOUT_MS}ms`)
+        stream.close()
+        reject(new Error('ssh script timed out'))
+      }, config.DEPLOY_ROLLOUT_TIMEOUT_MS)
+      stream.on('data', (chunk: Buffer) => stdout.push(chunk))
+      stream.stderr.on('data', (chunk: Buffer) => stderr.push(chunk))
+      stream.on('close', (code: number | null) => {
+        clearTimeout(timer)
+        stdout.flush()
+        stderr.flush()
+        resolve(code ?? -1)
+      })
+      stream.on('error', (streamErr: Error) => {
+        clearTimeout(timer)
+        reject(streamErr)
+      })
+    })
+  })
+}
+
+async function runSshScript(ctx: DeployContext, script: string): Promise<void> {
+  const client = await sshConnect(sshConnectConfig(ctx.target, ctx.secrets))
+  try {
+    const env = {
+      ...ctx.env,
+      IBRAHIM_ENVIRONMENT: ctx.deployment.environment,
+      IBRAHIM_VERSION: ctx.deployment.version,
+      IBRAHIM_COMMIT_SHA: ctx.deployment.commitSha,
+      IBRAHIM_DEPLOYMENT_ID: ctx.deployment.id,
+    }
+    const exit = await sshExec(client, script, env, ctx.log)
+    if (exit !== 0) throw new Error(`deploy script exited with code ${exit}`)
+  } finally {
+    client.end()
+  }
+}
+
+const sshDriver: DeployDriver = {
+  async test(target, secrets) {
+    try {
+      const client = await sshConnect(sshConnectConfig(target, secrets))
+      try {
+        const exit = await sshExec(client, 'echo connectivity-ok', {}, () => {})
+        return exit === 0
+          ? { ok: true, message: 'ssh connection ok' }
+          : { ok: false, message: `probe command exited with code ${exit}` }
+      } finally {
+        client.end()
+      }
+    } catch (err) {
+      return { ok: false, message: (err as Error).message }
+    }
+  },
+
+  async deploy(ctx) {
+    const cfg = deployCfg(ctx.service)
+    if (typeof cfg.deployScript !== 'string' || !cfg.deployScript) {
+      throw new Error('ssh deployConfig requires { deployScript }')
+    }
+    ctx.log('system', `ssh deploy → ${(ctx.target.config as Record<string, unknown>).host}`)
+    await runSshScript(ctx, cfg.deployScript)
+  },
+
+  async promote(ctx) {
+    const cfg = deployCfg(ctx.service)
+    if (typeof cfg.promoteScript !== 'string' || !cfg.promoteScript) {
+      ctx.log('system', 'promote: no deployConfig.promoteScript configured — nothing to switch')
+      return
+    }
+    await runSshScript(ctx, cfg.promoteScript)
+  },
+}
+
+// ---- the registry -------------------------------------------------------------------
+
+/**
+ * PLAN_11 R4 — every target type is implemented. The three that used to throw
+ * `not implemented yet` live in their own files: the hosted providers speak
+ * HTTP through the shared egress guard, Swarm speaks the Docker API.
+ *
+ * Imported at the bottom so the modules can import `DeployContext`/`DeployDriver`
+ * from here without a cycle at module-init time.
+ */
+
+/** mutable registry — tests may swap entries for fakes */
+export const deployDrivers: Record<TargetType, DeployDriver> = {
+  kubernetes: kubernetesDriver,
+  ssh: sshDriver,
+  docker_swarm: dockerSwarmDriver,
+  vercel: vercelDriver,
+  railway: railwayDriver,
+  // a host we already own a signed channel into — see `agent.ts`
+  agent: agentDriver,
+}

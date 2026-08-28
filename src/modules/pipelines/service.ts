@@ -1,0 +1,173 @@
+import { randomBytes } from 'node:crypto'
+import { and, eq, sql } from 'drizzle-orm'
+import { db } from '../../db/index.js'
+import { gitConnections, pipelineRuns, projects } from '../../db/schema/pipelines.js'
+import { errors } from '../../lib/errors.js'
+import { slugify } from '../../lib/ids.js'
+import { vault } from '../../lib/vault.js'
+import { getGitDriver, type GitProviderDriver } from './providers.js'
+import { normalizePipelineDef, parsePipelineYaml, type PipelineDef, type PipelineSource } from './schemas.js'
+
+export type GitConnectionRow = typeof gitConnections.$inferSelect
+export type ProjectRow = typeof projects.$inferSelect
+export type PipelineRunRow = typeof pipelineRuns.$inferSelect
+
+export async function loadConnection(workspaceId: string, id: string): Promise<GitConnectionRow> {
+  const [row] = await db
+    .select()
+    .from(gitConnections)
+    .where(and(eq(gitConnections.id, id), eq(gitConnections.workspaceId, workspaceId)))
+    .limit(1)
+  if (!row) throw errors.notFound('git connection', id)
+  return row
+}
+
+export async function loadProject(workspaceId: string, id: string): Promise<ProjectRow> {
+  const [row] = await db
+    .select()
+    .from(projects)
+    .where(and(eq(projects.id, id), eq(projects.workspaceId, workspaceId)))
+    .limit(1)
+  if (!row) throw errors.notFound('project', id)
+  return row
+}
+
+export async function loadRun(workspaceId: string, runId: string): Promise<PipelineRunRow> {
+  const [row] = await db
+    .select()
+    .from(pipelineRuns)
+    .where(and(eq(pipelineRuns.id, runId), eq(pipelineRuns.workspaceId, workspaceId)))
+    .limit(1)
+  if (!row) throw errors.notFound('pipeline run', runId)
+  return row
+}
+
+/** Driver for a stored connection — token comes out of the vault (§12.1). */
+export async function driverForConnection(conn: GitConnectionRow): Promise<GitProviderDriver> {
+  const token = await vault.get('pipeline', conn.id, 'token')
+  if (!token) throw errors.internal('git connection token missing from vault')
+  return getGitDriver(conn.provider, token, conn.baseUrl)
+}
+
+export async function driverForProject(project: ProjectRow): Promise<GitProviderDriver> {
+  const conn = await loadConnection(project.workspaceId, project.gitConnectionId)
+  return driverForConnection(conn)
+}
+
+export const newProjectToken = (): string => 'plt_' + randomBytes(24).toString('base64url')
+
+/** Per-workspace unique project slug (§3.1) — suffix on collision. */
+export async function uniqueProjectSlug(workspaceId: string, name: string, excludeId?: string): Promise<string> {
+  const base = slugify(name) || 'project'
+  for (let i = 0; i < 20; i++) {
+    const candidate = i === 0 ? base : `${base}-${i + 1}`
+    const [hit] = await db
+      .select({ id: projects.id })
+      .from(projects)
+      .where(and(eq(projects.workspaceId, workspaceId), eq(projects.slug, candidate)))
+      .limit(1)
+    if (!hit || hit.id === excludeId) return candidate
+  }
+  return `${base}-${randomBytes(3).toString('hex')}`
+}
+
+/**
+ * Framework autodetect (§12.1): lockfile/config probing on the default branch.
+ * Best-effort — provider hiccups must not fail project creation.
+ */
+export async function detectFramework(driver: GitProviderDriver, repo: string, ref: string): Promise<string | null> {
+  try {
+    const pkgRaw = await driver.fetchFile(repo, ref, 'package.json')
+    if (pkgRaw) {
+      try {
+        const pkg = JSON.parse(pkgRaw) as { dependencies?: Record<string, string>; devDependencies?: Record<string, string> }
+        const deps = { ...pkg.dependencies, ...pkg.devDependencies }
+        if (deps.next) return 'nextjs'
+        if (deps.astro) return 'astro'
+        if (deps.vite) return 'vite'
+      } catch {
+        // unparseable package.json still means a node project
+      }
+      return 'node'
+    }
+    if (await driver.fetchFile(repo, ref, 'go.mod')) return 'go'
+    if ((await driver.fetchFile(repo, ref, 'requirements.txt')) || (await driver.fetchFile(repo, ref, 'pyproject.toml'))) {
+      return 'python'
+    }
+    return null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Resolve the project's PipelineDef (§12.1): yaml → fetched from the repo at
+ * the run's ref; visual → stored definition. Both zod-validated + DAG-checked.
+ */
+export async function resolvePipelineDef(
+  project: ProjectRow,
+  driver: GitProviderDriver,
+  ref: string,
+): Promise<PipelineDef> {
+  const source = project.pipelineSource as PipelineSource
+  if (source.type === 'visual') return normalizePipelineDef(source.definition)
+  const text = await driver.fetchFile(project.repo, ref, source.path)
+  if (text === null) {
+    throw errors.badRequest('pipeline_file_missing', `${source.path} not found in ${project.repo}@${ref}`)
+  }
+  return parsePipelineYaml(text)
+}
+
+export interface CommitRef {
+  sha: string
+  shortSha: string
+  message: string
+  author: string
+  authorAvatar: string | null
+  branch: string | null
+}
+
+/**
+ * Create a numbered run row (§12.1). Numbering is the project's atomic
+ * counter — safe under concurrent webhooks.
+ */
+export async function createRun(
+  project: ProjectRow,
+  trigger: 'push' | 'pr' | 'tag' | 'manual' | 'schedule',
+  commit: CommitRef | null,
+): Promise<PipelineRunRow> {
+  const [bumped] = await db
+    .update(projects)
+    .set({ lastRunNumber: sql`${projects.lastRunNumber} + 1` })
+    .where(eq(projects.id, project.id))
+    .returning({ number: projects.lastRunNumber })
+  if (!bumped) throw errors.internal('run number bump failed')
+  const [run] = await db
+    .insert(pipelineRuns)
+    .values({
+      projectId: project.id,
+      workspaceId: project.workspaceId,
+      number: bumped.number,
+      trigger,
+      commit,
+      status: 'queued',
+    })
+    .returning()
+  if (!run) throw errors.internal('pipeline run insert failed')
+  return run
+}
+
+/** §12.4 monthly partitions — same scheme as workflow_runs (plan 06). */
+export async function ensurePipelineRunPartitions(now = new Date()): Promise<void> {
+  for (const offset of [0, 1]) {
+    const from = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + offset, 1))
+    const to = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + offset + 1, 1))
+    const suffix = `${from.getUTCFullYear()}_${String(from.getUTCMonth() + 1).padStart(2, '0')}`
+    await db.execute(
+      sql.raw(
+        `CREATE TABLE IF NOT EXISTS "pipeline_runs_${suffix}" PARTITION OF "pipeline_runs" ` +
+          `FOR VALUES FROM ('${from.toISOString()}') TO ('${to.toISOString()}')`,
+      ),
+    )
+  }
+}

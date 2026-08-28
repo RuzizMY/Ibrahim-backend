@@ -1,0 +1,1419 @@
+import { Writable, type Readable } from 'node:stream'
+import { createGunzip } from 'node:zlib'
+import { pipeline as pump } from 'node:stream/promises'
+import type Docker from 'dockerode'
+import { eq } from 'drizzle-orm'
+import type { Job } from 'bullmq'
+import type { Redis } from 'ioredis'
+import { pino } from 'pino'
+import { config } from '../../config.js'
+import { db } from '../../db/index.js'
+import { pipelineRuns } from '../../db/schema/pipelines.js'
+// PLAN_6 A2 timeline seam — additive emits only; `timeline.ts` imports nothing
+// from this module, so there is no cycle and no control flow depends on it
+import { emitForProject, type AppEventPhase } from '../applications/timeline.js'
+import { esClient } from '../../events/index.js'
+import type { QueuePayloads } from '../../queue/types.js'
+import { createRedis } from '../../redis.js'
+import { notifyUser, publishRealtimeEvent } from '../../realtime/hub.js'
+import { vault } from '../../lib/vault.js'
+import { recordArtifact, uploadArtifact } from './artifacts.js'
+import { docker, ensureImage, resolveImage, stripTarPrefix } from './dockerhost.js'
+import { parseHttpTestConfig, runHttpChecks, waitForHealthy } from './httptest.js'
+import { describeSummary } from './junit.js'
+import { noServices, startJobServices, type RunningServices } from './jobservices.js'
+import { createReleaseForRun, type ReleaseRow } from './releases.js'
+import { breaches, describeScan, parseScanConfig, recordScanRun, runScan } from './scan.js'
+import { signImage, type ReleaseSignature } from './signing.js'
+import { parsePublishStaticConfig, publishStaticAssets, staticAssetBaseUrl } from './staticassets.js'
+import { collectTestReport, parseTestReportConfig, recordTestRun } from './testreport.js'
+import type { GitProviderDriver } from './providers.js'
+import {
+  matchesPattern,
+  SHIPPING_STEPS,
+  type BranchRule,
+  type JobResources,
+  type PipelineDef,
+  type PipelineJob,
+  type PipelineStep,
+} from './schemas.js'
+import { pipelineActiveKey, pipelineCancelKey, requeuePipelineRun } from './scheduling.js'
+import {
+  createRun,
+  driverForProject,
+  loadProject,
+  resolvePipelineDef,
+  type CommitRef,
+  type PipelineRunRow,
+  type ProjectRow,
+} from './service.js'
+
+const log = pino({ name: 'pipeline-runner', level: config.LOG_LEVEL })
+
+/**
+ * Pipeline runner (§12.3, plan 09 task 4): ephemeral Docker container per job,
+ * DAG execution via `needs` (independent jobs run in parallel), log lines
+ * `{jobId, stepId, stream, line, t}` streamed to `pipeline-run:{id}` and
+ * archived to ES, secrets injected as env and regex-scrubbed from every line
+ * before persist/stream (§22.7). Per-run isolation: the processor never throws.
+ */
+
+// worker-side singletons — the worker process has no Fastify app decoration
+let runnerRedis: Redis | null = null
+function redis(): Redis {
+  if (!runnerRedis) runnerRedis = createRedis('pipeline-runner')
+  return runnerRedis
+}
+
+// `docker()` and the image helpers live in dockerhost.ts so job services can
+// share them; re-exported here because callers have imported them from the
+// runner since plan 09
+export { docker, resolveImage } from './dockerhost.js'
+
+export function closePipelineRunner(): void {
+  runnerRedis?.disconnect()
+  runnerRedis = null
+}
+
+// ---- deploy hook (plan 10 slot) ------------------------------------------------
+
+export interface DeployRequest {
+  workspaceId: string
+  projectId: string
+  runId: string
+  environment: string
+  branch: string | null
+  sha: string | null
+  /** PLAN_11 §22 — the immutable release this deploy ships; null only if release creation failed */
+  releaseId: string | null
+  /** registry reference recorded on that release, so the driver never re-derives a tag */
+  imageRef: string | null
+}
+export type DeployHandler = (req: DeployRequest) => Promise<void>
+let deployHandler: DeployHandler | null = null
+/** Plan 10's deployment manager registers itself here; until then deploy steps log a note. */
+export function registerDeployHandler(handler: DeployHandler): void {
+  deployHandler = handler
+}
+
+/** §13.4 seam: plan 10 injects secret-group values into pipeline run env. */
+export type ExtraSecretsProvider = (workspaceId: string, projectId: string) => Promise<Record<string, string>>
+let extraSecretsProvider: ExtraSecretsProvider | null = null
+export function registerExtraSecretsProvider(provider: ExtraSecretsProvider): void {
+  extraSecretsProvider = provider
+}
+
+/**
+ * PLAN_6 A2 seam: the managed registry mints per-run `REGISTRY_*` credentials.
+ * Kept separate from the secret-group provider above because it merges UNDER
+ * both of them — a user's own REGISTRY_* project secret must still win (BYO).
+ */
+export type BaseSecretsProvider = (workspaceId: string, projectId: string) => Promise<Record<string, string>>
+let baseSecretsProvider: BaseSecretsProvider | null = null
+export function registerBaseSecretsProvider(provider: BaseSecretsProvider): void {
+  baseSecretsProvider = provider
+}
+
+/**
+ * PLAN_6 A2: `with` values are templated so a generated pipeline can name the
+ * image it is about to build. `{version}` is the 12-char sha the deploy handler
+ * uses for `deployments.version`, so the pushed tag and the pulled tag match.
+ */
+export function expandStepTemplates(
+  value: Record<string, unknown> | undefined,
+  vars: { sha: string; branch: string | null },
+): Record<string, unknown> | undefined {
+  if (!value) return value
+  const substitutions: Record<string, string> = {
+    '{sha}': vars.sha,
+    '{shortSha}': vars.sha.slice(0, 7),
+    '{version}': vars.sha.slice(0, 12),
+    '{branch}': vars.branch ?? '',
+  }
+  const expand = (input: string): string =>
+    Object.entries(substitutions).reduce((acc, [token, replacement]) => acc.split(token).join(replacement), input)
+  return Object.fromEntries(
+    Object.entries(value).map(([k, v]) => [
+      k,
+      typeof v === 'string' ? expand(v) : Array.isArray(v) ? v.map((item) => (typeof item === 'string' ? expand(item) : item)) : v,
+    ]),
+  )
+}
+
+// ---- log plumbing ----------------------------------------------------------------
+
+interface PipelineLogLine {
+  jobId: string
+  stepId: string
+  stream: 'stdout' | 'stderr' | 'system'
+  line: string
+  t: string
+}
+
+/** §22.7 secret scrub: every log line passes through before persist/stream. */
+export function makeMasker(secretValues: string[]): (line: string) => string {
+  const significant = secretValues.filter((v) => v.length >= 4)
+  if (significant.length === 0) return (line) => line
+  const re = new RegExp(significant.map((v) => v.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|'), 'g')
+  return (line) => line.replace(re, '***')
+}
+
+class RunLog {
+  readonly lines: PipelineLogLine[] = []
+  constructor(
+    private readonly r: Redis,
+    private readonly runId: string,
+    private readonly mask: (line: string) => string,
+  ) {}
+
+  write(jobId: string, stepId: string, stream: PipelineLogLine['stream'], raw: string): void {
+    const entry: PipelineLogLine = { jobId, stepId, stream, line: this.mask(raw), t: new Date().toISOString() }
+    if (this.lines.length < config.PIPELINE_LOG_MAX_LINES) this.lines.push(entry)
+    // fire-and-forget: log streaming must never fail the run
+    void publishRealtimeEvent(this.r, `pipeline-run:${this.runId}`, entry, 'log').catch(() => {})
+  }
+
+  status(payload: Record<string, unknown>): void {
+    void publishRealtimeEvent(this.r, `pipeline-run:${this.runId}`, payload, 'status').catch(() => {})
+  }
+}
+
+/** Writable that splits a byte stream into lines and forwards each one. */
+function lineSink(onLine: (line: string) => void): Writable {
+  let buf = ''
+  return new Writable({
+    write(chunk: Buffer, _enc, cb) {
+      buf += chunk.toString('utf8')
+      let nl: number
+      while ((nl = buf.indexOf('\n')) !== -1) {
+        onLine(buf.slice(0, nl).replace(/\r$/, ''))
+        buf = buf.slice(nl + 1)
+      }
+      cb()
+    },
+    final(cb) {
+      if (buf.length > 0) onLine(buf)
+      cb()
+    },
+  })
+}
+
+// ---- job/step state recorded into pipeline_runs.jobs (§12.1) ---------------------
+
+type StepState = {
+  name: string
+  status: 'queued' | 'running' | 'success' | 'error' | 'canceled' | 'skipped'
+  exitCode?: number
+  startedAt?: string
+  finishedAt?: string
+  /** PLAN_11 §17 — set by `test-report`, so the run row carries its own counts */
+  tests?: { total: number; passed: number; failed: number; skipped: number; durationMs: number }
+  /** PLAN_11 §19 — set by `http-test` */
+  checks?: { total: number; passed: number; failed: number }
+  /**
+   * PLAN_11 R1 §43 — how many tries this step took. Present only when the step
+   * was retried, so an unretried run row looks exactly as it does today; when it
+   * is present it is the number people want when they are hunting flakiness.
+   */
+  attempts?: number
+  /** PLAN_11 R1 §43 — the step failed but `continueOnError` let the job carry on */
+  tolerated?: boolean
+  /** PLAN_11 R2 §12 — set by `scan` */
+  scan?: { kind: string; critical: number; high: number; medium: number; low: number; unknown: number }
+}
+type JobState = {
+  id: string
+  name: string
+  status: 'queued' | 'running' | 'success' | 'error' | 'canceled' | 'skipped'
+  startedAt?: string
+  finishedAt?: string
+  steps: StepState[]
+}
+
+const nowIso = (): string => new Date().toISOString()
+
+/** PLAN_6 §33 phase a builtin step belongs to — anything else is still "building". */
+function phaseForStep(uses: string | undefined): AppEventPhase {
+  if (uses === 'test' || uses === 'test-report' || uses === 'scan') return 'testing'
+  if (uses === 'http-test') return 'health_check'
+  if (uses === 'docker-build' || uses === 'docker-push' || uses === 'upload-artifact' || uses === 'publish-static')
+    return 'packaging'
+  if (uses === 'deploy') return 'deploying'
+  return 'building'
+}
+
+/** Built-in step → shell script (§12.3). */
+function builtinScript(step: PipelineStep): string {
+  const w = (step.with ?? {}) as Record<string, unknown>
+  switch (step.uses) {
+    case 'setup-node':
+      return 'node --version && npm --version'
+    case 'setup-python':
+      return 'python --version 2>/dev/null || python3 --version'
+    case 'install':
+      return (
+        'if [ -f package-lock.json ]; then npm ci; ' +
+        'elif [ -f package.json ]; then npm install; ' +
+        'elif [ -f requirements.txt ]; then pip install -r requirements.txt; ' +
+        'else echo "nothing to install"; fi'
+      )
+    case 'test':
+      return typeof w.command === 'string' ? w.command : 'npm test'
+    case 'build':
+      return typeof w.command === 'string' ? w.command : 'npm run build'
+    default:
+      return step.run ?? ''
+  }
+}
+
+// ---- processor -----------------------------------------------------------------
+
+export async function processPipelineRun(job: Pick<Job<QueuePayloads['pipeline-jobs']>, 'data'>): Promise<void> {
+  const data = job.data
+  try {
+    await executeRun(data)
+  } catch (err) {
+    log.error({ err: (err as Error).message, runId: data.runId }, 'pipeline run escaped')
+    if (data.runId) {
+      await db
+        .update(pipelineRuns)
+        .set({ status: 'error', error: (err as Error).message, finishedAt: nowIso() })
+        .where(eq(pipelineRuns.id, data.runId))
+        .catch(() => {})
+    }
+  }
+}
+
+async function executeRun(data: QueuePayloads['pipeline-jobs']): Promise<void> {
+  const r = redis()
+
+  let project: ProjectRow
+  try {
+    project = await loadProject(data.meta.workspaceId, data.projectId)
+  } catch {
+    if (data.runId) await patchRun(data.runId, { status: 'error', error: 'project deleted', finishedAt: nowIso() })
+    return
+  }
+
+  // scheduler-produced jobs carry no runId — create the numbered row here
+  let run: PipelineRunRow
+  if (data.runId) {
+    const [row] = await db.select().from(pipelineRuns).where(eq(pipelineRuns.id, data.runId)).limit(1)
+    if (!row || row.status !== 'queued') return // canceled/claimed while queued
+    run = row
+  } else {
+    run = await createRun(project, 'schedule', null)
+  }
+
+  // §12.3 per-project concurrency: redis semaphore; over-limit runs bounce back
+  // to the queue with a delay and stay `queued`
+  const semaphore = pipelineActiveKey(project.id)
+  const active = await r.incr(semaphore)
+  await r.expire(semaphore, 2 * 3600)
+  if (active > project.concurrencyLimit) {
+    await r.decr(semaphore)
+    await requeuePipelineRun(run)
+    return
+  }
+
+  const started = Date.now()
+  const startedAt = nowIso()
+  const containers = new Map<string, Docker.Container>()
+  let cancelRequested = false
+
+  const isCanceled = async (): Promise<boolean> => {
+    if (cancelRequested) return true
+    cancelRequested = (await r.exists(pipelineCancelKey(run.id))) === 1
+    return cancelRequested
+  }
+  // cancel poller: kills every live job container so `docker exec` streams end (§12.2 cancel)
+  const cancelPoller = setInterval(() => {
+    void isCanceled().then((canceled) => {
+      if (!canceled) return
+      for (const container of containers.values()) void container.kill().catch(() => {})
+    })
+  }, 1000)
+
+  // secrets injected as env + masked in every log line (§22.7); secret groups
+  // (§13.4, plan 10) merge underneath — project-level secrets win on key clash
+  const groupSecrets = extraSecretsProvider
+    ? await extraSecretsProvider(project.workspaceId, project.id).catch(() => ({}) as Record<string, string>)
+    : {}
+  const projectSecrets = await vault.getAll('pipeline', project.id).catch(() => ({}) as Record<string, string>)
+  // managed-registry creds sit underneath: the user's own REGISTRY_* wins (§A2)
+  const baseSecrets = baseSecretsProvider
+    ? await baseSecretsProvider(project.workspaceId, project.id).catch(() => ({}) as Record<string, string>)
+    : {}
+  const secrets = { ...baseSecrets, ...groupSecrets, ...projectSecrets }
+  const logger = new RunLog(r, run.id, makeMasker(Object.values(secrets)))
+
+  const jobStates: JobState[] = []
+  const artifactRefs: string[] = [...((run.artifactRefs as string[] | null) ?? [])]
+  // PLAN_11 §21 — what this build produced. `docker-push` wins over
+  // `docker-build`: a pushed reference is the one another machine can pull.
+  const images: { ref: string | null; digest: string | null } = { ref: null, digest: null }
+  // PLAN_11 R2 §42 — filled in by `docker-push` when the workspace stores a key
+  const signature: { value: ReleaseSignature | null } = { value: null }
+
+  // resolved inside the try below; hoisted because the release needs it
+  let commit = run.commit as CommitRef | null
+
+  /**
+   * PLAN_11 §22 — this run's release, created the first time something needs it.
+   * A `deploy` step needs one mid-run; a run without a deploy step gets one when
+   * it goes green. `createReleaseForRun` is idempotent per run, so both paths
+   * converge on a single immutable row.
+   */
+  let release: ReleaseRow | null = null
+  const ensureRelease = async (): Promise<ReleaseRow | null> => {
+    if (release) return release
+    try {
+      release = await createReleaseForRun({
+        project,
+        run,
+        commit,
+        imageRef: images.ref,
+        imageDigest: images.digest,
+        artifactRefs,
+        signature: signature.value,
+      })
+      logger.write('', '', 'system', `release #${release.number} ${release.version}${release.imageRef ? ` → ${release.imageRef}` : ''}`)
+      await emitForProject(project.id, {
+        runId: run.id,
+        type: 'ReleaseCreated',
+        phase: 'packaging',
+        status: 'success',
+        message: `Release #${release.number} (${release.version})`,
+        data: { releaseId: release.id, number: release.number, version: release.version, imageRef: release.imageRef },
+      })
+    } catch (err) {
+      // a release is a record, not the build — failing to write one must not
+      // retroactively fail a build that actually succeeded
+      log.warn({ err: (err as Error).message, runId: run.id }, 'release creation failed')
+      logger.write('', '', 'system', `could not record a release: ${(err as Error).message}`)
+      release = null
+    }
+    return release
+  }
+
+  const finish = async (status: 'ready' | 'error' | 'canceled', error: string | null): Promise<void> => {
+    const durationMs = Date.now() - started
+    const logRef = await archiveRun(project, run, status, jobStates, logger.lines, durationMs)
+    await patchRun(run.id, {
+      status,
+      startedAt,
+      finishedAt: nowIso(),
+      durationMs,
+      jobs: jobStates,
+      artifactRefs,
+      logRef,
+      error,
+    })
+    logger.status({ runId: run.id, status, durationMs })
+    await emitForProject(project.id, {
+      runId: run.id,
+      type: status === 'ready' ? 'BuildCompleted' : status === 'canceled' ? 'BuildCanceled' : 'BuildFailed',
+      phase: status === 'ready' ? 'packaging' : status === 'canceled' ? 'canceled' : 'failed',
+      status: status === 'ready' ? 'success' : status === 'canceled' ? 'skipped' : 'failed',
+      message: error ?? (status === 'ready' ? 'Build finished' : ''),
+      durationMs,
+      data: { runNumber: run.number },
+    })
+    if (status === 'error' && project.createdBy) {
+      await notifyUser(r, project.createdBy, {
+        kind: 'pipeline.run_failed',
+        projectId: project.id,
+        projectName: project.name,
+        runId: run.id,
+        number: run.number,
+        error,
+      }).catch(() => {})
+    }
+  }
+
+  try {
+    await patchRun(run.id, { status: 'building', startedAt })
+    logger.status({ runId: run.id, status: 'building' })
+    await emitForProject(project.id, {
+      runId: run.id,
+      type: 'PipelineStarted',
+      phase: 'building',
+      status: 'running',
+      message: `Build #${run.number} started`,
+      data: { runNumber: run.number, trigger: run.trigger },
+    })
+
+    let driver: GitProviderDriver
+    try {
+      driver = await driverForProject(project)
+    } catch (err) {
+      return await finish('error', `git connection unavailable: ${(err as Error).message}`)
+    }
+
+    // resolve the commit when the trigger didn't carry one (manual/schedule)
+    if (!commit) {
+      try {
+        const [head] = await driver.listCommits(project.repo, project.defaultBranch, 1)
+        commit = head
+          ? { sha: head.sha, shortSha: head.shortSha, message: head.message, author: head.author, authorAvatar: head.authorAvatar, branch: project.defaultBranch }
+          : null
+      } catch (err) {
+        return await finish('error', `could not resolve commit: ${(err as Error).message}`)
+      }
+      if (!commit) return await finish('error', `no commits on ${project.defaultBranch}`)
+      await patchRun(run.id, { commit })
+    }
+    const ref = commit.sha
+
+    let def: PipelineDef
+    try {
+      def = await resolvePipelineDef(project, driver, ref)
+    } catch (err) {
+      return await finish('error', (err as Error).message)
+    }
+
+    // yaml defs are fetched at run time, so trigger matching happens here (§12.2)
+    const triggerBlock = triggerMismatch(def, run.trigger, commit.branch)
+    if (triggerBlock) return await finish('canceled', triggerBlock)
+
+    for (const jobDef of def.jobs) {
+      jobStates.push({
+        id: jobDef.id,
+        name: jobDef.name ?? jobDef.id,
+        status: 'queued',
+        steps: jobDef.steps.map((s, i) => ({ name: s.name ?? s.uses ?? `step-${i + 1}`, status: 'queued' })),
+      })
+    }
+    const stateOf = (id: string): JobState => jobStates.find((j) => j.id === id)!
+
+    const ctx: JobContext = {
+      project,
+      run,
+      commit,
+      driver,
+      ref,
+      branch: commit.branch,
+      secrets,
+      logger,
+      containers,
+      artifactRefs,
+      images,
+      signature,
+      isCanceled,
+      ensureRelease: () => ensureRelease(),
+    }
+
+    // DAG execution (§12.3): launch every job whose needs all succeeded; jobs
+    // with a failed/skipped dependency are skipped. Independent jobs run in
+    // parallel — wall-clock is the critical path, not the job sum.
+    const running = new Map<string, Promise<void>>()
+    const launch = (jobDef: PipelineJob): void => {
+      const state = stateOf(jobDef.id)
+      state.status = 'running'
+      state.startedAt = nowIso()
+      logger.status({ runId: run.id, jobId: jobDef.id, status: 'running' })
+      running.set(
+        jobDef.id,
+        runJob(ctx, jobDef, state)
+          .catch((err) => {
+            state.status = 'error'
+            logger.write(jobDef.id, '', 'system', `job crashed: ${(err as Error).message}`)
+          })
+          .finally(() => {
+            state.finishedAt = nowIso()
+            logger.status({ runId: run.id, jobId: jobDef.id, status: stateOf(jobDef.id).status })
+            running.delete(jobDef.id)
+          }),
+      )
+    }
+
+    while (jobStates.some((j) => j.status === 'queued') || running.size > 0) {
+      if (await isCanceled()) break
+      for (const jobDef of def.jobs) {
+        const state = stateOf(jobDef.id)
+        if (state.status !== 'queued') continue
+        const needs = jobDef.needs.map(stateOf)
+        if (needs.some((n) => n.status === 'error' || n.status === 'skipped' || n.status === 'canceled')) {
+          state.status = 'skipped'
+          state.steps.forEach((s) => (s.status = 'skipped'))
+          logger.write(jobDef.id, '', 'system', 'skipped: a needed job did not succeed')
+          continue
+        }
+        if (needs.every((n) => n.status === 'success')) launch(jobDef)
+      }
+      if (running.size > 0) await Promise.race(running.values())
+      else if (jobStates.some((j) => j.status === 'queued')) break // defensive: nothing runnable
+    }
+    await Promise.allSettled(running.values())
+
+    if (cancelRequested) {
+      for (const j of jobStates) {
+        if (j.status === 'queued' || j.status === 'running') j.status = 'canceled'
+      }
+      return await finish('canceled', 'canceled by user')
+    }
+    const failed = jobStates.filter((j) => j.status === 'error')
+    if (failed.length > 0) {
+      return await finish('error', `job${failed.length > 1 ? 's' : ''} failed: ${failed.map((j) => j.id).join(', ')}`)
+    }
+    // PLAN_11 §21: every successful build produces an immutable release, whether
+    // or not anything deploys it. Recorded before `finish` so the archived log
+    // and the run's timeline both carry the release number.
+    const built = await ensureRelease()
+    await finish('ready', null)
+
+    // §13.2 autoDeploy branch rule: run success on a matching branch triggers a
+    // deployment even without an explicit deploy step (plan 10 task 3)
+    if (deployHandler && commit.branch) {
+      const rules = (project.branchRules as BranchRule[] | null) ?? []
+      const rule = rules.find((r) => r.autoDeploy && matchesPattern(r.pattern, commit!.branch!))
+      if (rule) {
+        logger.write('', '', 'system', `auto-deploy → ${rule.environment} (branch rule ${rule.pattern})`)
+        await deployHandler({
+          workspaceId: project.workspaceId,
+          projectId: project.id,
+          runId: run.id,
+          environment: rule.environment,
+          branch: commit.branch,
+          sha: commit.sha,
+          releaseId: built?.id ?? null,
+          imageRef: built?.imageRef ?? null,
+        }).catch((err) => logger.write('', '', 'system', `auto-deploy failed: ${(err as Error).message}`))
+      }
+    }
+  } finally {
+    clearInterval(cancelPoller)
+    for (const container of containers.values()) {
+      void container.remove({ force: true }).catch(() => {})
+    }
+    await r.decr(semaphore).catch(() => {})
+    await r.del(pipelineCancelKey(run.id)).catch(() => {})
+  }
+}
+
+/** Non-null result = human-readable reason the def's triggers reject this run. */
+export function triggerMismatch(def: PipelineDef, trigger: string, branch: string | null): string | null {
+  const t = def.triggers
+  switch (trigger) {
+    case 'push': {
+      if (!t.push) return 'no push trigger in pipeline definition'
+      const branches = t.push.branches ?? ['*']
+      if (branch && !branches.some((p) => matchesPattern(p, branch))) {
+        return `push trigger does not match branch ${branch}`
+      }
+      return null
+    }
+    case 'pr':
+      return t.pullRequest ? null : 'no pullRequest trigger in pipeline definition'
+    case 'tag': {
+      if (!t.tags) return 'no tag trigger in pipeline definition'
+      if (branch && !t.tags.some((p) => matchesPattern(p, branch))) return `tag trigger does not match ${branch}`
+      return null
+    }
+    case 'manual':
+      return t.manual === false ? 'manual runs disabled in pipeline definition' : null
+    default:
+      return null // schedule runs were created from the def itself
+  }
+}
+
+// ---- single job in an ephemeral container -----------------------------------------
+
+interface JobContext {
+  project: ProjectRow
+  run: PipelineRunRow
+  commit: CommitRef | null
+  driver: GitProviderDriver
+  ref: string
+  branch: string | null
+  secrets: Record<string, string>
+  logger: RunLog
+  containers: Map<string, Docker.Container>
+  artifactRefs: string[]
+  /** PLAN_11 §21 — registry references produced by this run; the last push wins */
+  images: { ref: string | null; digest: string | null }
+  /** PLAN_11 R2 §42 — the cosign record, when a push was signed */
+  signature: { value: ReleaseSignature | null }
+  isCanceled: () => Promise<boolean>
+  /** PLAN_11 §22 — create-or-return this run's release (a deploy step needs one) */
+  ensureRelease: () => Promise<ReleaseRow | null>
+}
+
+/**
+ * §20: `always` never resurrects a step that ships something. A failed test
+ * stage must not be able to publish an image or deploy, whatever the definition
+ * says — reporting and cleanup are what "run anyway" is for.
+ */
+const ships = (step: PipelineStep): boolean => step.uses !== undefined && SHIPPING_STEPS.has(step.uses)
+const runsAfterFailure = (step: PipelineStep): boolean => step.always && !ships(step) && !gatingScan(step)
+
+/**
+ * PLAN_11 R1 §43: `continueOnError` is refused for shipping steps by the schema,
+ * but the gate is re-checked here — a definition stored before the schema
+ * existed, or written straight into the column, must not be able to let a failed
+ * deploy pass for a green build.
+ */
+const gatingScan = (step: PipelineStep): boolean =>
+  step.uses === 'scan' && ((step.with as Record<string, unknown> | undefined)?.failOn ?? 'high') !== 'none'
+const mayTolerateFailure = (step: PipelineStep): boolean =>
+  step.continueOnError === true && !ships(step) && !gatingScan(step)
+
+/**
+ * PLAN_11 R1 §16 — a definition's `resources` is a REQUEST. Clamp it against the
+ * host ceiling and say so in the log; a job that silently got a quarter of what
+ * it asked for is a job whose timings nobody can explain.
+ */
+export function clampJobResources(
+  requested: JobResources | undefined,
+  onClamp: (line: string) => void,
+): { NanoCpus?: number; Memory?: number; StorageOpt?: Record<string, string> } {
+  if (!requested) return {}
+  const host: { NanoCpus?: number; Memory?: number; StorageOpt?: Record<string, string> } = {}
+  const clamp = (want: number, ceiling: number, unit: string): number => {
+    if (want <= ceiling) return want
+    onClamp(`requested ${want}${unit} but this runner allows at most ${ceiling}${unit} — clamped`)
+    return ceiling
+  }
+  if (requested.cpus !== undefined) {
+    host.NanoCpus = Math.round(clamp(requested.cpus, config.PIPELINE_MAX_JOB_CPUS, ' CPUs') * 1e9)
+  }
+  if (requested.memoryMb !== undefined) {
+    host.Memory = clamp(requested.memoryMb, config.PIPELINE_MAX_JOB_MEMORY_MB, 'MB of memory') * 1024 * 1024
+  }
+  if (requested.diskMb !== undefined) {
+    const mb = clamp(requested.diskMb, config.PIPELINE_MAX_JOB_DISK_MB, 'MB of disk')
+    host.StorageOpt = { size: `${mb}M` }
+  }
+  return host
+}
+
+/**
+ * PLAN_11 R1 §43 — per-step wall clock for a SHELL step.
+ *
+ * `timeout(1)` is not portable across the runner images (busybox spelled it
+ * `-t SECONDS` for years), so the watchdog is written in POSIX shell: run the
+ * step in a subshell, TERM it after the deadline, KILL it five seconds later,
+ * and still exit with the step's own status. Wrapping in `( … )` keeps the
+ * script verbatim — nothing is re-quoted, so nothing can be re-interpreted.
+ */
+export function withStepWatchdog(script: string, timeoutSeconds: number): string {
+  return [
+    '(',
+    script,
+    ') &',
+    '__ibrahim_step=$!',
+    `( sleep ${timeoutSeconds}; kill -TERM $__ibrahim_step 2>/dev/null; sleep 5; kill -KILL $__ibrahim_step 2>/dev/null ) &`,
+    '__ibrahim_watchdog=$!',
+    'wait $__ibrahim_step',
+    '__ibrahim_rc=$?',
+    'kill $__ibrahim_watchdog 2>/dev/null',
+    'exit $__ibrahim_rc',
+  ].join('\n')
+}
+
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
+
+async function runJob(ctx: JobContext, jobDef: PipelineJob, state: JobState): Promise<void> {
+  const { logger } = ctx
+  const image = resolveImage(jobDef.runsOn)
+  logger.write(jobDef.id, '', 'system', `job ${jobDef.id}: image ${image}`)
+
+  try {
+    await ensureImage(image)
+  } catch (err) {
+    state.status = 'error'
+    logger.write(jobDef.id, '', 'stderr', `image pull failed: ${(err as Error).message}`)
+    return
+  }
+
+  const env = Object.entries(ctx.secrets).map(([k, v]) => `${k}=${v}`)
+  env.push(`CI=true`, `IBRAHIM_RUN_ID=${ctx.run.id}`, `IBRAHIM_SHA=${ctx.ref}`, `IBRAHIM_BRANCH=${ctx.branch ?? ''}`)
+
+  const labels = { 'ibrahim.pipeline-run': ctx.run.id, 'ibrahim.job': jobDef.id }
+
+  // PLAN_11 §18: sidecars come up BEFORE the job container, on a private network
+  // the job then joins — a service that never becomes ready fails the job here,
+  // with the service's own logs, instead of at a confusing connection refused
+  // three steps later.
+  let services: RunningServices = noServices()
+  try {
+    services = await startJobServices({
+      services: jobDef.services,
+      runId: ctx.run.id,
+      jobId: jobDef.id,
+      labels,
+      onLog: (stream, line) => logger.write(jobDef.id, '', stream, line),
+    })
+  } catch (err) {
+    state.status = 'error'
+    state.steps.forEach((step) => (step.status = 'skipped'))
+    logger.write(jobDef.id, '', 'stderr', (err as Error).message)
+    return
+  }
+  for (const [serviceId, serviceContainer] of services.containers) {
+    ctx.containers.set(`${jobDef.id}:${serviceId}`, serviceContainer)
+  }
+  env.push(...services.env)
+
+  // PLAN_11 R1 §16 — cpu/memory/disk limits, clamped against the host ceiling
+  const resources = clampJobResources(jobDef.resources, (line) => logger.write(jobDef.id, '', 'system', `job ${jobDef.id}: ${line}`))
+  const baseHostConfig = { AutoRemove: false, ...(services.networkName ? { NetworkMode: services.networkName } : {}) }
+  const createArgs = {
+    Image: image,
+    Cmd: ['tail', '-f', '/dev/null'], // idle keeper — steps run via exec
+    WorkingDir: '/workspace',
+    Env: env,
+    HostConfig: { ...baseHostConfig, ...resources },
+    Labels: labels,
+  }
+  // `StorageOpt.size` needs a storage driver that supports quotas (xfs pquota,
+  // btrfs, devicemapper). On overlay2-over-ext4 — the common case — docker
+  // refuses the create outright, so a disk request must degrade to "no disk cap"
+  // and SAY so, rather than making the whole pipeline unrunnable on that host.
+  let container: Docker.Container
+  try {
+    container = await docker().createContainer(createArgs)
+  } catch (err) {
+    if (!resources.StorageOpt) throw err
+    logger.write(
+      jobDef.id,
+      '',
+      'system',
+      `job ${jobDef.id}: this runner's storage driver cannot enforce a disk limit (${(err as Error).message}) — running without one`,
+    )
+    const { StorageOpt: _dropped, ...withoutDisk } = resources
+    container = await docker().createContainer({ ...createArgs, HostConfig: { ...baseHostConfig, ...withoutDisk } })
+  }
+  ctx.containers.set(jobDef.id, container)
+  await container.start()
+
+  const deadline = setTimeout(() => {
+    logger.write(jobDef.id, '', 'system', `job timeout after ${config.PIPELINE_JOB_TIMEOUT_MS}ms — killing container`)
+    void container.kill().catch(() => {})
+  }, config.PIPELINE_JOB_TIMEOUT_MS)
+
+  try {
+    // PLAN_11 §17: once a step fails the job has failed, but `always` steps
+    // still run — a report step that is skipped exactly when the tests broke is
+    // a report step that does not do its job. `failed` latches; it never clears.
+    let failed = false
+    for (const [index, stepDef] of jobDef.steps.entries()) {
+      const step = state.steps[index]!
+      if (failed && !runsAfterFailure(stepDef)) {
+        step.status = 'skipped'
+        continue
+      }
+      if (await ctx.isCanceled()) {
+        step.status = 'canceled'
+        state.status = 'canceled'
+        return
+      }
+      step.status = 'running'
+      step.startedAt = nowIso()
+      const stepId = step.name
+      // PLAN_11 R1 §43: a failed step that is tolerated is still recorded
+      // `error` — the only difference is that the job keeps going.
+      const tolerate = (): boolean => {
+        if (!mayTolerateFailure(stepDef)) return false
+        step.tolerated = true
+        logger.write(jobDef.id, stepId, 'system', 'step failed, but it is marked continue-on-error — the job carries on')
+        return true
+      }
+      try {
+        const ok = await runStepWithPolicy(ctx, jobDef, container, stepDef, stepId, step)
+        step.finishedAt = nowIso()
+        if (!ok) {
+          step.status = (await ctx.isCanceled()) ? 'canceled' : 'error'
+          if (step.status === 'canceled') {
+            state.status = 'canceled'
+            state.steps.slice(index + 1).forEach((s) => (s.status = 'skipped'))
+            await emitStepEvent(ctx, jobDef, stepDef, step, false)
+            return
+          }
+          await emitStepEvent(ctx, jobDef, stepDef, step, false)
+          if (tolerate()) continue
+          state.status = 'error'
+          failed = true
+          continue
+        }
+        step.status = 'success'
+        await emitStepEvent(ctx, jobDef, stepDef, step, true)
+      } catch (err) {
+        step.finishedAt = nowIso()
+        step.status = (await ctx.isCanceled()) ? 'canceled' : 'error'
+        logger.write(jobDef.id, stepId, 'stderr', `step failed: ${(err as Error).message}`)
+        await emitStepEvent(ctx, jobDef, stepDef, step, false, (err as Error).message)
+        if (step.status === 'canceled') {
+          state.status = 'canceled'
+          state.steps.slice(index + 1).forEach((s) => (s.status = 'skipped'))
+          return
+        }
+        if (tolerate()) continue
+        state.status = 'error'
+        failed = true
+        continue
+      }
+    }
+    if (!failed) state.status = 'success'
+  } finally {
+    clearTimeout(deadline)
+    ctx.containers.delete(jobDef.id)
+    await container.remove({ force: true }).catch(() => {})
+    // the job container has to go first: the network cannot be removed while
+    // anything is still attached to it
+    for (const serviceId of services.containers.keys()) ctx.containers.delete(`${jobDef.id}:${serviceId}`)
+    await services.stop()
+  }
+}
+
+/**
+ * PLAN_6 A2: one timeline event per meaningful step. Only builtin steps are
+ * reported — a repo with fifteen shell steps should not produce fifteen timeline
+ * rows, and §33's phases are about install/test/package/deploy, not about scripts.
+ */
+async function emitStepEvent(
+  ctx: JobContext,
+  jobDef: PipelineJob,
+  stepDef: PipelineStep,
+  state: StepState,
+  ok: boolean,
+  error?: string,
+): Promise<void> {
+  const named = stepDef.uses ?? (stepDef.name ? 'run' : undefined)
+  if (!named) return
+  const durationMs =
+    state.startedAt && state.finishedAt
+      ? new Date(state.finishedAt).getTime() - new Date(state.startedAt).getTime()
+      : null
+  await emitForProject(ctx.project.id, {
+    runId: ctx.run.id,
+    type: ok ? `Step:${state.name}` : `StepFailed:${state.name}`,
+    phase: ok ? phaseForStep(stepDef.uses) : 'failed',
+    status: ok ? 'success' : 'failed',
+    message: ok ? (stepDef.name ?? state.name) : (error ?? `${state.name} failed`),
+    durationMs,
+    data: { jobId: jobDef.id, uses: stepDef.uses ?? null, exitCode: state.exitCode ?? null },
+  })
+}
+
+/**
+ * PLAN_11 R1 §43 — builtins that execute on the HOST rather than inside the job
+ * container. They get no in-container watchdog, so their timeout is the
+ * host-side race alone.
+ */
+const HOST_SIDE_STEPS = new Set([
+  'checkout',
+  'upload-artifact',
+  'docker-build',
+  'docker-push',
+  'test-report',
+  'http-test',
+  'deploy',
+  'scan',
+  'publish-static',
+])
+const runsInShell = (step: PipelineStep): boolean => step.uses === undefined || !HOST_SIDE_STEPS.has(step.uses)
+
+/**
+ * PLAN_11 R1 §43 — the attempt loop. One flaky integration test should cost one
+ * step, not a re-run of the whole pipeline, and the count is recorded so the run
+ * row can say "passed on retry 2" rather than just "passed".
+ */
+async function runStepWithPolicy(
+  ctx: JobContext,
+  jobDef: PipelineJob,
+  container: Docker.Container,
+  stepDef: PipelineStep,
+  stepId: string,
+  state: StepState,
+): Promise<boolean> {
+  const attempts = stepDef.retry?.attempts ?? 1
+  const backoffSeconds = stepDef.retry?.backoffSeconds ?? 0
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    if (attempts > 1) state.attempts = attempt
+    const ok = await runStepAttempt(ctx, jobDef, container, stepDef, stepId, state)
+    if (ok) {
+      if (attempt > 1) ctx.logger.write(jobDef.id, stepId, 'system', `passed on retry ${attempt - 1}`)
+      return true
+    }
+    // a canceled run must not spend its remaining attempts finding that out again
+    if (await ctx.isCanceled()) return false
+    if (attempt < attempts) {
+      ctx.logger.write(
+        jobDef.id,
+        stepId,
+        'system',
+        `attempt ${attempt} of ${attempts} failed — retrying${backoffSeconds > 0 ? ` in ${backoffSeconds}s` : ''}`,
+      )
+      if (backoffSeconds > 0) await sleep(backoffSeconds * 1000)
+    }
+  }
+  return false
+}
+
+/**
+ * One attempt, bounded by `timeoutSeconds`. Shell steps also carry an
+ * in-container watchdog (see `withStepWatchdog`) so the process actually dies;
+ * this race is what bounds a HOST-side builtin, and the backstop if the
+ * watchdog itself never fires.
+ */
+async function runStepAttempt(
+  ctx: JobContext,
+  jobDef: PipelineJob,
+  container: Docker.Container,
+  stepDef: PipelineStep,
+  stepId: string,
+  state: StepState,
+): Promise<boolean> {
+  const seconds = stepDef.timeoutSeconds
+  if (!seconds) return runStep(ctx, jobDef, container, stepDef, stepId, state)
+  // shell steps kill themselves at `seconds`; give that a moment to be the one
+  // that reports, so the log says what the step did rather than that we gave up
+  const graceMs = runsInShell(stepDef) ? 5_000 : 0
+  let timer: NodeJS.Timeout | undefined
+  const expiry = new Promise<'timeout'>((resolve) => {
+    timer = setTimeout(() => resolve('timeout'), seconds * 1000 + graceMs)
+  })
+  try {
+    const result = await Promise.race([
+      runStep(ctx, jobDef, container, stepDef, stepId, state) as Promise<boolean | 'timeout'>,
+      expiry,
+    ])
+    if (result === 'timeout') {
+      ctx.logger.write(jobDef.id, stepId, 'stderr', `step timed out after ${seconds}s`)
+      state.exitCode = 124
+      return false
+    }
+    return result
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
+}
+
+/** Returns false on nonzero exit. */
+async function runStep(
+  ctx: JobContext,
+  jobDef: PipelineJob,
+  container: Docker.Container,
+  rawStep: PipelineStep,
+  stepId: string,
+  state: StepState,
+): Promise<boolean> {
+  const { logger } = ctx
+  // §A2: {version}/{sha}/{branch} in `with` resolve here, so a generated pipeline
+  // can name the image tag it builds without the definition being rewritten per run
+  const stepDef: PipelineStep = {
+    ...rawStep,
+    with: expandStepTemplates(rawStep.with, { sha: ctx.ref, branch: ctx.branch }),
+  }
+
+  // host-side built-ins: no shell involved
+  switch (stepDef.uses) {
+    case 'checkout': {
+      logger.write(jobDef.id, stepId, 'system', `checkout ${ctx.project.repo}@${ctx.ref.slice(0, 7)}`)
+      const archive = await ctx.driver.downloadArchive(ctx.project.repo, ctx.ref)
+      const gunzip = createGunzip()
+      const repacked = stripTarPrefix(gunzip)
+      const put = container.putArchive(repacked, { path: '/workspace' })
+      await Promise.all([pump(archive, gunzip), put])
+      state.exitCode = 0
+      return true
+    }
+    case 'upload-artifact': {
+      const w = (stepDef.with ?? {}) as Record<string, unknown>
+      const name = typeof w.name === 'string' ? w.name : `artifact-${ctx.artifactRefs.length + 1}`
+      const path = typeof w.path === 'string' ? w.path : '/workspace'
+      logger.write(jobDef.id, stepId, 'system', `uploading artifact "${name}" from ${path}`)
+      const tar = (await container.getArchive({ path })) as unknown as Readable
+      const uploaded = await uploadArtifact(ctx.run.id, name, tar)
+      ctx.artifactRefs.push(uploaded.key)
+      // PLAN_11 R2 §21 — the record, with the checksum of the bytes that just
+      // went past. A failure to record it must not lose the artifact itself.
+      await recordArtifact({
+        workspaceId: ctx.project.workspaceId,
+        projectId: ctx.project.id,
+        runId: ctx.run.id,
+        name,
+        uploaded,
+      }).catch((err) => logger.write(jobDef.id, stepId, 'system', `could not record the artifact: ${(err as Error).message}`))
+      logger.write(jobDef.id, stepId, 'system', `sha256:${uploaded.sha256}`)
+      await emitForProject(ctx.project.id, {
+        runId: ctx.run.id,
+        type: 'ArtifactCreated',
+        phase: 'packaging',
+        status: 'success',
+        message: `${name} (${Math.max(1, Math.round(uploaded.sizeBytes / 1024))} KB)`,
+        data: { jobId: jobDef.id, name, sha256: uploaded.sha256, sizeBytes: uploaded.sizeBytes, key: uploaded.key },
+      })
+      state.exitCode = 0
+      return true
+    }
+    case 'docker-build': {
+      const w = (stepDef.with ?? {}) as Record<string, unknown>
+      const tag = typeof w.tags === 'string' ? w.tags : Array.isArray(w.tags) ? String(w.tags[0]) : `${ctx.project.slug}:${ctx.ref.slice(0, 7)}`
+      logger.write(jobDef.id, stepId, 'system', `docker build → ${tag}`)
+      const workspace = (await container.getArchive({ path: '/workspace' })) as unknown as Readable
+      const context = stripTarPrefix(workspace) // getArchive roots entries at "workspace/"
+      const stream = await docker().buildImage(context as never, {
+        t: tag,
+        dockerfile: typeof w.dockerfile === 'string' ? w.dockerfile : 'Dockerfile',
+      })
+      await new Promise<void>((resolve, reject) => {
+        docker().modem.followProgress(
+          stream,
+          (err: Error | null) => (err ? reject(err) : resolve()),
+          (event: { stream?: string; error?: string }) => {
+            if (event.stream?.trim()) logger.write(jobDef.id, stepId, 'stdout', event.stream.trim())
+            if (event.error) logger.write(jobDef.id, stepId, 'stderr', event.error)
+          },
+        )
+      })
+      // a built-but-unpushed tag is still the best reference we have; a push
+      // below will overwrite it with one another machine can actually pull
+      ctx.images.ref = tag
+      state.exitCode = 0
+      return true
+    }
+    case 'docker-push': {
+      const w = (stepDef.with ?? {}) as Record<string, unknown>
+      const tag = typeof w.tags === 'string' ? w.tags : Array.isArray(w.tags) ? String(w.tags[0]) : ''
+      if (!tag) {
+        logger.write(jobDef.id, stepId, 'stderr', 'docker-push: `with.tags` is required')
+        return false
+      }
+      logger.write(jobDef.id, stepId, 'system', `docker push ${tag}`)
+      // registry creds come from project secrets (REGISTRY_USERNAME/PASSWORD/SERVER)
+      const authconfig = ctx.secrets.REGISTRY_PASSWORD
+        ? {
+            username: ctx.secrets.REGISTRY_USERNAME ?? (w.username as string | undefined) ?? '',
+            password: ctx.secrets.REGISTRY_PASSWORD,
+            serveraddress: ctx.secrets.REGISTRY_SERVER ?? (w.registry as string | undefined) ?? '',
+          }
+        : undefined
+      const stream = await docker().getImage(tag).push(authconfig ? { authconfig } : {})
+      await new Promise<void>((resolve, reject) => {
+        docker().modem.followProgress(stream, (err: Error | null) => (err ? reject(err) : resolve()))
+      })
+      // PLAN_11 §21: prefer a content address. After a push the local image
+      // carries a RepoDigest — that is the immutable identity of the artifact,
+      // and the tag is only the name someone happened to give it.
+      ctx.images.ref = tag
+      const digest = await docker()
+        .getImage(tag)
+        .inspect()
+        .then((info) => (info.RepoDigests ?? []).map((d) => d.split('@')[1]).find(Boolean) ?? null)
+        .catch(() => null)
+      if (digest) {
+        ctx.images.digest = digest
+        logger.write(jobDef.id, stepId, 'system', `digest ${digest}`)
+      }
+      // PLAN_11 R2 §42 — sign the digest when the workspace stores a key. A
+      // workspace that has not opted in is untouched; one that HAS opted in
+      // fails the step rather than shipping an unsigned image quietly.
+      ctx.signature.value = await signImage({
+        workspaceId: ctx.project.workspaceId,
+        imageRef: tag,
+        digest,
+        registry: ctx.secrets.REGISTRY_PASSWORD
+          ? {
+              server: ctx.secrets.REGISTRY_SERVER ?? (w.registry as string | undefined) ?? '',
+              username: ctx.secrets.REGISTRY_USERNAME ?? (w.username as string | undefined) ?? '',
+              password: ctx.secrets.REGISTRY_PASSWORD,
+            }
+          : null,
+        labels: { 'ibrahim.pipeline-run': ctx.run.id, 'ibrahim.job': jobDef.id },
+        onLog: (stream, line) => logger.write(jobDef.id, stepId, stream, line),
+      })
+      if (ctx.signature.value) logger.write(jobDef.id, stepId, 'system', `signed ${ctx.signature.value.digest}`)
+      state.exitCode = 0
+      return true
+    }
+    // PLAN_11 §17 — read the reports the test command left on disk. Kept
+    // separate from running the tests so it still runs (and still explains
+    // itself) when the test command exited non-zero.
+    case 'test-report': {
+      const cfg = parseTestReportConfig(stepDef.with as Record<string, unknown> | undefined)
+      const { summary, files } = await collectTestReport(container, cfg, (line) =>
+        logger.write(jobDef.id, stepId, 'system', line),
+      )
+      if (files.length === 0) {
+        const message = `no test reports matched ${cfg.path}`
+        logger.write(jobDef.id, stepId, cfg.allowMissing ? 'system' : 'stderr', message)
+        state.exitCode = cfg.allowMissing ? 0 : 1
+        return cfg.allowMissing
+      }
+      logger.write(jobDef.id, stepId, 'system', `parsed ${files.length} report file(s) from ${cfg.path}`)
+      logger.write(jobDef.id, stepId, 'stdout', describeSummary(summary))
+      for (const failure of summary.failures) {
+        const where = failure.classname ? `${failure.classname}.${failure.name}` : failure.name
+        logger.write(jobDef.id, stepId, 'stderr', `✗ ${where} — ${failure.message.split('\n')[0] ?? ''}`)
+      }
+      state.tests = {
+        total: summary.total,
+        passed: summary.passed,
+        failed: summary.failed,
+        skipped: summary.skipped,
+        durationMs: summary.durationMs,
+      }
+      await recordTestRun({
+        workspaceId: ctx.project.workspaceId,
+        projectId: ctx.project.id,
+        runId: ctx.run.id,
+        jobId: jobDef.id,
+        stepName: stepId,
+        reportPath: cfg.path,
+        summary,
+      }).catch((err) => logger.write(jobDef.id, stepId, 'system', `could not store test results: ${(err as Error).message}`))
+
+      // PLAN_11 R1 §44 — TestCompleted. The counts already exist here; the event
+      // is what lets the timeline (and anything subscribed to it) know the test
+      // stage produced numbers, pass or fail.
+      await emitForProject(ctx.project.id, {
+        runId: ctx.run.id,
+        type: 'TestCompleted',
+        phase: 'testing',
+        status: summary.failed > 0 ? 'failed' : 'success',
+        message: describeSummary(summary),
+        durationMs: summary.durationMs,
+        data: {
+          jobId: jobDef.id,
+          step: stepId,
+          total: summary.total,
+          passed: summary.passed,
+          failed: summary.failed,
+          skipped: summary.skipped,
+        },
+      })
+
+      // §20: a failing required test stage stops everything downstream
+      const failing = cfg.failOnError && summary.failed > 0
+      state.exitCode = failing ? 1 : 0
+      return !failing
+    }
+
+    // PLAN_11 R2 §12/§42 — vulnerability, secret and dependency scanning. Runs
+    // in its own container beside the job, never inside it.
+    case 'scan': {
+      const cfg = parseScanConfig(stepDef.with as Record<string, unknown> | undefined)
+      logger.write(
+        jobDef.id,
+        stepId,
+        'system',
+        `${cfg.kind} scan with ${cfg.image}${cfg.failOn === 'none' ? ' (advisory)' : ` — fails at ${cfg.failOn} or worse`}`,
+      )
+      let result
+      try {
+        result = await runScan({
+          cfg,
+          jobContainer: container,
+          imageRef: ctx.images.ref,
+          labels: { 'ibrahim.pipeline-run': ctx.run.id, 'ibrahim.job': jobDef.id },
+          onLog: (stream, line) => logger.write(jobDef.id, stepId, stream, line),
+        })
+      } catch (err) {
+        // a scan that could not run is a failed step. Reporting it as clean
+        // would be the single worst thing this step could do.
+        logger.write(jobDef.id, stepId, 'stderr', (err as Error).message)
+        state.exitCode = 1
+        return false
+      }
+
+      logger.write(jobDef.id, stepId, 'stdout', `${result.target}: ${describeScan(result.summary)}`)
+      for (const finding of result.summary.findings.slice(0, 25)) {
+        const where = finding.package ? `${finding.package} ${finding.version ?? ''}`.trim() : finding.target
+        const fix = finding.fixedVersion ? ` — fixed in ${finding.fixedVersion}` : ''
+        logger.write(jobDef.id, stepId, 'stderr', `[${finding.severity}] ${finding.id} ${where}${fix}`)
+      }
+      if (result.summary.findings.length > 25) {
+        logger.write(jobDef.id, stepId, 'system', `and ${result.summary.findings.length - 25} more — see the Security card`)
+      }
+
+      state.scan = {
+        kind: cfg.kind,
+        critical: result.summary.critical,
+        high: result.summary.high,
+        medium: result.summary.medium,
+        low: result.summary.low,
+        unknown: result.summary.unknown,
+      }
+      await recordScanRun({
+        workspaceId: ctx.project.workspaceId,
+        projectId: ctx.project.id,
+        runId: ctx.run.id,
+        jobId: jobDef.id,
+        stepName: stepId,
+        cfg,
+        result,
+      }).catch((err) => logger.write(jobDef.id, stepId, 'system', `could not store scan results: ${(err as Error).message}`))
+
+      // §12: the gate is enforced HERE, in the runner. A pipeline gated only in
+      // the API is a pipeline that is gated in the UI and open in execution.
+      const blocking = breaches(result.summary, cfg.failOn)
+      if (blocking > 0) {
+        logger.write(jobDef.id, stepId, 'stderr', `${blocking} finding(s) at ${cfg.failOn} or worse — failing the build`)
+      }
+      state.exitCode = blocking > 0 ? 1 : 0
+      return blocking === 0
+    }
+
+    // PLAN_11 R6 §30 — copy this build's static assets into the retained store,
+    // so the release that follows this one does not take them away from a
+    // browser that is still running this one.
+    case 'publish-static': {
+      const cfg = parsePublishStaticConfig(stepDef.with as Record<string, unknown> | undefined)
+      logger.write(jobDef.id, stepId, 'system', `publishing ${cfg.path} as /${cfg.urlPath} (keeping ${cfg.keep} releases)`)
+      let result
+      try {
+        result = await publishStaticAssets(container, cfg, {
+          projectId: ctx.project.id,
+          runId: ctx.run.id,
+          onLog: (line) => logger.write(jobDef.id, stepId, 'system', line),
+        })
+      } catch (err) {
+        // a half-published bundle is worse than an unpublished one: the deploy
+        // that follows would serve HTML referencing chunks that are not there
+        logger.write(jobDef.id, stepId, 'stderr', `could not publish assets: ${(err as Error).message}`)
+        state.exitCode = 1
+        return false
+      }
+      logger.write(
+        jobDef.id,
+        stepId,
+        'stdout',
+        `${result.files} files (${Math.max(1, Math.round(result.bytes / 1024))} KB) → ${staticAssetBaseUrl(ctx.project.id)}/${result.urlPath}`,
+      )
+      if (result.pruned.length > 0) {
+        logger.write(jobDef.id, stepId, 'system', `retention removed ${result.pruned.length} older asset bundle(s)`)
+      }
+      state.exitCode = 0
+      return true
+    }
+
+    // PLAN_11 §19 — probe an environment that is already deployed. Host-side,
+    // through the shared egress guard, so a pipeline cannot be pointed at the
+    // platform's own network.
+    case 'http-test': {
+      const cfg = parseHttpTestConfig(stepDef.with as Record<string, unknown> | undefined)
+      logger.write(jobDef.id, stepId, 'system', `testing ${cfg.baseUrl}`)
+      const unhealthy = await waitForHealthy(ctx.project.workspaceId, cfg, (line) =>
+        logger.write(jobDef.id, stepId, 'system', line),
+      )
+      if (unhealthy) {
+        logger.write(jobDef.id, stepId, 'stderr', unhealthy)
+        state.exitCode = 1
+        return false
+      }
+      const { ok, results } = await runHttpChecks(ctx.project.workspaceId, cfg, (stream, line) =>
+        logger.write(jobDef.id, stepId, stream, line),
+      )
+      state.checks = {
+        total: results.length,
+        passed: results.filter((r) => r.ok).length,
+        failed: results.filter((r) => !r.ok).length,
+      }
+      state.exitCode = ok ? 0 : 1
+      return ok
+    }
+
+    case 'deploy': {
+      const w = (stepDef.with ?? {}) as Record<string, unknown>
+      const rules = (ctx.project.branchRules as BranchRule[] | null) ?? []
+      const matched = ctx.branch ? rules.find((rule) => matchesPattern(rule.pattern, ctx.branch!)) : undefined
+      const environment = typeof w.environment === 'string' ? w.environment : (matched?.environment ?? 'production')
+      if (!deployHandler) {
+        // plan 10 owns deployment — until it registers, the step records intent only
+        logger.write(jobDef.id, stepId, 'system', `deploy → ${environment}: deployment manager not available (plan 10)`)
+        state.exitCode = 0
+        return true
+      }
+      // PLAN_11 §3: Build → Artifact → Release → Deployment. The release is
+      // created here, mid-run, because a deploy step is exactly the moment the
+      // chain needs one — the same row a later environment will re-deploy.
+      const release = await ctx.ensureRelease()
+      logger.write(
+        jobDef.id,
+        stepId,
+        'system',
+        release ? `deploy release #${release.number} (${release.version}) → ${environment}` : `deploy → ${environment}`,
+      )
+      await deployHandler({
+        workspaceId: ctx.project.workspaceId,
+        projectId: ctx.project.id,
+        runId: ctx.run.id,
+        environment,
+        branch: ctx.branch,
+        sha: ctx.ref,
+        releaseId: release?.id ?? null,
+        imageRef: release?.imageRef ?? ctx.images.ref,
+      })
+      state.exitCode = 0
+      return true
+    }
+  }
+
+  // shell steps (raw `run` + shell-backed built-ins) exec inside the job container
+  const script = builtinScript(stepDef)
+  const exec = await container.exec({
+    Cmd: ['/bin/sh', '-c', stepDef.timeoutSeconds ? withStepWatchdog(script, stepDef.timeoutSeconds) : script],
+    Env: Object.entries(stepDef.env ?? {}).map(([k, v]) => `${k}=${v}`),
+    WorkingDir: '/workspace',
+    AttachStdout: true,
+    AttachStderr: true,
+  })
+  const stream = await exec.start({})
+  const stdout = lineSink((line) => logger.write(jobDef.id, stepId, 'stdout', line))
+  const stderr = lineSink((line) => logger.write(jobDef.id, stepId, 'stderr', line))
+  docker().modem.demuxStream(stream, stdout, stderr)
+  await new Promise<void>((resolve) => {
+    stream.on('end', resolve)
+    stream.on('close', resolve)
+    stream.on('error', resolve)
+  })
+  stdout.end()
+  stderr.end()
+  const { ExitCode } = await exec.inspect()
+  state.exitCode = ExitCode ?? -1
+  if (ExitCode !== 0) logger.write(jobDef.id, stepId, 'system', `exit code ${ExitCode}`)
+  return ExitCode === 0
+}
+
+// ---- persistence helpers -----------------------------------------------------------
+
+async function patchRun(runId: string, patch: Partial<typeof pipelineRuns.$inferInsert>): Promise<void> {
+  await db.update(pipelineRuns).set(patch).where(eq(pipelineRuns.id, runId))
+}
+
+/** Archive the finished run (jobs + scrubbed logs) to the event store (§12.3). */
+async function archiveRun(
+  project: ProjectRow,
+  run: PipelineRunRow,
+  status: string,
+  jobs: JobState[],
+  lines: PipelineLogLine[],
+  durationMs: number,
+): Promise<string | null> {
+  try {
+    const res = await esClient.index({
+      index: 'ibrahim-pipeline-runs',
+      op_type: 'create',
+      document: {
+        '@timestamp': nowIso(),
+        workspaceId: project.workspaceId,
+        kind: 'pipeline.run',
+        resourceType: 'project',
+        resourceId: project.id,
+        runId: run.id,
+        number: run.number,
+        projectName: project.name,
+        status,
+        durationMs,
+        jobs,
+        logs: lines,
+      },
+    })
+    return `ibrahim-pipeline-runs/${res._id}`
+  } catch (err) {
+    log.warn({ err: (err as Error).message, runId: run.id }, 'run archive drop: es unreachable')
+    return null
+  }
+}

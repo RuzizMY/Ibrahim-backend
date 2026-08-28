@@ -1,0 +1,343 @@
+import { Readable } from 'node:stream'
+import { config } from '../../config.js'
+import { AppError, errors } from '../../lib/errors.js'
+
+/**
+ * Git provider drivers (§12.1–12.2, plan 09 task 1): github | gitlab |
+ * bitbucket behind one interface. Auth is a vault-held token (OAuth access
+ * token or PAT) — the driver never sees how it was obtained. API bases are
+ * overridable via config (tests) and per-connection baseUrl (self-hosted).
+ */
+
+export interface RepoInfo {
+  id: string
+  fullName: string
+  defaultBranch: string
+  private: boolean
+  url: string
+}
+
+export interface BranchInfo {
+  name: string
+  sha: string
+}
+
+export interface CommitInfo {
+  sha: string
+  shortSha: string
+  message: string
+  author: string
+  authorAvatar: string | null
+  branch: string | null
+  date: string | null
+}
+
+export interface WebhookInfo {
+  id: string
+}
+
+export interface GitProviderDriver {
+  /** validate the token; returns the account login it belongs to */
+  whoami(): Promise<{ login: string; scopes: string[] }>
+  listRepos(search?: string): Promise<RepoInfo[]>
+  listBranches(repo: string): Promise<BranchInfo[]>
+  listCommits(repo: string, branch?: string, limit?: number): Promise<CommitInfo[]>
+  getCommit(repo: string, sha: string): Promise<CommitInfo>
+  /** raw file contents at ref, or null when the path does not exist */
+  fetchFile(repo: string, ref: string, path: string): Promise<string | null>
+  /** repo tarball (gzip) at ref — the runner untars it into the job container */
+  downloadArchive(repo: string, ref: string): Promise<Readable>
+  createWebhook(repo: string, url: string, secret: string): Promise<WebhookInfo>
+  deleteWebhook(repo: string, webhookId: string): Promise<void>
+}
+
+export type GitProvider = 'github' | 'gitlab' | 'bitbucket'
+
+const providerError = (provider: string, res: Response, body: string): AppError =>
+  new AppError(
+    'git_provider_error',
+    `${provider} API responded ${res.status}`,
+    res.status === 401 || res.status === 403 ? 502 : 502,
+    { status: res.status, body: body.slice(0, 300) },
+  )
+
+async function request(provider: string, url: string, headers: Record<string, string>): Promise<unknown> {
+  const res = await fetch(url, { headers })
+  const text = await res.text()
+  if (!res.ok) throw providerError(provider, res, text)
+  try {
+    return JSON.parse(text)
+  } catch {
+    return text
+  }
+}
+
+async function requestStream(provider: string, url: string, headers: Record<string, string>): Promise<Readable> {
+  const res = await fetch(url, { headers })
+  if (!res.ok || !res.body) throw providerError(provider, res, await res.text().catch(() => ''))
+  return Readable.fromWeb(res.body as import('node:stream/web').ReadableStream)
+}
+
+// ---- github -----------------------------------------------------------------
+
+function github(token: string, baseUrl?: string | null): GitProviderDriver {
+  const base = baseUrl ?? config.GITHUB_API_BASE
+  const headers = {
+    authorization: `Bearer ${token}`,
+    accept: 'application/vnd.github+json',
+    'user-agent': 'ibrahim-service',
+  }
+  const get = (path: string) => request('github', base + path, headers)
+
+  const toCommit = (c: Record<string, any>, branch: string | null): CommitInfo => ({
+    sha: c.sha,
+    shortSha: String(c.sha).slice(0, 7),
+    message: c.commit?.message?.split('\n')[0] ?? '',
+    author: c.commit?.author?.name ?? c.author?.login ?? 'unknown',
+    authorAvatar: c.author?.avatar_url ?? null,
+    branch,
+    date: c.commit?.author?.date ?? null,
+  })
+
+  return {
+    async whoami() {
+      const res = await fetch(base + '/user', { headers })
+      const text = await res.text()
+      if (!res.ok) throw providerError('github', res, text)
+      const scopes = (res.headers.get('x-oauth-scopes') ?? '').split(',').map((s) => s.trim()).filter(Boolean)
+      return { login: (JSON.parse(text) as { login: string }).login, scopes }
+    },
+    async listRepos(search) {
+      const rows = (await get('/user/repos?per_page=100&sort=pushed')) as Array<Record<string, any>>
+      return rows
+        .filter((r) => !search || r.full_name.toLowerCase().includes(search.toLowerCase()))
+        .map((r) => ({
+          id: String(r.id),
+          fullName: r.full_name,
+          defaultBranch: r.default_branch ?? 'main',
+          private: Boolean(r.private),
+          url: r.html_url ?? '',
+        }))
+    },
+    async listBranches(repo) {
+      const rows = (await get(`/repos/${repo}/branches?per_page=100`)) as Array<Record<string, any>>
+      return rows.map((b) => ({ name: b.name, sha: b.commit?.sha ?? '' }))
+    },
+    async listCommits(repo, branch, limit = 20) {
+      const q = branch ? `&sha=${encodeURIComponent(branch)}` : ''
+      const rows = (await get(`/repos/${repo}/commits?per_page=${limit}${q}`)) as Array<Record<string, any>>
+      return rows.map((c) => toCommit(c, branch ?? null))
+    },
+    async getCommit(repo, sha) {
+      return toCommit((await get(`/repos/${repo}/commits/${sha}`)) as Record<string, any>, null)
+    },
+    async fetchFile(repo, ref, path) {
+      const res = await fetch(`${base}/repos/${repo}/contents/${path}?ref=${encodeURIComponent(ref)}`, {
+        headers: { ...headers, accept: 'application/vnd.github.raw+json' },
+      })
+      if (res.status === 404) return null
+      if (!res.ok) throw providerError('github', res, await res.text().catch(() => ''))
+      return res.text()
+    },
+    downloadArchive(repo, ref) {
+      return requestStream('github', `${base}/repos/${repo}/tarball/${encodeURIComponent(ref)}`, headers)
+    },
+    async createWebhook(repo, url, secret) {
+      const res = await fetch(`${base}/repos/${repo}/hooks`, {
+        method: 'POST',
+        headers: { ...headers, 'content-type': 'application/json' },
+        body: JSON.stringify({
+          config: { url, content_type: 'json', secret },
+          events: ['push', 'pull_request', 'create'],
+          active: true,
+        }),
+      })
+      const text = await res.text()
+      if (!res.ok) throw providerError('github', res, text)
+      return { id: String((JSON.parse(text) as { id: number }).id) }
+    },
+    async deleteWebhook(repo, webhookId) {
+      const res = await fetch(`${base}/repos/${repo}/hooks/${webhookId}`, { method: 'DELETE', headers })
+      if (!res.ok && res.status !== 404) throw providerError('github', res, await res.text().catch(() => ''))
+    },
+  }
+}
+
+// ---- gitlab -----------------------------------------------------------------
+
+function gitlab(token: string, baseUrl?: string | null): GitProviderDriver {
+  const base = baseUrl ?? config.GITLAB_API_BASE
+  const headers = { authorization: `Bearer ${token}`, 'user-agent': 'ibrahim-service' }
+  const get = (path: string) => request('gitlab', base + path, headers)
+  const pid = (repo: string) => encodeURIComponent(repo)
+
+  const toCommit = (c: Record<string, any>, branch: string | null): CommitInfo => ({
+    sha: c.id,
+    shortSha: c.short_id ?? String(c.id).slice(0, 7),
+    message: c.title ?? c.message?.split('\n')[0] ?? '',
+    author: c.author_name ?? 'unknown',
+    authorAvatar: null,
+    branch,
+    date: c.created_at ?? null,
+  })
+
+  return {
+    async whoami() {
+      const user = (await get('/user')) as { username: string }
+      return { login: user.username, scopes: [] }
+    },
+    async listRepos(search) {
+      const q = search ? `&search=${encodeURIComponent(search)}` : ''
+      const rows = (await get(`/projects?membership=true&per_page=100&order_by=last_activity_at${q}`)) as Array<
+        Record<string, any>
+      >
+      return rows.map((r) => ({
+        id: String(r.id),
+        fullName: r.path_with_namespace,
+        defaultBranch: r.default_branch ?? 'main',
+        private: r.visibility !== 'public',
+        url: r.web_url ?? '',
+      }))
+    },
+    async listBranches(repo) {
+      const rows = (await get(`/projects/${pid(repo)}/repository/branches?per_page=100`)) as Array<Record<string, any>>
+      return rows.map((b) => ({ name: b.name, sha: b.commit?.id ?? '' }))
+    },
+    async listCommits(repo, branch, limit = 20) {
+      const q = branch ? `&ref_name=${encodeURIComponent(branch)}` : ''
+      const rows = (await get(`/projects/${pid(repo)}/repository/commits?per_page=${limit}${q}`)) as Array<
+        Record<string, any>
+      >
+      return rows.map((c) => toCommit(c, branch ?? null))
+    },
+    async getCommit(repo, sha) {
+      return toCommit((await get(`/projects/${pid(repo)}/repository/commits/${sha}`)) as Record<string, any>, null)
+    },
+    async fetchFile(repo, ref, path) {
+      const res = await fetch(
+        `${base}/projects/${pid(repo)}/repository/files/${encodeURIComponent(path)}/raw?ref=${encodeURIComponent(ref)}`,
+        { headers },
+      )
+      if (res.status === 404) return null
+      if (!res.ok) throw providerError('gitlab', res, await res.text().catch(() => ''))
+      return res.text()
+    },
+    downloadArchive(repo, ref) {
+      return requestStream(
+        'gitlab',
+        `${base}/projects/${pid(repo)}/repository/archive.tar.gz?sha=${encodeURIComponent(ref)}`,
+        headers,
+      )
+    },
+    async createWebhook(repo, url, secret) {
+      const res = await fetch(`${base}/projects/${pid(repo)}/hooks`, {
+        method: 'POST',
+        headers: { ...headers, 'content-type': 'application/json' },
+        body: JSON.stringify({ url, token: secret, push_events: true, tag_push_events: true, merge_requests_events: true }),
+      })
+      const text = await res.text()
+      if (!res.ok) throw providerError('gitlab', res, text)
+      return { id: String((JSON.parse(text) as { id: number }).id) }
+    },
+    async deleteWebhook(repo, webhookId) {
+      const res = await fetch(`${base}/projects/${pid(repo)}/hooks/${webhookId}`, { method: 'DELETE', headers })
+      if (!res.ok && res.status !== 404) throw providerError('gitlab', res, await res.text().catch(() => ''))
+    },
+  }
+}
+
+// ---- bitbucket ----------------------------------------------------------------
+
+function bitbucket(token: string, baseUrl?: string | null): GitProviderDriver {
+  const base = baseUrl ?? config.BITBUCKET_API_BASE
+  const headers = { authorization: `Bearer ${token}`, 'user-agent': 'ibrahim-service' }
+  const get = (path: string) => request('bitbucket', base + path, headers)
+
+  const toCommit = (c: Record<string, any>, branch: string | null): CommitInfo => ({
+    sha: c.hash,
+    shortSha: String(c.hash).slice(0, 7),
+    message: c.message?.split('\n')[0] ?? '',
+    author: c.author?.user?.display_name ?? c.author?.raw ?? 'unknown',
+    authorAvatar: c.author?.user?.links?.avatar?.href ?? null,
+    branch,
+    date: c.date ?? null,
+  })
+
+  return {
+    async whoami() {
+      const user = (await get('/user')) as { username: string }
+      return { login: user.username, scopes: [] }
+    },
+    async listRepos(search) {
+      const q = search ? `&q=${encodeURIComponent(`full_name~"${search}"`)}` : ''
+      const page = (await get(`/repositories?role=member&pagelen=100${q}`)) as { values?: Array<Record<string, any>> }
+      return (page.values ?? []).map((r) => ({
+        id: String(r.uuid ?? r.full_name),
+        fullName: r.full_name,
+        defaultBranch: r.mainbranch?.name ?? 'main',
+        private: Boolean(r.is_private),
+        url: r.links?.html?.href ?? '',
+      }))
+    },
+    async listBranches(repo) {
+      const page = (await get(`/repositories/${repo}/refs/branches?pagelen=100`)) as {
+        values?: Array<Record<string, any>>
+      }
+      return (page.values ?? []).map((b) => ({ name: b.name, sha: b.target?.hash ?? '' }))
+    },
+    async listCommits(repo, branch, limit = 20) {
+      const path = branch ? `/repositories/${repo}/commits/${encodeURIComponent(branch)}` : `/repositories/${repo}/commits`
+      const page = (await get(`${path}?pagelen=${limit}`)) as { values?: Array<Record<string, any>> }
+      return (page.values ?? []).map((c) => toCommit(c, branch ?? null))
+    },
+    async getCommit(repo, sha) {
+      return toCommit((await get(`/repositories/${repo}/commit/${sha}`)) as Record<string, any>, null)
+    },
+    async fetchFile(repo, ref, path) {
+      const res = await fetch(`${base}/repositories/${repo}/src/${encodeURIComponent(ref)}/${path}`, { headers })
+      if (res.status === 404) return null
+      if (!res.ok) throw providerError('bitbucket', res, await res.text().catch(() => ''))
+      return res.text()
+    },
+    downloadArchive(repo, ref) {
+      // bitbucket serves archives from the web host, not the API host
+      const web = base.replace('api.bitbucket.org/2.0', 'bitbucket.org')
+      return requestStream('bitbucket', `${web}/repositories/${repo}/tarball/${encodeURIComponent(ref)}`, headers)
+    },
+    async createWebhook(repo, url, secret) {
+      const res = await fetch(`${base}/repositories/${repo}/hooks`, {
+        method: 'POST',
+        headers: { ...headers, 'content-type': 'application/json' },
+        body: JSON.stringify({
+          description: 'ibrahim-pipelines',
+          url,
+          secret,
+          active: true,
+          events: ['repo:push', 'pullrequest:created', 'pullrequest:updated'],
+        }),
+      })
+      const text = await res.text()
+      if (!res.ok) throw providerError('bitbucket', res, text)
+      return { id: String((JSON.parse(text) as { uuid: string }).uuid) }
+    },
+    async deleteWebhook(repo, webhookId) {
+      const res = await fetch(`${base}/repositories/${repo}/hooks/${encodeURIComponent(webhookId)}`, {
+        method: 'DELETE',
+        headers,
+      })
+      if (!res.ok && res.status !== 404) throw providerError('bitbucket', res, await res.text().catch(() => ''))
+    },
+  }
+}
+
+const drivers: Record<GitProvider, (token: string, baseUrl?: string | null) => GitProviderDriver> = {
+  github,
+  gitlab,
+  bitbucket,
+}
+
+export function getGitDriver(provider: string, token: string, baseUrl?: string | null): GitProviderDriver {
+  const factory = drivers[provider as GitProvider]
+  if (!factory) throw errors.badRequest('unknown_provider', `Unknown git provider: ${provider}`)
+  return factory(token, baseUrl)
+}

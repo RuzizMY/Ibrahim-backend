@@ -1,0 +1,1 @@
+ALTER TABLE "ibrahim"."assistant_settings" ADD COLUMN "retention_days" integer DEFAULT 0 NOT NULL;
