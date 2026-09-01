@@ -1,4 +1,5 @@
 import { boolean, index, jsonb, pgEnum, pgSchema, pgTable, text, timestamp, uniqueIndex, uuid } from 'drizzle-orm/pg-core'
+import { sql } from 'drizzle-orm'
 // bare-package import only: drizzle-kit loads schema files via CJS require and
 // cannot resolve relative ".js" ESM specifiers — do not import app code here
 import { v7 as newId } from 'uuid'
@@ -55,11 +56,23 @@ export const deployTargets = dbSchema.table(
     type: deployTargetTypeEnum('type').notNull(),
     /** non-secret fields ONLY (k8s namespace/context, ssh host/port/user, provider project) */
     config: jsonb('config').notNull().default({}),
+    /**
+     * Where this workspace deploys when nobody said. A self-hosted platform owns
+     * no machines, so the host has to be named once — but once per WORKSPACE, not
+     * once per application, which is what asking on every wizard amounted to.
+     * At most one per workspace; the first target created becomes it.
+     */
+    isDefault: boolean('is_default').notNull().default(false),
     createdBy: uuid('created_by'),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
   },
-  (t) => [index('deploy_targets_ws_created_idx').on(t.workspaceId, t.createdAt)],
+  (t) => [
+    index('deploy_targets_ws_created_idx').on(t.workspaceId, t.createdAt),
+    uniqueIndex('deploy_targets_ws_default_idx')
+      .on(t.workspaceId)
+      .where(sql`${t.isDefault}`),
+  ],
 )
 
 export const servicesDeploy = dbSchema.table(

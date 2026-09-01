@@ -1,4 +1,5 @@
 import type { estypes } from '@elastic/elasticsearch'
+import type { Redis } from 'ioredis'
 import { and, desc, eq, inArray } from 'drizzle-orm'
 import { db } from '../../db/index.js'
 import { alertRules, alerts } from '../../db/schema/alerts.js'
@@ -11,7 +12,26 @@ import { evaluateLogsCheck, evaluateTracesCheck } from '../telemetry/alerts.js'
 import { METRIC_INDEX } from '../observe/service.js'
 import { registerRecentAlertsProvider } from '../overview/registry.js'
 import { queryProxy } from '../query-proxy/service.js'
+import { createRedis } from '../../redis.js'
+import { runAnalyticsQuery } from '../analytics/execute.js'
+import { analyticsQuerySchema } from '../analytics/schemas.js'
 import { parseDuration, type AlertChannel, type AlertCondition, type AlertEscalation, type Operator } from './schemas.js'
+
+/**
+ * The analytics result cache lives in Redis, and an alert may be evaluated by
+ * the worker, by a route or by the remediation runner. One lazy connection per
+ * process, the pattern the evaluator and the workflow runner already use.
+ */
+let analyticsRedis: Redis | null = null
+function alertRedis(): Redis {
+  if (!analyticsRedis) analyticsRedis = createRedis('alert-analytics')
+  return analyticsRedis
+}
+
+export function closeAlertAnalytics(): void {
+  analyticsRedis?.disconnect()
+  analyticsRedis = null
+}
 
 export type AlertRuleRow = typeof alertRules.$inferSelect
 export type AlertRow = typeof alerts.$inferSelect
@@ -149,6 +169,72 @@ async function extractMetricValue(
 }
 
 /** Extract the scalar the condition compares: scraped metric agg, k8s offender count, ES count / named agg, SQL first row first col, HTTP jsonPath. */
+
+/**
+ * PLAN_12 D6 §21 — collapse an analytics query model to the compared scalar.
+ *
+ * One metric, no dimensions, limit 1: a rule compares a number, and a grouped
+ * result would leave the evaluator picking a row on the caller's behalf. The
+ * window is a `timeRange` on a declared date field, so it is the planner's
+ * bound parameter rather than string-built SQL.
+ *
+ * `compare` re-runs the SAME model over the preceding window and returns the
+ * change. A comparison against an empty baseline is an EVAL ERROR, not a 100%
+ * rise: the alerts module already treats a failed read as "no answer" rather
+ * than as a breach, and a fabricated denominator is how a quiet source becomes
+ * a page at 3am.
+ */
+async function evaluateAnalyticsCheck(
+  workspaceId: string,
+  query: Extract<AlertCondition['query'], { kind: 'analytics' }>,
+): Promise<number> {
+  const windowMs = query.window ? parseDuration(query.window) : 0
+  const now = Date.now()
+
+  const scalarAt = async (endMs: number): Promise<number | null> => {
+    const model = analyticsQuerySchema.parse({
+      datasetId: query.datasetId,
+      dimensions: [],
+      metrics: [{ field: query.metric, ...(query.agg ? { agg: query.agg } : {}), alias: 'value' }],
+      filters: query.filters,
+      ...(query.timeField && windowMs > 0
+        ? {
+            timeRange: {
+              field: query.timeField,
+              from: new Date(endMs - windowMs).toISOString(),
+              to: new Date(endMs).toISOString(),
+            },
+          }
+        : {}),
+      limit: 1,
+    })
+    // The rule runs unrestricted by dataset policy: an alert is workspace
+    // machinery with no viewer, and silently evaluating it through one person's
+    // row filter would make the same rule mean different things depending on
+    // who happened to create it.
+    const result = await runAnalyticsQuery(alertRedis(), workspaceId, model, {})
+    const raw = result.rows[0]?.value
+    return raw === null || raw === undefined ? null : toNumber(raw, `metric "${query.metric}"`)
+  }
+
+  const current = await scalarAt(now)
+  if (query.compare === 'none') {
+    // An aggregate over no rows is genuinely 0 for a count and genuinely
+    // nothing for an average; the planner returns null for the latter, and a
+    // rule cannot compare nothing.
+    if (current === null) throw new Error(`metric "${query.metric}" returned no value over this window`)
+    return current
+  }
+
+  const previous = await scalarAt(now - windowMs)
+  if (current === null || previous === null) {
+    throw new Error(`not enough data to compare "${query.metric}" against the previous period`)
+  }
+  if (query.compare === 'absolute') return current - previous
+  if (previous === 0) throw new Error(`the previous period was 0, so a percentage change is undefined`)
+  return ((current - previous) / Math.abs(previous)) * 100
+}
+
 export async function extractConditionValue(workspaceId: string, condition: AlertCondition): Promise<number> {
   const { query } = condition
   if (query.kind === 'metric') return extractMetricValue(workspaceId, query)
@@ -162,6 +248,10 @@ export async function extractConditionValue(workspaceId: string, condition: Aler
   // shape `/logs` and `/traces` search with, so no data source either
   if (query.kind === 'logs') return evaluateLogsCheck(workspaceId, query)
   if (query.kind === 'traces') return evaluateTracesCheck(workspaceId, query)
+  // PLAN_12 D6 §21: the rule IS a query model, planned and compiled by the same
+  // analytics path a chart uses. The dataset names the source, so there is no
+  // second answer to which connection this reads.
+  if (query.kind === 'analytics') return evaluateAnalyticsCheck(workspaceId, query)
   // every other kind runs through the query-proxy against a data source
   const sourceId = condition.sourceId
   if (!sourceId) throw new Error(`a ${query.kind} condition requires a data source`)

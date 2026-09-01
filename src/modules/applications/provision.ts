@@ -5,7 +5,12 @@ import { servicesDeploy } from '../../db/schema/deployments.js'
 import { projects } from '../../db/schema/pipelines.js'
 import { config } from '../../config.js'
 import { errors } from '../../lib/errors.js'
-import { loadTarget, triggerDeployment, uniqueServiceSlug } from '../deployments/service.js'
+import {
+  loadTarget,
+  resolveDefaultTargetId,
+  triggerDeployment,
+  uniqueServiceSlug,
+} from '../deployments/service.js'
 import { driverForProject, loadConnection, loadProject } from '../pipelines/service.js'
 import { enqueuePipelineRun } from '../pipelines/scheduling.js'
 import { staticAssetBaseUrl } from '../pipelines/staticassets.js'
@@ -118,11 +123,27 @@ export async function provisionApplication(
   let serviceId = app.serviceId
   let created = false
   if (!serviceId) {
-    const targetId = environment.targetId
+    // Every application created before the wizard asked "where does this run"
+    // has `targetId: null` on all of its environments. Falling back to the
+    // workspace default rescues those without a backfill — and the fallback is
+    // WRITTEN BACK, so the Environment tab shows the host it actually picked
+    // rather than an empty box beside a running deployment.
+    let targetId = environment.targetId
+    if (!targetId) {
+      targetId = await resolveDefaultTargetId(app.workspaceId)
+      if (targetId) {
+        await db
+          .update(appEnvironments)
+          .set({ targetId })
+          .where(and(eq(appEnvironments.id, environment.id), eq(appEnvironments.workspaceId, app.workspaceId)))
+        environment = { ...environment, targetId }
+      }
+    }
     if (!targetId) {
       throw errors.badRequest(
         'target_required',
-        `Environment "${environment.name}" has no deploy target. Pick one before deploying.`,
+        `Environment "${environment.name}" has no deploy target, and this workspace has no default. ` +
+          'Pick one on the Environment tab, or create a deploy target first.',
       )
     }
     const target = await loadTarget(app.workspaceId, targetId)

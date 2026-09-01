@@ -9,11 +9,29 @@ import { AppError, errors } from '../../lib/errors.js'
 import { registerDependentCheck } from '../data-sources/dependents.js'
 import { canonicalName, normalizeVariables, type Variables } from '../datasets/interpolate.js'
 import type { DataTimeRange } from '../datasets/schemas.js'
-import { runTabularQuery, type TabularResult } from '../datasets/service.js'
-import { vizData, loadViz, type VizQuerySpec } from '../visualizations/service.js'
+import { runTabularQuery } from '../datasets/service.js'
+import {
+  vizData,
+  loadViz,
+  type VizPageOptions,
+  type VizQuerySpec,
+  type VizResult,
+} from '../visualizations/service.js'
 import { writeAudit } from '../../lib/audit.js'
 import { requireMemberRole } from '../../plugins/auth.js'
-import type { CreateDashboardInput, PanelDef, VariableDef } from './schemas.js'
+import { runAnalyticsQuery } from '../analytics/execute.js'
+import { listPolicies, type SecurityContext } from '../analytics/policy.js'
+import { analyticsQuerySchema } from '../analytics/schemas.js'
+import { resolveDashboardFilters, toClickFilters } from './filters.js'
+import type {
+  CreateDashboardInput,
+  DashboardFilterDef,
+  FilterKind,
+  DashboardPageDef,
+  FilterValue,
+  PanelDef,
+  VariableDef,
+} from './schemas.js'
 
 /**
  * Dashboards (§10.1–10.2) — panels resolve data individually so the UI loads
@@ -41,6 +59,56 @@ export async function validatePanelRefs(workspaceId: string, panels: PanelDef[])
   }
 }
 
+// ── PLAN_12 D3 — pages (§14) ────────────────────────────────────────────────
+
+export const DEFAULT_PAGE_ID = 'overview'
+
+/**
+ * The dashboard's pages, whatever shape the row is in. A row written before D3
+ * has an empty `pages` and its panels in `panels`; it is COMPILED here into one
+ * page named "Overview" and never migrated — the WORKFLOW_DAG precedent, and
+ * the reason no backfill exists for this column.
+ */
+export function compilePages(row: Pick<DashboardRow, 'panels' | 'pages'>): DashboardPageDef[] {
+  const stored = (row.pages as DashboardPageDef[] | null) ?? []
+  if (stored.length > 0) return [...stored].sort((a, b) => a.order - b.order)
+  return [{ id: DEFAULT_PAGE_ID, name: 'Overview', order: 0, panels: (row.panels as PanelDef[]) ?? [] }]
+}
+
+/**
+ * `dashboards.panels` stays the FLATTENED view of the pages: derived on write,
+ * never read back. A client that predates pages still renders every panel, and
+ * there is still exactly one place a panel's definition lives.
+ */
+export function flattenPages(pages: DashboardPageDef[]): PanelDef[] {
+  return pages.flatMap((page) => page.panels)
+}
+
+/**
+ * Keep `panels` in step with `pages` on the way in. Only ever runs in this
+ * direction: pages are the truth, panels is the projection. A write that sends
+ * only `panels` (an older client, or the assistant's create-dashboard action)
+ * is left exactly as it was, so nothing has to learn about pages to keep working.
+ */
+export function withDerivedPanels<T extends { pages?: DashboardPageDef[]; panels?: PanelDef[] }>(
+  input: T,
+): T {
+  if (!input.pages || input.pages.length === 0) return input
+  return { ...input, panels: flattenPages(input.pages) }
+}
+
+/** Find a panel by id across every page, and say which page it sits on. */
+export function findPanel(
+  pages: DashboardPageDef[],
+  panelId: string,
+): { panel: PanelDef; pageId: string } | null {
+  for (const page of pages) {
+    const panel = page.panels.find((p) => p.id === panelId)
+    if (panel) return { panel, pageId: page.id }
+  }
+  return null
+}
+
 /**
  * The one place a dashboard row is created. The HTTP route and the assistant's
  * approved `createDashboard` action both come through here, so the reference
@@ -48,10 +116,11 @@ export async function validatePanelRefs(workspaceId: string, panels: PanelDef[])
  */
 export async function createDashboard(ctx: ActorContext, input: CreateDashboardInput): Promise<DashboardRow> {
   await requireMemberRole(ctx.workspaceId, ctx.userId, 'editor')
-  await validatePanelRefs(ctx.workspaceId, input.panels)
+  const values = withDerivedPanels(input)
+  await validatePanelRefs(ctx.workspaceId, values.panels ?? input.panels)
   const [row] = await db
     .insert(dashboards)
-    .values({ ...input, workspaceId: ctx.workspaceId, createdBy: ctx.userId })
+    .values({ ...input, ...values, workspaceId: ctx.workspaceId, createdBy: ctx.userId })
     .returning()
   if (!row) throw errors.internal('dashboard insert failed')
   await writeAudit({
@@ -74,6 +143,23 @@ export async function loadDashboard(workspaceId: string, id: string): Promise<Da
     .limit(1)
   if (!row) throw errors.notFound('dashboard', id)
   return row
+}
+
+/**
+ * PLAN_12 D5 — a public share link has no subject, so no policy can be
+ * evaluated for it. A dataset carrying a policy is therefore REFUSED on this
+ * path rather than served unrestricted: a link that quietly ignored row
+ * security would make the whole phase decorative. The answer for an audience
+ * outside the workspace is a signed embed (D4), which does carry a subject.
+ */
+export async function assertShareable(workspaceId: string, datasetId: string | null): Promise<void> {
+  if (!datasetId) return
+  const policies = await listPolicies(workspaceId, datasetId)
+  if (policies.length > 0) {
+    throw errors.forbidden(
+      'This panel reads a dataset with row-level policies, which a public share link cannot evaluate — use a signed embed',
+    )
+  }
 }
 
 /** Share-token lookup — the token IS the capability, no session/workspace header (§10.2). */
@@ -131,6 +217,31 @@ function withTimeout<T>(promise: Promise<T>, ms: number, onTimeout: () => Error)
   })
 }
 
+export interface PanelDataOptions {
+  timeRange?: DataTimeRange
+  /** PLAN_12 D2 — paging/sort over the panel's query model (the table panel) */
+  page?: VizPageOptions
+  /** PLAN_12 D3 — { filterId: value }; the definitions come from the dashboard */
+  filters?: Record<string, FilterValue>
+  /** PLAN_12 D3 — a mark the reader clicked on another panel */
+  crossFilters?: Array<{ field: string; value: string | number | boolean | Array<string | number> }>
+  /** PLAN_12 D3 — how far this panel is drilled, and the values clicked on the way */
+  drill?: { level: number; path: Array<{ field: string; value: string | number | boolean | Array<string | number> }> }
+  /** attribution for the D0 execution log; absent on the share-token path */
+  userId?: string | null
+  /**
+   * PLAN_12 D5 — who this panel is being rendered FOR. A session on the app, a
+   * verified embed in an iframe. Absent means nobody was identified, which the
+   * share-token path turns into a refusal rather than an exemption.
+   */
+  security?: SecurityContext | null
+  /**
+   * PLAN_12 D5 — the public share link. No subject means no policy can be
+   * evaluated, so a policied dataset is refused here instead of served whole.
+   */
+  anonymous?: boolean
+}
+
 /** §10.2 per-panel data — one panel, one bounded query (§23: 10s → 504). */
 export async function panelData(
   redis: Redis,
@@ -138,16 +249,55 @@ export async function panelData(
   dashboard: DashboardRow,
   panelId: string,
   provided: Record<string, unknown>,
-  timeRange?: DataTimeRange,
-): Promise<TabularResult> {
-  const panels = dashboard.panels as PanelDef[]
-  const panel = panels.find((p) => p.id === panelId)
-  if (!panel) throw errors.notFound('panel', panelId)
+  opts: PanelDataOptions = {},
+): Promise<VizResult> {
+  const pages = compilePages(dashboard)
+  const found = findPanel(pages, panelId)
+  if (!found) throw errors.notFound('panel', panelId)
+  const { panel, pageId } = found
 
-  const compute = (async (): Promise<TabularResult> => {
+  const compute = (async (): Promise<VizResult> => {
     const viz: VizQuerySpec = panel.vizId ? await loadViz(workspaceId, panel.vizId) : (panel.inline as VizQuerySpec)
+    if (opts.anonymous) {
+      await assertShareable(workspaceId, viz.queryMode === 'dataset' ? (viz.datasetId ?? null) : null)
+    }
+    if (opts.page && !viz.query) {
+      throw errors.badRequest('not_pageable', 'This panel has no query model to page through')
+    }
+
+    // PLAN_12 D3 — the request brought VALUES; the field, the operator and the
+    // scope come from the dashboard's stored filter definitions, which is what
+    // makes a filter something a crafted request cannot step around.
+    const resolution = resolveDashboardFilters(
+      (dashboard.filters as DashboardFilterDef[]) ?? [],
+      opts.filters ?? {},
+      {
+        panelId,
+        pageId,
+        datasetId: viz.queryMode === 'dataset' ? (viz.datasetId ?? null) : null,
+        hasQueryModel: !!viz.query,
+      },
+    )
+    const extraFilters = [
+      ...resolution.filters,
+      ...toClickFilters(opts.crossFilters ?? []),
+      ...toClickFilters(opts.drill?.path ?? []),
+    ]
+
     const variables = await resolveVariables(workspaceId, dashboard.variables as VariableDef[], provided)
-    return vizData(redis, workspaceId, viz, variables, timeRange)
+    const result = await vizData(redis, workspaceId, viz, variables, opts.timeRange, {
+      page: opts.page,
+      extraFilters,
+      drillLevel: opts.drill?.level,
+      userId: opts.userId,
+      dashboardId: dashboard.id,
+      panelId,
+      security: opts.security,
+    })
+    // A panel that could not honour a filter says so. Rendering filtered and
+    // unfiltered numbers side by side without a word is the failure this phase
+    // exists to prevent.
+    return { ...result, filtersApplied: resolution.applied, filtersSkipped: resolution.skipped }
   })()
 
   return withTimeout(
@@ -156,6 +306,68 @@ export async function panelData(
     () => new AppError('panel_timeout', `Panel did not respond within ${config.PANEL_TIMEOUT_MS}ms`, 504),
   )
 }
+
+/**
+ * PLAN_12 D3 §12 — what a filter control offers.
+ *
+ * Nobody types a value list: a list control asks the planner for the field's
+ * distinct values and a range control asks it for the field's bounds, both
+ * through the same executor every panel uses. A list that was typed by hand
+ * goes stale the moment a new branch opens, which is why `static` exists but is
+ * not the default.
+ *
+ * PLAN_12 D5 — the caller's policy applies here too. A distinct-value list is a
+ * query like any other, and one that ignored row security would hand somebody
+ * the names of exactly the branches they are not allowed to see.
+ */
+export async function filterOptions(
+  redis: Redis,
+  workspaceId: string,
+  def: DashboardFilterDef,
+  security?: SecurityContext | null,
+): Promise<{ kind: FilterKind; values?: Array<string | number>; min?: string | number; max?: string | number }> {
+  if (def.valueSource === 'static') return { kind: def.kind, values: def.values }
+
+  const RANGE_KINDS: FilterKind[] = ['number_range', 'slider', 'date_range']
+  if (RANGE_KINDS.includes(def.kind)) {
+    const result = await runAnalyticsQuery(
+      redis,
+      workspaceId,
+      analyticsQuerySchema.parse({
+        datasetId: def.datasetId,
+        metrics: [
+          { field: def.field, agg: 'min', alias: 'lower' },
+          { field: def.field, agg: 'max', alias: 'upper' },
+        ],
+        limit: 1,
+      }),
+      { security },
+    )
+    const row = result.rows[0] ?? {}
+    return { kind: def.kind, min: row.lower as string | number, max: row.upper as string | number }
+  }
+
+  const result = await runAnalyticsQuery(
+    redis,
+    workspaceId,
+    analyticsQuerySchema.parse({
+      datasetId: def.datasetId,
+      dimensions: [{ field: def.field }],
+      orderBy: [{ key: def.field, direction: 'asc' }],
+      limit: FILTER_OPTION_LIMIT,
+    }),
+    {},
+  )
+  return {
+    kind: def.kind,
+    values: result.rows
+      .map((row) => row[def.field] as string | number | null)
+      .filter((value): value is string | number => value !== null && value !== undefined && value !== ''),
+  }
+}
+
+/** Enough for a picker; past this a search control is the honest answer, not a longer list. */
+const FILTER_OPTION_LIMIT = 500
 
 /** term/terms on both `field` and `field.keyword` — unmapped variants simply never match. */
 const exactFilter = (field: string, value: string | string[]): Record<string, unknown> => ({

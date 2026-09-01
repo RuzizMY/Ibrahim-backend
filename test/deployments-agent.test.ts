@@ -174,6 +174,51 @@ describe('agent deploy target', () => {
     expect(res.json().secrets).toEqual({})
   })
 
+  it('the first target a workspace creates becomes its default', async () => {
+    const res = await app.inject(asOwner({ method: 'GET', url: `/api/v1/deploy-targets/${targetId}` }))
+    expect(res.statusCode, res.body).toBe(200)
+    expect(res.json().isDefault).toBe(true)
+  })
+
+  it('a new application inherits the workspace default without naming a target', async () => {
+    const res = await app.inject(
+      asOwner({
+        method: 'POST',
+        url: '/api/v1/applications',
+        payload: { name: `inherits-${run}`, kind: 'web', environments: ['production'] },
+      }),
+    )
+    expect(res.statusCode, res.body).toBe(201)
+    for (const env of res.json().environments) expect(env.targetId).toBe(targetId)
+  })
+
+  it('a second target does not steal the default, and the flag moves only when asked', async () => {
+    const second = await app.inject(
+      asOwner({
+        method: 'POST',
+        url: '/api/v1/deploy-targets',
+        payload: { name: `second-${run}`, type: 'ssh', config: { host: 'h.example', user: 'deploy' }, secrets: { sshPassword: 'x' } },
+      }),
+    )
+    expect(second.statusCode, second.body).toBe(201)
+    expect(second.json().isDefault).toBe(false)
+
+    const moved = await app.inject(
+      asOwner({ method: 'POST', url: `/api/v1/deploy-targets/${second.json().id}/default` }),
+    )
+    expect(moved.statusCode, moved.body).toBe(200)
+    expect(moved.json().isDefault).toBe(true)
+
+    // the old default gave the flag up — two rows claiming it is the one state
+    // the partial unique index exists to make impossible
+    const first = await app.inject(asOwner({ method: 'GET', url: `/api/v1/deploy-targets/${targetId}` }))
+    expect(first.json().isDefault).toBe(false)
+
+    // put it back: the rest of this suite deploys onto the agent target
+    const back = await app.inject(asOwner({ method: 'POST', url: `/api/v1/deploy-targets/${targetId}/default` }))
+    expect(back.statusCode, back.body).toBe(200)
+  })
+
   it('test() refuses a node whose policy does not allow run-script', async () => {
     const result = await testTarget()
     expect(result.ok).toBe(false)

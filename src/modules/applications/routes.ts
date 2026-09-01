@@ -14,6 +14,7 @@ import {
   rejectDeploy,
   serializeApproval,
 } from './approvals.js'
+import { resolveDefaultTargetId } from '../deployments/service.js'
 import { applyAutofix } from './autofix.js'
 import { detectRepo } from './detect.js'
 import { proposePipeline, recommendTemplate } from './generate.js'
@@ -255,9 +256,13 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
       .returning()
     if (!row) throw errors.internal('application insert failed')
 
+    // §16 — an application that named no target inherits the workspace's. A
+    // self-hosted platform cannot invent a machine, but it can stop asking for
+    // one it already knows about; without this an app is created with nowhere to
+    // run and its first Deploy answers `target_required`.
     const envs = await createDefaultEnvironments(req.workspaceId!, row.id, body.environments, {
       defaultBranch: project?.defaultBranch,
-      targetId: body.targetId ?? null,
+      targetId: body.targetId ?? (await resolveDefaultTargetId(req.workspaceId!)),
     })
     await audit(req, 'application.create', row.id, {
       name: row.name,
@@ -694,7 +699,7 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
         slot: body.slot,
         branchPattern: body.branchPattern,
         autoDeploy: body.autoDeploy,
-        targetId: body.targetId ?? null,
+        targetId: body.targetId ?? (await resolveDefaultTargetId(req.workspaceId!)),
         requiresApproval: body.requiresApproval,
         order: body.order,
       })

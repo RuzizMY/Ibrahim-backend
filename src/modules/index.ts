@@ -1,5 +1,6 @@
 import type { FastifyInstance } from 'fastify'
 import { alertRoutes } from './alerts/routes.js'
+import { analyticsRoutes } from './analytics/routes.js'
 import { apiBuilderRoutes } from './api-builder/routes.js'
 import { apiCatalogRoutes } from './api-catalog/routes.js'
 import { apiEnvironmentRoutes } from './api-builder/environments.js'
@@ -15,6 +16,7 @@ import { cloudAccountRoutes } from './cloud-accounts/routes.js'
 import { cloudflareRoutes } from './cloudflare/routes.js'
 import { dashboardRoutes } from './dashboards/routes.js'
 import { sharedDashboardRoutes } from './dashboards/shared-routes.js'
+import { embedDashboardRoutes } from './dashboards/embed-routes.js'
 import { dataSourceRoutes } from './data-sources/routes.js'
 import { deploymentRoutes } from './deployments/routes.js'
 import { datasetRoutes } from './datasets/routes.js'
@@ -62,6 +64,7 @@ export const apiModules: RoutePlugin[] = [
   workflowRoutes,
   alertRoutes,
   datasetRoutes,
+  analyticsRoutes,
   visualizationRoutes,
   dashboardRoutes,
   topologyRoutes,
@@ -90,6 +93,7 @@ export const apiModules: RoutePlugin[] = [
 export const rootModules: RoutePlugin[] = [
   healthRoutes,
   sharedDashboardRoutes,
+  embedDashboardRoutes,
   endpointRuntimeRoutes,
   mockRuntimeRoutes,
   // PLAN_11 R6 §30 — per-release static assets, served to browsers at the root

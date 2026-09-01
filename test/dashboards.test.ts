@@ -585,7 +585,9 @@ describe('dashboards (§10.1–10.2)', () => {
     expect(fresh.statusCode).toBe(200)
   })
 
-  it('answers export with the 501 stub (plan 17)', async () => {
+  // PLAN_12 §2.1 — export was removed from the product, not deferred: the route
+  // is gone, so the path 404s like any other unrouted URL.
+  it('no longer routes dashboard export', async () => {
     const res = await app.inject(
       asActor(owner, {
         method: 'POST',
@@ -593,8 +595,7 @@ describe('dashboards (§10.1–10.2)', () => {
         payload: { format: 'png' },
       }),
     )
-    expect(res.statusCode).toBe(501)
-    expect(res.json().error.code).toBe('not_implemented')
+    expect(res.statusCode).toBe(404)
   })
 
   it('returns alert events as annotations (deployments arrive with plan 10)', async () => {

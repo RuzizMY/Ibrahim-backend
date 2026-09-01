@@ -1577,7 +1577,7 @@ Create a deploy target.
 - **Path params:** none
 - **Query:** none
 - **Body:** `name` (string 1–200), `type` (enum target types), `config` (record, default `{}`), `secrets` (partial object, default `{}`) with optional `kubeconfig` (string ≤256KB), `sshKey` (string ≤64KB), `sshPassword` (string ≤1024), `token` (string ≤4096).
-- **Response:** 201, serialized target (secret keys reflect the submitted `secrets` object).
+- **Response:** 201, serialized target (secret keys reflect the submitted `secrets` object; `isDefault` is true when this is the workspace's first target).
 - **Notes:** Per-type validation on create: `kubernetes` requires `secrets.kubeconfig`; `ssh` requires `config.host` + `config.user` and one of `secrets.sshKey`/`secrets.sshPassword`; `vercel`/`railway` require `secrets.token`; `agent` requires `config.nodeId` (an enrolled Fleet Agent node) and takes **no secret** — the node's enrollment is the credential. Non-empty secret strings are written to the vault under (`deployment`, targetId, key).
 
 #### `GET /api/v1/deploy-targets/:id`
@@ -1614,6 +1614,15 @@ Test connectivity/credentials for a target via its driver.
 - **Body:** none
 - **Response:** driver test result object (includes `ok`).
 - **Notes:** Reads all target secrets from the vault (`vault.getAll('deployment', id)`) and passes them to the type-specific deploy driver's `test`.
+
+#### `POST /api/v1/deploy-targets/:id/default`
+Make this the workspace's default deploy target.
+- **Auth:** editor + `write:deployments`
+- **Path params:** `id`
+- **Query:** none
+- **Body:** none
+- **Response:** serialized target with `isDefault: true`.
+- **Notes:** At most one target per workspace may hold the flag — a partial unique index enforces it, and the switch clears every other row in the same transaction. The first target a workspace creates gets the flag automatically. `POST /applications` and `POST /applications/:id/environments` fall back to it when no `targetId` is given, and `provisionApplication` falls back to it (writing the choice onto the environment) for applications created before the wizard asked. Resolution order: the flagged target, else the workspace's only target, else none.
 
 #### `POST /api/v1/deploy-targets/:id/approve-script`
 Approve one service's deploy script for a Fleet Agent target (dual control).

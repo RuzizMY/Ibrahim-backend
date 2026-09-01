@@ -24,6 +24,33 @@ export async function loadTarget(workspaceId: string, id: string): Promise<Deplo
   return row
 }
 
+/**
+ * Where this workspace deploys when nobody said.
+ *
+ * A hosted platform never asks "which machine" because it owns them all. We own
+ * none, so the host has to be named — but naming it once per WORKSPACE is enough,
+ * and asking on every New Application wizard was the actual defect: an app made
+ * without an answer had `targetId: null` on every environment and its first
+ * Deploy could only fail.
+ *
+ * The flagged default wins. Failing that, a workspace with exactly one target has
+ * only one possible answer, so it is not a guess — and a workspace with several
+ * and no flag gets `null`, because picking one for the user there WOULD be a guess.
+ */
+export async function resolveDefaultTargetId(workspaceId: string): Promise<string | null> {
+  // flag first, so two rows are enough to answer both questions: is one flagged,
+  // and is there more than one at all
+  const rows = await db
+    .select({ id: deployTargets.id, isDefault: deployTargets.isDefault })
+    .from(deployTargets)
+    .where(eq(deployTargets.workspaceId, workspaceId))
+    .orderBy(desc(deployTargets.isDefault), deployTargets.createdAt)
+    .limit(2)
+  if (rows.length === 0) return null
+  if (rows[0]!.isDefault) return rows[0]!.id
+  return rows.length === 1 ? rows[0]!.id : null
+}
+
 export async function loadServiceDeploy(workspaceId: string, id: string): Promise<ServiceDeployRow> {
   const [row] = await db
     .select()

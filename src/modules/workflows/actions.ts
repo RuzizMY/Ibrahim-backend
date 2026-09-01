@@ -16,6 +16,8 @@ import { runOperation } from '../k8s/ops.js'
 import { K8S_VERBS, OPERATION_SCHEMAS, type K8sVerb, type OperationInput } from '../k8s/schemas.js'
 import type { ClusterRow } from '../k8s/client.js'
 import { runSupportAiOp, runSupportOp, type SupportAiOpSpec, type SupportOpSpec } from '../support/workflow-actions.js'
+import { buildDigest, deliverDigest, digestSpecSchema } from '../dashboards/digest.js'
+import { workflows } from '../../db/schema/workflows.js'
 import type { WorkflowAction } from './schemas.js'
 import { renderTemplate, type TemplateContext } from './templates.js'
 
@@ -114,6 +116,22 @@ export function renderAction(action: WorkflowAction, tpl: TemplateContext): Rend
           ...(action.assigneeId ? { assigneeId: action.assigneeId } : {}),
           ...(action.status ? { status: action.status } : {}),
           ...(action.priority ? { priority: action.priority } : {}),
+        },
+      }
+    }
+    case 'report': {
+      // Render validates and templates; it does NOT run the panels. A dry run
+      // must not mail anybody, and reading a dashboard is the cheap half —
+      // holding both here would make the preview the expensive one.
+      return {
+        type: 'report',
+        preview: {
+          dashboardId: action.dashboardId,
+          panelIds: action.panelIds,
+          channels: action.channels.map((c) => c.sourceId),
+          subject: renderTemplate(action.subject, tpl),
+          intro: renderTemplate(action.template, tpl),
+          ...(action.dashboardUrl ? { dashboardUrl: action.dashboardUrl } : {}),
         },
       }
     }
@@ -270,6 +288,43 @@ export async function dispatchAction(
         tpl.workflow.name,
       )
       return { delivered: true, detail }
+    }
+    case 'report': {
+      /**
+       * PLAN_12 D6 §20. The digest runs as the workflow's AUTHOR, read off the
+       * workflow row at send time — the PLAN_10 `investigate` precedent, and
+       * what stops a schedule from outliving the access of the person who set
+       * it up. The row policies that apply are theirs, today.
+       */
+      const [row] = await db
+        .select({ createdBy: workflows.createdBy })
+        .from(workflows)
+        .where(eq(workflows.id, tpl.workflow.id))
+        .limit(1)
+      if (!row?.createdBy) {
+        throw errors.badRequest(
+          'no_report_author',
+          'a scheduled report runs as the workflow author, and this workflow has none',
+        )
+      }
+      const spec = digestSpecSchema.parse(rendered.preview)
+      // Same lazy per-process connection the node-command path uses; the
+      // digest needs one only because the analytics result cache lives there.
+      const digest = await buildDigest(commandRedis(), workspaceId, spec, row.createdBy)
+      const results = await deliverDigest(workspaceId, digest, action.channels)
+      const failed = results.filter((r) => !r.delivered)
+      if (failed.length === results.length) {
+        throw new Error(`report delivered to nobody: ${failed[0]?.detail ?? 'no channels'}`)
+      }
+      return {
+        delivered: true,
+        detail: {
+          dashboardId: digest.dashboardId,
+          panels: digest.values.length,
+          link: digest.link,
+          channels: results,
+        },
+      }
     }
     case 'support_ai': {
       /**

@@ -9,7 +9,7 @@ import { DEFAULT_LIMIT, MAX_LIMIT, decodeCursor, toPage } from '../../lib/pagina
 import { loadSource } from '../data-sources/service.js'
 import { TABULAR_SOURCE_TYPES, loadDataset } from '../datasets/service.js'
 import { createVizSchema, patchVizSchema, queryModeError, vizDataBodySchema } from './schemas.js'
-import { loadViz, vizData, type VisualizationRow } from './service.js'
+import { loadViz, serializeVizData, vizData, type VisualizationRow } from './service.js'
 
 /** Visualizations CRUD + data endpoint (§10.2). Reads Viewer+, writes Editor+. */
 
@@ -32,6 +32,9 @@ const serializeViz = (row: VisualizationRow) => ({
   seriesKeys: row.seriesKeys,
   compare: row.compare,
   graph: row.graph,
+  // PLAN_12 D2 — how it is drawn (§11) and what it asks (the D0 query model)
+  config: row.config ?? {},
+  query: row.query ?? null,
   createdBy: row.createdBy,
   createdAt: row.createdAt,
   updatedAt: row.updatedAt,
@@ -40,7 +43,7 @@ const serializeViz = (row: VisualizationRow) => ({
 /** Referential validation: dataset must exist in-workspace, custom source must be tabular. */
 async function validateRefs(
   workspaceId: string,
-  viz: { queryMode: 'dataset' | 'custom'; datasetId?: string | null; sourceId?: string | null },
+  viz: { queryMode: 'dataset' | 'custom' | 'static'; datasetId?: string | null; sourceId?: string | null },
 ): Promise<void> {
   if (viz.queryMode === 'dataset' && viz.datasetId) await loadDataset(workspaceId, viz.datasetId)
   if (viz.queryMode === 'custom' && viz.sourceId) {
@@ -150,12 +153,19 @@ export async function visualizationRoutes(app: FastifyInstance): Promise<void> {
     return reply.status(204).send()
   })
 
-  // §10.2: { variables?, timeRange? } → { fields, rows }
+  // §10.2: { variables?, timeRange?, page? } → { fields, rows, … }
   app.post('/visualizations/:id/data', { preHandler: read }, async (req) => {
     const { id } = req.params as { id: string }
     const body = vizDataBodySchema.parse(req.body ?? {})
     const viz = await loadViz(req.workspaceId!, id)
-    const result = await vizData(app.redis, req.workspaceId!, viz, body.variables, body.timeRange)
-    return { fields: result.fields, rows: result.rows }
+    if (body.page && !viz.query) {
+      throw errors.badRequest('not_pageable', 'This visualization has no query model to page through')
+    }
+    const result = await vizData(app.redis, req.workspaceId!, viz, body.variables, body.timeRange, {
+      security: { userId: req.auth!.userId, role: (req.memberRole ?? null) as never },
+      page: body.page,
+      userId: req.auth!.userId,
+    })
+    return serializeVizData(result)
   })
 }

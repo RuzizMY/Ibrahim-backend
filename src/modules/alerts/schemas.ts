@@ -180,7 +180,66 @@ const tracesQuerySchema = z.object({
 })
 export type TracesAlertQuery = z.infer<typeof tracesQuerySchema>
 
+/**
+ * PLAN_12 D6 §21 — an alert over the analytics semantic layer.
+ *
+ * The rule IS a query model, so a threshold on "revenue this hour" is the same
+ * object a chart sends and goes through the same planner, the same compiler and
+ * the same read-only proxy. There is no `sourceId`: the DATASET names the
+ * source, which is also why one rule cannot be pointed at a connection its
+ * dataset does not use.
+ *
+ * Deliberately no anomaly kind. The honest version needs a baseline model, and
+ * a fabricated baseline is worse than no baseline — a rule that fires on noise
+ * is a rule people mute.
+ */
+export const analyticsQueryConditionSchema = z.object({
+  kind: z.literal('analytics'),
+  datasetId: z.string().uuid(),
+  /** a semantic field key; the metric collapsed to the compared scalar */
+  metric: z.string().min(1).max(128),
+  agg: z.enum(['sum', 'count', 'count_distinct', 'avg', 'min', 'max', 'median']).optional(),
+  /** structured filters, resolved by the planner like any chart's */
+  filters: z
+    .array(
+      z.object({
+        field: z.string().min(1).max(128),
+        operator: z.enum([
+          'equals',
+          'not_equals',
+          'in',
+          'not_in',
+          'contains',
+          'starts_with',
+          'gt',
+          'gte',
+          'lt',
+          'lte',
+          'between',
+          'is_null',
+          'is_not_null',
+        ]),
+        value: z
+          .union([z.string().max(1000), z.number(), z.boolean(), z.array(z.union([z.string().max(1000), z.number(), z.boolean()])).max(200)])
+          .optional(),
+      }),
+    )
+    .max(20)
+    .default([]),
+  /** a date/datetime field the window is measured on — required for `window` */
+  timeField: z.string().min(1).max(128).optional(),
+  /** lookback, applied on `timeField`; omitted ⇒ the dataset's whole result */
+  window: durationField.optional(),
+  /**
+   * Compare against the same window one period earlier and alert on the change
+   * rather than the level (§21's "percentage change"). `percent` is the signed
+   * percentage change; `absolute` is the difference.
+   */
+  compare: z.enum(['none', 'percent', 'absolute']).default('none'),
+})
+
 export const conditionQuerySchema = z.discriminatedUnion('kind', [
+  analyticsQueryConditionSchema,
   k8sQuerySchema,
   workflowQuerySchema,
   logsQuerySchema,
@@ -220,12 +279,14 @@ export const conditionQuerySchema = z.discriminatedUnion('kind', [
 ])
 
 /**
- * Query kinds that read a store the platform collected itself. They carry no
- * `sourceId`, and every gate that asks "which data source does this rule use?"
- * must consult this one list — `metric` alone was already wrong for `k8s` and
- * `workflow`, and logs/traces make three.
+ * Query kinds that carry no `sourceId` of their own, and every gate that asks
+ * "which data source does this rule use?" must consult this one list — `metric`
+ * alone was already wrong for `k8s` and `workflow`, logs/traces made three, and
+ * D6's `analytics` makes six. Most read a store the platform collected itself;
+ * `analytics` reads a customer source, but names it through its DATASET, so a
+ * `sourceId` beside it would be a second answer to the same question.
  */
-export const OWN_STORE_QUERY_KINDS = ['metric', 'k8s', 'workflow', 'logs', 'traces'] as const
+export const OWN_STORE_QUERY_KINDS = ['metric', 'k8s', 'workflow', 'logs', 'traces', 'analytics'] as const
 
 export const OPERATORS = ['>', '>=', '<', '<=', '==', '!='] as const
 export type Operator = (typeof OPERATORS)[number]
@@ -256,6 +317,22 @@ export const conditionSchema = z
         code: z.ZodIssueCode.custom,
         path: ['query', 'field'],
         message: 'a distinct condition needs the field it counts distinct values of',
+      })
+    }
+    // A window with nothing to measure it on would silently become "all time",
+    // and a rule that quietly widens its own window is the one nobody catches.
+    if (c.query.kind === 'analytics' && c.query.window && !c.query.timeField) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['query', 'timeField'],
+        message: 'a window needs the date field it is measured on',
+      })
+    }
+    if (c.query.kind === 'analytics' && c.query.compare !== 'none' && !c.query.window) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['query', 'window'],
+        message: 'comparing against the previous period needs a window to compare',
       })
     }
     if (c.query.kind === 'k8s' && c.query.check === 'version-below' && !c.query.minVersion) {

@@ -137,6 +137,36 @@ export const actionSchema = z.discriminatedUnion('type', [
     caseId: templateField.default('{{ctx.caseId}}'),
     modelId: z.string().uuid().optional(),
   }),
+  /**
+   * PLAN_12 D6 §20 — the scheduled report, delivered as a DIGEST.
+   *
+   * PLAN_12_IMPLT §2.1 removed server-side export, so there is no PDF and no
+   * spreadsheet to attach. What this sends instead is the numbers themselves:
+   * the dashboard's summary panels are run server-side on the cron, their
+   * values are rendered inline in the message, and a link goes back to the
+   * dashboard for anything a paragraph cannot hold. Smaller than the promise
+   * PLAN_12 made, and honest about what the platform can actually produce.
+   *
+   * The panels run as the workflow's AUTHOR, with the row policies they hold
+   * today — the precedent PLAN_10's `investigate` set. A digest can therefore
+   * never show a recipient rows the person who scheduled it could not see.
+   */
+  z.object({
+    type: z.literal('report'),
+    dashboardId: z.string().uuid(),
+    /** limit the digest to these panel ids; empty ⇒ every panel that yields a number */
+    panelIds: z.array(z.string().max(64)).max(20).default([]),
+    /** notification connectors, exactly the shape an alert's channels take */
+    channels: z
+      .array(z.object({ sourceId: z.string().uuid(), to: z.array(z.string().email()).max(50).default([]) }))
+      .min(1)
+      .max(10),
+    subject: templateField.default('{{workflow.name}}'),
+    /** prepended to the rendered values; the numbers follow */
+    template: templateField.default(''),
+    /** absolute base for the link back — falls back to APP_ORIGIN */
+    dashboardUrl: z.string().url().max(2048).optional(),
+  }),
 ])
 
 export type WorkflowAction = z.infer<typeof actionSchema>

@@ -1,0 +1,2 @@
+ALTER TABLE "ibrahim"."dashboards" ADD COLUMN "pages" jsonb DEFAULT '[]'::jsonb NOT NULL;--> statement-breakpoint
+ALTER TABLE "ibrahim"."dashboards" ADD COLUMN "filters" jsonb DEFAULT '[]'::jsonb NOT NULL;

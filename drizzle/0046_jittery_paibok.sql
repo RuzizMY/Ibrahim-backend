@@ -1,0 +1,2 @@
+ALTER TABLE "ibrahim"."deploy_targets" ADD COLUMN "is_default" boolean DEFAULT false NOT NULL;--> statement-breakpoint
+CREATE UNIQUE INDEX "deploy_targets_ws_default_idx" ON "ibrahim"."deploy_targets" USING btree ("workspace_id") WHERE "ibrahim"."deploy_targets"."is_default";

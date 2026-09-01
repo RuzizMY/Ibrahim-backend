@@ -24,6 +24,8 @@ export interface EsSearchRequest {
   size?: number
   sort?: unknown
   timeRange?: TimeRange
+  /** aggregation tree, passed through untouched (PLAN_12 D0) */
+  aggs?: unknown
 }
 
 const MAX_SIZE = 10_000
@@ -37,6 +39,9 @@ export async function searchEs(source: Source, secrets: Secrets, req: EsSearchRe
     from: req.from,
     size: Math.min(req.size ?? 100, MAX_SIZE),
     ...(req.sort !== undefined ? { sort: req.sort as never } : {}),
+    // PLAN_12 D0 — the analytics planner compiles group-bys to aggregations and
+    // reads them back from the same response Discover already uses.
+    ...(req.aggs !== undefined ? { aggregations: req.aggs as never } : {}),
     query: query as never,
   })
 }

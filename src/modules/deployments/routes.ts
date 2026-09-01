@@ -1,5 +1,5 @@
 import type { FastifyInstance, preHandlerHookHandler } from 'fastify'
-import { and, desc, eq, lt, or } from 'drizzle-orm'
+import { and, desc, eq, lt, ne, or } from 'drizzle-orm'
 import { z } from 'zod'
 import { db } from '../../db/index.js'
 import { deployments, deployTargets, envVars, secretGroups, servicesDeploy } from '../../db/schema/deployments.js'
@@ -62,6 +62,8 @@ const serializeTarget = (row: DeployTargetRow, secretKeys: string[]) => ({
   name: row.name,
   type: row.type,
   config: row.config,
+  /** where this workspace deploys when an application did not say */
+  isDefault: row.isDefault,
   /** write-only material — presence flags only (§13.4) */
   secrets: Object.fromEntries(secretKeys.map((key) => [key, { set: true }])),
   createdBy: row.createdBy,
@@ -210,6 +212,14 @@ export async function deploymentRoutes(app: FastifyInstance): Promise<void> {
   app.post('/deploy-targets', { preHandler: write }, async (req, reply) => {
     const body = createTargetSchema.parse(req.body)
     validateTargetInput(body.type, body.config, body.secrets, true)
+    // The first target a workspace creates is where it deploys — there is nothing
+    // else it could mean, and making that explicit here is what lets the New
+    // Application wizard stop asking.
+    const existing = await db
+      .select({ id: deployTargets.id })
+      .from(deployTargets)
+      .where(eq(deployTargets.workspaceId, req.workspaceId!))
+      .limit(1)
     const [row] = await db
       .insert(deployTargets)
       .values({
@@ -217,6 +227,7 @@ export async function deploymentRoutes(app: FastifyInstance): Promise<void> {
         name: body.name,
         type: body.type,
         config: body.config,
+        isDefault: existing.length === 0,
         createdBy: req.auth!.userId,
       })
       .returning()
@@ -266,6 +277,31 @@ export async function deploymentRoutes(app: FastifyInstance): Promise<void> {
     await db.delete(deployTargets).where(and(eq(deployTargets.id, id), eq(deployTargets.workspaceId, req.workspaceId!)))
     await audit(req, 'deploy_target.delete', 'deploy_target', id, { name: target.name })
     return reply.status(204).send()
+  })
+
+  /**
+   * Make this the workspace's default deploy target — where an application goes
+   * when nobody named one. Exactly one row may hold the flag (partial unique
+   * index), so the switch clears the others in the same transaction rather than
+   * leaving two rows both claiming to be the default.
+   */
+  app.post('/deploy-targets/:id/default', { preHandler: write }, async (req) => {
+    const { id } = req.params as { id: string }
+    const target = await loadTarget(req.workspaceId!, id)
+    const row = await db.transaction(async (tx) => {
+      await tx
+        .update(deployTargets)
+        .set({ isDefault: false })
+        .where(and(eq(deployTargets.workspaceId, req.workspaceId!), ne(deployTargets.id, id)))
+      const [updated] = await tx
+        .update(deployTargets)
+        .set({ isDefault: true })
+        .where(and(eq(deployTargets.id, id), eq(deployTargets.workspaceId, req.workspaceId!)))
+        .returning()
+      return updated
+    })
+    await audit(req, 'deploy_target.set_default', 'deploy_target', id, { name: target.name })
+    return serializeTarget(row ?? target, (await vault.listKeys('deployment', id)).map((k) => k.key))
   })
 
   /**

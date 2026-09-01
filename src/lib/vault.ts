@@ -92,6 +92,8 @@ export type SecretOwnerType =
   | 'cluster'
   /** workspace-scoped platform keys — e.g. the agent command signing keypair (PLAN_2 §2.2) */
   | 'workspace'
+  /** PLAN_12 D4 §18 — an embed's HMAC signing key; the host mints tokens with it */
+  | 'dashboard_embed'
 
 export const vault = {
   async put(workspaceId: string, ownerType: SecretOwnerType, ownerId: string, key: string, plaintext: string): Promise<void> {
