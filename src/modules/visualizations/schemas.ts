@@ -44,14 +44,56 @@ export const PANEL_TYPES = ['kpi', 'gauge', 'table', 'pivot', 'leaderboard'] as 
 /** D2 furniture — no dataset, no query, no data path. */
 export const STATIC_TYPES = ['text', 'image', 'divider', 'iframe'] as const
 
-export const VIZ_TYPES = [...CHART_TYPES, ...PANEL_TYPES, ...STATIC_TYPES] as const
+/**
+ * A panel that reads the PLATFORM rather than a dataset: monitored services,
+ * applications, workflow runs, support cases. It names no dataset and no data
+ * source, because the thing it reads is this product — the panel asks the same
+ * module APIs the dedicated screens ask, with the caller's own identity, so it
+ * can never widen what a reader could already open. One type, not eight: which
+ * rollup it draws lives in `config.platform.panel`, so a ninth panel is a
+ * frontend entry and never a migration.
+ */
+export const PLATFORM_TYPES = ['platform'] as const
+
+export const VIZ_TYPES = [...CHART_TYPES, ...PANEL_TYPES, ...STATIC_TYPES, ...PLATFORM_TYPES] as const
 
 export type VizType = (typeof VIZ_TYPES)[number]
 
 const STATIC_TYPE_SET = new Set<string>(STATIC_TYPES)
+const SELF_SOURCED_TYPE_SET = new Set<string>([...STATIC_TYPES, ...PLATFORM_TYPES])
 
 /** A static panel resolves no data; everything else does. */
 export const isStaticVizType = (type: string): boolean => STATIC_TYPE_SET.has(type)
+
+/**
+ * Types the panel-data path never runs for: furniture draws itself, and a
+ * platform panel fetches its own module API. Both are stored `queryMode:
+ * 'static'` — "this panel resolves nothing through the planner".
+ */
+export const isSelfSourcedVizType = (type: string): boolean => SELF_SOURCED_TYPE_SET.has(type)
+
+/** The rollups a `platform` panel can draw. Mirrored by the frontend registry. */
+export const PLATFORM_PANELS = [
+  'service-health',
+  'service-focus',
+  'app-installs',
+  'deployments',
+  'workflow-runs',
+  'workflow-kpis',
+  'support-inbox',
+  'support-sla',
+  // Applications, Fleet Agents and Kubernetes. The two `*-metrics` rollups read
+  // ONE entity's series and carry its id in the config beside the panel name —
+  // the id is the panel's own scope, not something a request supplies, which is
+  // D3's "a request carries values, never structure" applied to a rollup.
+  'app-health',
+  'app-metrics',
+  'fleet-nodes',
+  'fleet-metrics',
+  'k8s-clusters',
+] as const
+
+export type PlatformPanelId = (typeof PLATFORM_PANELS)[number]
 
 export const graphMappingSchema = z.object({
   sourceKey: z.string().min(1).max(255),
@@ -210,6 +252,29 @@ export const vizPanelConfigSchema = z
     divider: z.object({ label: z.string().max(120).optional() }).strict().optional(),
     /** an iframe URL must be https — a dashboard config may not embed anything else */
     iframe: z.object({ url: z.string().url().max(2000).refine((u) => u.startsWith('https://'), 'iframe URLs must be https').optional() }).strict().optional(),
+
+    /**
+     * A `platform` panel: WHICH rollup, and how far back it looks. The panel id
+     * is an enum rather than free text because it names a renderer the frontend
+     * ships — an unknown value would store a panel nothing can draw.
+     */
+    platform: z
+      .object({
+        panel: z.enum(PLATFORM_PANELS),
+        range: z.enum(['15m', '1h', '6h', '24h', '7d']).optional(),
+        /**
+         * What the rollup is pinned to, when it reads one entity rather than
+         * the fleet. Each is optional and each rollup reads at most one: unset,
+         * the panel picks a sensible subject itself (the worst service, the
+         * first node) rather than refusing to draw.
+         */
+        serviceId: z.string().uuid().optional(),
+        appId: z.string().uuid().optional(),
+        nodeId: z.string().uuid().optional(),
+        clusterId: z.string().uuid().optional(),
+      })
+      .strict()
+      .optional(),
   })
   .strict()
 
@@ -293,19 +358,23 @@ type QueryModeFields = {
 
 /**
  * queryMode=dataset needs datasetId; queryMode=custom needs sourceId +
- * customQuery; queryMode=static needs neither and is the ONLY mode a static
- * type may take — a text panel pointed at a dataset would be a panel whose
- * stored shape says it reads data it will never draw.
+ * customQuery; queryMode=static needs neither and is the ONLY mode a
+ * self-sourced type may take — a text panel pointed at a dataset would be a
+ * panel whose stored shape says it reads data it will never draw, and a
+ * platform panel pointed at one would claim a source it never asks.
  */
 export function queryModeError(viz: QueryModeFields): string | null {
-  const isStatic = viz.type !== undefined && isStaticVizType(viz.type)
-  if (isStatic !== (viz.queryMode === 'static')) {
-    return isStatic
-      ? 'a text/image/divider/iframe panel must use queryMode "static"'
-      : 'queryMode "static" is only valid for a text, image, divider or iframe panel'
+  const selfSourced = viz.type !== undefined && isSelfSourcedVizType(viz.type)
+  if (selfSourced !== (viz.queryMode === 'static')) {
+    return selfSourced
+      ? 'a text/image/divider/iframe/platform panel must use queryMode "static"'
+      : 'queryMode "static" is only valid for a text, image, divider, iframe or platform panel'
   }
   if (viz.queryMode === 'static') {
     if (viz.query) return 'a static panel cannot carry a query model'
+    if (viz.datasetId || viz.sourceId || viz.customQuery) {
+      return 'a static panel carries no dataset, data source or query'
+    }
     return null
   }
   if (viz.queryMode === 'dataset' && !viz.datasetId) return 'datasetId is required when queryMode is "dataset"'
@@ -323,6 +392,15 @@ export function queryModeError(viz: QueryModeFields): string | null {
 export const createVizSchema = vizConfigBaseSchema.superRefine((viz, ctx) => {
   const err = queryModeError(viz)
   if (err) ctx.addIssue({ code: z.ZodIssueCode.custom, message: err })
+  // A platform panel with no `config.platform.panel` names no rollup, so
+  // nothing could draw it. Refused at write time rather than stored blank.
+  if (viz.type === 'platform' && !viz.config?.platform?.panel) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['config', 'platform', 'panel'],
+      message: 'a platform panel must name which rollup it draws',
+    })
+  }
 })
 
 export const patchVizSchema = vizConfigBaseSchema.partial()

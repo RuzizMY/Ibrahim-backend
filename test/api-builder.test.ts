@@ -342,6 +342,45 @@ describe('api collections', () => {
     expect(echoed.auth).toBe('Bearer echo-token')
   })
 
+  it('sends an ad-hoc request with nothing stored behind it', async () => {
+    // The API catalog's "Try it" has no collection item to name — reading a spec
+    // must not write a request into a collection as the price of exercising it.
+    const res = await app.inject(
+      asActor(owner, {
+        method: 'POST',
+        url: '/api/v1/api-requests/send',
+        payload: {
+          method: 'POST',
+          url: `http://127.0.0.1:${mockPort}/echo`,
+          headers: [{ name: 'X-Try', value: '{{tag}}', enabled: true }],
+          query: [{ name: 'q', value: '1', enabled: true }],
+          body: '{"hello":"adhoc"}',
+          auth: { type: 'bearer', token: '{{tok}}' },
+          variables: { tag: 'catalog', tok: 'adhoc-token' },
+        },
+      }),
+    )
+    expect(res.statusCode).toBe(200)
+    const body = res.json()
+    expect(body.status).toBe(200)
+    const echoed = JSON.parse(body.body)
+    expect(echoed.method).toBe('POST')
+    expect(echoed.echo).toBe('{"hello":"adhoc"}')
+    expect(echoed.auth).toBe('Bearer adhoc-token')
+  })
+
+  it('SSRF guard applies to an ad-hoc send too', async () => {
+    const res = await app.inject(
+      asActor(owner, {
+        method: 'POST',
+        url: '/api/v1/api-requests/send',
+        payload: { method: 'GET', url: 'http://169.254.169.254/latest/meta-data' },
+      }),
+    )
+    expect(res.statusCode).toBe(403)
+    expect(res.json().error.code).toBe('ssrf_blocked')
+  })
+
   it('SSRF guard denies non-allowlisted private targets', async () => {
     const items = [
       {

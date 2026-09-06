@@ -50,7 +50,7 @@ const limitField = (description: string) => ({
   description,
 })
 
-const limitSchema = z.coerce.number().int().min(1).max(500).optional()
+const limitSchema = z.coerce.number().int().min(1).transform((n) => Math.min(n, 1_000)).optional()
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 

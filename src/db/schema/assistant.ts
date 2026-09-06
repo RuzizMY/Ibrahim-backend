@@ -165,6 +165,79 @@ export const assistantContextDocuments = dbSchema.table(
 )
 
 /**
+ * DB-managed knowledge roots for the assistant indexer.
+ *
+ * Credentials are deliberately not here. Filesystem roots name paths mounted into
+ * the worker, and object-storage roots use provider credentials from deployment
+ * config; the row only says which bucket/prefix belongs to this workspace.
+ */
+export const assistantContextSources = dbSchema.table(
+  'assistant_context_sources',
+  {
+    id: id(),
+    workspaceId: uuid('workspace_id').notNull(),
+    name: text('name').notNull(),
+    kind: text('kind').notNull().default('filesystem'),
+    source: text('source').notNull().default('repo'),
+    memoryTier: text('memory_tier').notNull().default('semantic'),
+    enabled: boolean('enabled').notNull().default(true),
+    visibility: text('visibility').notNull().default('internal'),
+    pinned: boolean('pinned').notNull().default(false),
+    priority: integer('priority').notNull().default(0),
+    staleAfterDays: integer('stale_after_days'),
+    reindexEveryHours: integer('reindex_every_hours'),
+    config: jsonb('config').notNull().default({}),
+    lastIndexedAt: timestamp('last_indexed_at', { withTimezone: true, mode: 'string' }),
+    lastError: text('last_error'),
+    createdBy: uuid('created_by'),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (t) => [
+    index('assistant_context_sources_ws_enabled_idx').on(t.workspaceId, t.enabled),
+    uniqueIndex('assistant_context_sources_ws_name_idx').on(t.workspaceId, t.name),
+  ],
+)
+
+/**
+ * Governed procedural memory. A skill is a reusable playbook the assistant may
+ * retrieve; publishing indexes a rendered copy into assistant_context_documents.
+ * It is not executable code and never grants tool authority.
+ */
+export const assistantSkills = dbSchema.table(
+  'assistant_skills',
+  {
+    id: id(),
+    workspaceId: uuid('workspace_id').notNull(),
+    title: text('title').notNull(),
+    description: text('description').notNull().default(''),
+    trigger: text('trigger').notNull().default(''),
+    steps: jsonb('steps').notNull().default([]),
+    tools: jsonb('tools').notNull().default([]),
+    tags: jsonb('tags').notNull().default([]),
+    sourceRefs: jsonb('source_refs').notNull().default([]),
+    status: text('status').notNull().default('draft'),
+    version: integer('version').notNull().default(1),
+    confidence: integer('confidence').notNull().default(50),
+    uses: integer('uses').notNull().default(0),
+    successes: integer('successes').notNull().default(0),
+    failures: integer('failures').notNull().default(0),
+    lastUsedAt: timestamp('last_used_at', { withTimezone: true, mode: 'string' }),
+    createdFrom: jsonb('created_from'),
+    publishedBy: uuid('published_by'),
+    publishedAt: timestamp('published_at', { withTimezone: true, mode: 'string' }),
+    archivedAt: timestamp('archived_at', { withTimezone: true, mode: 'string' }),
+    createdBy: uuid('created_by'),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (t) => [
+    index('assistant_skills_ws_status_idx').on(t.workspaceId, t.status),
+    index('assistant_skills_ws_updated_idx').on(t.workspaceId, t.updatedAt),
+  ],
+)
+
+/**
  * PLAN_9 N6 — an intent record, not an authority.
  *
  * The assistant proposing a change writes one of these and stops. Approving it
@@ -220,6 +293,16 @@ export const assistantSettings = dbSchema.table(
     allowCloudModels: boolean('allow_cloud_models').notNull().default(false),
     maxToolCallsPerTurn: integer('max_tool_calls_per_turn').notNull().default(5),
     maxContextChunks: integer('max_context_chunks').notNull().default(8),
+    /**
+     * How much of a tool's result may reach the prompt. All three are NULLABLE and
+     * null is the shipped behaviour: the deployment's own `ASSISTANT_*` env values
+     * apply, exactly as they did before these columns existed. A workspace sets one
+     * only when its model disagrees with the deployment default — a 128k-context
+     * model can afford more than the 8B the operator sized the env for.
+     */
+    toolStringLimit: integer('tool_string_limit'),
+    maxToolResultRows: integer('max_tool_result_rows'),
+    maxToolOutputBytes: integer('max_tool_output_bytes'),
     enabled: boolean('enabled').notNull().default(true),
     /**
      * PLAN_9 N5 (§17 "prompt and response logs must support retention controls").

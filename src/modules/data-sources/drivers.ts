@@ -175,6 +175,26 @@ async function pingByType(type: string, config: Config, secrets: Secrets): Promi
       const body = (await res.json().catch(() => ({}))) as { data?: unknown[] }
       return `api key ok (${body.data?.length ?? 0} verified domains)`
     }
+    case 'google_drive': {
+      if (!secrets.serviceAccountJson) throw new Error('a Google Drive source requires the `serviceAccountJson` secret')
+      // lazy import: google.ts reaches the vault and the sources table, and this
+      // module is imported by senders.ts for its Config types.
+      const { parseServiceAccount, mintAccessToken, googleGet } = await import('./google.js')
+      const sa = parseServiceAccount(secrets.serviceAccountJson)
+      const token = await mintAccessToken(sa)
+      // A service account starts with access to nothing, so counting files is
+      // the only ping that distinguishes "connected" from "connected and able
+      // to read something" — the second is what the user came for.
+      const listed = await googleGet<{ files?: unknown[] }>(
+        'https://www.googleapis.com/drive/v3/files?pageSize=1&fields=files(id)&supportsAllDrives=true&includeItemsFromAllDrives=true',
+        token,
+        'Drive',
+      )
+      const shared = (listed.files ?? []).length
+      return shared > 0
+        ? `service account ${sa.clientEmail} ok`
+        : `service account ${sa.clientEmail} authenticated, but no file is shared with it yet`
+    }
     default:
       throw new Error(`No driver for connector type "${type}" yet`)
   }

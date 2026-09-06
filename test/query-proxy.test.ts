@@ -636,3 +636,67 @@ describe('HTTP proxy + SSRF guard (§6.4, §22.4)', () => {
     expect(res.json().error.code).toBe('ssrf_blocked')
   })
 })
+
+// ---- egress allow-list (§22.4) ----------------------------------------------
+
+describe('egress allow-list', () => {
+  let entryId: string
+
+  it('an editor cannot widen what the server may fetch', async () => {
+    const res = await app.inject(
+      asActor(editor, { method: 'POST', url: '/api/v1/egress-allowlist', payload: { host: 'localhost' } }),
+    )
+    expect(res.statusCode).toBe(403)
+  })
+
+  it('an admin allows a loopback host; a viewer can read the list', async () => {
+    const res = await app.inject(
+      asActor(owner, { method: 'POST', url: '/api/v1/egress-allowlist', payload: { host: 'LOCALHOST' } }),
+    )
+    expect(res.statusCode).toBe(201)
+    // stored lowercase — the guard matches case-insensitively either way
+    expect(res.json().host).toBe('localhost')
+    entryId = res.json().id
+
+    const list = await app.inject(asActor(viewer, { method: 'GET', url: '/api/v1/egress-allowlist' }))
+    expect(list.statusCode).toBe(200)
+    expect(list.json().items.map((e: { host: string }) => e.host)).toContain('localhost')
+  })
+
+  it('allowing the same host twice is the same end state, not a conflict', async () => {
+    const res = await app.inject(
+      asActor(owner, { method: 'POST', url: '/api/v1/egress-allowlist', payload: { host: 'localhost' } }),
+    )
+    expect(res.statusCode).toBe(200)
+    expect(res.json().id).toBe(entryId)
+  })
+
+  it('link-local and cloud metadata can never be allow-listed', async () => {
+    for (const host of ['169.254.169.254', '169.254.0.0/16', 'metadata.google.internal', '169.0.0.0/8']) {
+      const res = await app.inject(
+        asActor(owner, { method: 'POST', url: '/api/v1/egress-allowlist', payload: { host } }),
+      )
+      expect(res.statusCode, host).toBe(400)
+      expect(res.json().error.code, host).toBe('host_refused')
+    }
+  })
+
+  it('a block wide enough to switch the guard off is refused', async () => {
+    const res = await app.inject(
+      asActor(owner, { method: 'POST', url: '/api/v1/egress-allowlist', payload: { host: '10.0.0.0/4' } }),
+    )
+    expect(res.statusCode).toBe(400)
+    expect(res.json().error.code).toBe('host_refused')
+  })
+
+  it('revoking removes it (and 404s the second time)', async () => {
+    const first = await app.inject(
+      asActor(owner, { method: 'DELETE', url: `/api/v1/egress-allowlist/${entryId}` }),
+    )
+    expect(first.statusCode).toBe(204)
+    const second = await app.inject(
+      asActor(owner, { method: 'DELETE', url: `/api/v1/egress-allowlist/${entryId}` }),
+    )
+    expect(second.statusCode).toBe(404)
+  })
+})

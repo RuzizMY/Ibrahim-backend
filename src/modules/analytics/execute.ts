@@ -3,11 +3,13 @@ import type { Redis } from 'ioredis'
 import { emitEvent, esClient } from '../../events/index.js'
 import { errors } from '../../lib/errors.js'
 import { loadSource } from '../data-sources/service.js'
-import { loadDataset } from '../datasets/service.js'
+import { loadFileRows } from '../datasets/source.js'
+import { datasetSourceOf, loadDataset } from '../datasets/service.js'
 import { queryProxy } from '../query-proxy/service.js'
 import { compileEs, flattenEs } from './es.js'
 import { loadCatalog, planFields, planQuery, type QueryPlan } from './plan.js'
 import type { PolicyEffect, SecurityContext } from './policy.js'
+import { executeOverRows } from './rows.js'
 import { compileSql, type SqlDialect } from './sql.js'
 import type { AnalyticsQuery } from './schemas.js'
 
@@ -65,7 +67,8 @@ const SQL_DIALECTS: Record<string, SqlDialect> = { postgresql: 'postgresql', mys
 function cacheKey(
   workspaceId: string,
   query: AnalyticsQuery,
-  datasetQuery: string,
+  /** the dataset's whole source object — a file's sheet or delimiter rotates the key too */
+  datasetQuery: unknown,
   policy: PolicyEffect,
 ): string {
   const scope =
@@ -146,7 +149,7 @@ async function loadJoinQueries(workspaceId: string, plan: QueryPlan): Promise<Ma
   const out = new Map<string, string>()
   for (const join of plan.joins) {
     const target = await loadDataset(workspaceId, join.targetDatasetId)
-    if (target.sourceId !== plan.dataset.sourceId) {
+    if (!target.sourceId || !plan.dataset.sourceId || target.sourceId !== plan.dataset.sourceId) {
       throw errors.badRequest(
         'cross_source_join',
         `join ${join.alias} points at a dataset on a different data source; joins must stay inside one source`,
@@ -170,10 +173,14 @@ export async function runAnalyticsQuery(
   const effective: AnalyticsQuery =
     opts.maxRows !== undefined ? { ...query, limit: Math.min(query.limit, opts.maxRows) } : query
   const plan = planQuery(effective, catalog)
-  const source = await loadSource(workspaceId, catalog.dataset.sourceId)
+  // PLAN_12 D0.2 — a dataset may have no connection at all. The source object
+  // decides which of the three compilers runs; everything above this line is
+  // identical for all of them, which is the point.
+  const datasetSource = datasetSourceOf(catalog.dataset)
+  const source = datasetSource.kind === 'connection' ? await loadSource(workspaceId, datasetSource.sourceId) : null
 
   const cache = catalog.dataset.cache as { ttlSeconds: number } | null
-  const key = cache ? cacheKey(workspaceId, effective, catalog.dataset.query, catalog.policy) : null
+  const key = cache ? cacheKey(workspaceId, effective, datasetSource, catalog.policy) : null
   if (key) {
     const cached = await redis.get(key).catch(() => null)
     if (cached) {
@@ -201,11 +208,28 @@ export async function runAnalyticsQuery(
   try {
     let result: Omit<AnalyticsResult, 'queryId' | 'fromCache'>
 
-    const dialect = SQL_DIALECTS[source.type]
-    if (dialect) {
+    if (datasetSource.kind !== 'connection') {
+      // The file compiler. There is nothing underneath a file to push the
+      // aggregation into, so it happens here — bounded by the row ceiling the
+      // reader enforces, and refusing (joins, calculated fields) whatever it
+      // cannot answer exactly.
+      const data = await loadFileRows(workspaceId, datasetSource)
+      const executed = executeOverRows(plan, data.rows, { now: opts.now })
+      result = {
+        fields,
+        rows: executed.rows,
+        rowCount: executed.rowCount,
+        truncated: executed.truncated,
+        elapsedMs: Date.now() - started,
+        ...(opts.explain
+          ? { sql: `aggregated in-process over ${data.rows.length} rows read from the ${datasetSource.kind} source` }
+          : {}),
+      }
+    } else if (SQL_DIALECTS[source!.type]) {
+      const dialect = SQL_DIALECTS[source!.type]!
       const joinQueries = await loadJoinQueries(workspaceId, plan)
       const compiled = compileSql(plan, dialect, { joinQueries, now: opts.now })
-      const res = await queryProxy.sql.execute(workspaceId, catalog.dataset.sourceId, {
+      const res = await queryProxy.sql.execute(workspaceId, datasetSource.sourceId, {
         query: compiled.text,
         params: compiled.params,
         maxRows: plan.limit,
@@ -218,9 +242,9 @@ export async function runAnalyticsQuery(
         elapsedMs: res.elapsedMs,
         ...(opts.explain ? { sql: compiled.text } : {}),
       }
-    } else if (source.type === 'elasticsearch') {
+    } else if (source!.type === 'elasticsearch') {
       const compiled = compileEs(plan)
-      const raw = (await queryProxy.es.search(workspaceId, catalog.dataset.sourceId, compiled.request)) as {
+      const raw = (await queryProxy.es.search(workspaceId, datasetSource.sourceId, compiled.request)) as {
         took?: number
         aggregations?: Record<string, unknown>
       }

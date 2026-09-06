@@ -7,7 +7,8 @@ import { closeDb } from '../src/db/index.js'
 import { closeAllPools } from '../src/modules/data-sources/pools.js'
 import { closeModelStore } from '../src/modules/models/storage.js'
 import { predictionDrivers, type ChatDelta, type ChatMessage } from '../src/modules/models/drivers.js'
-import { parsePromptedToolCall, redactAndClamp } from '../src/modules/assistant/executor.js'
+import { deploymentToolLimits, parsePromptedToolCall, redactAndClamp } from '../src/modules/assistant/executor.js'
+import { toolLimitsFor } from '../src/modules/assistant/service.js'
 import { providerMeta } from '../src/modules/models/providers.js'
 import { closeQueues } from '../src/queue/index.js'
 
@@ -1033,6 +1034,47 @@ describe('PLAN_9 N3 — result guards', () => {
     // capped, plus one line saying how much was dropped — never a silent cut
     expect(clamped.rows).toHaveLength(config.ASSISTANT_MAX_TOOL_RESULTS + 1)
     expect(clamped.rows.at(-1)).toContain('more items omitted')
+  })
+
+  it('clamps to the WORKSPACE numbers when it has them, and to the deployment when it does not', () => {
+    const settings = {
+      toolStringLimit: 10,
+      maxToolResultRows: 2,
+      maxToolOutputBytes: 5_000,
+    } as Parameters<typeof toolLimitsFor>[0]
+    const limits = toolLimitsFor(settings)
+    expect(limits).toEqual({ stringLimit: 10, maxResults: 2, maxOutputBytes: 5_000 })
+
+    const clamped = redactAndClamp(
+      { note: 'a'.repeat(100), rows: [1, 2, 3, 4] },
+      limits,
+    ) as { note: string; rows: unknown[] }
+    expect(clamped.note).toBe('a'.repeat(10) + '…[truncated]')
+    expect(clamped.rows).toHaveLength(3) // 2 rows + the line saying 2 were dropped
+    expect(clamped.rows.at(-1)).toBe('2 more items omitted')
+
+    // null on every column is what a workspace that never opened the drawer has,
+    // and it must land exactly on the deployment's own env values
+    const inherited = toolLimitsFor({
+      toolStringLimit: null,
+      maxToolResultRows: null,
+      maxToolOutputBytes: null,
+    } as Parameters<typeof toolLimitsFor>[0])
+    expect(inherited).toEqual(deploymentToolLimits())
+    expect(inherited).toEqual({
+      stringLimit: config.ASSISTANT_TOOL_STRING_LIMIT,
+      maxResults: config.ASSISTANT_MAX_TOOL_RESULTS,
+      maxOutputBytes: config.ASSISTANT_MAX_TOOL_OUTPUT_BYTES,
+    })
+
+    // one column set, two inherited — the fallback is per field, not all-or-nothing
+    const mixed = toolLimitsFor({
+      toolStringLimit: null,
+      maxToolResultRows: 7,
+      maxToolOutputBytes: null,
+    } as Parameters<typeof toolLimitsFor>[0])
+    expect(mixed.maxResults).toBe(7)
+    expect(mixed.stringLimit).toBe(config.ASSISTANT_TOOL_STRING_LIMIT)
   })
 
   it('parses only a strict single-object tool call', () => {

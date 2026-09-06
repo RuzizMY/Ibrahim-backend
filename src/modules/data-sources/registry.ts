@@ -101,6 +101,80 @@ export const CONNECTOR_REGISTRY: Record<string, ConnectorSpec> = {
     secretKeys: ['token'],
     hasDriver: true,
   },
+  aws_s3: {
+    category: 'data',
+    config: z
+      .object({
+        bucket: z.string().min(1),
+        region: str('us-east-1'),
+        prefix: str(),
+        endpoint: str(),
+        forcePathStyle: boolStr('false'),
+      })
+      .strict(),
+    secretKeys: ['accessKeyId', 'secretAccessKey', 'sessionToken'],
+    hasDriver: false,
+  },
+  cloudflare_r2: {
+    category: 'data',
+    config: z
+      .object({
+        accountId: z.string().min(1),
+        bucket: z.string().min(1),
+        prefix: str(),
+        endpoint: str(),
+      })
+      .strict(),
+    secretKeys: ['accessKeyId', 'secretAccessKey'],
+    hasDriver: false,
+  },
+  minio: {
+    category: 'data',
+    config: z
+      .object({
+        endpoint: z.string().url(),
+        bucket: z.string().min(1),
+        region: str('us-east-1'),
+        prefix: str(),
+        forcePathStyle: boolStr('true'),
+      })
+      .strict(),
+    secretKeys: ['accessKeyId', 'secretAccessKey'],
+    hasDriver: false,
+  },
+  supabase: {
+    category: 'data',
+    config: z
+      .object({
+        projectUrl: z.string().url(),
+        storageBucket: str(),
+        schema: str('public'),
+      })
+      .strict(),
+    secretKeys: ['anonKey', 'serviceRoleKey', 'databaseUrl', 'password'],
+    hasDriver: false,
+  },
+  /**
+   * Google Drive / Sheets as a dataset source. The credential is a
+   * service-account key: no OAuth redirect, no refresh token, and a token can
+   * be minted on a schedule with nobody there to consent — consent was the file
+   * being shared with `clientEmail`, once, by a human. `clientEmail` is config
+   * rather than a secret because it is the address a user has to share TO, so
+   * hiding it would hide the setup step.
+   */
+  google_drive: {
+    category: 'data',
+    config: z
+      .object({
+        clientEmail: str(),
+        projectId: str(),
+        /** optional: the folder the file picker starts in */
+        folderId: str(),
+      })
+      .strict(),
+    secretKeys: ['serviceAccountJson'],
+    hasDriver: true,
+  },
   telegram: {
     category: 'notification',
     config: z

@@ -19,6 +19,7 @@ export const users = dbSchema.table('users', {
   passwordHash: text('password_hash'), // null for OIDC-only accounts
   name: text('name').notNull(),
   avatarUrl: text('avatar_url'),
+  preferences: jsonb('preferences').notNull().default({}),
   createdAt: createdAt(),
 })
 

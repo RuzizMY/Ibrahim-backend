@@ -148,8 +148,17 @@ Return the authenticated user and all their workspace memberships.
 - **Path params:** none
 - **Query:** none
 - **Body:** none
-- **Response:** `200` `{ user: { id, email, name, avatarUrl }, workspaces: [{ id, name, slug, role }] }`
+- **Response:** `200` `{ user: { id, email, name, avatarUrl, preferences }, workspaces: [{ id, name, slug, role }] }`
 - **Notes:** `401` if the resolved user no longer exists.
+
+#### `PATCH /api/v1/auth/me/preferences`
+Update the caller's own per-user preferences.
+- **Auth:** session only (`app.requireAuth`)
+- **Path params:** none
+- **Query:** none
+- **Body:** `{ firstPageDashboard?: { dashboardId: uuid } | null }`
+- **Response:** `200` `{ id, email, name, avatarUrl, preferences }`
+- **Notes:** Merged into the existing `users.preferences` object, so an unknown key is preserved rather than dropped. `firstPageDashboard` NAMES a dashboard rather than describing one — the panels and layout live in the dashboards module — and `null` means the built-in workspace overview, which is what every account gets until it is set. The id is deliberately **not** resolved here: a dashboard that was deleted, or that a grant later stopped this user from opening, 404s when the first page asks for it and the overview is shown instead, so this route needs no knowledge of grants.
 
 #### `GET /api/v1/auth/oidc/:provider/start`
 Begin an OIDC/OAuth2 login by redirecting to the provider's authorization URL.
@@ -289,6 +298,7 @@ Guards: `read` = `requireRole('viewer')` + `requireScope('read:connectors')`; `w
 Shared shapes:
 - **Secrets (write):** `Record<string, string | null>` — PATCH semantics: absent key = keep, `null` = clear, string = replace. Keys validated against the connector type's declared `secretKeys`; unknown keys → 400 `unknown_secret_keys`.
 - **Config:** `Record<string, unknown>`, re-validated against the per-type spec in the connector registry (each type has a strict zod object; e.g. `elasticsearch` requires `url`, `postgresql`/`mysql` require `host`/`database`/`username`, etc.). Values normalize to strings.
+- **`google_drive` (PLAN_12 D0.3):** category `data`, config `{ clientEmail, projectId, folderId }`, secret `serviceAccountJson` (the whole JSON key file Google issues). Auth is a service account, not OAuth — a token can be minted on a schedule with nobody there to consent, and access is granted by SHARING a file or folder with `clientEmail`, which is why that address is config rather than a secret. `POST /data-sources/:id/test` mints a token and lists one file, and reports "authenticated, but no file is shared with it yet" rather than a bare `ok` when the account can see nothing. Scopes requested: `drive.readonly` + `spreadsheets.readonly`.
 - **Source object (response):** `{ id, workspaceId, slug, name, type, category, status, statusMessage, lastCheckedAt, config, secrets, createdBy, createdAt, updatedAt }`. `secrets` is masked as `{ [key]: { set: boolean, secretId? } }` — plaintext never serialized.
 
 #### `GET /api/v1/data-sources`
@@ -543,6 +553,33 @@ Proxy an HTTP request through a configured HTTP/bearer source.
 - **Body:** `method` (string, optional), `path` (string, optional), `headers` (record of string, optional), `query` (record of string, optional), `body` (unknown, optional)
 - **Response:** upstream response (proxied)
 
+#### `GET /api/v1/egress-allowlist`
+List the hosts this workspace has opted back in for server-side fetches (§22.4).
+- **Auth:** viewer + `read:query`
+- **Path params:** none
+- **Query:** none
+- **Body:** none
+- **Response:** `{ items: [{ id, host, createdBy, createdAt }] }`, newest first.
+- **Notes:** Readable at viewer level so a screen can say *why* a private target is refused, and whether it already is not.
+
+#### `POST /api/v1/egress-allowlist`
+Allow one private host for server-side fetches.
+- **Auth:** **admin** + `write:query`
+- **Path params:** none
+- **Query:** none
+- **Body:** `host` (str 1..255, lower-cased — a hostname, an IP literal, or an IPv4 CIDR block)
+- **Response:** `201` `{ id, host, createdBy, createdAt }`; `200` with the existing row when the host is already allowed (same end state, not a conflict).
+- **Notes:** This is the only lever that opens the §22.4 SSRF guard, and it applies to every server-side fetch the workspace makes — the API builder's send (saved and ad-hoc), webhook actions, `http-test` steps, sensors. Admin-gated because an entry lets any member have the SERVER fetch that host. Refused with `400 host_refused` no matter who asks: link-local (`169.254.0.0/16`, the cloud-metadata credential endpoint), the metadata hostnames (`metadata.google.internal`, `metadata.goog`, `instance-data`), any CIDR block containing link-local, and a prefix shorter than `/8` (which would switch the guard off rather than open a host). `400 invalid_host` for anything that is not a hostname, IP or IPv4 CIDR. Writes an `egress.allow` audit event. It does not make a host *reachable*: the server's own `localhost` is its machine, not the caller's.
+
+#### `DELETE /api/v1/egress-allowlist/:id`
+Refuse that host again.
+- **Auth:** **admin** + `write:query`
+- **Path params:** `id`
+- **Query:** none
+- **Body:** none
+- **Response:** `204`
+- **Notes:** `404 egress allowlist entry` when it is not in this workspace. Writes an `egress.revoke` audit event.
+
 ### Saved Searches
 
 Saved-search CRUD for Elasticsearch sources. All paths under `/api/v1`. Workspace-scoped. Mutating requests accept `Idempotency-Key`.
@@ -608,25 +645,54 @@ List datasets in the workspace (cursor-paginated).
 - **Path params:** none
 - **Query:** `limit` (int 1–MAX_LIMIT, default DEFAULT_LIMIT), `cursor` (string, opaque)
 - **Body:** none
-- **Response:** `{ items: Dataset[], nextCursor }`. Each `Dataset`: `id, workspaceId, label, sourceId, query, fields, cache, refreshedAt, createdBy, createdAt, updatedAt`.
+- **Response:** `{ items: Dataset[], nextCursor }`. Each `Dataset`: `id, workspaceId, label, sourceId, query, source, fields, cache, refreshedAt, createdBy, createdAt, updatedAt`.
+- **Notes:** `source` (PLAN_12 D0.2) is the shape a dataset's rows come from and is always present, including on rows written before the column existed:
+  `{ kind: 'connection', sourceId, query }` · `{ kind: 'file', uploadRef, filename, format, sheet?, delimiter? }` · `{ kind: 'object_storage', provider: 's3'|'r2'|'minio', uri, format, sheet?, delimiter? }` · `{ kind: 'google_drive', connectorId, fileId, fileName, mimeType?, format?, sheet?, range?, delimiter? }` (PLAN_12 D0.3), with `format` one of `csv`|`excel`|`parquet`. For a non-connection source, `sourceId` is `null` and `query` holds the file name or URI. On a `google_drive` source `format` is optional and its ABSENCE means a native Google Sheet, read through the Sheets API rather than downloaded; `fileId` must match `^[A-Za-z0-9_-]+$`, so a URL is refused.
 
 #### `POST /api/v1/datasets`
 Create a dataset bound to a tabular source.
 - **Auth:** Editor + `write:datasets`
 - **Path params:** none
 - **Query:** none
-- **Body:** `label` (string 1–255), `sourceId` (uuid), `query` (string 1–20000), `fields` (array ≤100 of `{ key: string 1–255, label: string 1–255, kind: 'dimension'|'metric' }`, default `[]`), `cache` (`{ ttlSeconds: int 1–86400 }` | null, default null)
+- **Body:** `label` (string 1–255), `source` (source object, see `GET /datasets`) **or** the legacy pair `sourceId` (uuid) + `query` (string 1–20000), `fields` (array ≤500 of `{ key, label, kind: 'dimension'|'metric' }`, default `[]`), `cache` (`{ ttlSeconds: int 1–86400 }` | null, default null)
 - **Response:** `201` with serialized `Dataset`.
-- **Notes:** `sourceId` must resolve to an existing in-workspace source of a tabular type, else `400 wrong_source_type`. Accepts `Idempotency-Key`.
+- **Notes:** A body with neither `source` nor a `sourceId`+`query` pair is `400`. A `connection` source's `sourceId` must resolve to an in-workspace source of a tabular type, else `400 wrong_source_type`; a `file` source's `uploadRef` must be an upload in THIS workspace, else `404`; an `object_storage` `uri` is parsed at save time (`400 invalid_object_uri`); a `google_drive` source's `connectorId` must be an in-workspace data source of type `google_drive`, else `404` / `400 wrong_source_type`. Accepts `Idempotency-Key`.
 
 #### `POST /api/v1/datasets/preview`
 Run a query live (no persistence, no cache, hard row cap) for the builder.
 - **Auth:** Viewer + `read:datasets`
 - **Path params:** none
 - **Query:** none
-- **Body:** `sourceId` (uuid), `query` (string 1–20000), `variables` (record of name→value, ≤32 keys, default `{}`)
+- **Body:** `source` (source object) **or** `sourceId` (uuid) + `query` (string 1–20000); `variables` (record of name→value, ≤32 keys, default `{}`)
 - **Response:** query result `{ fields, rows, ... }` plus `fromCache: false`.
-- **Notes:** Validates source is tabular (`400 wrong_source_type`). Capped at `PREVIEW_MAX_ROWS`.
+- **Notes:** Validates the source the same way `POST /datasets` does. Capped at `PREVIEW_MAX_ROWS`. A file or object-storage preview reads and parses the file, so `fields` is derived from the file's own header — which is how a dataset learns its columns without anybody typing one.
+
+#### `POST /api/v1/datasets/uploads`
+Upload a CSV / Excel / Parquet file for a dataset to read (PLAN_12 D0.2).
+- **Auth:** Editor + `write:datasets`
+- **Path params:** none
+- **Query:** none
+- **Body:** `multipart/form-data` with one `file` part
+- **Response:** `201` `{ uploadRef, filename, sizeBytes, format, fields, rows, rowCount, sheets? }` — `rows` capped at `PREVIEW_MAX_ROWS`, `sheets` present for a workbook.
+- **Notes:** The format is taken from the extension (`.csv`/`.tsv`/`.txt`, `.xlsx`/`.xlsm`, `.parquet`), else `400 unsupported_file_type`. The file is PARSED BEFORE it is stored, so an unreadable file (`400 invalid_xlsx`, `invalid_csv`, `invalid_parquet`, `encrypted_xlsx`, `legacy_xls`) or one past `DATASET_FILE_MAX_ROWS` (`400 dataset_too_large`) fails at the upload rather than at the first chart built on it. Size cap `DATASET_UPLOAD_MAX_BYTES` (`400 file_too_large`). The upload is not a dataset until a `POST /datasets` names its `uploadRef`; refs are workspace-scoped.
+
+#### `GET /api/v1/datasets/google-drive/files`
+List the spreadsheets and tabular files one Google Drive connector can see (PLAN_12 D0.3).
+- **Auth:** Viewer + `read:datasets`
+- **Path params:** none
+- **Query:** `connectorId` (uuid, required), `search` (string ≤255, matches the file name), `folderId` (string ≤255), `pageToken` (string ≤4000), `limit` (int 1–200, default 50)
+- **Body:** none
+- **Response:** `{ items: DriveFile[], nextPageToken }`. Each `DriveFile`: `{ id, name, mimeType, sizeBytes, modifiedTime, isSheet }`.
+- **Notes:** A dataset stores a Drive file ID and nobody knows one, so this is the picker behind it. The listing is the SERVICE ACCOUNT's own view of Drive — only what has been shared with its `client_email` — so an empty list means nothing has been shared, not that the connector is broken. Native Google Sheets, CSV/TSV, Excel and Parquet only. The connector is loaded workspace-scoped before a token is minted (`404` across a workspace boundary), and Google's `403`/`404` both map to `404 google_not_shared`, whose message names the fix.
+
+#### `GET /api/v1/datasets/google-drive/sheets`
+The tab names of one Google Sheet.
+- **Auth:** Viewer + `read:datasets`
+- **Path params:** none
+- **Query:** `connectorId` (uuid, required), `fileId` (string ≤255, required)
+- **Body:** none
+- **Response:** `{ items: string[] }`
+- **Notes:** Lets the editor offer the tabs instead of asking somebody to type one. A `sheet` a dataset names that is not among these is `400 unknown_sheet` at read time, with the real tab names in the message.
 
 #### `GET /api/v1/datasets/:id`
 Fetch a single dataset.
@@ -641,9 +707,9 @@ Partially update a dataset.
 - **Auth:** Editor + `write:datasets`
 - **Path params:** `id`
 - **Query:** none
-- **Body:** partial of create — any of `label, sourceId, query, fields, cache`
+- **Body:** partial of create — any of `label, source, sourceId, query, fields, cache`
 - **Response:** serialized `Dataset` (unchanged existing row if body is empty).
-- **Notes:** If `sourceId` present it is re-validated as tabular. Accepts `Idempotency-Key`.
+- **Notes:** `source` replaces the source outright; a lone `sourceId` or `query` is merged with the stored connection, and is refused with `400 wrong_source_kind` on a file / object-storage / Drive dataset, where `query` is the file's name rather than a statement. Accepts `Idempotency-Key`.
 
 #### `DELETE /api/v1/datasets/:id`
 Delete a dataset.
@@ -661,6 +727,7 @@ Execute a stored dataset query (cache-aware).
 - **Query:** none
 - **Body:** `variables` (record of name→value, ≤32 keys, default `{}`)
 - **Response:** `{ fields, rows, elapsedMs, fromCache }`.
+- **Notes (PLAN_12 D0.2):** A `file` / `object_storage` dataset reads and parses its file instead of running a query; `variables` interpolate a query and so do nothing there. Object-storage reads use the server's per-provider credentials (`DATASET_S3_*`, `DATASET_R2_*`, or `S3_*` for `minio`) and answer `503 object_storage_not_configured` when they are absent. `POST /analytics/query` works over these datasets too: the same planner and the same policies, aggregated in-process (`analytics/rows.ts`), refusing joins (`join_unsupported`) and calculated fields (`calculated_field_unsupported`) rather than approximating them.
 
 ---
 
@@ -1956,6 +2023,15 @@ Execute a saved request (SQL or HTTP) from a collection via the proxy.
   - SQL request: query-proxy execution result (rows/columns/rowCount).
   - HTTP request: `{ status, statusText, headers, body (text), elapsedMs, sizeBytes }`.
 - **Notes:** `404 api request` if not found. When `overrides` is supplied, its url/headers/query/body/auth take precedence over the stored item (the server does **not** re-resolve `{{vars}}` — resolution already happened client-side against the active environment). Absent overrides, the server substitutes `variables` into the stored request. SQL requests require a postgresql/mysql datasource and bind `:param` placeholders (declared params merged with body overrides). HTTP requests go through the SSRF guard (`guardedFetch`) which denies private ranges unless allowlisted; the resolved auth (`bearer`/`basic`/`apiKey`/`oauth2`), enabled headers and enabled query params are applied; default timeout 30s. Post-response extraction (`item.postResponse`) is currently applied client-side; the `variables` echo lets a future server-side runner persist extracted values.
+
+#### `POST /api/v1/api-requests/send`
+Execute an HTTP request that is not stored anywhere (the API catalog's "Try it").
+- **Auth:** editor + `write:endpoints`
+- **Path params:** none
+- **Query:** none
+- **Body (`adhocSendSchema`):** `method` (GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS), `url` (str ≤4000), `headers` (KeyValue[] ≤100, default `[]`), `query` (KeyValue[] ≤100, default `[]`), `body` (str ≤1,000,000, optional), `auth` (`itemAuthSchema`, default `{type:'none'}`), `variables` (record of string→string, optional — substituted into every field server-side), `timeoutMs` (int 1..30,000, optional).
+- **Response:** `{ status, statusText, headers, body (text), elapsedMs, sizeBytes }` — the same shape the stored send returns.
+- **Notes:** Runs the same `sendHttp` as `POST /api-requests/:id/send`, so the SSRF guard (`guardedFetch`), the auth application (`bearer`/`basic`/`apiKey`/`oauth2`, including the oauth2 client-credentials grant) and the 30s default timeout are the shipped ones — there is deliberately no second outbound path. It exists because documenting an operation is not the same act as saving a request: the catalog's "Try it" has no collection item to name, and without this the only way to exercise a documented endpoint server-side was to persist a request first. Nothing is stored; `404 api request` cannot occur.
 
 #### `POST /api/v1/endpoints`
 Deploy a new runtime endpoint (goes live: not-deployed → deploying → deployed).

@@ -39,6 +39,10 @@ export const vizTypeEnum = dbSchema.enum('viz_type', [
   'image',
   'divider',
   'iframe',
+  // A panel that reads THIS product — services, apps, workflow runs, cases —
+  // instead of a dataset. One value, not eight: which rollup it draws lives in
+  // `config.platform.panel`, so another rollup is never another migration.
+  'platform',
 ])
 
 /** `static` is D2: a text/image/divider/iframe panel resolves no data at all. */
@@ -46,14 +50,32 @@ export const vizQueryModeEnum = dbSchema.enum('viz_query_mode', ['dataset', 'cus
 
 export const vizCompareEnum = dbSchema.enum('viz_compare', ['overlay', 'side-by-side', 'normalized'])
 
+/**
+ * PLAN_12 D0.2 — where a dataset's rows come from. `connection` is every
+ * dataset that existed before this: a data source plus a query. The other two
+ * carry no connection at all, which is why `source_id` had to become nullable.
+ */
+export const datasetFileFormatEnum = dbSchema.enum('dataset_file_format', ['csv', 'excel', 'parquet'])
+
 export const datasets = dbSchema.table(
   'datasets',
   {
     id: uuid('id').primaryKey().$defaultFn(newId),
     workspaceId: uuid('workspace_id').notNull(),
     label: text('label').notNull(),
-    sourceId: uuid('source_id').notNull(),
-    query: text('query').notNull(),
+    /** null for a file / object-storage dataset — those name no connection */
+    sourceId: uuid('source_id'),
+    query: text('query').notNull().default(''),
+    /**
+     * PLAN_12 D0.2 — the source object:
+     *   { kind: 'connection', sourceId, query }
+     *   { kind: 'file', uploadRef, filename, format, sheet?, delimiter? }
+     *   { kind: 'object_storage', provider, uri, format, sheet?, delimiter? }
+     * Null on every row written before this column existed, which reads as the
+     * connection shape built from `source_id` + `query` — no backfill, the
+     * WORKFLOW_DAG legacy-row precedent.
+     */
+    source: jsonb('source'),
     /** [{ key, label, kind: dimension|metric }] — empty ⇒ derived from the result */
     fields: jsonb('fields').notNull().default([]),
     /** { ttlSeconds } | null — null ⇒ never cached (§10.1) */
@@ -67,6 +89,31 @@ export const datasets = dbSchema.table(
       .$onUpdateFn(() => new Date().toISOString()),
   },
   (t) => [index('datasets_ws_created_idx').on(t.workspaceId, t.createdAt)],
+)
+
+/**
+ * PLAN_12 D0.2 — an uploaded file, before any dataset claims it.
+ *
+ * The RAW bytes are what is stored, not a parsed copy: the dialog uploads the
+ * file first and only afterwards says how to read it (sheet, delimiter), so a
+ * normalization done at upload time would bake in options the author had not
+ * chosen yet. Parsing happens on read and is cached in front of storage.
+ */
+export const datasetUploads = dbSchema.table(
+  'dataset_uploads',
+  {
+    id: uuid('id').primaryKey().$defaultFn(newId),
+    workspaceId: uuid('workspace_id').notNull(),
+    filename: text('filename').notNull(),
+    /** what the extension said at upload time — the dataset's own source may override it */
+    format: datasetFileFormatEnum('format').notNull(),
+    sizeBytes: integer('size_bytes').notNull(),
+    /** object key of the raw upload in the platform's own bucket */
+    objectKey: text('object_key').notNull(),
+    createdBy: uuid('created_by'),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'string' }).notNull().defaultNow(),
+  },
+  (t) => [index('dataset_uploads_ws_created_idx').on(t.workspaceId, t.createdAt)],
 )
 
 export const visualizations = dbSchema.table(

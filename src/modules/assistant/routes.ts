@@ -6,7 +6,9 @@ import { db } from '../../db/index.js'
 import {
   assistantActionRequests,
   assistantContextDocuments,
+  assistantContextSources,
   assistantMessages,
+  assistantSkills,
   assistantSessions,
   assistantToolCalls,
 } from '../../db/schema.js'
@@ -15,11 +17,17 @@ import { AppError, errors } from '../../lib/errors.js'
 import { writeSseHead } from '../../lib/sse.js'
 import {
   actionRequestQuerySchema,
+  createContextSourceSchema,
   contextListQuerySchema,
   contextSearchSchema,
   rejectActionSchema,
+  createSkillSchema,
+  patchSkillSchema,
+  skillFeedbackSchema,
+  skillListQuerySchema,
   statsQuerySchema,
   createDocumentSchema,
+  patchContextSourceSchema,
   patchDocumentVisibilitySchema,
   createMessageSchema,
   createSessionSchema,
@@ -32,13 +40,14 @@ import {
 import { SCOPE_RECIPES, scopeTools, serializeRecipe } from './scope.js'
 import {
   contextStatus,
+  deleteDocumentsBySourceId,
   deleteDocument,
   indexDocument,
   resolveEmbedder,
   retrieveContext,
   serializeDocument,
 } from './context.js'
-import { claimIndexRun, docRoots, readIndexRun } from './indexer.js'
+import { claimIndexRun, docRoots, listContextSources, readIndexRun } from './indexer.js'
 import {
   approveActionRequest,
   listActionRequests,
@@ -62,7 +71,16 @@ import {
   type TurnActor,
   type TurnResult,
 } from './service.js'
+import { deploymentToolLimits } from './executor.js'
 import { toolDefinitions, toolsFor } from './tools.js'
+import {
+  createSkill,
+  deleteSkill,
+  listSkills,
+  recordSkillFeedback,
+  serializeSkill,
+  updateSkill,
+} from './skills.js'
 
 /**
  * PLAN_9 N1 — assistant sessions, messages and workspace settings.
@@ -113,6 +131,42 @@ export async function assistantRoutes(app: FastifyInstance): Promise<void> {
     userId: req.auth!.userId,
     role: req.memberRole ?? 'viewer',
   })
+
+  const serializeContextSource = (row: typeof assistantContextSources.$inferSelect) => ({
+    id: row.id,
+    name: row.name,
+    kind: row.kind,
+    source: row.source,
+    memoryTier: row.memoryTier,
+    enabled: row.enabled,
+    visibility: row.visibility,
+    pinned: row.pinned,
+    priority: row.priority,
+    staleAfterDays: row.staleAfterDays,
+    reindexEveryHours: row.reindexEveryHours,
+    config: row.config,
+    lastIndexedAt: row.lastIndexedAt,
+    lastError: row.lastError,
+    createdBy: row.createdBy,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+  })
+
+  const auditSkill = (
+    req: FastifyRequest,
+    action: string,
+    skill: typeof assistantSkills.$inferSelect,
+    metadata?: Record<string, unknown>,
+  ) =>
+    writeAudit({
+      workspaceId: req.workspaceId!,
+      actorId: req.auth!.userId,
+      action,
+      resourceType: 'assistant_skill',
+      resourceId: skill.id,
+      metadata,
+      ip: req.ip,
+    })
 
   /**
    * PLAN_9 N5 — one place that closes out a turn: the audit trail (§17 "every tool
@@ -211,7 +265,18 @@ export async function assistantRoutes(app: FastifyInstance): Promise<void> {
 
   // ---- settings (§14) ---------------------------------------------------------
 
-  app.get('/assistant/settings', { preHandler: read }, async (req) => loadSettings(req.workspaceId!))
+  /**
+   * The workspace's settings, plus the deployment's own tool-output numbers.
+   *
+   * Those three are `null` on the row whenever the workspace follows the
+   * deployment, and a settings screen that can only say "null" is useless — it has
+   * to show what following actually means here. They are configuration, not a
+   * secret, and the caller can already read every tool result they bound.
+   */
+  app.get('/assistant/settings', { preHandler: read }, async (req) => ({
+    ...(await loadSettings(req.workspaceId!)),
+    deploymentDefaults: deploymentToolLimits(),
+  }))
 
   app.put('/assistant/settings', { preHandler: admin }, async (req) => {
     const body = putSettingsSchema.parse(req.body)
@@ -228,7 +293,7 @@ export async function assistantRoutes(app: FastifyInstance): Promise<void> {
       metadata: { enabled: next.enabled, defaultModelId: next.defaultModelId },
       ip: req.ip,
     })
-    return next
+    return { ...next, deploymentDefaults: deploymentToolLimits() }
   })
 
   // ---- sessions ---------------------------------------------------------------
@@ -378,19 +443,129 @@ export async function assistantRoutes(app: FastifyInstance): Promise<void> {
   /** What the assistant knows, how it was indexed, and whether retrieval is degraded. */
   app.get('/assistant/context/status', { preHandler: read }, async (req) => {
     const settings = await loadSettings(req.workspaceId!)
-    const [status, lastRun] = await Promise.all([
+    const [status, lastRun, sources] = await Promise.all([
       contextStatus(req.workspaceId!, settings),
       readIndexRun(req.workspaceId!),
+      listContextSources(req.workspaceId!),
     ])
     return {
       ...status,
       lastRun,
       docRoots: docRoots(),
+      sources: sources.map(serializeContextSource),
       // an operator needs to see *why* retrieval is keyword-only before they
       // conclude the assistant simply does not know something
-      retrieval: settings.maxContextChunks <= 0 ? 'off' : settings.embeddingModelId ? 'vector' : 'lexical',
+      retrieval: settings.maxContextChunks <= 0 ? 'off' : settings.embeddingModelId ? 'hybrid' : 'lexical',
       maxContextChunks: settings.maxContextChunks,
     }
+  })
+
+  app.get('/assistant/context/sources', { preHandler: read }, async (req) => {
+    const rows = await db
+      .select()
+      .from(assistantContextSources)
+      .where(eq(assistantContextSources.workspaceId, req.workspaceId!))
+      .orderBy(asc(assistantContextSources.name))
+    return { items: rows.map(serializeContextSource) }
+  })
+
+  app.post('/assistant/context/sources', { preHandler: write }, async (req, reply) => {
+    const body = createContextSourceSchema.parse(req.body)
+    const [row] = await db
+      .insert(assistantContextSources)
+      .values({
+        workspaceId: req.workspaceId!,
+        name: body.name,
+        kind: body.kind,
+        source: body.source,
+        memoryTier: body.memoryTier,
+        enabled: body.enabled,
+        visibility: body.visibility,
+        pinned: body.pinned,
+        priority: body.priority,
+        staleAfterDays: body.staleAfterDays,
+        reindexEveryHours: body.reindexEveryHours,
+        config: body.config,
+        createdBy: req.auth!.userId,
+      })
+      .returning()
+    await writeAudit({
+      workspaceId: req.workspaceId!,
+      actorId: req.auth!.userId,
+      action: 'assistant.context.source.create',
+      resourceType: 'assistant_context_source',
+      resourceId: row!.id,
+      metadata: { kind: body.kind, source: body.source, memoryTier: body.memoryTier, priority: body.priority },
+      ip: req.ip,
+    })
+    return reply.status(201).send(serializeContextSource(row!))
+  })
+
+  app.patch('/assistant/context/sources/:id', { preHandler: write }, async (req) => {
+    const { id } = req.params as { id: string }
+    const patch = patchContextSourceSchema.parse(req.body)
+    const [current] = await db
+      .select()
+      .from(assistantContextSources)
+      .where(and(eq(assistantContextSources.workspaceId, req.workspaceId!), eq(assistantContextSources.id, id)))
+      .limit(1)
+    if (!current) throw errors.notFound('context source', id)
+    const next = createContextSourceSchema.parse({
+      name: patch.name ?? current.name,
+      kind: patch.kind ?? current.kind,
+      source: patch.source ?? current.source,
+      memoryTier: patch.memoryTier ?? current.memoryTier,
+      enabled: patch.enabled ?? current.enabled,
+      visibility: patch.visibility ?? current.visibility,
+      pinned: patch.pinned ?? current.pinned,
+      priority: patch.priority ?? current.priority,
+      staleAfterDays: 'staleAfterDays' in patch ? patch.staleAfterDays : current.staleAfterDays,
+      reindexEveryHours: 'reindexEveryHours' in patch ? patch.reindexEveryHours : current.reindexEveryHours,
+      config: patch.config ?? current.config,
+    })
+    const [row] = await db
+      .update(assistantContextSources)
+      .set({ ...next, updatedAt: new Date().toISOString() })
+      .where(and(eq(assistantContextSources.workspaceId, req.workspaceId!), eq(assistantContextSources.id, id)))
+      .returning()
+    await writeAudit({
+      workspaceId: req.workspaceId!,
+      actorId: req.auth!.userId,
+      action: 'assistant.context.source.update',
+      resourceType: 'assistant_context_source',
+      resourceId: id,
+      metadata: {
+        kind: next.kind,
+        source: next.source,
+        memoryTier: next.memoryTier,
+        enabled: next.enabled,
+        priority: next.priority,
+        pinned: next.pinned,
+        visibility: next.visibility,
+      },
+      ip: req.ip,
+    })
+    return serializeContextSource(row!)
+  })
+
+  app.delete('/assistant/context/sources/:id', { preHandler: write }, async (req) => {
+    const { id } = req.params as { id: string }
+    const [row] = await db
+      .delete(assistantContextSources)
+      .where(and(eq(assistantContextSources.workspaceId, req.workspaceId!), eq(assistantContextSources.id, id)))
+      .returning()
+    if (!row) throw errors.notFound('context source', id)
+    const removed = await deleteDocumentsBySourceId(req.workspaceId!, id)
+    await writeAudit({
+      workspaceId: req.workspaceId!,
+      actorId: req.auth!.userId,
+      action: 'assistant.context.source.delete',
+      resourceType: 'assistant_context_source',
+      resourceId: id,
+      metadata: { removed },
+      ip: req.ip,
+    })
+    return { removed }
   })
 
   /**
@@ -439,6 +614,9 @@ export async function assistantRoutes(app: FastifyInstance): Promise<void> {
     const body = createDocumentSchema.parse(req.body)
     const settings = await loadSettings(req.workspaceId!)
     const path = `note:${newId()}`
+    const memoryTier =
+      body.memoryTier ??
+      (body.source === 'runbook' ? 'procedural' : body.source === 'incident' ? 'episodic' : body.source === 'schema' ? 'semantic' : 'working')
 
     let embedder = null
     let degraded: string | undefined
@@ -458,7 +636,7 @@ export async function assistantRoutes(app: FastifyInstance): Promise<void> {
         path,
         title: body.title,
         text: body.content,
-        metadata: { authoredBy: req.auth!.userId, visibility: body.visibility },
+        metadata: { authoredBy: req.auth!.userId, visibility: body.visibility, memoryTier },
       },
       embedder,
     )
@@ -468,7 +646,7 @@ export async function assistantRoutes(app: FastifyInstance): Promise<void> {
       action: 'assistant.context.document.create',
       resourceType: 'assistant_context',
       resourceId: path,
-      metadata: { source: body.source, chunks: report.chunks, visibility: body.visibility },
+      metadata: { source: body.source, chunks: report.chunks, visibility: body.visibility, memoryTier },
       ip: req.ip,
     })
     return reply.status(201).send({ path, title: body.title, source: body.source, visibility: body.visibility, ...report, degraded })
@@ -549,6 +727,67 @@ export async function assistantRoutes(app: FastifyInstance): Promise<void> {
       maxContextChunks: body.limit ?? settings.maxContextChunks,
     })
     return result
+  })
+
+  // ---- skills / procedural memory ------------------------------------------------
+
+  app.get('/assistant/skills', { preHandler: read }, async (req) => {
+    const query = skillListQuerySchema.parse(req.query ?? {})
+    return { items: (await listSkills(req.workspaceId!, query)).map(serializeSkill) }
+  })
+
+  app.post('/assistant/skills', { preHandler: write }, async (req, reply) => {
+    const body = createSkillSchema.parse(req.body)
+    const row = await createSkill(req.workspaceId!, body, req.auth!.userId)
+    await auditSkill(req, 'assistant.skill.create', row, { status: row.status, tags: row.tags })
+    return reply.status(201).send(serializeSkill(row))
+  })
+
+  app.patch('/assistant/skills/:id', { preHandler: write }, async (req) => {
+    const { id } = req.params as { id: string }
+    const body = patchSkillSchema.parse(req.body)
+    const settings = await loadSettings(req.workspaceId!)
+    const row = await updateSkill(req.workspaceId!, id, body, req.auth!.userId, settings)
+    await auditSkill(req, 'assistant.skill.update', row, { status: row.status })
+    return serializeSkill(row)
+  })
+
+  app.post('/assistant/skills/:id/publish', { preHandler: write }, async (req) => {
+    const { id } = req.params as { id: string }
+    const settings = await loadSettings(req.workspaceId!)
+    const row = await updateSkill(req.workspaceId!, id, { status: 'published' }, req.auth!.userId, settings)
+    await auditSkill(req, 'assistant.skill.publish', row, { confidence: row.confidence })
+    return serializeSkill(row)
+  })
+
+  app.post('/assistant/skills/:id/archive', { preHandler: write }, async (req) => {
+    const { id } = req.params as { id: string }
+    const settings = await loadSettings(req.workspaceId!)
+    const row = await updateSkill(req.workspaceId!, id, { status: 'archived' }, req.auth!.userId, settings)
+    await auditSkill(req, 'assistant.skill.archive', row)
+    return serializeSkill(row)
+  })
+
+  app.post('/assistant/skills/:id/feedback', { preHandler: write }, async (req) => {
+    const { id } = req.params as { id: string }
+    const body = skillFeedbackSchema.parse(req.body)
+    const row = await recordSkillFeedback(req.workspaceId!, id, body.outcome)
+    await auditSkill(req, 'assistant.skill.feedback', row, { outcome: body.outcome })
+    return serializeSkill(row)
+  })
+
+  app.delete('/assistant/skills/:id', { preHandler: write }, async (req, reply) => {
+    const { id } = req.params as { id: string }
+    await deleteSkill(req.workspaceId!, id)
+    await writeAudit({
+      workspaceId: req.workspaceId!,
+      actorId: req.auth!.userId,
+      action: 'assistant.skill.delete',
+      resourceType: 'assistant_skill',
+      resourceId: id,
+      ip: req.ip,
+    })
+    return reply.status(204).send()
   })
 
   // ---- messages ---------------------------------------------------------------

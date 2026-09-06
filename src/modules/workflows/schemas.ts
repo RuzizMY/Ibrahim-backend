@@ -273,6 +273,61 @@ export const scriptPrepareSchema = z.discriminatedUnion('type', [
 ])
 export type ScriptPrepare = z.infer<typeof scriptPrepareSchema>
 
+const sparkOutputFormatSchema = z.enum(['ndjson', 'csv', 'parquet', 'arrow', 'iceberg'])
+const sparkInputFormatSchema = z.enum(['ndjson', 'csv', 'parquet', 'arrow', 'iceberg', 'json'])
+const sparkStagingFormatSchema = z.enum(['parquet', 'ndjson', 'csv'])
+
+export const sparkInputSchema = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('dataset'), datasetId: z.string().uuid(), versionId: z.string().uuid().optional() }),
+  z.object({ type: z.literal('object_uri'), uri: z.string().min(1).max(2048), format: sparkInputFormatSchema.default('parquet') }),
+  z.object({ type: z.literal('upstream_ref'), taskId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/) }),
+  z.object({
+    type: z.literal('sql_query'),
+    sourceId: z.string().uuid(),
+    query: z.string().min(1).max(20_000),
+    stagingFormat: sparkStagingFormatSchema.default('parquet'),
+  }),
+  z.object({
+    type: z.literal('api_export'),
+    sourceId: z.string().uuid(),
+    path: z.string().min(1).max(2048),
+    method: z.enum(['GET', 'POST']).default('GET'),
+    stagingFormat: sparkStagingFormatSchema.default('ndjson'),
+  }),
+])
+export type SparkInput = z.infer<typeof sparkInputSchema>
+
+export const sparkOutputSchema = z.discriminatedUnion('type', [
+  z.object({
+    type: z.literal('dataset_version'),
+    datasetId: z.string().uuid().optional(),
+    label: z.string().min(1).max(120).optional(),
+    format: sparkOutputFormatSchema.default('parquet'),
+    uri: z.string().max(2048).optional(),
+  }),
+  z.object({ type: z.literal('object_uri'), uri: z.string().min(1).max(2048), format: sparkOutputFormatSchema.default('parquet') }),
+  z.object({
+    type: z.literal('sql_table'),
+    sourceId: z.string().uuid(),
+    schema: z.string().max(63).optional(),
+    table: z.string().min(1).max(63),
+    mode: z.enum(['replace', 'append']).default('replace'),
+  }),
+  z.object({
+    type: z.literal('model_feature_set'),
+    name: z.string().min(1).max(120),
+    datasetId: z.string().uuid().optional(),
+    format: sparkOutputFormatSchema.default('parquet'),
+  }),
+  z.object({
+    type: z.literal('batch_prediction'),
+    modelId: z.string().uuid(),
+    uri: z.string().max(2048).optional(),
+    format: sparkOutputFormatSchema.default('parquet'),
+  }),
+])
+export type SparkOutput = z.infer<typeof sparkOutputSchema>
+
 export const taskRunSchema = z.discriminatedUnion('kind', [
   z.object({
     kind: z.literal('script'),
@@ -329,6 +384,23 @@ export const taskRunSchema = z.discriminatedUnion('kind', [
         }),
       ])
       .default({ type: 'dataset', batchRows: 5000, maxRows: 50_000_000 }),
+  }),
+  z.object({
+    /**
+     * PLAN_8 / WORKFLOW_DAG_2 — distributed processing. Ibrahim submits and
+     * observes the Spark job; Spark does the heavy data computation.
+     */
+    kind: z.literal('spark'),
+    provider: z.enum(['livy', 'spark-submit', 'kubernetes', 'emr', 'dataproc']).default('livy'),
+    application: z.enum(['python', 'jar', 'sql']).default('python'),
+    mainFile: z.string().max(2048).optional(),
+    mainClass: z.string().max(512).optional(),
+    code: z.string().max(100_000).optional(),
+    args: z.array(z.string().max(4096)).max(128).default([]),
+    input: sparkInputSchema,
+    output: sparkOutputSchema,
+    conf: z.record(z.string().max(8192)).default({}),
+    env: z.record(z.string().max(8192)).default({}),
   }),
   /**
    * A registry model, asked one question, inside any graph.

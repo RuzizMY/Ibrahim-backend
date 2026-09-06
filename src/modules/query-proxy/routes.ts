@@ -1,5 +1,9 @@
+import { isIP } from 'node:net'
 import type { FastifyInstance, preHandlerHookHandler } from 'fastify'
+import { and, desc, eq } from 'drizzle-orm'
 import { z } from 'zod'
+import { db } from '../../db/index.js'
+import { egressAllowlist } from '../../db/schema/query-proxy.js'
 import { writeAudit } from '../../lib/audit.js'
 import { errors } from '../../lib/errors.js'
 import { consoleRequiresAdmin, indexActionRequiresAdmin } from './es.js'
@@ -133,9 +137,85 @@ const httpRequestSchema = z.object({
   body: z.unknown().optional(),
 })
 
+/**
+ * §22.4 egress allow-list — the one way a private host is opted back in for
+ * server-side fetches (the API builder's send, webhook actions, http-test).
+ *
+ * It exists because the guard is right by default and wrong in exactly one
+ * situation: a service on the operator's own machine or LAN that they are
+ * deliberately testing against. The browser send answers reachability but is
+ * subject to CORS, so a target that returns no `Access-Control-Allow-Origin`
+ * cannot be read there at all — this is the other half of that answer.
+ *
+ * Admin-gated and audited, because an entry genuinely widens what the SERVER
+ * can be made to fetch on a member's behalf.
+ */
+const egressEntrySchema = z.object({
+  /** hostname (exact, case-insensitive), IP literal, or IPv4 CIDR block */
+  host: z
+    .string()
+    .trim()
+    .min(1)
+    .max(255)
+    .transform((v) => v.toLowerCase()),
+})
+
+/** 169.254.0.0/16 and the cloud metadata names: never allow-listable. */
+const METADATA_HOSTS = new Set([
+  'metadata.google.internal',
+  'metadata.goog',
+  'instance-data',
+  'instance-data.ec2.internal',
+])
+
+const v4ToInt = (ip: string): number => ip.split('.').reduce((acc, oct) => (acc << 8) + Number(oct), 0) >>> 0
+
+/**
+ * What an entry may not be.
+ *
+ * Link-local is the SSRF payoff — 169.254.169.254 is a cloud instance's
+ * credential endpoint and is never somebody's dev server — so it stays refused
+ * no matter who asks; the same for a CIDR wide enough to contain it, and for a
+ * prefix so short that the entry would switch the guard off rather than open a
+ * host. Everything else an admin may take responsibility for.
+ */
+function assertAllowlistable(host: string): void {
+  if (METADATA_HOSTS.has(host)) {
+    throw errors.badRequest('host_refused', `${host} is a cloud metadata endpoint and cannot be allow-listed`)
+  }
+  const [literal, prefixRaw] = host.split('/')
+  const cidr = prefixRaw !== undefined
+  if (cidr) {
+    const prefix = Number(prefixRaw)
+    if (isIP(literal ?? '') !== 4 || !Number.isInteger(prefix) || prefix < 0 || prefix > 32) {
+      throw errors.badRequest('invalid_host', `"${host}" is not an IPv4 CIDR block`)
+    }
+    if (prefix < 8) {
+      throw errors.badRequest(
+        'host_refused',
+        `/${prefix} covers most of the internet — allow-list the host or a narrower block (/8 or longer)`,
+      )
+    }
+    // does the block contain 169.254.0.0/16?
+    const mask = prefix === 0 ? 0 : (~0 << (32 - prefix)) >>> 0
+    if ((v4ToInt(literal!) & mask) === (v4ToInt('169.254.0.0') & mask)) {
+      throw errors.badRequest('host_refused', `${host} contains the link-local range (169.254.0.0/16)`)
+    }
+    return
+  }
+  if (isIP(literal ?? '') === 4 && /^169\.254\./.test(literal!)) {
+    throw errors.badRequest('host_refused', `${host} is link-local and cannot be allow-listed`)
+  }
+  if (isIP(literal ?? '') === 0 && !/^[a-z0-9._-]+$/.test(literal ?? '')) {
+    throw errors.badRequest('invalid_host', `"${host}" is not a hostname, IP address or CIDR block`)
+  }
+}
+
 export async function queryProxyRoutes(app: FastifyInstance): Promise<void> {
   const read: preHandlerHookHandler[] = [app.requireRole('viewer'), app.requireScope('read:query')]
   const write: preHandlerHookHandler[] = [app.requireRole('editor'), app.requireScope('write:query')]
+  // Widening what the server may fetch is an admin act, not an editor one.
+  const govern: preHandlerHookHandler[] = [app.requireRole('admin'), app.requireScope('write:query')]
 
   const sourceId = (req: { params: unknown }): string => (req.params as { sourceId: string }).sourceId
 
@@ -305,5 +385,64 @@ export async function queryProxyRoutes(app: FastifyInstance): Promise<void> {
   app.post('/query/http/:sourceId/request', { preHandler: read }, async (req) => {
     const body = httpRequestSchema.parse(req.body)
     return queryProxy.http.request(req.workspaceId!, sourceId(req), body)
+  })
+
+  // --- egress allow-list (§22.4) ---------------------------------------------
+
+  app.get('/egress-allowlist', { preHandler: read }, async (req) => {
+    const rows = await db
+      .select()
+      .from(egressAllowlist)
+      .where(eq(egressAllowlist.workspaceId, req.workspaceId!))
+      .orderBy(desc(egressAllowlist.createdAt))
+    return { items: rows.map((r) => ({ id: r.id, host: r.host, createdBy: r.createdBy, createdAt: r.createdAt })) }
+  })
+
+  app.post('/egress-allowlist', { preHandler: govern }, async (req, reply) => {
+    const { host } = egressEntrySchema.parse(req.body)
+    assertAllowlistable(host)
+    const [row] = await db
+      .insert(egressAllowlist)
+      .values({ workspaceId: req.workspaceId!, host, createdBy: req.auth!.userId })
+      .onConflictDoNothing({ target: [egressAllowlist.workspaceId, egressAllowlist.host] })
+      .returning()
+    // Already allow-listed is the same end state, so it answers 200 with the
+    // existing row rather than a conflict the caller would have to interpret.
+    if (!row) {
+      const [existing] = await db
+        .select()
+        .from(egressAllowlist)
+        .where(and(eq(egressAllowlist.workspaceId, req.workspaceId!), eq(egressAllowlist.host, host)))
+      return reply.status(200).send({ id: existing!.id, host: existing!.host, createdBy: existing!.createdBy, createdAt: existing!.createdAt })
+    }
+    await writeAudit({
+      workspaceId: req.workspaceId!,
+      actorId: req.auth!.userId,
+      action: 'egress.allow',
+      resourceType: 'egress_allowlist',
+      resourceId: row.id,
+      metadata: { host },
+      ip: req.ip,
+    })
+    return reply.status(201).send({ id: row.id, host: row.host, createdBy: row.createdBy, createdAt: row.createdAt })
+  })
+
+  app.delete('/egress-allowlist/:id', { preHandler: govern }, async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const [row] = await db
+      .delete(egressAllowlist)
+      .where(and(eq(egressAllowlist.workspaceId, req.workspaceId!), eq(egressAllowlist.id, id)))
+      .returning()
+    if (!row) throw errors.notFound('egress allowlist entry')
+    await writeAudit({
+      workspaceId: req.workspaceId!,
+      actorId: req.auth!.userId,
+      action: 'egress.revoke',
+      resourceType: 'egress_allowlist',
+      resourceId: id,
+      metadata: { host: row.host },
+      ip: req.ip,
+    })
+    return reply.status(204).send()
   })
 }

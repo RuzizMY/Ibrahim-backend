@@ -8,6 +8,7 @@ import { runQueryTask } from './query.js'
 import { runScriptTask } from './script.js'
 import { runSensorTask } from './sensor.js'
 import { runSqlTransformTask } from './sql-transform.js'
+import { runSparkTask } from './spark.js'
 import { runSubworkflowTask } from './subworkflow.js'
 
 /**
@@ -89,6 +90,7 @@ export const TASK_KINDS: TaskKind[] = [
   'saved-search',
   'sql_transform',
   'container',
+  'spark',
   'action',
   'sensor',
   'subworkflow',
@@ -113,6 +115,8 @@ export function runTask(ctx: TaskContext): Promise<TaskResult> {
       // W5: a container has no in-process implementation — the executor that
       // routed here is the one that runs images, and it never calls runTask
       throw new Error(`container task "${ctx.spec.id}" needs a docker or k8sJob executor`)
+    case 'spark':
+      return runSparkTask(ctx)
     case 'sensor':
       return runSensorTask(ctx)
     case 'subworkflow':

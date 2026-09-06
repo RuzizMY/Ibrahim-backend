@@ -148,6 +148,12 @@ export const importCollectionSchema = z.object({
  * not re-resolve `{{vars}}` when overrides are present.
  */
 export const sendOverridesSchema = z.object({
+  /**
+   * The method the editor is showing. Optional and defaulting to the stored one,
+   * so every existing caller is unchanged — without it a method changed but not
+   * saved was silently ignored and the send used the row's method instead.
+   */
+  method: httpMethodSchema.optional(),
   url: z.string().max(4_000).optional(),
   headers: z.array(keyValueSchema).max(100).optional(),
   query: z.array(keyValueSchema).max(100).optional(),
@@ -164,6 +170,30 @@ export const sendRequestSchema = z.object({
   environmentId: z.string().max(200).optional(),
   overrides: sendOverridesSchema.optional(),
 })
+
+/**
+ * A send with nothing stored behind it (§15.1): the whole request travels in the
+ * body. The catalog's "Try it" has no collection item to name — documenting an
+ * operation is not the same act as saving a request — and without this the only
+ * way to exercise a documented endpoint from the server side was to persist a
+ * request first, so a read-only look at a spec wrote to a collection.
+ *
+ * Identical field-for-field to a stored http item's executable half, so the same
+ * `sendHttp` runs it and the SSRF guard, auth application and timeout are the
+ * shipped ones rather than a second path.
+ */
+export const adhocSendSchema = z.object({
+  method: httpMethodSchema,
+  url: z.string().max(4_000),
+  headers: z.array(keyValueSchema).max(100).default([]),
+  query: z.array(keyValueSchema).max(100).default([]),
+  body: z.string().max(1_000_000).optional(),
+  auth: itemAuthSchema.default({ type: 'none' }),
+  /** Substituted server-side into every field, exactly as a stored send does. */
+  variables: z.record(z.string()).optional(),
+  timeoutMs: z.coerce.number().int().min(1).max(30_000).optional(),
+})
+export type AdhocSend = z.infer<typeof adhocSendSchema>
 
 // ---- environments & variables (§15.4) ---------------------------------------
 

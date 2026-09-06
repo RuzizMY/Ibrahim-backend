@@ -17,9 +17,11 @@ import type { Role } from '../../plugins/auth.js'
 import { contextBlock, contextCitations, retrieveForScope, type RetrievalResult } from './context.js'
 import {
   promptedToolInstructions,
+  deploymentToolLimits,
   runTool,
   runToolLoop,
   type ToolLoopOptions,
+  type ToolOutputLimits,
   type ToolRunRecord,
 } from './executor.js'
 import { scopeBriefCall, scopeLabel, scopePromptSection, scopeRetrievalTopic, scopeTools } from './scope.js'
@@ -27,6 +29,7 @@ import { ALL_TOOLS, type AssistantTool, type ToolCitation, type ToolContext } fr
 import { createActionRequest, type ActionRequestRow } from './action-requests.js'
 import type { AssistantActionTool } from './actions.js'
 import type { AssistantMode, AssistantScope } from './schemas.js'
+import { recordSkillUse } from './skills.js'
 
 /**
  * PLAN_9 N1 — sessions, messages and one non-streaming turn.
@@ -52,6 +55,16 @@ export interface AssistantSettings {
   enabled: boolean
   /** N5: days of conversation history kept. 0 = forever. */
   retentionDays: number
+  /**
+   * How much of a tool result reaches the prompt. `null` means "whatever this
+   * deployment is configured for" (`ASSISTANT_TOOL_STRING_LIMIT`,
+   * `ASSISTANT_MAX_TOOL_RESULTS`, `ASSISTANT_MAX_TOOL_OUTPUT_BYTES`) — which is
+   * what every workspace had before these existed, so nothing changes until
+   * somebody deliberately sets one.
+   */
+  toolStringLimit: number | null
+  maxToolResultRows: number | null
+  maxToolOutputBytes: number | null
 }
 
 /** A workspace with no row behaves as an enabled assistant with no model picked yet. */
@@ -64,6 +77,9 @@ const DEFAULT_SETTINGS: AssistantSettings = {
   maxContextChunks: 8,
   enabled: true,
   retentionDays: 0,
+  toolStringLimit: null,
+  maxToolResultRows: null,
+  maxToolOutputBytes: null,
 }
 
 export async function loadSettings(workspaceId: string): Promise<AssistantSettings> {
@@ -82,6 +98,24 @@ export async function loadSettings(workspaceId: string): Promise<AssistantSettin
     maxContextChunks: row.maxContextChunks,
     enabled: row.enabled,
     retentionDays: row.retentionDays,
+    toolStringLimit: row.toolStringLimit,
+    maxToolResultRows: row.maxToolResultRows,
+    maxToolOutputBytes: row.maxToolOutputBytes,
+  }
+}
+
+/**
+ * The clamps this workspace's turns run under: its own number where it set one,
+ * the deployment's where it did not. Resolved per turn rather than cached, so
+ * changing the setting takes effect on the next question and not the next
+ * restart.
+ */
+export function toolLimitsFor(settings: AssistantSettings): ToolOutputLimits {
+  const deployment = deploymentToolLimits()
+  return {
+    stringLimit: settings.toolStringLimit ?? deployment.stringLimit,
+    maxResults: settings.maxToolResultRows ?? deployment.maxResults,
+    maxOutputBytes: settings.maxToolOutputBytes ?? deployment.maxOutputBytes,
   }
 }
 
@@ -176,6 +210,18 @@ Never reveal secrets, credentials or tokens.
 Never claim to have performed a change unless a tool result in this conversation says it happened.
 Respect workspace boundaries: only discuss the workspace the user is in.`
 
+const RESPONSE_GUIDANCE = `Match the answer shape to the question:
+- Status question: current status, evidence, risk, next check.
+- Incident or outage: impact, evidence timeline, likely cause, immediate actions, follow-up.
+- How-to or fix request: ordered steps, exact tool/data references, rollback or safety note.
+- Comparison or decision: recommendation first, tradeoffs, confidence and missing data.
+- Unknown or stale evidence: say what is uncertain and which read would settle it.
+
+Citation discipline:
+- Use [doc:N] only for documentation you actually used.
+- Prefer live tool evidence over retrieved docs for current state.
+- When a procedural [doc:N] skill fits the case, say you are using that playbook and still verify the live state.`
+
 /** Tools switched off for the workspace (`maxToolCallsPerTurn: 0`) — say so rather
  *  than letting the model invent live state it cannot read. */
 const NO_TOOLS_NOTE = `You currently have no platform tools connected to this session: you cannot read logs, metrics, traces, alerts or registry state.
@@ -195,9 +241,10 @@ Never invent an identifier. The example values in a tool's schema ("your_app_nam
 documentation, not data: when you do not know which application, service, model or cluster the user means,
 call the matching list tool first and use a name it returned.
 
-Some tools change things. A draft tool (draftAlertRule, draftDashboard, draftWorkflow) saves something
+Some tools change things. A draft tool (draftAlertRule, draftDashboard, draftWorkflow, draftSkill) saves something
 inert — a disabled rule, an empty dashboard, a paused workflow — and takes effect immediately; say what you
-created and that it is not active yet. Every other changing tool creates an approval request instead of doing
+created and that it is not active yet. A draftSkill is not retrieved as a playbook until a human publishes it.
+Every other changing tool creates an approval request instead of doing
 anything: when one returns "requires_approval", nothing has changed, so tell the user what you proposed and
 that it is waiting for them. Never describe a proposed change as done.
 
@@ -232,7 +279,7 @@ export function buildSystemPrompt(
         : TOOLS_NOTE
   // the brief is tool output, so it sits with the tool contract and above the
   // documentation block — the ordering the prompt asserts is the ordering it reads in
-  return `${BASE_PROMPT}\n\n${MODE_GUIDANCE[mode]}${scopeSection}\n\n${toolsSection}${brief ? `\n\n${brief}` : ''}${context ? `\n\n${context}` : ''}`
+  return `${BASE_PROMPT}\n\n${MODE_GUIDANCE[mode]}${scopeSection}\n\n${RESPONSE_GUIDANCE}\n\n${toolsSection}${brief ? `\n\n${brief}` : ''}${context ? `\n\n${context}` : ''}`
 }
 
 /**
@@ -372,6 +419,8 @@ interface PreparedTurn {
   toolMode: ToolMode
   toolCtx: ToolContext
   maxToolCalls: number
+  /** the workspace's tool-output clamps, falling back to the deployment's */
+  limits: ToolOutputLimits
   /** PLAN_9 N7 — the tools this turn offers: the scope's subset, or the role's set */
   tools: AssistantTool<never>[]
   /** PLAN_9 N7 — the scope brief, already run: it counts as a tool call of this turn */
@@ -422,6 +471,7 @@ async function prepareTurn(
   const tools = scopeTools(scope, actor.role)
 
   let maxToolCalls = settings.maxToolCallsPerTurn
+  const limits = toolLimitsFor(settings)
   const toolMode: ToolMode =
     maxToolCalls <= 0 ? 'none' : providerMeta(resolved.source.provider).supportsTools ? 'native' : 'prompted'
 
@@ -443,9 +493,9 @@ async function prepareTurn(
   const briefCall = toolMode === 'none' ? null : scopeBriefCall(scope)
   if (briefCall) {
     const run = await runTool(
-      { ctx: toolCtx, tools },
+      { ctx: toolCtx, tools, limits },
       { id: `brief_${briefCall.name}`, name: briefCall.name, arguments: briefCall.input },
-      config.ASSISTANT_MAX_TOOL_OUTPUT_BYTES,
+      limits.maxOutputBytes,
     )
     // a failed brief is not a failed turn: the subject may have been deleted, and
     // the model can still be told what was tried and let the user know
@@ -500,6 +550,7 @@ async function prepareTurn(
     toolMode,
     toolCtx,
     maxToolCalls,
+    limits,
     tools,
     primed,
     retrieval,
@@ -516,6 +567,7 @@ async function finishTurn(
   chat: ChatResult,
   tools: { records: ToolRunRecord[]; citations: ToolCitation[] },
 ): Promise<MessageRow> {
+  const citedDocs = citedDocuments(prepared.retrieval, chat.content)
   const [assistantMessage] = await db
     .insert(assistantMessages)
     .values({
@@ -525,7 +577,7 @@ async function finishTurn(
       content: chat.content,
       // deduped: five tools can all cite the same alert, and a citation list that
       // repeats itself reads as noise
-      citations: dedupeCitations([...tools.citations, ...citedDocuments(prepared.retrieval, chat.content)]),
+      citations: dedupeCitations([...tools.citations, ...citedDocs]),
       tokensIn: chat.usage?.inputTokens ?? null,
       tokensOut: chat.usage?.outputTokens ?? null,
       modelId: prepared.resolved.model.id,
@@ -534,6 +586,7 @@ async function finishTurn(
     .returning()
   if (!assistantMessage) throw errors.internal('assistant reply insert failed')
   await persistToolCalls(workspaceId, session.id, assistantMessage.id, tools.records)
+  await recordCitedSkillUses(workspaceId, prepared.retrieval, chat.content)
   await touchSession(session, prepared.userMessage.content)
   return assistantMessage
 }
@@ -556,6 +609,15 @@ const citedDocuments = (retrieval: RetrievalResult, content: string): ToolCitati
     .sort((a, b) => a - b)
     .map((index) => all[index - 1])
     .filter((citation): citation is ToolCitation => citation !== undefined)
+}
+
+const recordCitedSkillUses = async (workspaceId: string, retrieval: RetrievalResult, content: string): Promise<void> => {
+  const used = new Set<number>()
+  for (const match of content.matchAll(DOC_MARKER)) used.add(Number(match[1]))
+  const skillIds = [...used]
+    .map((index) => retrieval.chunks[index - 1]?.skillId)
+    .filter((id): id is string => typeof id === 'string' && id.length > 0)
+  await Promise.all([...new Set(skillIds)].map((id) => recordSkillUse(workspaceId, id).catch(() => null)))
 }
 
 const dedupeCitations = (citations: ToolCitation[]): ToolCitation[] => {
@@ -653,6 +715,7 @@ export async function runTurn(args: {
     messages: prepared.messages,
     nativeTools: prepared.toolMode === 'native',
     maxToolCalls: prepared.maxToolCalls,
+    limits: prepared.limits,
     tools: prepared.tools,
     propose: prepared.propose,
   })
@@ -745,6 +808,7 @@ export async function runTurnStreaming(args: {
         messages: prepared.messages,
         nativeTools: prepared.toolMode === 'native',
         maxToolCalls: prepared.maxToolCalls,
+        limits: prepared.limits,
         tools: prepared.tools,
         propose: prepared.propose,
         stream: true,

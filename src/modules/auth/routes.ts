@@ -17,6 +17,25 @@ const credentialsSchema = z.object({
   password: z.string().min(8).max(200),
 })
 const registerSchema = credentialsSchema.extend({ name: z.string().min(1).max(120) })
+/**
+ * Which dashboard opens as the first page, per USER.
+ *
+ * It names a dashboard rather than describing one: the panels, their layout and
+ * what they read all live in the dashboards module, so the first page is an
+ * ordinary dashboard somebody built and not a second, parallel dashboard
+ * system that would drift from it. Absent or null ⇒ the built-in workspace
+ * overview, which is what every account already sees.
+ *
+ * The id is NOT resolved here. A dashboard the user cannot read 404s when the
+ * page asks for it, and the page falls back to the overview — the same answer a
+ * deleted dashboard gets, without this route needing to know about grants.
+ */
+const firstPageDashboardSchema = z.object({
+  dashboardId: z.string().uuid(),
+})
+const preferencesPatchSchema = z.object({
+  firstPageDashboard: firstPageDashboardSchema.nullish(),
+})
 
 function cookieOpts() {
   return { path: '/', httpOnly: true, sameSite: 'lax' as const, secure: isProd }
@@ -98,7 +117,13 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
   app.get('/auth/me', { preHandler: app.requireAuth }, async (req) => {
     const userId = req.auth!.userId
     const [user] = await db
-      .select({ id: users.id, email: users.email, name: users.name, avatarUrl: users.avatarUrl })
+      .select({
+        id: users.id,
+        email: users.email,
+        name: users.name,
+        avatarUrl: users.avatarUrl,
+        preferences: users.preferences,
+      })
       .from(users)
       .where(eq(users.id, userId))
       .limit(1)
@@ -109,6 +134,40 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
       .innerJoin(workspaces, eq(workspaces.id, workspaceMembers.workspaceId))
       .where(eq(workspaceMembers.userId, userId))
     return { user, workspaces: memberships }
+  })
+
+  app.patch('/auth/me/preferences', { preHandler: app.requireAuth }, async (req) => {
+    const userId = req.auth!.userId
+    const body = preferencesPatchSchema.parse(req.body)
+    const [current] = await db
+      .select({ preferences: users.preferences })
+      .from(users)
+      .where(eq(users.id, userId))
+      .limit(1)
+    if (!current) throw errors.unauthorized()
+
+    const existing =
+      current.preferences && typeof current.preferences === 'object' && !Array.isArray(current.preferences)
+        ? (current.preferences as Record<string, unknown>)
+        : {}
+    const preferences = {
+      ...existing,
+      firstPageDashboard: body.firstPageDashboard ?? null,
+    }
+
+    const [user] = await db
+      .update(users)
+      .set({ preferences })
+      .where(eq(users.id, userId))
+      .returning({
+        id: users.id,
+        email: users.email,
+        name: users.name,
+        avatarUrl: users.avatarUrl,
+        preferences: users.preferences,
+      })
+    if (!user) throw errors.unauthorized()
+    return user
   })
 
   app.get('/auth/oidc/:provider/start', async (req, reply) => oidcStart(app, req, reply))

@@ -56,7 +56,7 @@ export interface ScopeRecipe {
  * service health is not an investigation, whatever it was opened from — the
  * subset is meant to aim the model, not to blind it.
  */
-const CORE_TOOLS = ['searchLogs', 'listAlerts', 'listServices', 'getServiceMetrics']
+const CORE_TOOLS = ['searchLogs', 'listAlerts', 'listServices', 'getServiceMetrics', 'getSloStatus']
 
 const idInput =
   (field: string) =>
@@ -82,13 +82,20 @@ export const SCOPE_RECIPES: Record<AssistantScopeKind, ScopeRecipe> = {
       'getAppLogs',
       'getAppTimeline',
       'listDeployments',
+      'listBuilds',
+      'getBuild',
+      'listReleases',
+      'getRelease',
       'searchTraces',
+      'draftSkill',
     ],
     guidance: `This session is about one application (Ibrahim's deploy unit: a repo, a pipeline, environments and a running service).
 When something is wrong with it, work in this order: the classified failures (listAppFailures) say what Ibrahim
 already worked out, the timeline (getAppTimeline) says which phase stopped, and the build/deploy log (getAppLogs)
 is the raw evidence. Runtime problems after a successful deploy are in searchLogs and getServiceMetrics instead.
-Quote the failure's own "what / why / fix" when one exists rather than re-deriving it from the log.`,
+Quote the failure's own "what / why / fix" when one exists rather than re-deriving it from the log.
+When the classified failures do not cover it, getBuild reads the build itself: which job stopped, at which step, with
+what exit code and after how many attempts, plus the failing test names and any scan findings that build recorded.`,
     retrievalTopic: 'application deployment build pipeline environment',
     brief: { tool: 'getApplication', input: idInput('app') },
   },
@@ -110,7 +117,19 @@ object — events name the cause (ImagePullBackOff, OOMKilled, unschedulable) fa
     kind: 'alert',
     label: 'alert',
     mode: 'incident',
-    tools: ['getAlert', 'searchTraces', 'getTrace', 'listDashboards', 'draftAlertRule', 'createAlertRule'],
+    tools: [
+      'getAlert',
+      'searchTraces',
+      'getTrace',
+      'listDashboards',
+      'getDashboard',
+      'listReleases',
+      'searchAuditLog',
+      'listAutoFixExecutions',
+      'draftAlertRule',
+      'createAlertRule',
+      'draftSkill',
+    ],
     guidance: `This session is about one firing alert. Establish what the rule actually measures and what value tripped it,
 then look for the change that explains it: recent errors in the logs, the service's own metrics, a deploy in the
 same window. Finish with a triage recommendation — acknowledge, silence, or act — and say which.`,
@@ -122,11 +141,25 @@ same window. Finish with a triage recommendation — acknowledge, silence, or ac
     kind: 'service',
     label: 'monitored service',
     mode: 'metrics',
-    tools: ['searchTraces', 'getTrace', 'getAlert', 'listApplications', 'listDeployments'],
+    tools: [
+      'searchTraces',
+      'getTrace',
+      'getAlert',
+      'listApplications',
+      'listDeployments',
+      'listReleases',
+      'getServiceGraph',
+      'listNodes',
+      'getNodeMetrics',
+      'listContainers',
+    ],
     guidance: `This session is about one monitored service. Its SLO summary (getServiceMetrics) is the ground truth for health,
 uptime and error budget; traces explain latency, logs explain errors. If the numbers turned at a particular time,
 check whether a deployment lines up with it. Never guess a service name — listServices is what tells you the names
-that exist, and getServiceMetrics only accepts one of those.`,
+that exist, and getServiceMetrics only accepts one of those.
+A service can also be sick because its host is: listNodes says which Fleet Agent hosts exist and whether their agents
+are still reporting, getNodeMetrics answers "is the box out of disk or memory", and listContainers shows a crash loop
+as a climbing restart count.`,
     retrievalTopic: 'service SLO uptime error budget probe',
     brief: { tool: 'getServiceMetrics', input: idInput('service') },
   },
@@ -135,7 +168,7 @@ that exist, and getServiceMetrics only accepts one of those.`,
     kind: 'model',
     label: 'registered model',
     mode: 'model_registry',
-    tools: ['listModels', 'getModelStats', 'enableModelApi', 'updateModelStage'],
+    tools: ['listModels', 'getModelStats', 'getSloStatus', 'enableModelApi', 'updateModelStage'],
     guidance: `This session is about one registered model. Traffic, latency and error rate come from getModelStats;
 stage, provider and API state come from the registry. Promoting a model or opening its prediction API are
 changes — propose them, and say plainly that nothing happens until a human approves.
@@ -152,7 +185,7 @@ that produces them.`,
     kind: 'datasource',
     label: 'connector',
     mode: 'datasource',
-    tools: ['listDataSources', 'getDataSourceStatus'],
+    tools: ['listDataSources', 'getDataSourceStatus', 'searchAuditLog'],
     guidance: `This session is about one data-source connector. Its status and last check message are the evidence;
 you never see its credentials, so never guess at them — if the failure looks like an authentication problem,
 say which field to check rather than inventing what it contains.`,
@@ -175,7 +208,7 @@ went, and whether it was one slow span or many. Correlate with logs on the same 
     kind: 'log',
     label: 'log search',
     mode: 'logs',
-    tools: ['searchTraces', 'getTrace', 'listDataSources'],
+    tools: ['searchTraces', 'getTrace', 'listDataSources', 'searchAuditLog'],
     guidance: `This session is about the log explorer. Start from the query the user was looking at, summarize what the matching
 lines actually say, and follow a trace id into the trace when the lines carry one.`,
     retrievalTopic: 'logs telemetry collector ingest severity',
@@ -185,10 +218,23 @@ lines actually say, and follow a trace id into the trace when the lines carry on
     kind: 'workflow',
     label: 'workflow',
     mode: 'workflow_builder',
-    tools: ['listWorkflows', 'draftWorkflow', 'createWorkflow', 'runWorkflow'],
+    tools: [
+      'listWorkflows',
+      'listWorkflowRuns',
+      'getWorkflowRun',
+      'getTaskRunLogs',
+      'draftWorkflow',
+      'createWorkflow',
+      'runWorkflow',
+      'draftSkill',
+    ],
     guidance: `This session is about workflow orchestration. A draft is inert — it is created paused and never schedules —
-so say so when you make one. Running an existing workflow is a change and needs approval.`,
+so say so when you make one. Running an existing workflow is a change and needs approval.
+When a run went wrong, work down: listWorkflowRuns finds it, getWorkflowRun says which task stopped the graph, and
+getTaskRunLogs says what that task printed. A task marked "upstream_failed" is a consequence — name the task with
+status "error" as the cause, never one that was skipped because of it.`,
     retrievalTopic: 'workflow DAG task schedule trigger',
+    brief: { tool: 'listWorkflowRuns', input: (scope) => ({ workflow: scope.id }) },
   },
 
   page: {
@@ -214,6 +260,7 @@ so say so when you make one. Running an existing workflow is a change and needs 
       'getTrace',
       'listApplications',
       'listDeployments',
+      'draftSkill',
     ],
     guidance: `This session is about one customer support case. The case itself (getSupportCase) carries the classification,
 SLA state and customer; the conversation (listCaseMessages) is what the customer actually said; the technical

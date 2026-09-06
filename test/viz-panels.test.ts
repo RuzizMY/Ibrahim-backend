@@ -3,7 +3,9 @@ import { AppError } from '../src/lib/errors.js'
 import { applyPage } from '../src/modules/visualizations/service.js'
 import {
   createVizSchema,
+  isSelfSourcedVizType,
   isStaticVizType,
+  PLATFORM_PANELS,
   queryModeError,
   vizPageSchema,
   vizPanelConfigSchema,
@@ -149,5 +151,99 @@ describe('the query model itself', () => {
   it('takes a granularity on a date dimension', () => {
     const parsed = vizQueryModelSchema.parse({ dimensions: [{ field: 'created_at', granularity: 'day' }] })
     expect(parsed.dimensions[0]?.granularity).toBe('day')
+  })
+})
+
+/**
+ * A `platform` panel reads THIS product — services, apps, workflow runs, cases
+ * — with the reader's own identity, so it names no dataset and no source and
+ * nothing about it goes through the planner. The rules below are what stops it
+ * from being stored in a shape nothing can draw.
+ */
+describe('platform panels', () => {
+  const platform = {
+    name: 'Service health',
+    type: 'platform' as const,
+    queryMode: 'static' as const,
+    config: { platform: { panel: 'service-health' as const } },
+  }
+
+  it('is a type, is self-sourced, and is NOT furniture', () => {
+    expect(VIZ_TYPES).toContain('platform')
+    expect(isSelfSourcedVizType('platform')).toBe(true)
+    // The distinction matters: furniture draws from its own config, a platform
+    // panel fetches. Folding them together would make "static" mean two things.
+    expect(isStaticVizType('platform')).toBe(false)
+  })
+
+  it('accepts a panel that names a rollup', () => {
+    expect(createVizSchema.safeParse(platform).success).toBe(true)
+  })
+
+  it('refuses one that names none — nothing could draw it', () => {
+    const parsed = createVizSchema.safeParse({ ...platform, config: { platform: {} } })
+    expect(parsed.success).toBe(false)
+  })
+
+  it('refuses a rollup this build does not ship', () => {
+    const parsed = createVizSchema.safeParse({
+      ...platform,
+      config: { platform: { panel: 'billing-forecast' } },
+    })
+    expect(parsed.success).toBe(false)
+  })
+
+  it('must be queryMode static — it resolves nothing through the planner', () => {
+    expect(queryModeError({ type: 'platform', queryMode: 'dataset', datasetId: 'x' })).toBeTruthy()
+    expect(queryModeError({ type: 'platform', queryMode: 'static' })).toBeNull()
+  })
+
+  it('carries no dataset, source or query model', () => {
+    expect(
+      queryModeError({ type: 'platform', queryMode: 'static', datasetId: 'x' }),
+    ).toBeTruthy()
+    expect(queryModeError({ type: 'platform', queryMode: 'static', query: {} })).toBeTruthy()
+  })
+
+  it('still refuses static for a form that reads data', () => {
+    expect(queryModeError({ type: 'bar', queryMode: 'static' })).toBeTruthy()
+  })
+
+  it('every catalogued rollup id parses', () => {
+    for (const panel of PLATFORM_PANELS) {
+      expect(vizPanelConfigSchema.safeParse({ platform: { panel } }).success).toBe(true)
+    }
+  })
+
+  it('covers Applications, Fleet Agents and Kubernetes, not only Observe', () => {
+    for (const panel of ['app-health', 'app-metrics', 'fleet-nodes', 'fleet-metrics', 'k8s-clusters']) {
+      expect(PLATFORM_PANELS).toContain(panel)
+    }
+  })
+
+  it('takes the subject a rollup is pinned to, and only as a uuid', () => {
+    const id = '00000000-0000-4000-8000-000000000009'
+    for (const key of ['serviceId', 'appId', 'nodeId', 'clusterId']) {
+      expect(
+        vizPanelConfigSchema.safeParse({ platform: { panel: 'app-metrics', [key]: id } }).success,
+      ).toBe(true)
+      expect(
+        vizPanelConfigSchema.safeParse({ platform: { panel: 'app-metrics', [key]: 'not-an-id' } })
+          .success,
+      ).toBe(false)
+    }
+  })
+
+  it('refuses a key the config does not define', () => {
+    // `.strict()` is the point: a scope nothing reads would be stored and never
+    // applied, and the next reader could not tell it was inert.
+    expect(
+      vizPanelConfigSchema.safeParse({ platform: { panel: 'app-metrics', podId: 'x' } }).success,
+    ).toBe(false)
+  })
+
+  it('takes 15m, the node-metrics window', () => {
+    expect(vizPanelConfigSchema.safeParse({ platform: { panel: 'fleet-metrics', range: '15m' } }).success).toBe(true)
+    expect(vizPanelConfigSchema.safeParse({ platform: { panel: 'fleet-metrics', range: '30d' } }).success).toBe(false)
   })
 })

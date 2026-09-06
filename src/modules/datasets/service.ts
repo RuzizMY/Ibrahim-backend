@@ -8,8 +8,9 @@ import { registerDependentCheck } from '../data-sources/dependents.js'
 import { loadSource } from '../data-sources/service.js'
 import type { EsSearchRequest } from '../query-proxy/es.js'
 import { queryProxy } from '../query-proxy/service.js'
+import { applyTimeRange, loadFileRows } from './source.js'
 import { interpolateEs, interpolateSql, normalizeVariables, type Variables } from './interpolate.js'
-import type { DataTimeRange, DatasetField } from './schemas.js'
+import type { DataTimeRange, DatasetField, DatasetSource } from './schemas.js'
 
 /**
  * Datasets (§10.1–10.2) — saved queries producing tabular data. Execution goes
@@ -129,6 +130,48 @@ export async function runTabularQuery(
   throw errors.badRequest('wrong_source_type', 'Datasets require a postgresql, mysql or elasticsearch source')
 }
 
+/**
+ * PLAN_12 D0.2 — a row's source object, whatever era it was written in.
+ *
+ * `datasets.source` is null on every row created before the column existed, and
+ * that reads as the connection it always was. No backfill: the projection is
+ * exact, so a migration would only be a chance to get it wrong.
+ */
+export function datasetSourceOf(row: Pick<DatasetRow, 'sourceId' | 'query' | 'source'>): DatasetSource {
+  const stored = row.source as DatasetSource | null
+  if (stored) return stored
+  if (!row.sourceId) {
+    throw errors.internal('dataset has neither a source object nor a data source')
+  }
+  return { kind: 'connection', sourceId: row.sourceId, query: row.query }
+}
+
+/**
+ * Run any dataset source and normalize to tabular `{ fields, rows }`.
+ *
+ * A connection source goes through `runTabularQuery` — `query-proxy`, RBAC,
+ * pooling, SSRF, the lot. A file or object-storage source is read and parsed
+ * here instead, because there is no database underneath it to ask.
+ */
+export async function runDatasetSource(
+  workspaceId: string,
+  source: DatasetSource,
+  variables: Record<string, unknown>,
+  opts: RunOptions = {},
+): Promise<TabularResult> {
+  if (source.kind === 'connection') {
+    return runTabularQuery(workspaceId, source.sourceId, source.query, variables, opts)
+  }
+  const started = Date.now()
+  const loaded = await loadFileRows(workspaceId, source)
+  // A connection source has the range applied by the database; a file has no
+  // database, so it is applied over the rows here rather than dropped — a range
+  // silently ignored would answer a different question from the one asked.
+  const data = opts.timeRange ? applyTimeRange(loaded, opts.timeRange) : loaded
+  const rows = opts.maxRows === undefined ? data.rows : data.rows.slice(0, opts.maxRows)
+  return { fields: data.fields, rows, elapsedMs: Date.now() - started }
+}
+
 export interface DatasetRunResult extends TabularResult {
   fromCache: boolean
 }
@@ -140,8 +183,7 @@ function cacheKey(dataset: DatasetRow, variables: Variables, timeRange?: DataTim
   const hash = createHash('sha256')
     .update(
       JSON.stringify({
-        sourceId: dataset.sourceId,
-        query: dataset.query,
+        source: datasetSourceOf(dataset),
         variables: Object.fromEntries(Object.entries(variables).sort(([a], [b]) => a.localeCompare(b))),
         timeRange: timeRange ?? null,
       }),
@@ -167,7 +209,7 @@ export async function runDataset(
     if (cached) return { ...(JSON.parse(cached) as TabularResult), fromCache: true }
   }
 
-  const result = await runTabularQuery(workspaceId, dataset.sourceId, dataset.query, vars, {
+  const result = await runDatasetSource(workspaceId, datasetSourceOf(dataset), vars, {
     timeRange: opts.timeRange,
   })
   const declared = dataset.fields as DatasetField[]

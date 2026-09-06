@@ -68,6 +68,25 @@ export async function publishRealtimeEvent(
   return id
 }
 
+/**
+ * Read a channel's resume stream without a hub instance — the mirror of
+ * `publishRealtimeEvent`, and for the same reason: a worker, a scheduled job or
+ * an assistant tool has a Redis connection and no Fastify instance to reach
+ * `app.realtime` through.
+ */
+export async function replayRealtimeChannel(
+  redis: Redis,
+  channel: string,
+  lastEventId: string,
+): Promise<RealtimeMessage[]> {
+  const rows = await redis.xrange(STREAM_PREFIX + channel, '(' + lastEventId, '+')
+  return rows.map(([id, fields]) => {
+    const map: Record<string, string> = {}
+    for (let i = 0; i + 1 < fields.length; i += 2) map[fields[i]!] = fields[i + 1]!
+    return { id, type: map.type ?? 'message', data: map.data ?? 'null' }
+  })
+}
+
 /** §20 `notifications` channel — per-user toasts (deploy finished, workflow failed). */
 export function notifyUser(redis: Redis, userId: string, payload: unknown): Promise<string> {
   return publishRealtimeEvent(redis, `notifications:${userId}`, payload, 'notification')
@@ -149,13 +168,8 @@ export class RealtimeHub {
   }
 
   /** Missed events strictly after lastEventId, oldest first (bounded by RESUME_MAXLEN). */
-  async replay(channel: string, lastEventId: string): Promise<RealtimeMessage[]> {
-    const rows = await this.redis.xrange(STREAM_PREFIX + channel, '(' + lastEventId, '+')
-    return rows.map(([id, fields]) => {
-      const map: Record<string, string> = {}
-      for (let i = 0; i + 1 < fields.length; i += 2) map[fields[i]!] = fields[i + 1]!
-      return { id, type: map.type ?? 'message', data: map.data ?? 'null' }
-    })
+  replay(channel: string, lastEventId: string): Promise<RealtimeMessage[]> {
+    return replayRealtimeChannel(this.redis, channel, lastEventId)
   }
 
   async close(): Promise<void> {

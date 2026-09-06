@@ -81,6 +81,18 @@ export const putSettingsSchema = z.object({
   enabled: z.boolean().optional(),
   /** N5 retention: 0 keeps conversations forever, which is the default */
   retentionDays: z.coerce.number().int().min(0).max(3_650).optional(),
+  /**
+   * Tool-output clamps. `null` hands the setting back to the deployment's env
+   * value, which is the only way to spell "stop overriding this" — an omitted key
+   * means "leave it as it is", the PATCH semantics every other field here uses.
+   *
+   * The bounds are absolute rather than relative to the env value: an operator
+   * lowering `ASSISTANT_MAX_TOOL_OUTPUT_BYTES` next month must not silently
+   * invalidate a number a workspace already stored and can still see.
+   */
+  toolStringLimit: z.coerce.number().int().min(100).max(20_000).nullable().optional(),
+  maxToolResultRows: z.coerce.number().int().min(1).max(1_000).nullable().optional(),
+  maxToolOutputBytes: z.coerce.number().int().min(1_000).max(200_000).nullable().optional(),
 })
 export type PutSettingsInput = z.infer<typeof putSettingsSchema>
 
@@ -106,6 +118,62 @@ export const toolsQuerySchema = z.object({
 // ---- N4 context / RAG -----------------------------------------------------------
 
 export const contextSourceSchema = z.enum(['repo', 'runbook', 'incident', 'schema', 'api', 'user_note'])
+export const contextSourceKindSchema = z.enum(['filesystem', 's3', 'r2', 'minio'])
+export const contextMemoryTierSchema = z.enum(['working', 'episodic', 'semantic', 'procedural'])
+
+const filesystemSourceConfigSchema = z.object({
+  root: z.string().min(1).max(2000),
+})
+
+const objectSourceConfigSchema = z.object({
+  bucket: z.string().min(3).max(63).regex(/^[a-zA-Z0-9._-]+$/, 'invalid bucket name'),
+  prefix: z.string().max(1000).default(''),
+})
+
+const sourceConfigFor = (kind: z.infer<typeof contextSourceKindSchema>) =>
+  kind === 'filesystem' ? filesystemSourceConfigSchema : objectSourceConfigSchema
+
+const contextSourceBodySchema = z.object({
+  name: z.string().min(1).max(120),
+  kind: contextSourceKindSchema.default('filesystem'),
+  source: contextSourceSchema.default('repo'),
+  memoryTier: contextMemoryTierSchema.default('semantic'),
+  enabled: z.boolean().default(true),
+  visibility: z.enum(['internal', 'portal']).default('internal'),
+  pinned: z.boolean().default(false),
+  priority: z.coerce.number().int().min(-100).max(100).default(0),
+  staleAfterDays: z.coerce.number().int().min(1).max(3650).nullable().default(null),
+  reindexEveryHours: z.coerce.number().int().min(1).max(8760).nullable().default(null),
+  config: z.record(z.unknown()).default({}),
+})
+
+export const createContextSourceSchema = contextSourceBodySchema
+  .superRefine((value, ctx) => {
+    const parsed = sourceConfigFor(value.kind).safeParse(value.config)
+    if (!parsed.success) {
+      for (const issue of parsed.error.issues) ctx.addIssue({ ...issue, path: ['config', ...issue.path] })
+      return
+    }
+    value.config = parsed.data
+  })
+
+export const patchContextSourceSchema = contextSourceBodySchema.partial().superRefine((value, ctx) => {
+  if (Object.keys(value).length === 0) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'empty patch' })
+    return
+  }
+  if (value.kind && value.config) {
+    const parsed = sourceConfigFor(value.kind).safeParse(value.config)
+    if (!parsed.success) {
+      for (const issue of parsed.error.issues) ctx.addIssue({ ...issue, path: ['config', ...issue.path] })
+    } else {
+      value.config = parsed.data
+    }
+  }
+})
+
+export type CreateContextSourceInput = z.infer<typeof createContextSourceSchema>
+export type PatchContextSourceInput = z.infer<typeof patchContextSourceSchema>
 
 /**
  * A hand-written document. `source` is limited to the kinds a human authors —
@@ -116,6 +184,7 @@ export const createDocumentSchema = z.object({
   title: z.string().min(1).max(200),
   content: z.string().min(1).max(400_000),
   source: z.enum(['runbook', 'incident', 'schema', 'user_note']).default('user_note'),
+  memoryTier: contextMemoryTierSchema.optional(),
   /**
    * PLAN_10 Phase 7 — who may read this article. `internal` (the default, and what
    * every already-indexed document is) keeps it to the assistant and to staff;
@@ -160,3 +229,41 @@ export const contextSearchSchema = z.object({
   query: z.string().min(1).max(2_000),
   limit: z.coerce.number().int().min(1).max(50).optional(),
 })
+
+// ---- procedural skills ---------------------------------------------------------------
+
+export const assistantSkillStatusSchema = z.enum(['draft', 'published', 'archived'])
+
+const skillStepSchema = z.object({
+  title: z.string().min(1).max(160),
+  detail: z.string().max(2_000).default(''),
+})
+
+export const createSkillSchema = z.object({
+  title: z.string().min(1).max(200),
+  description: z.string().max(2_000).default(''),
+  trigger: z.string().max(2_000).default(''),
+  steps: z.array(skillStepSchema).min(1).max(20),
+  tools: z.array(z.string().min(1).max(120)).max(20).default([]),
+  tags: z.array(z.string().min(1).max(60)).max(20).default([]),
+  sourceRefs: z.array(z.string().min(1).max(300)).max(20).default([]),
+  confidence: z.coerce.number().int().min(0).max(100).default(50),
+  createdFrom: z.record(z.unknown()).nullable().optional(),
+})
+
+export const patchSkillSchema = createSkillSchema.partial().extend({
+  status: assistantSkillStatusSchema.optional(),
+}).refine((value) => Object.keys(value).length > 0, { message: 'empty patch' })
+
+export const skillListQuerySchema = z.object({
+  status: assistantSkillStatusSchema.optional(),
+  q: z.string().max(200).optional(),
+  limit: z.coerce.number().int().min(1).max(200).default(50),
+})
+
+export const skillFeedbackSchema = z.object({
+  outcome: z.enum(['success', 'failure']),
+})
+
+export type CreateSkillInput = z.infer<typeof createSkillSchema>
+export type PatchSkillInput = z.infer<typeof patchSkillSchema>

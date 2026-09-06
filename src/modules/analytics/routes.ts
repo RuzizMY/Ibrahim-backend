@@ -4,7 +4,7 @@ import { db } from '../../db/index.js'
 import { datasetJoins, datasetPolicies, semanticFields } from '../../db/schema/dashboards.js'
 import { writeAudit } from '../../lib/audit.js'
 import { errors } from '../../lib/errors.js'
-import { loadDataset, runTabularQuery, type DatasetRow } from '../datasets/service.js'
+import { datasetSourceOf, loadDataset, runDatasetSource, type DatasetRow } from '../datasets/service.js'
 import type { DatasetField } from '../datasets/schemas.js'
 import {
   generateDashboard,
@@ -352,7 +352,7 @@ export async function analyticsRoutes(app: FastifyInstance): Promise<void> {
     const dataset = await requireDataset(req.workspaceId!, id)
     const body = deriveFieldsSchema.parse(req.body ?? {})
 
-    const result = await runTabularQuery(req.workspaceId!, dataset.sourceId, dataset.query, body.variables, {
+    const result = await runDatasetSource(req.workspaceId!, datasetSourceOf(dataset), body.variables, {
       maxRows: 20,
     })
     const existing = await listSemanticFields(req.workspaceId!, id)
@@ -606,7 +606,7 @@ export async function analyticsRoutes(app: FastifyInstance): Promise<void> {
       throw errors.badRequest('self_join', 'a dataset cannot join itself')
     }
     const target = await loadDataset(req.workspaceId!, body.targetDatasetId)
-    if (target.sourceId !== dataset.sourceId) {
+    if (!dataset.sourceId || !target.sourceId || target.sourceId !== dataset.sourceId) {
       throw errors.badRequest(
         'cross_source_join',
         'both datasets must live on the same data source — one statement cannot span two connections',

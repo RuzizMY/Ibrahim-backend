@@ -12,6 +12,7 @@ import { enqueueWorkflowRun } from '../workflows/scheduling.js'
 import { modelStageSchema } from '../models/schemas.js'
 import { loadModel, promoteModelStage, setModelApiEnabled } from '../models/service.js'
 import type { AssistantTool, ToolCitation, ToolContext } from './tools.js'
+import { createSkill } from './skills.js'
 
 /**
  * PLAN_9 N6 — the tools that change something.
@@ -225,6 +226,75 @@ const draftWorkflow: AssistantTool<z.infer<typeof draftWorkflowInput>> = {
       kind: 'document' as const,
       label: (output as { name: string }).name,
       href: `/workflows/${(output as { id: string }).id}/edit`,
+      resourceId: (output as { id: string }).id,
+    },
+  ],
+}
+
+const draftSkillInput = z.object({
+  title: z.string().min(1).max(200),
+  description: z.string().max(2_000).optional(),
+  trigger: z.string().max(2_000).optional(),
+  steps: z.array(z.object({ title: z.string().min(1).max(160), detail: z.string().max(2_000).optional() })).min(1).max(20),
+  tools: z.array(z.string().min(1).max(120)).max(20).default([]),
+  tags: z.array(z.string().min(1).max(60)).max(20).default([]),
+  sourceRefs: z.array(z.string().min(1).max(300)).max(20).default([]),
+  confidence: z.number().int().min(0).max(100).default(50),
+})
+
+const draftSkill: AssistantTool<z.infer<typeof draftSkillInput>> = {
+  name: 'draftSkill',
+  description:
+    'Create an inert draft skill/playbook from a repeatable investigation or resolution pattern. It is not used by retrieval until a human publishes it.',
+  risk: 'draft',
+  input: draftSkillInput,
+  parameters: objectSchema(
+    {
+      title: { type: 'string', description: 'short playbook name' },
+      description: { type: 'string', description: 'what this skill helps with' },
+      trigger: { type: 'string', description: 'when the assistant should consider this skill' },
+      steps: {
+        type: 'array',
+        description: 'ordered playbook steps',
+        items: {
+          type: 'object',
+          properties: {
+            title: { type: 'string' },
+            detail: { type: 'string' },
+          },
+          required: ['title'],
+          additionalProperties: false,
+        },
+      },
+      tools: { type: 'array', items: { type: 'string' }, description: 'assistant tools this skill commonly uses' },
+      tags: { type: 'array', items: { type: 'string' }, description: 'search tags' },
+      sourceRefs: { type: 'array', items: { type: 'string' }, description: 'case ids, alert ids, docs or URLs this came from' },
+      confidence: { type: 'integer', minimum: 0, maximum: 100 },
+    },
+    ['title', 'steps'],
+  ),
+  async run(ctx, input) {
+    const row = await createSkill(
+      ctx.workspaceId,
+      {
+        title: input.title,
+        description: input.description ?? '',
+        trigger: input.trigger ?? '',
+        steps: input.steps.map((step) => ({ title: step.title, detail: step.detail ?? '' })),
+        tools: input.tools,
+        tags: input.tags,
+        sourceRefs: input.sourceRefs,
+        confidence: input.confidence,
+      },
+      ctx.userId,
+    )
+    return { id: row.id, title: row.title, status: row.status, confidence: row.confidence, steps: input.steps.length }
+  },
+  cite: (_input, output) => [
+    {
+      kind: 'document' as const,
+      label: (output as { title: string }).title,
+      href: '/assistant',
       resourceId: (output as { id: string }).id,
     },
   ],
@@ -496,6 +566,7 @@ export const ASSISTANT_DRAFT_TOOLS: AssistantTool<never>[] = [
   draftAlertRule,
   draftDashboard,
   draftWorkflow,
+  draftSkill,
 ] as unknown as AssistantTool<never>[]
 
 /** Effective writes: proposed in a turn, executed only by an approval. */

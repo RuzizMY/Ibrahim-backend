@@ -53,27 +53,55 @@ const SECRET_KEY = /pass(word|phrase)?|secret|token|api[_-]?key|credential|autho
 const TRUNCATED = '…[truncated]'
 
 /**
+ * How much of a tool result may reach the prompt.
+ *
+ * These are per-TURN values now, not module constants: the deployment sets the
+ * default in env, and a workspace whose model has a bigger context may raise it
+ * (or a workspace on a small local model may lower it) without every other
+ * deployment on the same binary changing with it. Nothing sets them by default,
+ * so a workspace that never opens the settings drawer keeps exactly the numbers
+ * the operator configured.
+ */
+export interface ToolOutputLimits {
+  /** any single string in a result is cut to this, with a marker */
+  stringLimit: number
+  /** hard ceiling on rows any one tool may return, whatever it was asked for */
+  maxResults: number
+  /** total tool-output bytes allowed into one turn's prompt */
+  maxOutputBytes: number
+}
+
+/** The deployment's own numbers — what a workspace that has set nothing gets. */
+export const deploymentToolLimits = (): ToolOutputLimits => ({
+  stringLimit: config.ASSISTANT_TOOL_STRING_LIMIT,
+  maxResults: config.ASSISTANT_MAX_TOOL_RESULTS,
+  maxOutputBytes: config.ASSISTANT_MAX_TOOL_OUTPUT_BYTES,
+})
+
+/**
  * Defence in depth (§17): tools already return serializer output, so nothing here
  * should ever have a secret in it — but "should" is not a control. Any key that
  * looks credential-shaped is replaced, long strings are cut with a marker the model
  * can see, and arrays are capped so one wide result cannot crowd out the rest.
  */
-export function redactAndClamp(value: unknown, depth = 0): unknown {
+export function redactAndClamp(
+  value: unknown,
+  limits: ToolOutputLimits = deploymentToolLimits(),
+  depth = 0,
+): unknown {
   if (typeof value === 'string') {
-    return value.length > config.ASSISTANT_TOOL_STRING_LIMIT
-      ? value.slice(0, config.ASSISTANT_TOOL_STRING_LIMIT) + TRUNCATED
-      : value
+    return value.length > limits.stringLimit ? value.slice(0, limits.stringLimit) + TRUNCATED : value
   }
   if (value === null || typeof value !== 'object') return value
   if (depth > 8) return TRUNCATED
   if (Array.isArray(value)) {
-    const capped = value.slice(0, config.ASSISTANT_MAX_TOOL_RESULTS)
-    const items = capped.map((item) => redactAndClamp(item, depth + 1))
+    const capped = value.slice(0, limits.maxResults)
+    const items = capped.map((item) => redactAndClamp(item, limits, depth + 1))
     return capped.length < value.length ? [...items, `${value.length - capped.length} more items omitted`] : items
   }
   const out: Record<string, unknown> = {}
   for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
-    out[key] = SECRET_KEY.test(key) ? '[redacted]' : redactAndClamp(item, depth + 1)
+    out[key] = SECRET_KEY.test(key) ? '[redacted]' : redactAndClamp(item, limits, depth + 1)
   }
   return out
 }
@@ -234,6 +262,8 @@ export interface ToolRunDeps {
   }>
   onToolStart?: (call: { name: string; input: Record<string, unknown> }) => void
   onToolEnd?: (record: ToolRunRecord) => void
+  /** the workspace's own clamps; absent = the deployment's env values */
+  limits?: ToolOutputLimits
 }
 
 export interface ToolLoopOptions extends ToolRunDeps {
@@ -310,7 +340,8 @@ export async function runToolLoop(opts: ToolLoopOptions): Promise<ToolLoopResult
   const messages = [...opts.messages]
   const toolCalls: ToolRunRecord[] = []
   const citations: ToolCitation[] = []
-  let budgetBytes = config.ASSISTANT_MAX_TOOL_OUTPUT_BYTES
+  const limits = opts.limits ?? deploymentToolLimits()
+  let budgetBytes = limits.maxOutputBytes
   let degraded = false
   let retried = false
 
@@ -529,7 +560,7 @@ export async function runTool(
 
   try {
     const raw = await tool.run(opts.ctx, parsed.data as never)
-    const output = redactAndClamp(raw)
+    const output = redactAndClamp(raw, opts.limits ?? deploymentToolLimits())
     const { text } = encodeResult(output, budgetBytes)
     const run: ToolRunRecord = {
       name: tool.name,

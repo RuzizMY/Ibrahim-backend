@@ -200,6 +200,51 @@ export function validateDag(tasks: TaskSpec[], opts: { selfWorkflowId?: string }
       })
     }
 
+    // Spark is an orchestrated submit, not a workflow task process. The chosen
+    // Spark provider decides where the driver/executors run.
+    if (task.run.kind === 'spark') {
+      if (task.executor && task.executor.kind !== 'inline') {
+        issues.push({
+          taskId: task.id,
+          message: `task "${task.id}" submits Spark through a provider — remove its workflow executor`,
+        })
+      }
+      if (task.run.application === 'sql') {
+        if (!task.run.code?.trim() && !task.run.mainFile?.trim()) {
+          issues.push({ taskId: task.id, message: `task "${task.id}" needs Spark SQL code or a SQL application file` })
+        }
+      } else {
+        if (!task.run.mainFile?.trim()) {
+          issues.push({ taskId: task.id, message: `task "${task.id}" needs a PySpark/JAR file URI` })
+        }
+        if (task.run.application === 'jar' && !task.run.mainClass?.trim()) {
+          issues.push({ taskId: task.id, message: `task "${task.id}" needs a main class for the JAR application` })
+        }
+      }
+      if (task.run.input.type === 'upstream_ref') {
+        if (!seen.has(task.run.input.taskId)) {
+          issues.push({ taskId: task.id, message: `task "${task.id}" reads unknown upstream ref "${task.run.input.taskId}"` })
+        } else if (!task.needs.includes(task.run.input.taskId)) {
+          issues.push({
+            taskId: task.id,
+            message: `task "${task.id}" reads upstream ref "${task.run.input.taskId}" but does not depend on it — add it to needs`,
+          })
+        }
+      }
+      if (task.run.output.type === 'dataset_version' && !task.run.output.datasetId && !task.run.output.uri) {
+        issues.push({
+          taskId: task.id,
+          message: `task "${task.id}" writes a dataset version — set a dataset id or an output object URI`,
+        })
+      }
+      if (task.run.output.type === 'batch_prediction' && !task.run.output.uri) {
+        issues.push({
+          taskId: task.id,
+          message: `task "${task.id}" writes batch predictions — set an output URI for prediction artifacts`,
+        })
+      }
+    }
+
     // A model task holds a vaulted provider credential and reads the workspace's
     // assistant policy. Shipping it to a host would mean shipping the API key
     // with it — the same boundary that keeps sensors and subworkflows inline.

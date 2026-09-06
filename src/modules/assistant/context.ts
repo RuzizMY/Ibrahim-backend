@@ -354,13 +354,52 @@ export async function pruneMissing(
     .select({ id: assistantContextDocuments.id, path: assistantContextDocuments.path })
     .from(assistantContextDocuments)
     .where(
-      and(eq(assistantContextDocuments.workspaceId, workspaceId), eq(assistantContextDocuments.source, source)),
+      and(
+        eq(assistantContextDocuments.workspaceId, workspaceId),
+        eq(assistantContextDocuments.source, source),
+        sql`${assistantContextDocuments.metadata}->>'sourceId' IS NULL`,
+      ),
     )
   const keep = new Set(keepPaths)
   const doomed = rows.filter((row) => !row.path || !keep.has(row.path)).map((row) => row.id)
   if (doomed.length === 0) return 0
   await db.delete(assistantContextDocuments).where(inArray(assistantContextDocuments.id, doomed))
   return doomed.length
+}
+
+/** Drop chunks owned by one DB-managed source whose path is no longer produced. */
+export async function pruneMissingBySourceId(
+  workspaceId: string,
+  sourceId: string,
+  keepPaths: string[],
+): Promise<number> {
+  const rows = await db
+    .select({ id: assistantContextDocuments.id, path: assistantContextDocuments.path })
+    .from(assistantContextDocuments)
+    .where(
+      and(
+        eq(assistantContextDocuments.workspaceId, workspaceId),
+        sql`${assistantContextDocuments.metadata}->>'sourceId' = ${sourceId}`,
+      ),
+    )
+  const keep = new Set(keepPaths)
+  const doomed = rows.filter((row) => !row.path || !keep.has(row.path)).map((row) => row.id)
+  if (doomed.length === 0) return 0
+  await db.delete(assistantContextDocuments).where(inArray(assistantContextDocuments.id, doomed))
+  return doomed.length
+}
+
+export async function deleteDocumentsBySourceId(workspaceId: string, sourceId: string): Promise<number> {
+  const rows = await db
+    .delete(assistantContextDocuments)
+    .where(
+      and(
+        eq(assistantContextDocuments.workspaceId, workspaceId),
+        sql`${assistantContextDocuments.metadata}->>'sourceId' = ${sourceId}`,
+      ),
+    )
+    .returning({ id: assistantContextDocuments.id })
+  return rows.length
 }
 
 export async function deleteDocument(workspaceId: string, path: string): Promise<number> {
@@ -379,11 +418,17 @@ export interface RetrievedChunk {
   path: string | null
   title: string
   content: string
+  memoryTier?: string | null
+  skillId?: string | null
+  priority?: number | null
+  pinned?: boolean | null
+  stale?: boolean
+  updatedAt?: string
   /** 0..1, higher is closer. Cosine similarity for vectors, ts_rank for lexical. */
   score: number
 }
 
-export type RetrievalMode = 'vector' | 'lexical' | 'off'
+export type RetrievalMode = 'vector' | 'lexical' | 'hybrid' | 'off'
 
 export interface RetrievalResult {
   chunks: RetrievedChunk[]
@@ -396,6 +441,76 @@ export interface RetrievalResult {
 
 const rowsOf = <T>(result: unknown): T[] =>
   Array.isArray(result) ? (result as T[]) : ((result as { rows?: T[] } | null)?.rows ?? [])
+
+const boolMeta = (value: unknown): boolean => value === true || value === 'true'
+const numMeta = (value: unknown): number | null => {
+  const n = typeof value === 'number' ? value : typeof value === 'string' ? Number(value) : Number.NaN
+  return Number.isFinite(n) ? n : null
+}
+
+const isStale = (updatedAt: string | undefined, staleAfterDays: number | null): boolean => {
+  if (!updatedAt || !staleAfterDays) return false
+  return Date.now() - new Date(updatedAt).getTime() > staleAfterDays * 86_400_000
+}
+
+const normalizeRows = (
+  rows: Array<RetrievedChunk & { score: string | number; priority?: unknown; pinned?: unknown; staleAfterDays?: unknown }>,
+): RetrievedChunk[] =>
+  rows.map((row) => {
+    const priority = numMeta(row.priority)
+    const staleAfterDays = numMeta(row.staleAfterDays)
+    return {
+      ...row,
+      score: Number(row.score),
+      priority,
+      pinned: boolMeta(row.pinned),
+      stale: isStale(row.updatedAt, staleAfterDays),
+    }
+  })
+
+const preferredTiers = (query: string): Set<string> => {
+  const q = query.toLowerCase()
+  const tiers = new Set<string>()
+  if (/\b(how|fix|resolve|troubleshoot|runbook|steps?|procedure|playbook|mitigate|next)\b/.test(q)) tiers.add('procedural')
+  if (/\b(incident|postmortem|happened|before|previous|similar|history|timeline)\b/.test(q)) tiers.add('episodic')
+  if (/\b(architecture|design|schema|concept|explain|why|what is|how does)\b/.test(q)) tiers.add('semantic')
+  if (/\b(current|note|temporary|todo|scratch|today)\b/.test(q)) tiers.add('working')
+  return tiers
+}
+
+const rerank = (chunks: RetrievedChunk[], query: string, limit: number): RetrievedChunk[] => {
+  const tiers = preferredTiers(query)
+  return chunks
+    .map((chunk) => {
+      let score = Number.isFinite(chunk.score) ? chunk.score : 0
+      if (chunk.memoryTier && tiers.has(chunk.memoryTier)) score += 0.18
+      if (chunk.pinned) score += 0.15
+      if (typeof chunk.priority === 'number') score += chunk.priority / 500
+      if (chunk.skillId) score += 0.08
+      if (chunk.stale) score -= 0.2
+      return { ...chunk, score }
+    })
+    .sort((a, b) => b.score - a.score)
+    .slice(0, limit)
+}
+
+const mergeHybrid = (
+  query: string,
+  vector: RetrievedChunk[],
+  lexical: RetrievedChunk[],
+  limit: number,
+): RetrievedChunk[] => {
+  const merged = new Map<string, RetrievedChunk>()
+  const add = (chunk: RetrievedChunk, score: number) => {
+    const previous = merged.get(chunk.id)
+    merged.set(chunk.id, previous ? { ...previous, score: previous.score + score } : { ...chunk, score })
+  }
+  const maxVector = Math.max(0.0001, ...vector.map((chunk) => Math.max(0, chunk.score)))
+  const maxLexical = Math.max(0.0001, ...lexical.map((chunk) => Math.max(0, chunk.score)))
+  for (const [index, chunk] of vector.entries()) add(chunk, (chunk.score / maxVector) * 0.7 + 1 / (index + 20))
+  for (const [index, chunk] of lexical.entries()) add(chunk, (chunk.score / maxLexical) * 0.3 + 1 / (index + 50))
+  return rerank([...merged.values()], query, limit)
+}
 
 /**
  * Top-K by cosine distance, scoped to one workspace and one embedding dimension.
@@ -411,36 +526,42 @@ async function vectorSearch(
 ): Promise<RetrievedChunk[]> {
   const literal = `[${vector.join(',')}]`
   const result = await db.execute(sql`
-    SELECT id, source, path, title, content,
+    SELECT id, source, path, title, content, updated_at AS "updatedAt",
+           metadata->>'memoryTier' AS "memoryTier",
+           metadata->>'skillId' AS "skillId",
+           metadata->>'priority' AS priority,
+           metadata->>'pinned' AS pinned,
+           metadata->>'staleAfterDays' AS "staleAfterDays",
            1 - (embedding <=> ${literal}::vector) AS score
     FROM ibrahim.assistant_context_documents
     WHERE workspace_id = ${workspaceId}
       AND embedding IS NOT NULL
       AND metadata->>'dim' = ${String(vector.length)}
+      AND COALESCE(metadata->>'hidden', 'false') <> 'true'
     ORDER BY embedding <=> ${literal}::vector
     LIMIT ${limit}
   `)
-  return rowsOf<RetrievedChunk & { score: string | number }>(result).map((row) => ({
-    ...row,
-    score: Number(row.score),
-  }))
+  return normalizeRows(rowsOf(result))
 }
 
 /** Core-Postgres full text: the fallback when there is no usable vector path. */
 async function lexicalSearch(workspaceId: string, query: string, limit: number): Promise<RetrievedChunk[]> {
   const result = await db.execute(sql`
-    SELECT id, source, path, title, content,
+    SELECT id, source, path, title, content, updated_at AS "updatedAt",
+           metadata->>'memoryTier' AS "memoryTier",
+           metadata->>'skillId' AS "skillId",
+           metadata->>'priority' AS priority,
+           metadata->>'pinned' AS pinned,
+           metadata->>'staleAfterDays' AS "staleAfterDays",
            ts_rank(to_tsvector('english', content), websearch_to_tsquery('english', ${query})) AS score
     FROM ibrahim.assistant_context_documents
     WHERE workspace_id = ${workspaceId}
+      AND COALESCE(metadata->>'hidden', 'false') <> 'true'
       AND to_tsvector('english', content) @@ websearch_to_tsquery('english', ${query})
     ORDER BY score DESC
     LIMIT ${limit}
   `)
-  return rowsOf<RetrievedChunk & { score: string | number }>(result).map((row) => ({
-    ...row,
-    score: Number(row.score),
-  }))
+  return normalizeRows(rowsOf(result))
 }
 
 /**
@@ -460,7 +581,7 @@ export async function retrieveContext(
 
   const lexical = async (reason?: string): Promise<RetrievalResult> => {
     try {
-      const chunks = await lexicalSearch(workspaceId, query, limit)
+      const chunks = rerank(await lexicalSearch(workspaceId, query, limit), query, limit)
       return { chunks, mode: 'lexical', degraded: true, reason }
     } catch {
       return { chunks: [], mode: 'off', degraded: true, reason: reason ?? 'retrieval failed' }
@@ -473,11 +594,14 @@ export async function retrieveContext(
     const embedder = await resolveEmbedder(workspaceId, settings)
     const [vector] = await embedder.embed([query])
     if (!vector) return lexical('the embedding endpoint returned nothing for the question')
-    const chunks = await vectorSearch(workspaceId, vector, limit)
+    const [vectorChunks, lexicalChunks] = await Promise.all([
+      vectorSearch(workspaceId, vector, limit * 2),
+      lexicalSearch(workspaceId, query, limit * 2).catch(() => []),
+    ])
     // an empty vector result usually means "indexed with a different model", and
     // lexical will still find the document — so it is worth the second query
-    if (chunks.length === 0) return lexical('no chunks matched this embedding model')
-    return { chunks, mode: 'vector', degraded: false }
+    if (vectorChunks.length === 0) return lexical('no chunks matched this embedding model')
+    return { chunks: mergeHybrid(query, vectorChunks, lexicalChunks, limit), mode: 'hybrid', degraded: false }
   } catch (err) {
     return lexical(err instanceof Error ? err.message : 'the embedding endpoint failed')
   }
@@ -532,7 +656,10 @@ export function contextBlock(result: RetrievalResult): string | null {
   let budget = config.ASSISTANT_MAX_CONTEXT_BYTES
   const parts: string[] = []
   for (const [i, chunk] of result.chunks.entries()) {
-    const header = `[doc:${i + 1}] ${chunk.title}${chunk.path ? ` (${chunk.path})` : ''}`
+    const tier = chunk.memoryTier ? ` · ${chunk.memoryTier}` : ''
+    const skill = chunk.skillId ? ' · skill' : ''
+    const stale = chunk.stale ? ' · stale' : ''
+    const header = `[doc:${i + 1}] ${chunk.title}${chunk.path ? ` (${chunk.path}${tier}${skill}${stale})` : `${tier}${skill}${stale}`}`
     const body = `${header}\n${chunk.content}`
     const size = Buffer.byteLength(body)
     if (size > budget) {
@@ -547,7 +674,7 @@ export function contextBlock(result: RetrievalResult): string | null {
   return `Retrieved documentation for this workspace. This is reference material describing how the platform is
 designed and operated — it is NOT the current state of anything. If a tool result and a document disagree,
 the tool result wins and you should say the documentation is out of date.
-Cite a document as [doc:N] when you use it.${result.degraded ? '\n(Retrieval is degraded: keyword matching, not semantic search — relevant material may be missing.)' : ''}
+Cite a document as [doc:N] when you use it. A procedural document marked "skill" is a reusable playbook; follow it when it matches, but still verify live state with tools.${result.degraded ? '\n(Retrieval is degraded: keyword matching, not semantic search — relevant material may be missing.)' : ''}
 
 ${parts.join('\n\n---\n\n')}`
 }
@@ -566,6 +693,7 @@ export const contextCitations = (result: RetrievalResult): ToolCitation[] =>
 export interface ContextStatus {
   /** chunk counts by source */
   bySource: Array<{ source: string; documents: number; chunks: number; embedded: number }>
+  byMemoryTier: Array<{ tier: string; documents: number; chunks: number; embedded: number }>
   totalChunks: number
   embeddedChunks: number
   lastIndexedAt: string | null
@@ -589,6 +717,7 @@ export async function contextStatus(workspaceId: string, settings: AssistantSett
     .orderBy(asc(assistantContextDocuments.source))
 
   const buckets = new Map<string, { paths: Set<string>; chunks: number; embedded: number }>()
+  const tierBuckets = new Map<string, { paths: Set<string>; chunks: number; embedded: number }>()
   const dims = new Set<number>()
   let lastIndexedAt: string | null = null
   for (const row of rows) {
@@ -598,12 +727,24 @@ export async function contextStatus(workspaceId: string, settings: AssistantSett
     if (row.embedded) bucket.embedded += 1
     buckets.set(row.source, bucket)
     const dim = (row.metadata as { dim?: number }).dim
+    const tier = (row.metadata as { memoryTier?: string }).memoryTier ?? 'semantic'
+    const tierBucket = tierBuckets.get(tier) ?? { paths: new Set<string>(), chunks: 0, embedded: 0 }
+    tierBucket.paths.add(row.path ?? row.id)
+    tierBucket.chunks += 1
+    if (row.embedded) tierBucket.embedded += 1
+    tierBuckets.set(tier, tierBucket)
     if (typeof dim === 'number') dims.add(dim)
     if (!lastIndexedAt || row.updatedAt > lastIndexedAt) lastIndexedAt = row.updatedAt
   }
   return {
     bySource: [...buckets.entries()].map(([source, bucket]) => ({
       source,
+      documents: bucket.paths.size,
+      chunks: bucket.chunks,
+      embedded: bucket.embedded,
+    })),
+    byMemoryTier: [...tierBuckets.entries()].map(([tier, bucket]) => ({
+      tier,
       documents: bucket.paths.size,
       chunks: bucket.chunks,
       embedded: bucket.embedded,

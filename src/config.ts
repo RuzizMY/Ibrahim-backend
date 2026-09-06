@@ -81,6 +81,18 @@ const envSchema = z.object({
   WORKFLOW_MAX_MATERIALIZE_BYTES: z.coerce.number().int().default(64 * 1024 * 1024),
   /** multipart part size for a spilled dataset — also the writer's flush threshold */
   WORKFLOW_DATASET_PART_BYTES: z.coerce.number().int().min(5 * 1024 * 1024).default(8 * 1024 * 1024),
+  /**
+   * PLAN_8 / WORKFLOW_DAG_2 — Spark is submitted from Ibrahim, but compute runs
+   * in a Spark provider. `spark-submit` covers local, standalone, YARN and
+   * Kubernetes masters; Livy is the HTTP option for managed clusters.
+   */
+  SPARK_SUBMIT_BIN: z.string().default('spark-submit'),
+  SPARK_LIVY_URL: z.string().optional(),
+  SPARK_LIVY_POLL_MS: z.coerce.number().int().min(250).default(2_000),
+  SPARK_LIVY_TIMEOUT_MS: z.coerce.number().int().min(1_000).default(15 * 60_000),
+  SPARK_K8S_MASTER: z.string().default(''),
+  SPARK_EMR_API_BASE: z.string().default(''),
+  SPARK_DATAPROC_API_BASE: z.string().default(''),
   /** overridable so tests can point git provider drivers at mock servers (plan 09) */
   GITHUB_API_BASE: z.string().default('https://api.github.com'),
   GITLAB_API_BASE: z.string().default('https://gitlab.com/api/v4'),
@@ -179,6 +191,34 @@ const envSchema = z.object({
   /** §16.2 provider predict: upstream wall-clock cap */
   MODEL_PREDICT_TIMEOUT_MS: z.coerce.number().int().min(100).default(30_000),
   MODEL_UPLOAD_MAX_BYTES: z.coerce.number().int().min(1).default(100 * 1024 * 1024),
+  /**
+   * PLAN_12 D0.2 — file and object-storage datasets. A dataset without a
+   * connection is read into this process to be aggregated, so every one of
+   * these is a ceiling on what one query may cost, not a tuning knob:
+   * past them the read is REFUSED rather than silently truncated, because a
+   * chart drawn from the first N rows of a file is a wrong answer, not a
+   * partial one.
+   */
+  DATASET_UPLOAD_MAX_BYTES: z.coerce.number().int().min(1024).default(100 * 1024 * 1024),
+  DATASET_FILE_MAX_ROWS: z.coerce.number().int().min(100).default(500_000),
+  DATASET_FILE_MAX_COLUMNS: z.coerce.number().int().min(1).default(512),
+  /** how long parsed rows are reused before the file is read and parsed again */
+  DATASET_FILE_CACHE_SECONDS: z.coerce.number().int().min(0).max(3600).default(300),
+  /** total rows held across every cached file — the process-wide ceiling */
+  DATASET_FILE_CACHE_MAX_ROWS: z.coerce.number().int().min(1000).default(1_000_000),
+  /**
+   * Object-storage datasets carry a URI and a provider and NO credential — the
+   * browser must never hold one. The operator supplies them per provider;
+   * `minio` falls back to the platform's own S3_* configuration, which is the
+   * common single-bucket deployment.
+   */
+  DATASET_S3_ENDPOINT: z.string().optional(),
+  DATASET_S3_REGION: z.string().default('us-east-1'),
+  DATASET_S3_ACCESS_KEY: z.string().optional(),
+  DATASET_S3_SECRET_KEY: z.string().optional(),
+  DATASET_R2_ENDPOINT: z.string().optional(),
+  DATASET_R2_ACCESS_KEY: z.string().optional(),
+  DATASET_R2_SECRET_KEY: z.string().optional(),
   /** §16.2 prediction log payload sampling: store inputs on every Nth prediction (PII) */
   MODEL_LOG_SAMPLE_EVERY: z.coerce.number().int().min(1).default(10),
   /** PLAN_9 N0 — chat wall-clock cap. Deliberately not MODEL_PREDICT_TIMEOUT_MS: a
@@ -441,4 +481,3 @@ export const bindHost = config.HOST ?? (isProd ? '0.0.0.0' : '127.0.0.1')
  */
 export const telemetryIngestUrl = (): string =>
   `${(config.TELEMETRY_INGEST_URL || config.PUBLIC_URL).replace(/\/$/, '')}/api/v1`
-

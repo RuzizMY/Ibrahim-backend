@@ -372,6 +372,55 @@
       "when": 1788202727957,
       "tag": "0052_condemned_lady_bullseye",
       "breakpoints": true
+    },
+    {
+      "idx": 53,
+      "version": "7",
+      "when": 1788248715182,
+      "tag": "0053_cloudy_nightcrawler",
+      "breakpoints": true
+    },
+    {
+      "idx": 54,
+      "version": "7",
+      "when": 1788323687886,
+      "tag": "0054_assistant_tool_limits",
+      "breakpoints": true
+    },
+    {
+      "idx": 55,
+      "version": "7",
+      "when": 1788336048000,
+      "tag": "0055_assistant_context_sources",
+      "breakpoints": true
+    },
+    {
+      "idx": 56,
+      "version": "7",
+      "when": 1788339000000,
+      "tag": "0056_assistant_skills",
+      "breakpoints": true
+    },
+    {
+      "idx": 57,
+      "version": "7",
+      "when": 1788342600000,
+      "tag": "0057_assistant_retrieval_controls",
+      "breakpoints": true
+    },
+    {
+      "idx": 58,
+      "version": "7",
+      "when": 1788350000000,
+      "tag": "0058_user_preferences",
+      "breakpoints": true
+    },
+    {
+      "idx": 59,
+      "version": "7",
+      "when": 1788630000000,
+      "tag": "0059_platform_panel_viz",
+      "breakpoints": true
     }
   ]
 }

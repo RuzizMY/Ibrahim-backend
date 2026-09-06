@@ -15,6 +15,7 @@ import { queryProxy } from '../query-proxy/service.js'
 import { importPostman } from './postman.js'
 import { VAULT_AUTH_KEY } from './endpoint-auth.js'
 import {
+  adhocSendSchema,
   createCollectionSchema,
   deployEndpointSchema,
   importCollectionSchema,
@@ -28,6 +29,7 @@ import {
   type EndpointAuth,
   type EndpointAuthInput,
   type EndpointSource,
+  type HttpMethod,
   type ItemAuth,
   type KeyValue,
   type SendOverrides,
@@ -127,6 +129,7 @@ function substituteAuth(auth: ItemAuth, vars: Record<string, string>): ItemAuth 
 }
 
 interface EffectiveHttp {
+  method: HttpMethod
   url: string
   headers: KeyValue[]
   query: KeyValue[]
@@ -146,6 +149,7 @@ function effectiveRequest(
   const s = (v: string) => substituteVars(v, vars)
   const mapKV = (kvs: KeyValue[]) => kvs.map((kv) => ({ name: s(kv.name), value: s(kv.value), enabled: kv.enabled }))
   return {
+    method: overrides?.method ?? request.method,
     url: overrides?.url ?? s(request.url),
     headers: overrides?.headers ?? mapKV(request.headers),
     query: overrides?.query ?? mapKV(request.query),
@@ -403,6 +407,33 @@ export async function apiBuilderRoutes(app: FastifyInstance): Promise<void> {
 
   // ---- request send (§15.1, §6.4 proxy rules) ----------------------------------
 
+  /**
+   * Ad-hoc send — the request is in the body, nothing is stored (§15.1). The API
+   * catalog's "Try it" needs a server-side send for an operation that has no
+   * collection item: reading a spec must not write a request into somebody's
+   * collection as the price of exercising it. It runs the SAME `sendHttp` as the
+   * stored path, so the SSRF guard, auth application and timeout are unchanged —
+   * there is deliberately no second outbound path.
+   */
+  app.post('/api-requests/send', { preHandler: write }, async (req) => {
+    const body = adhocSendSchema.parse(req.body ?? {})
+    return sendHttp(
+      req.workspaceId!,
+      {
+        type: 'http',
+        id: 'adhoc',
+        name: 'ad-hoc',
+        method: body.method,
+        url: body.url,
+        headers: body.headers,
+        query: body.query,
+        body: body.body,
+        auth: body.auth,
+      },
+      { variables: body.variables, timeoutMs: body.timeoutMs },
+    )
+  })
+
   app.post('/api-requests/:id/send', { preHandler: write }, async (req) => {
     const { id } = req.params as { id: string }
     const body = sendRequestSchema.parse(req.body ?? {})
@@ -458,10 +489,10 @@ export async function apiBuilderRoutes(app: FastifyInstance): Promise<void> {
     }
     await applyItemAuth(workspaceId, url, headers, eff.auth)
 
-    const hasBody = eff.body !== undefined && !['GET', 'HEAD'].includes(request.method)
+    const hasBody = eff.body !== undefined && !['GET', 'HEAD'].includes(eff.method)
     const started = Date.now()
     const res = await guardedFetch(workspaceId, url, {
-      method: request.method,
+      method: eff.method,
       headers,
       body: hasBody ? eff.body : undefined,
       timeoutMs: body.timeoutMs ?? 30_000,

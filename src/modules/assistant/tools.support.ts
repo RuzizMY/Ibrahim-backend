@@ -116,7 +116,7 @@ const getSupportCase: AssistantTool<z.infer<typeof getSupportCaseInput>> = {
 
 const listCaseMessagesInput = z.object({
   caseId: z.string().uuid(),
-  limit: z.coerce.number().int().min(1).max(200).optional(),
+  limit: z.coerce.number().int().min(1).transform((n) => Math.min(n, 200)).optional(),
 })
 
 const listCaseMessages: AssistantTool<z.infer<typeof listCaseMessagesInput>> = {
@@ -157,7 +157,7 @@ const listCaseMessages: AssistantTool<z.infer<typeof listCaseMessagesInput>> = {
 
 const listCaseEvidenceInput = z.object({
   caseId: z.string().uuid(),
-  limit: z.coerce.number().int().min(1).max(50).optional(),
+  limit: z.coerce.number().int().min(1).transform((n) => Math.min(n, 50)).optional(),
 })
 
 const listCaseEvidence: AssistantTool<z.infer<typeof listCaseEvidenceInput>> = {
@@ -217,7 +217,7 @@ const listCaseEvidence: AssistantTool<z.infer<typeof listCaseEvidenceInput>> = {
 
 const getCaseTimelineInput = z.object({
   caseId: z.string().uuid(),
-  limit: z.coerce.number().int().min(1).max(200).optional(),
+  limit: z.coerce.number().int().min(1).transform((n) => Math.min(n, 200)).optional(),
 })
 
 const getCaseTimeline: AssistantTool<z.infer<typeof getCaseTimelineInput>> = {
@@ -260,7 +260,7 @@ const searchSupportCasesInput = z.object({
   priority: z.enum(CASE_PRIORITIES).optional(),
   customerId: z.string().uuid().optional(),
   applicationId: z.string().uuid().optional(),
-  limit: z.coerce.number().int().min(1).max(100).optional(),
+  limit: z.coerce.number().int().min(1).transform((n) => Math.min(n, 100)).optional(),
 })
 
 const searchSupportCases: AssistantTool<z.infer<typeof searchSupportCasesInput>> = {

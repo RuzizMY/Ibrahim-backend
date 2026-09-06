@@ -1,27 +1,36 @@
-import { and, desc, eq, or } from 'drizzle-orm'
+import { and, desc, eq, ilike, or, sql } from 'drizzle-orm'
 import { z } from 'zod'
 import { config } from '../../config.js'
 import { db } from '../../db/index.js'
 import {
   alertRules,
   alerts,
+  auditLogs,
+  cloudAccounts,
   dashboards,
   dataSources,
   models,
   monitoredServices,
+  remediationExecutions,
+  remediationPolicies,
   workflows,
 } from '../../db/schema.js'
 import type { Role } from '../../plugins/auth.js'
 import { ASSISTANT_ACTION_TOOLS, ASSISTANT_DRAFT_TOOLS } from './actions.js'
+import { ASSISTANT_ANALYTICS_TOOLS } from './tools.analytics.js'
 import { ASSISTANT_APP_TOOLS } from './tools.apps.js'
+import { ASSISTANT_INFRA_TOOLS } from './tools.infra.js'
 import { ASSISTANT_K8S_TOOLS } from './tools.k8s.js'
+import { ASSISTANT_PIPELINE_TOOLS } from './tools.pipelines.js'
 import { ASSISTANT_SUPPORT_TOOLS } from './tools.support.js'
+import { ASSISTANT_WORKFLOW_TOOLS } from './tools.workflows.js'
 import { loadAlert, loadRule } from '../alerts/service.js'
 import { loadSource, serializeSource } from '../data-sources/service.js'
 import { findModelService } from '../models/monitor.js'
 import { loadModelBySlugOrId, modelStats, serializeModel } from '../models/service.js'
 import { getSummary, loadService } from '../observe/service.js'
 import type { RangeKey } from '../observe/schemas.js'
+import { listReleases as listProjectReleases, loadRelease, serializeRelease } from '../pipelines/releases.js'
 import { searchLogs as searchLogDocs } from '../telemetry/search.js'
 import { getTrace as getTraceById, searchTraces as searchTraceSummaries } from '../telemetry/traces.js'
 
@@ -57,7 +66,7 @@ export interface ToolContext {
 }
 
 export interface ToolCitation {
-  kind: 'log' | 'trace' | 'metric' | 'alert' | 'dashboard' | 'datasource' | 'model' | 'document' | 'case'
+  kind: 'log' | 'trace' | 'metric' | 'alert' | 'dashboard' | 'datasource' | 'model' | 'document' | 'case' | 'audit'
   label: string
   href?: string
   resourceId?: string
@@ -101,7 +110,7 @@ const objectSchema = (properties: Record<string, unknown>, required: string[] = 
   additionalProperties: false,
 })
 
-const limitSchema = z.coerce.number().int().min(1).max(500).optional()
+const limitSchema = z.coerce.number().int().min(1).transform((n) => Math.min(n, 1_000)).optional()
 const timeSchema = z.string().max(64).optional()
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
@@ -171,6 +180,74 @@ const getDataSourceStatus: AssistantTool<z.infer<typeof getDataSourceStatusInput
       resourceId: input.dataSourceId,
     },
   ],
+}
+
+// ---- audit log -------------------------------------------------------------------------
+
+const searchAuditLogInput = z.object({
+  q: z.string().max(500).optional(),
+  action: z.string().max(120).optional(),
+  resourceType: z.string().max(120).optional(),
+  resourceId: z.string().max(200).optional(),
+  actorId: z.string().uuid().optional(),
+  limit: limitSchema,
+})
+
+const searchAuditLog: AssistantTool<z.infer<typeof searchAuditLogInput>> = {
+  name: 'searchAuditLog',
+  description:
+    'Search the workspace audit trail: who did what, to which resource, and when. Use for governance/change-history questions.',
+  risk: 'read',
+  input: searchAuditLogInput,
+  parameters: objectSchema({
+    q: { type: 'string', description: 'substring search across action, resource type, resource id and metadata JSON' },
+    action: { type: 'string', description: 'exact audit action, e.g. assistant.tool_call or assistant.settings.update' },
+    resourceType: { type: 'string', description: 'exact audited resource type' },
+    resourceId: { type: 'string', description: 'specific audited resource id' },
+    actorId: { type: 'string', description: 'user id that performed the action' },
+    limit: limitField('how many audit rows to return (default 20)'),
+  }),
+  async run(ctx, input) {
+    const conds = [eq(auditLogs.workspaceId, ctx.workspaceId)]
+    if (input.action) conds.push(eq(auditLogs.action, input.action))
+    if (input.resourceType) conds.push(eq(auditLogs.resourceType, input.resourceType))
+    if (input.resourceId) conds.push(eq(auditLogs.resourceId, input.resourceId))
+    if (input.actorId) conds.push(eq(auditLogs.actorId, input.actorId))
+    if (input.q) {
+      conds.push(
+        or(
+          ilike(auditLogs.action, `%${input.q}%`),
+          ilike(auditLogs.resourceType, `%${input.q}%`),
+          ilike(auditLogs.resourceId, `%${input.q}%`),
+          sql`${auditLogs.metadata}::text ILIKE ${`%${input.q}%`}`,
+        )!,
+      )
+    }
+    const rows = await db
+      .select()
+      .from(auditLogs)
+      .where(and(...conds))
+      .orderBy(desc(auditLogs.createdAt))
+      .limit(clampLimit(input.limit))
+    return {
+      items: rows.map((row) => ({
+        id: row.id,
+        actorId: row.actorId,
+        action: row.action,
+        resourceType: row.resourceType,
+        resourceId: row.resourceId,
+        metadata: row.metadata,
+        createdAt: row.createdAt,
+      })),
+    }
+  },
+  cite: (_input, output) =>
+    ((output as { items: Array<{ id: string; action: string }> }).items ?? []).slice(0, 5).map((row) => ({
+      kind: 'audit' as const,
+      label: row.action,
+      href: '/settings/audit',
+      resourceId: row.id,
+    })),
 }
 
 // ---- logs -------------------------------------------------------------------------------
@@ -468,6 +545,26 @@ const NOT_A_SERVICE_HINT =
   'it is not the way to read a registered model (use getModelStats), an application (getApplication) or a cluster (getCluster). ' +
   'A model only appears here once someone has monitored it from the model registry.'
 
+const findMonitoredService = async (workspaceId: string, service: string) => {
+  const [match] = await db
+    .select({ id: monitoredServices.id })
+    .from(monitoredServices)
+    .where(
+      and(
+        eq(monitoredServices.workspaceId, workspaceId),
+        or(
+          eq(monitoredServices.slug, service),
+          eq(monitoredServices.name, service),
+          // the id column is a uuid — comparing it to a plain name makes Postgres
+          // throw on the cast and fails the whole lookup, name match included
+          ...(UUID_RE.test(service) ? [eq(monitoredServices.id, service)] : []),
+        ),
+      ),
+    )
+    .limit(1)
+  return match ? loadService(workspaceId, match.id) : null
+}
+
 const getServiceMetrics: AssistantTool<z.infer<typeof getServiceMetricsInput>> = {
   name: 'getServiceMetrics',
   description:
@@ -487,24 +584,8 @@ const getServiceMetrics: AssistantTool<z.infer<typeof getServiceMetricsInput>> =
   ),
   async run(ctx, input) {
     // a model has no reason to know uuids: accept the name or slug people use
-    const [match] = await db
-      .select({ id: monitoredServices.id })
-      .from(monitoredServices)
-      .where(
-        and(
-          eq(monitoredServices.workspaceId, ctx.workspaceId),
-          or(
-            eq(monitoredServices.slug, input.service),
-            eq(monitoredServices.name, input.service),
-            // the id column is a uuid — comparing it to a plain name makes Postgres
-            // throw on the cast and fails the whole lookup, name match included
-            ...(UUID_RE.test(input.service) ? [eq(monitoredServices.id, input.service)] : []),
-          ),
-        ),
-      )
-      .limit(1)
-    if (!match) return { found: false, service: input.service, hint: NOT_A_SERVICE_HINT }
-    const row = await loadService(ctx.workspaceId, match.id)
+    const row = await findMonitoredService(ctx.workspaceId, input.service)
+    if (!row) return { found: false, service: input.service, hint: NOT_A_SERVICE_HINT }
     const summary = await getSummary(row, (input.range ?? '1h') as RangeKey)
     return { found: true, id: row.id, name: row.name, env: row.env, range: input.range ?? '1h', ...summary }
   },
@@ -512,6 +593,56 @@ const getServiceMetrics: AssistantTool<z.infer<typeof getServiceMetricsInput>> =
     const result = output as { found: boolean; id?: string; name?: string }
     return result.found
       ? [{ kind: 'metric', label: result.name ?? 'service', href: `/observe/${result.id}`, resourceId: result.id }]
+      : []
+  },
+}
+
+const getSloStatusInput = z.object({
+  service: z.string().min(1).max(200),
+  range: z.enum(['15m', '1h', '6h', '24h', '7d']).optional(),
+})
+
+const getSloStatus: AssistantTool<z.infer<typeof getSloStatusInput>> = {
+  name: 'getSloStatus',
+  description:
+    'Focused SLO status for one monitored service: actual uptime/error/latency against configured thresholds and error budget.',
+  risk: 'read',
+  input: getSloStatusInput,
+  parameters: objectSchema(
+    {
+      service: { type: 'string', description: 'name, slug or id of a monitored service in Observe' },
+      range: { type: 'string', enum: ['15m', '1h', '6h', '24h', '7d'], description: 'SLO window (default 1h)' },
+    },
+    ['service'],
+  ),
+  async run(ctx, input) {
+    const row = await findMonitoredService(ctx.workspaceId, input.service)
+    if (!row) return { found: false, service: input.service, hint: NOT_A_SERVICE_HINT }
+    const summary = await getSummary(row, (input.range ?? '1h') as RangeKey)
+    const slo = row.slo as { p95LatencyMs?: number; errorRatePct?: number; uptimePct?: number }
+    return {
+      found: true,
+      id: row.id,
+      name: row.name,
+      env: row.env,
+      range: input.range ?? '1h',
+      status: summary.status,
+      actual: { uptimePct: summary.uptime, errorRatePct: summary.errorRate, p95LatencyMs: summary.p95Latency },
+      target: {
+        uptimePct: slo.uptimePct ?? 99.9,
+        errorRatePct: slo.errorRatePct ?? 1,
+        p95LatencyMs: slo.p95LatencyMs ?? 500,
+      },
+      errorBudget: summary.errorBudget,
+      scrapeStatus: row.lastScrapeStatus,
+      lastScrapeAt: row.lastScrapeAt,
+      lastScrapeError: row.lastScrapeError,
+    }
+  },
+  cite: (_input, output) => {
+    const result = output as { found: boolean; id?: string; name?: string }
+    return result.found
+      ? [{ kind: 'metric', label: `${result.name ?? 'service'} SLO`, href: `/observe/${result.id}`, resourceId: result.id }]
       : []
   },
 }
@@ -720,6 +851,305 @@ const listDashboards: AssistantTool<z.infer<typeof listDashboardsInput>> = {
     })),
 }
 
+const getDashboardInput = z.object({ dashboardId: z.string().uuid() })
+
+const getDashboard: AssistantTool<z.infer<typeof getDashboardInput>> = {
+  name: 'getDashboard',
+  description: 'Read one dashboard definition: variables, filters, pages and panel summaries.',
+  risk: 'read',
+  input: getDashboardInput,
+  parameters: objectSchema({ dashboardId: { type: 'string', description: 'dashboard id from listDashboards' } }, ['dashboardId']),
+  async run(ctx, input) {
+    const [row] = await db
+      .select()
+      .from(dashboards)
+      .where(and(eq(dashboards.workspaceId, ctx.workspaceId), eq(dashboards.id, input.dashboardId)))
+      .limit(1)
+    if (!row) return { found: false, dashboardId: input.dashboardId }
+    const panels = Array.isArray(row.panels) ? (row.panels as Array<Record<string, unknown>>) : []
+    const pages = Array.isArray(row.pages) ? (row.pages as Array<Record<string, unknown>>) : []
+    return {
+      found: true,
+      id: row.id,
+      name: row.name,
+      description: row.description,
+      tags: row.tags,
+      timeRange: row.timeRange,
+      refreshInterval: row.refreshInterval,
+      variables: row.variables,
+      filters: row.filters,
+      pages: pages.map((page) => ({
+        id: page.id,
+        name: page.name,
+        panels: Array.isArray(page.panels) ? page.panels.length : 0,
+      })),
+      panels: panels.slice(0, 40).map((panel) => ({
+        id: panel.id,
+        title: panel.title,
+        type: panel.type ?? panel.kind ?? 'unknown',
+        layout: panel.layout,
+      })),
+      updatedAt: row.updatedAt,
+    }
+  },
+  cite: (input, output) => {
+    const dashboard = output as { found: boolean; name?: string }
+    return dashboard.found
+      ? [{ kind: 'dashboard', label: dashboard.name ?? 'dashboard', href: '/dashboards', resourceId: input.dashboardId }]
+      : []
+  },
+}
+
+const listReleasesInput = z.object({
+  projectId: z.string().uuid().optional(),
+  status: z.enum(['available', 'revoked']).optional(),
+  limit: limitSchema,
+})
+
+const listReleases: AssistantTool<z.infer<typeof listReleasesInput>> = {
+  name: 'listReleases',
+  description: 'List immutable CI/CD releases in this workspace with test, scan and signing summaries.',
+  risk: 'read',
+  input: listReleasesInput,
+  parameters: objectSchema({
+    projectId: { type: 'string', description: 'optional project id to filter releases' },
+    status: { type: 'string', enum: ['available', 'revoked'], description: 'release availability filter' },
+    limit: limitField('how many releases to return (default 20)'),
+  }),
+  async run(ctx, input) {
+    const rows = await listProjectReleases(ctx.workspaceId, {
+      projectId: input.projectId,
+      status: input.status,
+      limit: clampLimit(input.limit),
+    })
+    return {
+      items: rows.map((row) => {
+        const release = serializeRelease(row)
+        return {
+          id: release.id,
+          projectId: release.projectId,
+          number: release.number,
+          version: release.version,
+          repo: release.repo,
+          branch: release.branch,
+          shortSha: release.shortSha,
+          status: release.status,
+          imageRef: release.imageRef,
+          testSummary: release.testSummary,
+          scanSummary: release.scanSummary,
+          signed: !!release.signature,
+          createdAt: release.createdAt,
+        }
+      }),
+    }
+  },
+  cite: (_input, output) =>
+    ((output as { items: Array<{ id: string; version: string }> }).items ?? []).slice(0, 5).map((release) => ({
+      kind: 'document' as const,
+      label: `release ${release.version}`,
+      href: '/pipelines',
+      resourceId: release.id,
+    })),
+}
+
+const getReleaseInput = z.object({ releaseId: z.string().uuid() })
+
+const getRelease: AssistantTool<z.infer<typeof getReleaseInput>> = {
+  name: 'getRelease',
+  description: 'Read one immutable release in full, including artifacts, scan summary, test summary and signature metadata.',
+  risk: 'read',
+  input: getReleaseInput,
+  parameters: objectSchema({ releaseId: { type: 'string', description: 'release id from listReleases' } }, ['releaseId']),
+  async run(ctx, input) {
+    return serializeRelease(await loadRelease(ctx.workspaceId, input.releaseId))
+  },
+  cite: (input, output) => [
+    {
+      kind: 'document',
+      label: `release ${(output as { version?: string }).version ?? input.releaseId}`,
+      href: '/pipelines',
+      resourceId: input.releaseId,
+    },
+  ],
+}
+
+const listCloudResourcesInput = z.object({
+  provider: z.string().max(40).optional(),
+  status: z.enum(['connected', 'error', 'unknown']).optional(),
+  limit: limitSchema,
+})
+
+const listCloudResources: AssistantTool<z.infer<typeof listCloudResourcesInput>> = {
+  name: 'listCloudResources',
+  description:
+    'List connected cloud accounts/resources known to the platform, with non-secret config and health status.',
+  risk: 'read',
+  input: listCloudResourcesInput,
+  parameters: objectSchema({
+    provider: { type: 'string', description: 'optional provider, e.g. aws, gcp, azure, cloudflare' },
+    status: { type: 'string', enum: ['connected', 'error', 'unknown'], description: 'health status filter' },
+    limit: limitField('how many cloud accounts to return (default 20)'),
+  }),
+  async run(ctx, input) {
+    const conds = [eq(cloudAccounts.workspaceId, ctx.workspaceId)]
+    if (input.provider) conds.push(eq(cloudAccounts.provider, input.provider))
+    if (input.status) conds.push(eq(cloudAccounts.status, input.status))
+    const rows = await db
+      .select()
+      .from(cloudAccounts)
+      .where(and(...conds))
+      .orderBy(desc(cloudAccounts.createdAt))
+      .limit(clampLimit(input.limit))
+    return {
+      items: rows.map((row) => ({
+        id: row.id,
+        name: row.name,
+        provider: row.provider,
+        status: row.status,
+        statusMessage: row.statusMessage,
+        config: row.config,
+        lastCheckedAt: row.lastCheckedAt,
+      })),
+    }
+  },
+  cite: (_input, output) =>
+    ((output as { items: Array<{ id: string; name: string }> }).items ?? []).slice(0, 5).map((account) => ({
+      kind: 'document' as const,
+      label: account.name,
+      href: '/cloud-accounts',
+      resourceId: account.id,
+    })),
+}
+
+const listAutoFixExecutionsInput = z.object({
+  status: z.enum(['running', 'succeeded', 'failed', 'skipped', 'escalated']).optional(),
+  policyId: z.string().uuid().optional(),
+  nodeId: z.string().uuid().optional(),
+  limit: limitSchema,
+})
+
+const listAutoFixExecutions: AssistantTool<z.infer<typeof listAutoFixExecutionsInput>> = {
+  name: 'listAutoFixExecutions',
+  description: 'List automated remediation/autofix executions, including dry-run, guard skips, errors and step counts.',
+  risk: 'read',
+  input: listAutoFixExecutionsInput,
+  parameters: objectSchema({
+    status: {
+      type: 'string',
+      enum: ['running', 'succeeded', 'failed', 'skipped', 'escalated'],
+      description: 'execution status filter',
+    },
+    policyId: { type: 'string', description: 'filter to one remediation policy' },
+    nodeId: { type: 'string', description: 'filter to one fleet node' },
+    limit: limitField('how many executions to return (default 20)'),
+  }),
+  async run(ctx, input) {
+    const conds = [eq(remediationExecutions.workspaceId, ctx.workspaceId)]
+    if (input.status) conds.push(eq(remediationExecutions.status, input.status))
+    if (input.policyId) conds.push(eq(remediationExecutions.policyId, input.policyId))
+    if (input.nodeId) conds.push(eq(remediationExecutions.nodeId, input.nodeId))
+    const rows = await db
+      .select({
+        id: remediationExecutions.id,
+        policyId: remediationExecutions.policyId,
+        policyName: remediationPolicies.name,
+        nodeId: remediationExecutions.nodeId,
+        status: remediationExecutions.status,
+        dryRun: remediationExecutions.dryRun,
+        trigger: remediationExecutions.trigger,
+        steps: remediationExecutions.steps,
+        commandIds: remediationExecutions.commandIds,
+        skipReason: remediationExecutions.skipReason,
+        error: remediationExecutions.error,
+        startedAt: remediationExecutions.startedAt,
+        finishedAt: remediationExecutions.finishedAt,
+      })
+      .from(remediationExecutions)
+      .leftJoin(remediationPolicies, eq(remediationPolicies.id, remediationExecutions.policyId))
+      .where(and(...conds))
+      .orderBy(desc(remediationExecutions.startedAt))
+      .limit(clampLimit(input.limit))
+    return {
+      items: rows.map((row) => ({
+        ...row,
+        steps: Array.isArray(row.steps) ? row.steps.length : 0,
+        commands: Array.isArray(row.commandIds) ? row.commandIds.length : 0,
+      })),
+    }
+  },
+  cite: (_input, output) =>
+    ((output as { items: Array<{ id: string; policyName: string | null }> }).items ?? []).slice(0, 5).map((run) => ({
+      kind: 'document' as const,
+      label: run.policyName ?? 'autofix execution',
+      href: '/remediation',
+      resourceId: run.id,
+    })),
+}
+
+const getServiceGraphInput = z.object({
+  status: z.enum(['healthy', 'degraded', 'critical']).optional(),
+  limit: limitSchema,
+})
+
+const getServiceGraph: AssistantTool<z.infer<typeof getServiceGraphInput>> = {
+  name: 'getServiceGraph',
+  description:
+    'Return a compact workspace service graph: monitored services as nodes, active alerts as attached risk signals.',
+  risk: 'read',
+  input: getServiceGraphInput,
+  parameters: objectSchema({
+    status: { type: 'string', enum: ['healthy', 'degraded', 'critical'], description: 'only services in this state' },
+    limit: limitField('how many services to include (default 20)'),
+  }),
+  async run(ctx, input) {
+    const conds = [eq(monitoredServices.workspaceId, ctx.workspaceId)]
+    if (input.status) conds.push(eq(monitoredServices.computedStatus, input.status))
+    const services = await db
+      .select()
+      .from(monitoredServices)
+      .where(and(...conds))
+      .orderBy(desc(monitoredServices.createdAt))
+      .limit(clampLimit(input.limit))
+    const activeAlerts = await db
+      .select({
+        id: alerts.id,
+        ruleId: alerts.ruleId,
+        ruleName: alertRules.name,
+        severity: alerts.severity,
+        value: alerts.value,
+        threshold: alerts.threshold,
+        triggeredAt: alerts.triggeredAt,
+      })
+      .from(alerts)
+      .leftJoin(alertRules, eq(alertRules.id, alerts.ruleId))
+      .where(and(eq(alerts.workspaceId, ctx.workspaceId), eq(alerts.status, 'active')))
+      .orderBy(desc(alerts.triggeredAt))
+      .limit(50)
+    return {
+      nodes: services.map((row) => ({
+        id: row.id,
+        kind: 'service',
+        name: row.name,
+        slug: row.slug,
+        env: row.env,
+        status: row.computedStatus,
+        team: row.team,
+        enabled: row.enabled,
+      })),
+      edges: [],
+      signals: activeAlerts,
+      note: 'No dedicated dependency table is present, so edges are empty until topology/dependency data is added.',
+    }
+  },
+  cite: (_input, output) =>
+    ((output as { nodes: Array<{ id: string; name: string }> }).nodes ?? []).slice(0, 5).map((node) => ({
+      kind: 'metric' as const,
+      label: node.name,
+      href: `/observe/${node.id}`,
+      resourceId: node.id,
+    })),
+}
+
 const listWorkflowsInput = z.object({
   status: z.enum(['active', 'paused']).optional(),
   limit: limitSchema,
@@ -770,24 +1200,44 @@ const listWorkflows: AssistantTool<z.infer<typeof listWorkflowsInput>> = {
  * The read tool set (PLAN_9 §18), plus what N7's scopes need: the Application
  * reads live in ./tools.apps.ts and the Kubernetes reads in ./tools.k8s.ts, one
  * file per owning module rather than one growing registry file.
+ *
+ * The four `docs/AI_ASSISTANT_TOOLS.md` Tier 1 sets follow the same rule —
+ * analytics (`tools.analytics.ts`), workflow runs (`tools.workflows.ts`), Fleet
+ * Agent hosts (`tools.infra.ts`) and builds (`tools.pipelines.ts`). §9 of that
+ * doc is the constraint they were sized against: prompt length is what degrades a
+ * small model's first tool choice, so each one is narrow, and the scopes in
+ * `scope.ts` decide which drawer is offered which — none of them joins
+ * `CORE_TOOLS`.
  */
 export const ASSISTANT_TOOLS: AssistantTool<never>[] = [
   listDataSources,
   getDataSourceStatus,
+  searchAuditLog,
   searchLogs,
   searchTraces,
   getTrace,
   listServices,
   getServiceMetrics,
+  getSloStatus,
+  getServiceGraph,
   listAlerts,
   getAlert,
   listModels,
   getModelStats,
   listDashboards,
+  getDashboard,
+  listReleases,
+  getRelease,
+  listCloudResources,
+  listAutoFixExecutions,
   listWorkflows,
   ...ASSISTANT_APP_TOOLS,
   ...ASSISTANT_K8S_TOOLS,
   ...ASSISTANT_SUPPORT_TOOLS,
+  ...ASSISTANT_ANALYTICS_TOOLS,
+  ...ASSISTANT_WORKFLOW_TOOLS,
+  ...ASSISTANT_INFRA_TOOLS,
+  ...ASSISTANT_PIPELINE_TOOLS,
 ] as unknown as AssistantTool<never>[]
 
 /**

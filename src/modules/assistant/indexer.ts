@@ -1,13 +1,19 @@
 import type { Dirent } from 'node:fs'
 import { readFile, readdir, stat } from 'node:fs/promises'
 import { basename, extname, join, relative, sep } from 'node:path'
+import { GetObjectCommand, ListObjectsV2Command, S3Client } from '@aws-sdk/client-s3'
+import { and, eq } from 'drizzle-orm'
 import type { Redis } from 'ioredis'
 import { config } from '../../config.js'
+import { db } from '../../db/index.js'
+import { assistantContextSources } from '../../db/schema.js'
+import { AppError } from '../../lib/errors.js'
 import { createRedis } from '../../redis.js'
 import {
   indexDocument,
   mergeReports,
   pruneMissing,
+  pruneMissingBySourceId,
   resolveEmbedder,
   type ContextSource,
   type DocumentInput,
@@ -57,6 +63,7 @@ interface DiscoveredFile {
   /** `<rootName>/<relative>` — the upsert identity, stable across re-runs */
   path: string
   source: ContextSource
+  metadata?: Record<string, unknown>
 }
 
 async function walk(root: string, rootName: string, dir: string, depth: number, out: DiscoveredFile[]): Promise<void> {
@@ -86,7 +93,7 @@ export const docRoots = (): string[] =>
     .map((entry) => entry.trim())
     .filter(Boolean)
 
-async function discover(): Promise<DiscoveredFile[]> {
+async function discoverEnvRoots(): Promise<DiscoveredFile[]> {
   const files: DiscoveredFile[] = []
   for (const root of docRoots()) {
     try {
@@ -97,6 +104,195 @@ async function discover(): Promise<DiscoveredFile[]> {
     await walk(root, basename(root) || 'docs', root, 0, files)
   }
   return files
+}
+
+export type ContextSourceKind = 'filesystem' | 's3' | 'r2' | 'minio'
+export type ContextMemoryTier = 'working' | 'episodic' | 'semantic' | 'procedural'
+
+export interface AssistantContextSourceRow {
+  id: string
+  workspaceId: string
+  name: string
+  kind: ContextSourceKind
+  source: ContextSource
+  memoryTier: ContextMemoryTier
+  enabled: boolean
+  visibility: 'internal' | 'portal'
+  pinned: boolean
+  priority: number
+  staleAfterDays: number | null
+  reindexEveryHours: number | null
+  config: Record<string, unknown>
+  lastIndexedAt: string | null
+  lastError: string | null
+  createdBy: string | null
+  createdAt: string
+  updatedAt: string
+}
+
+export async function listContextSources(workspaceId: string): Promise<AssistantContextSourceRow[]> {
+  const rows = await db
+    .select()
+    .from(assistantContextSources)
+    .where(eq(assistantContextSources.workspaceId, workspaceId))
+    .orderBy(assistantContextSources.name)
+  return rows as AssistantContextSourceRow[]
+}
+
+async function discoverFilesystemSource(source: AssistantContextSourceRow): Promise<DiscoveredFile[]> {
+  const root = String(source.config.root ?? '')
+  if (!root) throw new AppError('invalid_context_source', `"${source.name}" has no filesystem root`, 400)
+  try {
+    if (!(await stat(root)).isDirectory()) return []
+  } catch {
+    return []
+  }
+  const files: DiscoveredFile[] = []
+  await walk(root, source.name, root, 0, files)
+  return files.map((file) => ({
+    ...file,
+    source: source.source,
+    path: `${source.kind}:${source.id}:${relative(root, file.absolute)}`,
+    metadata: sourceMetadata(source, file.path),
+  }))
+}
+
+interface ProviderConfig {
+  endpoint?: string
+  region: string
+  accessKey?: string
+  secretKey?: string
+  forcePathStyle?: boolean
+  vars: string
+}
+
+function providerConfig(kind: ContextSourceKind): ProviderConfig {
+  switch (kind) {
+    case 's3':
+      return {
+        endpoint: config.DATASET_S3_ENDPOINT,
+        region: config.DATASET_S3_REGION,
+        accessKey: config.DATASET_S3_ACCESS_KEY,
+        secretKey: config.DATASET_S3_SECRET_KEY,
+        vars: 'DATASET_S3_ACCESS_KEY / DATASET_S3_SECRET_KEY',
+      }
+    case 'r2':
+      return {
+        endpoint: config.DATASET_R2_ENDPOINT,
+        region: 'auto',
+        accessKey: config.DATASET_R2_ACCESS_KEY,
+        secretKey: config.DATASET_R2_SECRET_KEY,
+        forcePathStyle: true,
+        vars: 'DATASET_R2_ENDPOINT / DATASET_R2_ACCESS_KEY / DATASET_R2_SECRET_KEY',
+      }
+    case 'minio':
+      return {
+        endpoint: config.S3_ENDPOINT,
+        region: 'us-east-1',
+        accessKey: config.S3_ACCESS_KEY,
+        secretKey: config.S3_SECRET_KEY,
+        forcePathStyle: true,
+        vars: 'S3_ENDPOINT / S3_ACCESS_KEY / S3_SECRET_KEY',
+      }
+    case 'filesystem':
+      throw new AppError('invalid_context_source', 'filesystem is not an object-storage provider', 400)
+  }
+}
+
+const objectClients = new Map<ContextSourceKind, S3Client>()
+
+function objectClient(kind: ContextSourceKind): S3Client {
+  const cached = objectClients.get(kind)
+  if (cached) return cached
+  const cfg = providerConfig(kind)
+  if (!cfg.accessKey || !cfg.secretKey || (kind !== 's3' && !cfg.endpoint)) {
+    throw new AppError('object_storage_not_configured', `Indexing ${kind} context needs ${cfg.vars} configured`, 503)
+  }
+  const client = new S3Client({
+    ...(cfg.endpoint ? { endpoint: cfg.endpoint, forcePathStyle: cfg.forcePathStyle ?? true } : {}),
+    region: cfg.region,
+    credentials: { accessKeyId: cfg.accessKey, secretAccessKey: cfg.secretKey },
+  })
+  objectClients.set(kind, client)
+  return client
+}
+
+function sourceMetadata(source: AssistantContextSourceRow, originalPath: string): Record<string, unknown> {
+  return {
+    sourceId: source.id,
+    sourceName: source.name,
+    sourceKind: source.kind,
+    memoryTier: source.memoryTier,
+    visibility: source.visibility,
+    pinned: source.pinned,
+    priority: source.priority,
+    staleAfterDays: source.staleAfterDays,
+    reindexEveryHours: source.reindexEveryHours,
+    originalPath,
+  }
+}
+
+async function discoverObjectSource(source: AssistantContextSourceRow): Promise<DocumentInput[]> {
+  const bucket = String(source.config.bucket ?? '')
+  const prefix = String(source.config.prefix ?? '')
+  if (!bucket) throw new AppError('invalid_context_source', `"${source.name}" has no bucket`, 400)
+
+  const client = objectClient(source.kind)
+  const docs: DocumentInput[] = []
+  let token: string | undefined
+  do {
+    const listed = await client.send(new ListObjectsV2Command({ Bucket: bucket, Prefix: prefix, ContinuationToken: token }))
+    for (const item of listed.Contents ?? []) {
+      const key = item.Key
+      if (!key || key.endsWith('/')) continue
+      const classified = classify(key)
+      if (!classified) continue
+      if ((item.Size ?? 0) > config.ASSISTANT_DOC_MAX_BYTES) continue
+      const object = await client.send(new GetObjectCommand({ Bucket: bucket, Key: key }))
+      const bytes = await object.Body!.transformToByteArray()
+      const text = Buffer.from(bytes).toString('utf8')
+      docs.push({
+        source: source.source,
+        path: `${source.kind}:${source.id}:${bucket}/${key}`,
+        title: titleOf(key, text),
+        text,
+        metadata: {
+          ...sourceMetadata(source, `${bucket}/${key}`),
+          bucket,
+          key,
+          etag: item.ETag,
+          size: item.Size,
+        },
+      })
+    }
+    token = listed.NextContinuationToken
+  } while (token)
+  return docs
+}
+
+async function discoverSource(source: AssistantContextSourceRow): Promise<DocumentInput[]> {
+  if (source.kind === 'filesystem') {
+    const files = await discoverFilesystemSource(source)
+    const docs: DocumentInput[] = []
+    for (const file of files) {
+      let text: string
+      try {
+        text = await readFile(file.absolute, 'utf8')
+      } catch {
+        continue
+      }
+      if (!text.trim()) continue
+      docs.push({
+        source: file.source,
+        path: file.path,
+        title: titleOf(file.absolute, text),
+        text,
+        metadata: file.metadata,
+      })
+    }
+    return docs
+  }
+  return discoverObjectSource(source)
 }
 
 /** `# Title` on the first non-empty line, else the file name. */
@@ -127,6 +323,8 @@ const client = (): Redis => (redis ??= createRedis('assistant-index'))
 export const closeAssistantIndexer = (): void => {
   redis?.disconnect()
   redis = null
+  for (const client of objectClients.values()) client.destroy()
+  objectClients.clear()
 }
 
 const stateKey = (workspaceId: string): string => `assistant:index:${workspaceId}`
@@ -188,7 +386,7 @@ export async function runIndex(workspaceId: string): Promise<IndexRunState> {
   await writeIndexRun(workspaceId, state)
 
   try {
-    const files = await discover()
+    const files = await discoverEnvRoots()
     let report: IndexReport = { documents: 0, chunks: 0, embedded: 0, unchanged: 0, removed: 0 }
     const seenBySource = new Map<ContextSource, string[]>()
 
@@ -220,6 +418,31 @@ export async function runIndex(workspaceId: string): Promise<IndexRunState> {
     if (docRoots().length > 0) {
       for (const source of ['repo', 'api'] as const) {
         report.removed += await pruneMissing(workspaceId, source, seenBySource.get(source) ?? [])
+      }
+    }
+
+    const configuredSources = (await listContextSources(workspaceId)).filter((source) => source.enabled)
+    for (const source of configuredSources) {
+      const seen: string[] = []
+      try {
+        const docs = await discoverSource(source)
+        for (const doc of docs) {
+          report = mergeReports(report, await indexDocument(workspaceId, doc, embedder))
+          seen.push(doc.path)
+        }
+        report.removed += await pruneMissingBySourceId(workspaceId, source.id, seen)
+        await db
+          .update(assistantContextSources)
+          .set({ lastIndexedAt: new Date().toISOString(), lastError: null, updatedAt: new Date().toISOString() })
+          .where(and(eq(assistantContextSources.workspaceId, workspaceId), eq(assistantContextSources.id, source.id)))
+      } catch (err) {
+        await db
+          .update(assistantContextSources)
+          .set({
+            lastError: err instanceof Error ? err.message : 'indexing failed',
+            updatedAt: new Date().toISOString(),
+          })
+          .where(and(eq(assistantContextSources.workspaceId, workspaceId), eq(assistantContextSources.id, source.id)))
       }
     }
 
