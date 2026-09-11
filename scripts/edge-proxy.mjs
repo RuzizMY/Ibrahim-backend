@@ -6,7 +6,7 @@
  * CRUD API its event loop — but the split gives you two ports, and a single-tunnel
  * deployment (ngrok, Cloudflare Quick Tunnel, one ALB listener) can only publish one.
  * Without something in front, `INGEST_INLINE=0` means the rendered collector configs
- * point at a URL that no longer answers `/v1/logs`, and Fluent Bit's retry buffer
+ * point at a URL that no longer answers `/api/v1/telemetry/logs`, and Fluent Bit's retry buffer
  * absorbs the 404 silently — the worst possible failure, because everything looks fine.
  *
  * This routes by path: ingest paths to the ingest process, everything else to the API.
@@ -35,16 +35,19 @@ const API = new URL(process.env.API_TARGET ?? 'http://127.0.0.1:3000')
 const INGEST = new URL(process.env.INGEST_TARGET ?? 'http://127.0.0.1:4318')
 
 /**
- * Ingest routes are mounted at the ROOT, not under /api/v1 — that is what makes this a
- * prefix match rather than a guess. `/telemetry/*` under /api/v1 is the READ API and
- * belongs to the API process; only the bare-root form is ingest.
+ * Ingest is mounted under /api/v1 on both processes (src/ingest.ts), so one
+ * telemetryIngestUrl() shape serves the inline and split deployments. That puts it
+ * beside the READ API: `/api/v1/telemetry/logs/search`, `/histogram`, `/fields`,
+ * `/facets` and `/stream` belong to the API process. So the raw-log path is an EXACT
+ * match, and only `/api/v1/otlp/*` is a prefix.
  */
-const INGEST_PREFIXES = ['/v1/logs', '/v1/traces', '/v1/metrics', '/telemetry/logs']
+const INGEST_EXACT = ['/api/v1/telemetry/logs']
+const INGEST_PREFIXES = ['/api/v1/otlp/']
 // The ingest process serves its own liveness; expose them under a prefix so they do not
 // collide with the API's.
 const INGEST_HEALTH = { '/ingest/healthz': '/healthz', '/ingest/readyz': '/readyz' }
 
-const isIngest = (path) => INGEST_PREFIXES.some((p) => path === p || path.startsWith(`${p}/`))
+const isIngest = (path) => INGEST_EXACT.includes(path) || INGEST_PREFIXES.some((p) => path.startsWith(p))
 
 const server = createServer((req, res) => {
   const path = req.url ?? '/'
@@ -107,6 +110,6 @@ server.on('upgrade', (req, socket, head) => {
 
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`edge proxy :${PORT}`)
-  console.log(`  ${INGEST_PREFIXES.join(', ')} → ${INGEST.origin}`)
+  console.log(`  ${[...INGEST_EXACT, ...INGEST_PREFIXES.map((p) => `${p}*`)].join(', ')} → ${INGEST.origin}`)
   console.log(`  everything else (+ websocket upgrades) → ${API.origin}`)
 })

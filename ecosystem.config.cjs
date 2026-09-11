@@ -23,8 +23,11 @@ module.exports = {
     },
     {
       // PLAN_7 telemetry ingest (Fluent Bit / OTLP) on INGEST_PORT (default 4318).
-      // The API does not serve /api/v1/telemetry/* or /api/v1/otlp/* in production,
-      // so the reverse proxy must send those two paths here — see scripts/edge-proxy.mjs.
+      // With INGEST_INLINE=1 the API serves ingest itself and this process is optional.
+      // Without it, the reverse proxy must send POST /api/v1/telemetry/logs (exact —
+      // /api/v1/telemetry/logs/* is the read API) and /api/v1/otlp/* here — see
+      // scripts/edge-proxy.mjs. Collectors' OTLP receiver also defaults to 4318, so do
+      // not run this on a host whose agent enables OTLP.
       name: "ibrahim-ingest",
       script: "dist/ingest.js",
       interpreter: NODE,
