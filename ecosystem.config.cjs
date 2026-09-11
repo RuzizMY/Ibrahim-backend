@@ -21,5 +21,15 @@ module.exports = {
       env: { NODE_ENV: "production" },
       max_memory_restart: "1G",
     },
+    {
+      // PLAN_7 telemetry ingest (Fluent Bit / OTLP) on INGEST_PORT (default 4318).
+      // The API does not serve /api/v1/telemetry/* or /api/v1/otlp/* in production,
+      // so the reverse proxy must send those two paths here — see scripts/edge-proxy.mjs.
+      name: "ibrahim-ingest",
+      script: "dist/ingest.js",
+      interpreter: NODE,
+      env: { NODE_ENV: "production" },
+      max_memory_restart: "1G",
+    },
   ],
 };
