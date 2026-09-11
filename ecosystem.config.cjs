@@ -3,7 +3,7 @@
 //   pm2 start ecosystem.config.cjs
 //   pm2 save
 // Note: .cjs because package.json has "type": "module".
-const NODE = "/home/ubuntu/.nvm/versions/node/v22.15.0/bin/node"; // from `nvm which 22`
+const NODE = "/home/ubuntu/.nvm/versions/node/v22.23.2/bin/node"; // from `nvm which 22`
 
 module.exports = {
   apps: [
