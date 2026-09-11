@@ -7,7 +7,7 @@ import { users, workspaces, workspaceMembers } from '../../db/schema/auth.js'
 import { errors } from '../../lib/errors.js'
 import { slugify, newId } from '../../lib/ids.js'
 import { writeAudit } from '../../lib/audit.js'
-import { config, isProd, isTest } from '../../config.js'
+import { config, isTest, sessionCookieOptions } from '../../config.js'
 import { SESSION_COOKIE } from '../../plugins/auth.js'
 import { createSession, destroySession } from './sessions.js'
 import { oidcStart, oidcCallback } from './oidc.js'
@@ -37,9 +37,7 @@ const preferencesPatchSchema = z.object({
   firstPageDashboard: firstPageDashboardSchema.nullish(),
 })
 
-function cookieOpts() {
-  return { path: '/', httpOnly: true, sameSite: 'lax' as const, secure: isProd }
-}
+const cookieOpts = sessionCookieOptions
 
 async function uniqueWorkspaceSlug(base: string): Promise<string> {
   const slug = slugify(base) || 'workspace'
@@ -172,5 +170,5 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
 
   app.get('/auth/oidc/:provider/start', async (req, reply) => oidcStart(app, req, reply))
   app.get('/auth/oidc/:provider/callback', async (req, reply) => oidcCallback(app, req, reply))
-  void config // config referenced via cookieOpts/isProd
+  void config // config referenced via cookieOpts
 }

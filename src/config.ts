@@ -468,6 +468,15 @@ const envSchema = z.object({
   REALTIME_HEARTBEAT_MS: z.coerce.number().int().min(50).default(15_000),
   REALTIME_TICKET_TTL_SECONDS: z.coerce.number().int().min(1).default(60),
   COOKIE_SECRET: z.string().default('dev-cookie-secret-change-me'),
+  /**
+   * SameSite on the session cookies (`ibrahim_sid`, `ibrahim_portal_sid`). `lax` is
+   * right while the UI and the API share a site (localhost:3003 → localhost:3000,
+   * or app.example.com → api.example.com). When they are on DIFFERENT registrable
+   * domains (ibrahim.ruziz.my → api.recal.my) the browser drops a Lax cookie from
+   * every fetch, login "works" and the next request is a 401 — set `none`. `none`
+   * forces `Secure`, because browsers refuse SameSite=None over plain http.
+   */
+  COOKIE_SAME_SITE: z.enum(['lax', 'strict', 'none']).default('lax'),
   /** Allowed browser origins for credentialed CORS (comma-separated). Exact origins only — no '*' with credentials. */
   CORS_ORIGINS: z
     .string()
@@ -495,6 +504,22 @@ export const config: Config = envSchema.parse(process.env)
 
 export const isProd = config.NODE_ENV === 'production'
 export const isTest = config.NODE_ENV === 'test'
+
+/**
+ * The one set of attributes every session cookie is written with. `none` implies
+ * `secure` regardless of NODE_ENV: a SameSite=None cookie without Secure is never
+ * stored, so honouring the env's `lax`-era `secure: isProd` would silently disable
+ * login on the exact deployment that asked for `none`.
+ */
+export function sessionCookieOptions() {
+  const sameSite = config.COOKIE_SAME_SITE
+  return {
+    path: '/',
+    httpOnly: true,
+    sameSite,
+    secure: sameSite === 'none' ? true : isProd,
+  } as const
+}
 
 /** Resolved bind interface — see HOST above for why the dev default is loopback. */
 export const bindHost = config.HOST ?? (isProd ? '0.0.0.0' : '127.0.0.1')

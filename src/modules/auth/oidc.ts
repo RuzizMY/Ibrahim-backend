@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import { eq, and } from 'drizzle-orm'
-import { config, isProd } from '../../config.js'
+import { config, sessionCookieOptions } from '../../config.js'
 import { db } from '../../db/index.js'
 import { oauthAccounts, users } from '../../db/schema/auth.js'
 import { errors } from '../../lib/errors.js'
@@ -116,7 +116,7 @@ export async function oidcCallback(app: FastifyInstance, req: FastifyRequest, re
   const userId = await upsertOidcUser(name, profile)
 
   const sid = await createSession(app.redis, { userId, ip: req.ip, userAgent: req.headers['user-agent'] })
-  reply.setCookie(SESSION_COOKIE, sid, { path: '/', httpOnly: true, sameSite: 'lax', secure: isProd })
+  reply.setCookie(SESSION_COOKIE, sid, sessionCookieOptions())
   return reply.redirect(config.PUBLIC_URL)
 }
 

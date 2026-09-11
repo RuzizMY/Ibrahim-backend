@@ -10,7 +10,7 @@ import {
   supportChannels,
   supportPortalSettings,
 } from '../../db/schema/support.js'
-import { isProd } from '../../config.js'
+import { sessionCookieOptions } from '../../config.js'
 import { writeAudit } from '../../lib/audit.js'
 import { errors } from '../../lib/errors.js'
 import {
@@ -73,7 +73,7 @@ const maskEmail = (email: string): string => {
   return `${head}${'*'.repeat(Math.max(1, user.length - head.length))}@${domain}`
 }
 
-const cookieOpts = () => ({ path: '/', httpOnly: true, sameSite: 'lax' as const, secure: isProd })
+const cookieOpts = sessionCookieOptions
 
 const workspaceParam = z.object({ workspaceId: z.string().uuid() })
 
