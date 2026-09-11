@@ -17,6 +17,7 @@ import {
   setSessionModel,
   type TurnActor,
 } from '../assistant/service.js'
+import { stripCommitTokens } from './commit-tokens.js'
 import { CASE_PRIORITIES, CASE_SEVERITIES, CASE_TYPES } from './schemas.js'
 import { recordCaseEvent, type CaseRow } from './service.js'
 import { loadSupportSettings } from './settings.js'
@@ -69,8 +70,12 @@ export async function caseContext(workspaceId: string, row: CaseRow): Promise<st
     `Case SUP-${row.number}: ${row.title}`,
     `Type ${row.type} · status ${row.status} · priority ${row.priority} · severity ${row.severity} · channel ${row.channel} · opened ${row.createdAt}`,
   ]
-  if (row.description) parts.push(`Description:\n${clip(row.description, 2_000)}`)
-  if (row.resolutionSummary) parts.push(`Resolution summary:\n${clip(row.resolutionSummary, 1_500)}`)
+  // Commit tokens are stripped out of every free-text field before the model sees
+  // them: `propose-knowledge` drafts an article from this context, and an article
+  // published with `visibility: 'portal'` is customer-readable — a model asked to
+  // summarize will happily copy a `[[commit:…]]` straight through.
+  if (row.description) parts.push(`Description:\n${clip(stripCommitTokens(row.description), 2_000)}`)
+  if (row.resolutionSummary) parts.push(`Resolution summary:\n${clip(stripCommitTokens(row.resolutionSummary), 1_500)}`)
 
   if (row.customerId) {
     const [customer] = await db
@@ -92,7 +97,7 @@ export async function caseContext(workspaceId: string, row: CaseRow): Promise<st
   if (messages.length > 0) {
     const lines = messages
       .reverse()
-      .map((m) => `[${m.direction}/${m.channel}] ${m.authorName || m.authorType}: ${clip(m.body, 500)}`)
+      .map((m) => `[${m.direction}/${m.channel}] ${m.authorName || m.authorType}: ${clip(stripCommitTokens(m.body), 500)}`)
     parts.push(`Conversation (oldest first):\n${lines.join('\n')}`)
   }
 

@@ -20,6 +20,15 @@ import { generatePipeline, PIPELINE_TEMPLATES, type PipelineTemplate } from './t
 import type { AppConfig, AppDetected } from './schemas.js'
 import type { ApplicationRow, AppEnvironmentRow } from './service.js'
 import { emitAppEvent } from './timeline.js'
+import {
+  RUNTIMES_BY_TARGET,
+  runtimeOf,
+  runtimeSupportedBy,
+  type AppRuntime,
+  scriptDeployScript,
+  staticDeployScript,
+  type ScriptRecipe,
+} from './recipes.js'
 
 /**
  * PLAN_6 A2 — Magic Deploy (§9).
@@ -38,14 +47,19 @@ export { buildSimplePipeline, generateDockerfile } from './templates.js'
 
 // ---- deploy config per target type -----------------------------------------------------
 
-function deployConfigFor(
+export function deployConfigFor(
   targetType: string,
   app: ApplicationRow,
   imageBase: string,
   cfg: AppConfig,
   namespace: string,
+  targetConfig: Record<string, unknown> = {},
 ): Record<string, unknown> {
   const port = cfg.port ?? 3000
+  const inherit = (key: string): string | undefined => {
+    const value = targetConfig[key]
+    return typeof value === 'string' && value.trim() ? value.trim() : undefined
+  }
   if (targetType === 'kubernetes') {
     return {
       namespace,
@@ -57,10 +71,70 @@ function deployConfigFor(
       imagePullSecret: 'ibrahim-registry',
     }
   }
-  // ssh / docker_swarm: a plain pull-and-restart, the smallest thing that works
+  /**
+   * The hosted providers do not run our image — Vercel builds the repository
+   * itself, and Railway points a service it already owns at a reference. So what
+   * a deploy config carries for them is WHERE to deploy, not what to run, and
+   * the answer lives on the target: one Vercel project (or one Railway service)
+   * is one application, the way one k8s Deployment is.
+   */
+  if (targetType === 'vercel') {
+    return {
+      project: inherit('project') ?? app.slug,
+      ...(inherit('teamId') ? { teamId: inherit('teamId') } : {}),
+    }
+  }
+  if (targetType === 'railway') {
+    return {
+      // an image-backed Railway service gets the exact reference this release
+      // published; the ids say which service and which of its environments
+      image: `${imageBase}:{version}`,
+      ...(inherit('serviceId') ? { serviceId: inherit('serviceId') } : {}),
+      ...(inherit('environmentId') ? { environmentId: inherit('environmentId') } : {}),
+    }
+  }
+  if (targetType === 'docker_swarm') {
+    // a swarm target speaks services, not shell: the driver reads `{ service,
+    // image }` and would have thrown on the ssh-shaped config this used to write
+    return {
+      service: app.slug,
+      image: `${imageBase}:{version}`,
+      port,
+      publishPort: port,
+      replicas: 1,
+    }
+  }
+  // ssh / agent. WHAT runs here is the app's own question (PLAN_13 S0): a
+  // container is the default and the only thing that shipped before, but both
+  // drivers execute arbitrary shell, so a process on the host and a folder of
+  // static files are the same driver with a different script.
+  const runtime = runtimeOf(cfg)
+  if (runtime === 'script') {
+    const recipe = (cfg.scriptRecipe ?? 'pm2') as ScriptRecipe
+    const stored = typeof cfg.deployScript === 'string' ? cfg.deployScript.trim() : ''
+    return {
+      port,
+      runtime,
+      scriptRecipe: recipe,
+      // `custom` generates nothing — the operator's script IS the answer, and a
+      // starting point they did not ask for is a script they must read before
+      // they can delete it. An empty one fails the deploy with the driver's own
+      // "requires { deployScript }", which is the honest message.
+      deployScript: recipe === 'custom' ? stored : stored || scriptDeployScript(recipe, { slug: app.slug, cfg, installDir: cfg.installDir ?? undefined }),
+    }
+  }
+  if (runtime === 'static') {
+    return {
+      runtime,
+      deployScript:
+        (typeof cfg.deployScript === 'string' && cfg.deployScript.trim()) ||
+        staticDeployScript({ slug: app.slug, cfg, installDir: cfg.installDir ?? undefined, webRoot: cfg.webRoot ?? undefined }),
+    }
+  }
   return {
     image: `${imageBase}:{version}`,
     port,
+    runtime: 'container',
     deployScript: sshDeployScript(app.slug, imageBase, port),
   }
 }
@@ -91,6 +165,32 @@ export function sshDeployScript(slug: string, imageBase: string, port: number): 
   ].join('\n')
 }
 
+/**
+ * PLAN_13 S0 — refuse a (runtime, target) pair the driver cannot honour, at the
+ * moment it is written rather than at the moment it would fail.
+ *
+ * PLAN_11 R3's `honored: false` precedent does not extend here. An approximated
+ * traffic split is still a deploy; "a bare process on Kubernetes" approximates
+ * nothing — the driver speaks Deployments and has nowhere to put a shell script,
+ * so accepting it would store a configuration whose only possible outcome is a
+ * failed release at 3am.
+ */
+export async function assertRuntimeCompatible(
+  workspaceId: string,
+  runtime: AppRuntime,
+  targetId: string | null | undefined,
+): Promise<void> {
+  if (!targetId) return
+  const target = await loadTarget(workspaceId, targetId).catch(() => null)
+  if (!target) return
+  if (runtimeSupportedBy(runtime, target.type)) return
+  const allowed = (RUNTIMES_BY_TARGET[target.type] ?? ['container']).join(', ')
+  throw errors.badRequest(
+    'runtime_unsupported',
+    `A ${target.type} target cannot run "${runtime}". ${target.name} supports: ${allowed}.`,
+  )
+}
+
 // ---- provisioning ------------------------------------------------------------------------
 
 export interface ProvisionResult {
@@ -109,14 +209,22 @@ export async function provisionApplication(
   environment: AppEnvironmentRow,
   actorId: string | null,
 ): Promise<ProvisionResult> {
-  if (!registryConfigured()) {
+  const cfg = (app.config ?? {}) as AppConfig
+  const runtime = runtimeOf(cfg)
+  // PLAN_13 S0 — a registry is only in the path when an IMAGE is what ships. A
+  // pm2 or systemd deploy publishes an artifact and the host fetches it, so
+  // demanding REGISTRY_SERVER here would refuse the one shape that needs no
+  // container infrastructure at all.
+  const needsRegistry = runtime === 'container' || runtime === 'managed'
+  if (needsRegistry && !registryConfigured()) {
     throw errors.badRequest(
       'registry_unconfigured',
       'No container registry is configured. Set REGISTRY_SERVER (and credentials) so built images can be pushed and pulled.',
     )
   }
-  const imageBase = imageBaseFor(app.workspaceId, app.slug)
-  const cfg = (app.config ?? {}) as AppConfig
+  // a placeholder, never used by a non-container pipeline or deploy config —
+  // `buildSteps` emits no docker step and `deployConfigFor` writes no image
+  const imageBase = registryConfigured() ? imageBaseFor(app.workspaceId, app.slug) : `local/${app.slug}`
   const detected = (app.detected ?? {}) as AppDetected
 
   // ---- deploy service
@@ -147,6 +255,19 @@ export async function provisionApplication(
       )
     }
     const target = await loadTarget(app.workspaceId, targetId)
+    // Railway names a service and one of its environments, and neither can be
+    // guessed. Refusing here points at the field to fill; letting it through
+    // would fail mid-deploy with a driver message about a config nobody wrote.
+    if (target.type === 'railway') {
+      const tcfg = (target.config as Record<string, unknown> | null) ?? {}
+      if (typeof tcfg.serviceId !== 'string' || typeof tcfg.environmentId !== 'string') {
+        throw errors.badRequest(
+          'railway_ids_required',
+          `Deploy target "${target.name}" has no Railway service and environment id. ` +
+            'Add them to the target under Deployments → Targets before deploying an application onto it.',
+        )
+      }
+    }
     const namespace =
       (typeof (target.config as Record<string, unknown>).namespace === 'string'
         ? ((target.config as Record<string, unknown>).namespace as string)
@@ -164,7 +285,14 @@ export async function provisionApplication(
         // detected port → a TCP probe. An HTTP probe would need a path we do not
         // know, and a wrong path fails a healthy deploy
         healthCheck: cfg.port ? { type: 'tcp', port: cfg.port } : null,
-        deployConfig: deployConfigFor(target.type, app, imageBase, cfg, namespace),
+        deployConfig: deployConfigFor(
+          target.type,
+          app,
+          imageBase,
+          cfg,
+          namespace,
+          (target.config as Record<string, unknown> | null) ?? {},
+        ),
         autoRollback: true,
         createdBy: actorId,
       })
@@ -193,6 +321,15 @@ export async function provisionApplication(
   // no application. Rewriting it is safe precisely BECAUSE the script is generated:
   // the moment it stops looking like the one we wrote, it is left alone.
   await backfillIdentityScript(app, serviceId!, imageBase, cfg)
+  // a swarm service provisioned before the shape above was written carries a
+  // deployScript no swarm driver reads — it fails at deploy, every time. Same
+  // rule as the script backfill: repaired only while it still looks like ours.
+  await backfillSwarmConfig(app, serviceId!, imageBase, cfg)
+  // PLAN_13 S0 — the service is created once, but the runtime is a decision
+  // somebody can revisit. Rewritten only while the stored script is still the
+  // one we generated: the moment an operator has edited it, their script is the
+  // answer and a "reconcile" that discarded it would be data loss.
+  await reconcileRuntimeConfig(app, serviceId!, imageBase, cfg)
 
   // ---- pipeline definition + webhook
   if (app.projectId) {
@@ -204,6 +341,7 @@ export async function provisionApplication(
         : 'simple'
       const { definition } = generatePipeline(template, {
         imageRef: `${imageBase}:{version}`,
+        runtime: runtimeOf(cfg),
         config: cfg,
         detected,
         environment: environment.slot,
@@ -232,6 +370,59 @@ export async function provisionApplication(
   return { app, serviceId: serviceId!, imageBase, created }
 }
 
+async function reconcileRuntimeConfig(
+  app: ApplicationRow,
+  serviceId: string,
+  imageBase: string,
+  cfg: AppConfig,
+): Promise<void> {
+  const [service] = await db
+    .select()
+    .from(servicesDeploy)
+    .where(and(eq(servicesDeploy.id, serviceId), eq(servicesDeploy.workspaceId, app.workspaceId)))
+    .limit(1)
+  if (!service?.targetId) return
+  const deployConfig = (service.deployConfig as Record<string, unknown> | null) ?? {}
+  const want = runtimeOf(cfg)
+  // absent reads as `container` — every service written before PLAN_13
+  const have = runtimeOf(deployConfig)
+  const recipe = (cfg.scriptRecipe ?? 'pm2') as ScriptRecipe
+  if (have === want && deployConfig.scriptRecipe === (want === 'script' ? recipe : undefined)) return
+
+  const target = await loadTarget(app.workspaceId, service.targetId).catch(() => null)
+  if (!target) return
+  if (!runtimeSupportedBy(want, target.type)) {
+    throw errors.badRequest(
+      'runtime_unsupported',
+      `A ${target.type} target cannot run "${want}". Change the runtime or the deploy target.`,
+    )
+  }
+
+  // is the stored script still ours? compare against what we WOULD have written
+  // for the runtime currently recorded, which is the only thing we are entitled
+  // to replace
+  const stored = typeof deployConfig.deployScript === 'string' ? deployConfig.deployScript : ''
+  const generatedBefore =
+    have === 'script'
+      ? scriptDeployScript((deployConfig.scriptRecipe as ScriptRecipe) ?? 'pm2', {
+          slug: app.slug,
+          cfg,
+          installDir: cfg.installDir ?? undefined,
+        })
+      : have === 'static'
+        ? staticDeployScript({ slug: app.slug, cfg, installDir: cfg.installDir ?? undefined, webRoot: cfg.webRoot ?? undefined })
+        : sshDeployScript(app.slug, imageBase, cfg.port ?? 3000)
+  if (stored && stored.trim() !== generatedBefore.trim()) return
+
+  const namespace = typeof deployConfig.namespace === 'string' ? deployConfig.namespace : app.slug
+  await db
+    .update(servicesDeploy)
+    .set({
+      deployConfig: deployConfigFor(target.type, app, imageBase, cfg, namespace, (target.config ?? {}) as Record<string, unknown>),
+    })
+    .where(eq(servicesDeploy.id, serviceId))
+}
+
 async function backfillIdentityScript(
   app: ApplicationRow,
   serviceId: string,
@@ -254,6 +445,52 @@ async function backfillIdentityScript(
     .update(servicesDeploy)
     .set({
       deployConfig: { ...deployConfig, deployScript: sshDeployScript(app.slug, imageBase, cfg.port ?? 3000) },
+    })
+    .where(eq(servicesDeploy.id, serviceId))
+}
+
+/**
+ * Rewrite a `docker_swarm` service that was provisioned with the ssh shape.
+ *
+ * Safe precisely BECAUSE the old config is generated: the moment it stops
+ * looking like the one we wrote — a service name already set, or a deploy script
+ * somebody edited — it is left alone.
+ */
+async function backfillSwarmConfig(
+  app: ApplicationRow,
+  serviceId: string,
+  imageBase: string,
+  cfg: AppConfig,
+): Promise<void> {
+  const [service] = await db
+    .select()
+    .from(servicesDeploy)
+    .where(and(eq(servicesDeploy.id, serviceId), eq(servicesDeploy.workspaceId, app.workspaceId)))
+    .limit(1)
+  if (!service) return
+  // the service knows its own target, which is also the only reading that stays
+  // right when an environment is repointed after provisioning
+  if (!service.targetId) return
+  const target = await loadTarget(app.workspaceId, service.targetId).catch(() => null)
+  if (target?.type !== 'docker_swarm') return
+  const deployConfig = (service.deployConfig as Record<string, unknown> | null) ?? {}
+  if (typeof deployConfig.service === 'string' && deployConfig.service) return
+  const script = deployConfig.deployScript
+  if (typeof script !== 'string' || !script.includes(`docker run -d --name ${app.slug}`)) return
+
+  const port = cfg.port ?? 3000
+  const { deployScript: _dropped, ...rest } = deployConfig
+  await db
+    .update(servicesDeploy)
+    .set({
+      deployConfig: {
+        ...rest,
+        service: app.slug,
+        image: `${imageBase}:{version}`,
+        port,
+        publishPort: typeof rest.publishPort === 'number' ? rest.publishPort : port,
+        replicas: typeof rest.replicas === 'number' ? rest.replicas : 1,
+      },
     })
     .where(eq(servicesDeploy.id, serviceId))
 }

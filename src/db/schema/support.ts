@@ -218,7 +218,10 @@ export const supportCaseLinks = dbSchema.table(
     caseId: uuid('case_id').notNull(),
     /** 'related' | 'duplicate_of' | 'parent_of' | 'child_of' | 'caused_by' */
     kind: text('kind').notNull().default('related'),
-    /** 'case' | 'log' | 'trace' | 'deployment' | 'alert' | 'application' | 'service' | 'pod' | 'dashboard' */
+    /**
+     * 'case' | 'log' | 'trace' | 'deployment' | 'alert' | 'application' | 'service' |
+     * 'pod' | 'dashboard' | 'commit'
+     */
     targetType: text('target_type').notNull().default('case'),
     targetId: text('target_id').notNull(),
     note: text('note').notNull().default(''),

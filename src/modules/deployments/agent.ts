@@ -6,6 +6,7 @@ import { config } from '../../config.js'
 import { createRedis } from '../../redis.js'
 import { awaitCommandResult, getNodePolicy, issueCommand } from '../infra/command-service.js'
 import { effectiveStatus } from '../infra/service.js'
+import { artifactEnv } from './drivers.js'
 import type { DeployContext, DeployDriver, TrafficShift } from './drivers.js'
 import type { DeployTargetRow, ServiceDeployRow } from './service.js'
 import type { TargetSecrets, TrafficRouting } from './schemas.js'
@@ -156,11 +157,16 @@ async function runAgentScript(ctx: DeployContext, script: string, label: string)
     IBRAHIM_VERSION: ctx.deployment.version,
     IBRAHIM_COMMIT_SHA: ctx.deployment.commitSha,
     IBRAHIM_DEPLOYMENT_ID: ctx.deployment.id,
+    ...artifactEnv(ctx.artifacts),
   }
   const prologue = Object.entries(env)
     .map(([k, v]) => `export ${k}=${shellQuote(v)}`)
     .join('\n')
-  const program = prologue ? `${prologue}\n${script}` : script
+  // Substituted AFTER `hashScript` above: the dual-control approval is taken on
+  // the STORED script, so interpolating a version into it before hashing would
+  // void every approval on the next release.
+  const resolved = script.replaceAll('{version}', ctx.deployment.version)
+  const program = prologue ? `${prologue}\n${resolved}` : resolved
 
   const cwd = targetCfg(ctx.target).cwd
   ctx.log('system', `${label} → agent node ${node.name} (${node.id}) as run-script`)

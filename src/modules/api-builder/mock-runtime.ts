@@ -4,6 +4,8 @@ import { db } from '../../db/index.js'
 import { mockServers } from '../../db/schema.js'
 import { esClient } from '../../events/index.js'
 import { errors } from '../../lib/errors.js'
+import { missingInputs, renderBody, singleValueQuery, type RequestContext } from './mock-template.js'
+import { bodyFields, bodyText, registerRuntimeBodyParsers } from './request-body.js'
 import { matchPath, type MockServerRow } from './service.js'
 import type { MockRoute } from './schemas.js'
 
@@ -14,6 +16,12 @@ import type { MockRoute } from './schemas.js'
  * `:param` match and HEAD falling back to GET. On match: wait `delayMs`, then
  * respond with the route status/headers/body (file bodies decode a `data:` URL).
  * No auth — mocks are public on the serving host.
+ *
+ * A route may also DECLARE what it accepts (`route.request`): query/path/header
+ * params and a body in any of the shapes a real client sends. Declared inputs
+ * are echoable from the response body (`{{query.q}}`, `{{body.user.id}}`) and,
+ * with `request.validate`, a missing required one answers 400 instead of the
+ * canned body. A route that declares nothing behaves exactly as before.
  */
 
 const RUNTIME_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'] as const
@@ -32,13 +40,19 @@ const normalize = (p: string): string => {
   return withLead.replace(/\/+$/, '') || '/'
 }
 
-function matchRoute(routes: MockRoute[], method: string, path: string): MockRoute | null {
+interface RouteMatch {
+  route: MockRoute
+  pathParams: Record<string, string>
+}
+
+function matchRoute(routes: MockRoute[], method: string, path: string): RouteMatch | null {
   const enabled = routes.filter((r) => r.enabled && r.method === method)
   for (const r of enabled) {
-    if (normalize(r.path) === path) return r
+    if (normalize(r.path) === path) return { route: r, pathParams: {} }
   }
   for (const r of enabled) {
-    if (matchPath(normalize(r.path), path)) return r
+    const pathParams = matchPath(normalize(r.path), path)
+    if (pathParams) return { route: r, pathParams }
   }
   return null
 }
@@ -80,6 +94,7 @@ async function loadServerBySlug(slug: string): Promise<MockServerRow | null> {
 }
 
 export async function mockRuntimeRoutes(app: FastifyInstance): Promise<void> {
+  await registerRuntimeBodyParsers(app)
   app.route({
     method: [...RUNTIME_METHODS],
     url: '/m/*',
@@ -98,12 +113,29 @@ async function handle(req: FastifyRequest, reply: FastifyReply): Promise<unknown
   if (!server) throw errors.notFound('mock route')
 
   const method = req.method === 'HEAD' ? 'GET' : req.method
-  const route = matchRoute(server.routes as MockRoute[], method, routePath)
+  const matched = matchRoute(server.routes as MockRoute[], method, routePath)
 
   const started = Date.now()
-  if (!route) {
+  if (!matched) {
     recordMetric(server, null, 404, Date.now() - started)
     throw errors.notFound('mock route')
+  }
+  const route = matched.route
+
+  const ctx: RequestContext = {
+    query: singleValueQuery(req.query),
+    path: matched.pathParams,
+    header: req.headers as Record<string, string>,
+    body: bodyFields(req.body),
+    rawBody: bodyText(req.body),
+  }
+
+  if (route.request.validate) {
+    const missing = missingInputs(route, ctx)
+    if (missing.length > 0) {
+      recordMetric(server, route, 400, Date.now() - started)
+      throw errors.badRequest('missing_param', `Request is missing ${missing.join(', ')}`)
+    }
   }
 
   if (route.delayMs > 0) await new Promise((r) => setTimeout(r, route.delayMs))
@@ -124,5 +156,5 @@ async function handle(req: FastifyRequest, reply: FastifyReply): Promise<unknown
 
   reply.header('content-type', route.contentType ?? CONTENT_TYPE_DEFAULTS[route.bodyType])
   if (req.method === 'HEAD') return reply.send()
-  return reply.send(route.body)
+  return reply.send(renderBody(route.body, ctx))
 }

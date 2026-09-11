@@ -7,6 +7,8 @@ import { pino } from 'pino'
 import { config } from '../../config.js'
 import { db } from '../../db/index.js'
 import { deployments, servicesDeploy } from '../../db/schema/deployments.js'
+import { artifacts as artifactRows } from '../../db/schema/pipelines.js'
+import { s3Configured, signedGetUrl } from '../../lib/storage.js'
 import { emitEvent, esClient } from '../../events/index.js'
 import { vault } from '../../lib/vault.js'
 import type { QueuePayloads } from '../../queue/types.js'
@@ -26,7 +28,21 @@ import { runSecretsFor } from '../applications/registry.js'
 import { onAppDeploymentHealthy } from '../applications/metrics.js'
 import { appIdentityForService } from '../applications/telemetry.js'
 import { describeObservation, judge, observe, type CanaryVerdict } from './canary.js'
-import { deployDrivers, type DeployContext, type DeployLogSink, type TrafficShift } from './drivers.js'
+import {
+  prepareAwsAlbCanary,
+  promoteAwsAlb,
+  routerCanarySteps,
+  setAwsAlbTraffic,
+  trafficRouterFor,
+  type TrafficRouterConfig,
+} from './traffic-router.js'
+import {
+  deployDrivers,
+  type DeployArtifact,
+  type DeployContext,
+  type DeployLogSink,
+  type TrafficShift,
+} from './drivers.js'
 import {
   findRollbackCandidate,
   loadServiceDeploy,
@@ -282,6 +298,61 @@ function emitDeploymentEvent(deployment: DeploymentRow, service: ServiceDeployRo
 }
 
 async function executeDeployment(deploymentId: string): Promise<void> {
+/**
+ * The release's build outputs, each with a URL the target host can fetch.
+ *
+ * Only script targets get these (ssh · agent): a container target pulls an
+ * image and needs nothing here, and a signed URL written into a workload spec
+ * would outlive the deploy that minted it.
+ *
+ * Never fatal. A deploy that runs `docker pull` does not care whether an
+ * artifact was uploaded, so a missing bucket, an unsigned key or a release with
+ * no artifacts all mean "no variables", not "failed deployment".
+ */
+async function artifactsForDeploy(
+  deployment: DeploymentRow,
+  targetType: string,
+  log: DeployLogSink,
+): Promise<DeployArtifact[] | undefined> {
+  if (targetType !== 'ssh' && targetType !== 'agent') return undefined
+  if (!deployment.releaseId || !s3Configured()) return undefined
+  const rows = await db
+    .select()
+    .from(artifactRows)
+    .where(
+      and(eq(artifactRows.releaseId, deployment.releaseId), eq(artifactRows.workspaceId, deployment.workspaceId)),
+    )
+  if (rows.length === 0) return undefined
+
+  // valid for the whole rollout plus slack: the script may fetch late, and a URL
+  // that expires mid-deploy fails in a way that looks like a broken artifact
+  const expiresIn = Math.max(15 * 60, Math.ceil(config.DEPLOY_ROLLOUT_TIMEOUT_MS / 1000) + 300)
+  const signed: DeployArtifact[] = []
+  for (const row of rows) {
+    try {
+      signed.push({
+        name: row.name,
+        url: await signedGetUrl(row.storageKey, { expiresIn }),
+        sha256: row.sha256,
+        sizeBytes: row.sizeBytes,
+      })
+    } catch (err) {
+      log('system', `artifact ${row.name} could not be signed: ${(err as Error).message}`)
+    }
+  }
+  if (signed.length === 0) return undefined
+  // names only — the URL itself is a bearer credential and never goes in a log
+  log(
+    'system',
+    signed.length === 1
+      ? `artifact available to the deploy script as $IBRAHIM_ARTIFACT_URL (${signed[0]!.name})`
+      : `${signed.length} artifacts available to the deploy script as $IBRAHIM_ARTIFACTS (${signed
+          .map((a) => a.name)
+          .join(', ')}) — $IBRAHIM_ARTIFACT_URL is not set when there is more than one`,
+  )
+  return signed
+}
+
   const r = redis()
   const [deployment] = await db.select().from(deployments).where(eq(deployments.id, deploymentId)).limit(1)
   if (!deployment || deployment.status !== 'pending') return // gone or already claimed
@@ -320,6 +391,8 @@ async function executeDeployment(deploymentId: string): Promise<void> {
       identity: identity ? { labels: identity.labels, env: identity.env } : undefined,
       log: ((stream, line) => logger.write(stream, line)) satisfies DeployLogSink,
     }
+    // what CI built, fetchable by a host that does not run containers
+    ctx.artifacts = await artifactsForDeploy(deployment, target.type, ctx.log)
   } catch (err) {
     await patchDeployment(deployment.id, { status: 'failed', error: (err as Error).message, finishedAt: nowIso() })
     return
@@ -414,14 +487,22 @@ async function runStrategy(
 ): Promise<void> {
   const driver = deployDrivers[ctx.target.type]
   const hc = ctx.service.healthCheck as HealthCheckConfig
+  const router = await trafficRouterFor(ctx)
 
   try {
     await driver.deploy(ctx)
+    if (router?.type === 'aws_alb' && router.strategy === 'gradual') {
+      await prepareAwsAlbCanary(ctx, router)
+    }
   } catch (err) {
     return finish('failed', (err as Error).message)
   }
 
   try {
+    if (router?.type === 'aws_alb' && router.strategy === 'gradual') {
+      return runExternalRouterCanary(ctx, logger, finish, router, hc)
+    }
+
     if (ctx.service.strategy === 'canary') {
       const canary = (ctx.service.canary as CanaryConfig | null) ?? { steps: [{ weightPct: 100, holdMinutes: 0 }] }
       const analysis = canary.analysis ?? null
@@ -496,6 +577,44 @@ async function runStrategy(
     }
     return finish('healthy', null)
   } catch (err) {
+    return finish('failed', (err as Error).message)
+  }
+}
+
+async function runExternalRouterCanary(
+  ctx: DeployContext,
+  logger: DeployLog,
+  finish: (status: 'healthy' | 'unhealthy' | 'failed', error: string | null) => Promise<void>,
+  router: TrafficRouterConfig,
+  hc: HealthCheckConfig,
+): Promise<void> {
+  try {
+    const steps = routerCanarySteps(router)
+    for (const [index, step] of steps.entries()) {
+      const label = `aws alb step ${index + 1}/${steps.length}`
+      logger.write('system', `${label}: ${step.weightPct}% for ${step.holdMinutes}m`)
+      const shift = await setAwsAlbTraffic(ctx, router, step.weightPct)
+      await emitTrafficShifted(ctx, shift, label)
+      if (hc && !(await watchHealth(ctx, hc, step.holdMinutes * 60_000))) {
+        if (router.autoRollback !== false) {
+          logger.write('system', 'aws_alb: health check failed, returning traffic to stable')
+          await setAwsAlbTraffic(ctx, router, 0).catch((err) =>
+            logger.write('system', `aws_alb rollback weight reset failed: ${(err as Error).message}`),
+          )
+        }
+        return finish('unhealthy', `health check failed during AWS ALB rollout step ${index + 1} (${step.weightPct}%)`)
+      }
+      if (!hc && step.holdMinutes > 0) await sleep(step.holdMinutes * 60_000)
+    }
+    await promoteAwsAlb(ctx, router)
+    logger.write('system', 'aws_alb: canary promoted and old stable targets draining')
+    return finish('healthy', null)
+  } catch (err) {
+    if (router.autoRollback !== false) {
+      await setAwsAlbTraffic(ctx, router, 0).catch((resetErr) =>
+        logger.write('system', `aws_alb rollback weight reset failed: ${(resetErr as Error).message}`),
+      )
+    }
     return finish('failed', (err as Error).message)
   }
 }

@@ -30,6 +30,12 @@ export interface CommitInfo {
   authorAvatar: string | null
   branch: string | null
   date: string | null
+  /**
+   * The provider's own permalink, '' when the payload omitted it. Kept here
+   * because only the driver knows the web host — a self-hosted GitLab's web URL
+   * is not derivable from the API base, so this cannot be synthesized later.
+   */
+  url: string
 }
 
 export interface WebhookInfo {
@@ -97,6 +103,7 @@ function github(token: string, baseUrl?: string | null): GitProviderDriver {
     authorAvatar: c.author?.avatar_url ?? null,
     branch,
     date: c.commit?.author?.date ?? null,
+    url: c.html_url ?? '',
   })
 
   return {
@@ -179,6 +186,7 @@ function gitlab(token: string, baseUrl?: string | null): GitProviderDriver {
     authorAvatar: null,
     branch,
     date: c.created_at ?? null,
+    url: c.web_url ?? '',
   })
 
   return {
@@ -261,6 +269,7 @@ function bitbucket(token: string, baseUrl?: string | null): GitProviderDriver {
     authorAvatar: c.author?.user?.links?.avatar?.href ?? null,
     branch,
     date: c.date ?? null,
+    url: c.links?.html?.href ?? '',
   })
 
   return {

@@ -369,6 +369,7 @@ async function loadBalancers(client: ElasticLoadBalancingV2Client, region: strin
           vpcId: lb.VpcId,
           availabilityZones: (lb.AvailabilityZones ?? []).map((z) => z.ZoneName),
           targetGroups: groups.map((tg) => ({
+            targetGroupArn: tg.TargetGroupArn,
             name: tg.TargetGroupName,
             protocol: tg.Protocol,
             port: tg.Port,

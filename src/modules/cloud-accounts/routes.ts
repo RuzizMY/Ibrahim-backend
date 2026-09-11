@@ -7,12 +7,16 @@ import { writeAudit } from '../../lib/audit.js'
 import { AppError, errors } from '../../lib/errors.js'
 import { DEFAULT_LIMIT, decodeCursor, toPage } from '../../lib/pagination.js'
 import { vault } from '../../lib/vault.js'
+import { config } from '../../config.js'
 import { getAwsMetrics } from './aws-deep.js'
+import { analyzeAccountCost, deterministicSignals, type CostAnalysis } from './cost-analyze.js'
+import { COST_CAPABILITIES, cachedCostRead, costCapabilities } from './cost-detail.js'
 import {
   ProviderError,
   defaultCostPeriod,
   driverFor,
   type Config as DriverConfig,
+  type CostGroupBy,
 } from './drivers.js'
 import { PROVIDERS, providerSpec, type Provider } from './registry.js'
 import {
@@ -53,6 +57,50 @@ const resourcesQuerySchema = z.object({
 const costQuerySchema = z.object({
   from: z.string().optional(),
   to: z.string().optional(),
+})
+
+const COST_GROUP_BY = [
+  'service',
+  'usage_type',
+  'region',
+  'instance_type',
+  'linked_account',
+  'record_type',
+  'operation',
+  'purchase_type',
+  'resource_group',
+  'resource',
+  'tag',
+] as const satisfies readonly CostGroupBy[]
+
+const breakdownQuerySchema = z.object({
+  from: z.string().optional(),
+  to: z.string().optional(),
+  groupBy: z.enum(COST_GROUP_BY).default('service'),
+  tagKey: z.string().min(1).max(128).optional(),
+  granularity: z.enum(['DAILY', 'MONTHLY']).default('MONTHLY'),
+  /** the drill: narrow the whole window to one service's line items */
+  service: z.string().min(1).max(200).optional(),
+  limit: z.coerce.number().int().min(1).max(200).default(25),
+  compare: z
+    .union([z.boolean(), z.enum(['true', 'false'])])
+    .default(true)
+    .transform((v) => v === true || v === 'true'),
+})
+
+const analyzeBodySchema = z.object({
+  from: z.string().optional(),
+  to: z.string().optional(),
+  /** override the workspace assistant model for this one call */
+  modelId: z.string().uuid().nullish(),
+  /** re-run instead of returning the cached answer for this window */
+  force: z.boolean().default(false),
+})
+
+const dimensionValuesQuerySchema = z.object({
+  from: z.string().optional(),
+  to: z.string().optional(),
+  dimension: z.enum(COST_GROUP_BY).default('service'),
 })
 
 const RANGE_SECONDS: Record<string, number> = { '15m': 900, '1h': 3600, '6h': 21600, '24h': 86400, '7d': 604800 }
@@ -123,6 +171,10 @@ async function pingAndPersist(row: CloudAccountRow): Promise<Awaited<ReturnType<
     .where(eq(cloudAccounts.id, row.id))
   return result
 }
+
+
+const analysisKey = (accountId: string, period: { from: string; to: string }): string =>
+  `cloudcost:analysis:${accountId}:${period.from}:${period.to}`
 
 /** Map a provider driver failure to the documented HTTP error (§14.2). */
 function mapProviderError(err: unknown): AppError {
@@ -335,6 +387,178 @@ export async function cloudAccountRoutes(app: FastifyInstance): Promise<void> {
     } catch (err) {
       throw mapProviderError(err)
     }
+  })
+
+  // What this provider can actually tell us about its bill. Static per provider
+  // and free to call: the UI reads it BEFORE offering a drill control, so it
+  // never renders a dimension switcher whose options the provider would refuse.
+  app.get('/cloud-accounts/:id/cost/capabilities', { preHandler: read }, async (req) => {
+    const { id } = req.params as { id: string }
+    const row = await loadAccount(req.workspaceId!, id)
+    return { provider: row.provider, ...costCapabilities(row.provider as Provider) }
+  })
+
+  // The dimension under a summary line item. `service` is the drill itself: the
+  // window narrowed to one service, grouped by something else.
+  app.get('/cloud-accounts/:id/cost/breakdown', { preHandler: read }, async (req) => {
+    const { id } = req.params as { id: string }
+    const q = breakdownQuerySchema.parse(req.query)
+    const row = await loadAccount(req.workspaceId!, id)
+    const provider = row.provider as Provider
+    const driver = driverFor(provider)
+    if (!driver.getCostBreakdown) {
+      throw errors.badRequest(
+        'cost_breakdown_unsupported',
+        COST_CAPABILITIES[provider].reason ?? `${provider} exposes no cost breakdown API`,
+        { provider, capabilities: costCapabilities(provider) },
+      )
+    }
+    if (q.groupBy === 'tag' && !q.tagKey) {
+      throw errors.badRequest('tag_key_required', 'Grouping by tag needs a tagKey')
+    }
+    const period = { ...defaultCostPeriod(), ...(q.from ? { from: q.from } : {}), ...(q.to ? { to: q.to } : {}) }
+    const query = { ...q, ...period }
+    const secrets = await loadAccountSecrets(id)
+    try {
+      return await cachedCostRead(app.redis, ['breakdown', id, query], config.CLOUD_COST_CACHE_TTL_SECONDS, () =>
+        driver.getCostBreakdown!(row.config as DriverConfig, secrets, query),
+      )
+    } catch (err) {
+      throw mapProviderError(err)
+    }
+  })
+
+  // Credits, refunds, tax, commitment utilization, the provider's own anomaly
+  // and rightsizing findings, and the month-end forecast. Every field degrades
+  // to null on its own, so one refused permission does not empty the panel.
+  app.get('/cloud-accounts/:id/cost/extras', { preHandler: read }, async (req) => {
+    const { id } = req.params as { id: string }
+    const query = costQuerySchema.parse(req.query)
+    const row = await loadAccount(req.workspaceId!, id)
+    const provider = row.provider as Provider
+    const driver = driverFor(provider)
+    if (!driver.getCostExtras) {
+      throw errors.badRequest(
+        'cost_extras_unsupported',
+        `${provider} exposes no credits, commitments or cost recommendations`,
+        { provider, capabilities: costCapabilities(provider) },
+      )
+    }
+    const period = { ...defaultCostPeriod(), ...(query.from ? { from: query.from } : {}), ...(query.to ? { to: query.to } : {}) }
+    const secrets = await loadAccountSecrets(id)
+    try {
+      return await cachedCostRead(app.redis, ['extras', id, period], config.CLOUD_COST_EXTRAS_TTL_SECONDS, () =>
+        driver.getCostExtras!(row.config as DriverConfig, secrets, period),
+      )
+    } catch (err) {
+      throw mapProviderError(err)
+    }
+  })
+
+  // Real values a dimension took in the window — the drill picker is populated
+  // from the bill, never from a hard-coded list of service names.
+  app.get('/cloud-accounts/:id/cost/dimension-values', { preHandler: read }, async (req) => {
+    const { id } = req.params as { id: string }
+    const q = dimensionValuesQuerySchema.parse(req.query)
+    const row = await loadAccount(req.workspaceId!, id)
+    const provider = row.provider as Provider
+    const driver = driverFor(provider)
+    if (!driver.getCostDimensionValues) {
+      throw errors.badRequest('cost_dimension_values_unsupported', `${provider} cannot enumerate cost dimension values`, {
+        provider,
+      })
+    }
+    const period = { ...defaultCostPeriod(), ...(q.from ? { from: q.from } : {}), ...(q.to ? { to: q.to } : {}) }
+    const secrets = await loadAccountSecrets(id)
+    try {
+      const values = await cachedCostRead(app.redis, ['dimvalues', id, period, q.dimension], config.CLOUD_COST_CACHE_TTL_SECONDS, () =>
+        driver.getCostDimensionValues!(row.config as DriverConfig, secrets, period, q.dimension),
+      )
+      return { dimension: q.dimension, values }
+    } catch (err) {
+      throw mapProviderError(err)
+    }
+  })
+
+  // --- cost analysis (PLAN_12-style one-shot: the SERVER reads, the model reads
+  // only what the server read) --------------------------------------------
+
+  // The deterministic half, free and model-free: what the enumeration and the
+  // provider's own recommendations already say. The UI shows this whether or
+  // not the assistant is enabled, so a workspace with no model still gets the
+  // findings that never needed one.
+  app.get('/cloud-accounts/:id/cost/signals', { preHandler: read }, async (req) => {
+    const { id } = req.params as { id: string }
+    const row = await loadAccount(req.workspaceId!, id)
+    const provider = row.provider as Provider
+    const driver = driverFor(provider)
+    const secrets = await loadAccountSecrets(id)
+    const period = { ...defaultCostPeriod(), ...costQuerySchema.parse(req.query) }
+    const [resources, extras] = await Promise.all([
+      driver.listResources(row.config as DriverConfig, secrets, {}).catch(() => []),
+      driver.getCostExtras
+        ? cachedCostRead(app.redis, ['extras', id, period], config.CLOUD_COST_EXTRAS_TTL_SECONDS, () =>
+            driver.getCostExtras!(row.config as DriverConfig, secrets, period),
+          ).catch(() => null)
+        : Promise.resolve(null),
+    ])
+    return { signals: deterministicSignals(resources, extras?.rightsizing ?? []) }
+  })
+
+  // The last analysis for this window, if one was run. Free — never starts a
+  // model call, so opening the tab costs nothing until somebody asks.
+  app.get('/cloud-accounts/:id/cost/analysis', { preHandler: read }, async (req) => {
+    const { id } = req.params as { id: string }
+    const query = costQuerySchema.parse(req.query)
+    await loadAccount(req.workspaceId!, id)
+    const period = { ...defaultCostPeriod(), ...(query.from ? { from: query.from } : {}), ...(query.to ? { to: query.to } : {}) }
+    const hit = await app.redis.get(analysisKey(id, period)).catch(() => null)
+    return { analysis: hit ? (JSON.parse(hit) as CostAnalysis) : null, period }
+  })
+
+  // Runs a model turn, so it is an editor action and it is audited — the read
+  // role can look at an analysis but cannot spend one.
+  app.post('/cloud-accounts/:id/cost/analyze', { preHandler: write }, async (req) => {
+    const { id } = req.params as { id: string }
+    const body = analyzeBodySchema.parse(req.body ?? {})
+    const row = await loadAccount(req.workspaceId!, id)
+    const period = { ...defaultCostPeriod(), ...(body.from ? { from: body.from } : {}), ...(body.to ? { to: body.to } : {}) }
+    const key = analysisKey(id, period)
+    if (!body.force) {
+      const hit = await app.redis.get(key).catch(() => null)
+      if (hit) return { analysis: JSON.parse(hit) as CostAnalysis, cached: true, period }
+    }
+    const secrets = await loadAccountSecrets(id)
+    let analysis: CostAnalysis
+    try {
+      analysis = await analyzeAccountCost({
+        workspaceId: req.workspaceId!,
+        provider: row.provider as Provider,
+        config: row.config as DriverConfig,
+        secrets,
+        period,
+        modelId: body.modelId ?? null,
+      })
+    } catch (err) {
+      // AppError (assistant disabled, nothing readable) passes through as
+      // itself; only a provider failure is mapped to the provider status.
+      if (err instanceof AppError) throw err
+      throw mapProviderError(err)
+    }
+    // An analysis is about a billing window and goes stale with it, so it is
+    // cached, not stored: no table, no migration, and nothing to keep in sync
+    // with a bill that changes underneath it.
+    await app.redis.set(key, JSON.stringify(analysis), 'EX', config.CLOUD_COST_ANALYSIS_TTL_SECONDS).catch(() => {})
+    await writeAudit({
+      workspaceId: req.workspaceId!,
+      actorId: req.auth!.userId,
+      action: 'cloud_account.cost_analyze',
+      resourceType: 'cloud_account',
+      resourceId: id,
+      metadata: { period, model: analysis.model, findings: analysis.findings.length, warnings: analysis.warnings.length },
+      ip: req.ip,
+    })
+    return { analysis, cached: false, period }
   })
 
   // CloudWatch timeseries for one metric (AWS only). Point it at any namespace/

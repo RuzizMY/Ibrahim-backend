@@ -26,7 +26,13 @@ interface PostmanRequest {
   method?: string
   url?: PostmanUrl | string
   header?: Array<{ key?: string; value?: string; disabled?: boolean }>
-  body?: { mode?: string; raw?: string }
+  body?: {
+    mode?: string
+    raw?: string
+    options?: { raw?: { language?: string } }
+    urlencoded?: Array<{ key?: string; value?: string; disabled?: boolean }>
+    formdata?: Array<{ key?: string; value?: string; type?: string; disabled?: boolean }>
+  }
   auth?: PostmanAuth
 }
 
@@ -93,8 +99,41 @@ function mapItem(item: PostmanItem, inheritedToken: string | null): CollectionIt
       .filter((h) => h.key)
       .map((h) => ({ name: h.key!, value: h.value ?? '', enabled: h.disabled !== true })),
     query,
-    body: req.body?.mode === 'raw' && req.body.raw ? req.body.raw : undefined,
+    ...importBody(req.body),
     auth: token ? { type: 'bearer', token } : { type: 'none' },
+  }
+}
+
+/**
+ * Postman's own body shapes. `urlencoded` and `formdata` used to be dropped on
+ * the floor — they arrive as ROWS, which is how the editor shows them, so they
+ * import as rows plus the serialization the sender uses. A `file` part has no
+ * value to carry across and is skipped rather than imported as an empty field.
+ */
+function importBody(body: PostmanRequest['body']): {
+  body?: string
+  bodyMode?: 'none' | 'json' | 'form-data' | 'x-www-form-urlencoded' | 'raw'
+  bodyForm?: Array<{ name: string; value: string; enabled: boolean }>
+} {
+  if (!body?.mode) return {}
+  if (body.mode === 'raw') {
+    if (!body.raw) return {}
+    const json = body.options?.raw?.language === 'json'
+    return { body: body.raw, bodyMode: json ? 'json' : 'raw' }
+  }
+  const rows = (body.mode === 'urlencoded' ? body.urlencoded : body.formdata) ?? []
+  const form = rows
+    .filter((r) => r.key && (r as { type?: string }).type !== 'file')
+    .map((r) => ({ name: r.key!, value: r.value ?? '', enabled: r.disabled !== true }))
+  if (form.length === 0) return {}
+  const serialized = form
+    .filter((r) => r.enabled)
+    .map((r) => `${encodeURIComponent(r.name)}=${encodeURIComponent(r.value)}`)
+    .join('&')
+  return {
+    body: serialized,
+    bodyMode: body.mode === 'urlencoded' ? 'x-www-form-urlencoded' : 'form-data',
+    bodyForm: form,
   }
 }
 

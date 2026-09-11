@@ -172,7 +172,12 @@ describe('nodes & agent ingest', () => {
       payload: {
         status: 'online',
         metrics: { cpu: 42, memory: 60, disk: 30, network: 100 },
-        containers: [{ id: 'abc123', name: 'web', image: 'nginx', status: 'running', cpuPct: 5, memMb: 128, restarts: 0 }],
+        containers: [
+          { id: 'abc123', name: 'web', image: 'nginx', status: 'running', cpuPct: 5, memMb: 128, memLimitMb: 512, health: 'healthy', restarts: 2 },
+          { id: 'def456', name: 'old-job', image: 'busybox', status: 'exited', cpuPct: 0, memMb: 0, restarts: 0 },
+        ],
+        host: { cpuCores: 4, memTotalMb: 8192, diskTotalGb: 100, loadAvg: [0.5, 0.4, 0.3] },
+        processes: [{ pid: 900, name: 'postgres', cpuPct: 12.5, memPct: 6, memMb: 500 }],
       },
     })
     expect(ingest.statusCode, ingest.body).toBe(200)
@@ -180,10 +185,31 @@ describe('nodes & agent ingest', () => {
     const got = await app.inject(asOwner({ method: 'GET', url: `/api/v1/infra/nodes/${node.id}` }))
     expect(got.json().status).toBe('online')
     expect(got.json().enrolled).toBe(true)
+    // the list counts every container the agent reported; the headline counts the ones
+    // actually running, which is the number a capacity question is asked about
+    expect(got.json().containerCount).toBe(2)
+    expect(got.json().runningContainerCount).toBe(1)
+    expect(got.json().host).toMatchObject({ cpuCores: 4, memTotalMb: 8192 })
 
     const containers = await app.inject(asOwner({ method: 'GET', url: `/api/v1/infra/nodes/${node.id}/containers` }))
-    expect(containers.json().items).toHaveLength(1)
-    expect(containers.json().items[0].name).toBe('web')
+    expect(containers.json().items).toHaveLength(2)
+    expect(containers.json().items[0]).toMatchObject({ name: 'web', cpuPct: 5, memMb: 128, memLimitMb: 512, health: 'healthy', restarts: 2 })
+    expect(containers.json().host).toMatchObject({ cpuCores: 4, loadAvg: [0.5, 0.4, 0.3] })
+    expect(containers.json().stale).toBe(false)
+    // a host with no docker still has to answer "what is running here"
+    expect(containers.json().processes).toMatchObject([{ name: 'postgres', cpuPct: 12.5 }])
+
+    // an agent that predates capacity reporting keeps its last host report rather than
+    // blanking it — absent means "not reported", never "the host has none"
+    const legacy = await app.inject({
+      method: 'POST',
+      url: '/api/v1/infra/agent/ingest',
+      headers: { authorization: `Bearer ${agentToken}` },
+      payload: { status: 'online', metrics: { cpu: 10 }, containers: [] },
+    })
+    expect(legacy.statusCode, legacy.body).toBe(200)
+    const afterLegacy = await app.inject(asOwner({ method: 'GET', url: `/api/v1/infra/nodes/${node.id}` }))
+    expect(afterLegacy.json().host).toMatchObject({ cpuCores: 4 })
 
     if (esUp) {
       const metrics = await app.inject(

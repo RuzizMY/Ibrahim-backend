@@ -269,7 +269,7 @@ export function setupAgentWebSocket(app: FastifyInstance): void {
     async function onIngest(frame: Record<string, unknown>): Promise<void> {
       const body = agentIngestSchema.parse(frame.payload ?? frame)
       // heartbeat before metrics — see the HTTP ingest route for why the order matters
-      await applyHeartbeat(node, body.status, body.containers as ContainerStat[], body.agentVersion)
+      await applyHeartbeat(node, body.status, body.containers as ContainerStat[], body.agentVersion, body.host, body.processes)
       await writeNodeMetrics(node, body.metrics).catch((err) =>
         log.warn({ err: (err as Error).message, nodeId: node.id }, 'node metric write dropped'),
       )

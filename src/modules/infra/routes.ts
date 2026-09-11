@@ -37,6 +37,8 @@ import {
   terminalBodySchema,
   transferListQuerySchema,
   type ContainerStat,
+  type HostReport,
+  type ProcessStat,
 } from './schemas.js'
 import { drainCommands, isAgentConnected, loadLogRequest, storeLogRequest } from './commands.js'
 import { TERMINAL_ACTION, commandRequestSchema } from './protocol.js'
@@ -108,6 +110,12 @@ const serialize = (row: InfraNodeRow) => ({
   ssh: row.ssh,
   enrolled: Boolean(row.agentTokenHash),
   containerCount: Array.isArray(row.containers) ? row.containers.length : 0,
+  // the agent reports stopped containers too (`?all=1`), and "12 containers" on a host
+  // running two of them is a misleading headline
+  runningContainerCount: Array.isArray(row.containers)
+    ? (row.containers as ContainerStat[]).filter((c) => String(c?.status ?? '').toLowerCase().startsWith('running')).length
+    : 0,
+  host: (row.host as HostReport | null) ?? null,
   createdBy: row.createdBy,
   createdAt: row.createdAt,
   updatedAt: row.updatedAt,
@@ -256,7 +264,7 @@ export async function infraRoutes(app: FastifyInstance): Promise<void> {
     // Heartbeat FIRST: metric points ride to ES best-effort, and an unreachable ES
     // costs a connect timeout — doing it first would delay node liveness by that
     // timeout and can flap a healthy node to `offline` (NFR 7.3).
-    await applyHeartbeat(node, body.status, body.containers as ContainerStat[], body.agentVersion)
+    await applyHeartbeat(node, body.status, body.containers as ContainerStat[], body.agentVersion, body.host, body.processes)
     await writeNodeMetrics(node, body.metrics).catch((err) =>
       req.log.warn({ err: (err as Error).message, nodeId: node.id }, 'node metric write dropped'),
     )
@@ -525,10 +533,24 @@ export async function infraRoutes(app: FastifyInstance): Promise<void> {
     return { metric: query.metric, range: query.range, step, points }
   })
 
+  /**
+   * What is running on this host and what the host has to run it with. The capacity
+   * half rides along on purpose: a container using 1200 MB is a fact, and whether that
+   * is comfortable is only answerable next to the machine's total.
+   */
   app.get('/infra/nodes/:id/containers', { preHandler: read }, async (req) => {
     const { id } = req.params as { id: string }
     const row = await loadNode(req.workspaceId!, id)
-    return { items: Array.isArray(row.containers) ? row.containers : [], reportedAt: row.lastSeenAt }
+    const items = (Array.isArray(row.containers) ? row.containers : []) as ContainerStat[]
+    return {
+      items,
+      reportedAt: row.lastSeenAt,
+      host: (row.host as HostReport | null) ?? null,
+      processes: (row.processes as ProcessStat[] | null) ?? null,
+      // stale is the report's own property: a node that stopped heartbeating keeps its
+      // last container list forever, and rendering it as current would be a lie
+      stale: effectiveStatus(row) === 'offline',
+    }
   })
 
   // SSE: server queues a log-stream command to the agent, relays what it pushes back

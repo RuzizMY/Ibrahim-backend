@@ -306,6 +306,109 @@ describe('mock servers + /m runtime', () => {
     expect(res.json().error.code).toBe('route_conflict')
   })
 
+  it('echoes declared query, path and body inputs into the response', async () => {
+    await app.inject(
+      asActor(owner, {
+        method: 'PUT',
+        url: `/api/v1/mock-servers/${serverId}/routes`,
+        payload: {
+          routes: [
+            {
+              id: 'echo',
+              method: 'POST',
+              path: '/echo/:id',
+              status: 200,
+              bodyType: 'json',
+              body: '{"id":"{{path.id}}","q":"{{query.q}}","name":"{{body.name}}","city":"{{body.address.city}}","nope":"{{query.absent}}"}',
+              enabled: true,
+              request: {
+                params: [{ name: 'q', in: 'query', required: true }],
+                bodyType: 'json',
+                fields: [{ name: 'name', required: true }],
+                validate: true,
+              },
+            },
+            {
+              id: 'raw',
+              method: 'POST',
+              path: '/raw',
+              status: 200,
+              bodyType: 'text',
+              body: 'got: {{rawBody}}',
+              enabled: true,
+              request: { bodyType: 'raw' },
+            },
+          ],
+        },
+      }),
+    )
+
+    const json = await app.inject({
+      method: 'POST',
+      url: `/m/${slug}/echo/42?q=hello`,
+      payload: { name: 'neo', address: { city: 'zion' } },
+    })
+    expect(json.statusCode).toBe(200)
+    // An unresolved reference renders empty rather than leaking the template.
+    expect(json.json()).toEqual({ id: '42', q: 'hello', name: 'neo', city: 'zion', nope: '' })
+
+    // Same route, a form-encoded body: named fields resolve identically.
+    const form = await app.inject({
+      method: 'POST',
+      url: `/m/${slug}/echo/7?q=hi`,
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      payload: 'name=trinity',
+    })
+    expect(form.statusCode).toBe(200)
+    expect(form.json()).toMatchObject({ id: '7', q: 'hi', name: 'trinity' })
+
+    // multipart fields land in the same place
+    const boundary = '----ibrahimtest'
+    const multipartBody = [
+      `--${boundary}`,
+      'Content-Disposition: form-data; name="name"',
+      '',
+      'morpheus',
+      `--${boundary}--`,
+      '',
+    ].join('\r\n')
+    const multi = await app.inject({
+      method: 'POST',
+      url: `/m/${slug}/echo/9?q=yo`,
+      headers: { 'content-type': `multipart/form-data; boundary=${boundary}` },
+      payload: multipartBody,
+    })
+    expect(multi.statusCode).toBe(200)
+    expect(multi.json()).toMatchObject({ name: 'morpheus' })
+
+    const rawEcho = await app.inject({
+      method: 'POST',
+      url: `/m/${slug}/raw`,
+      headers: { 'content-type': 'text/plain' },
+      payload: 'hello there',
+    })
+    expect(rawEcho.statusCode).toBe(200)
+    expect(rawEcho.body).toBe('got: hello there')
+  })
+
+  it('refuses a request missing a declared required input when validate is on', async () => {
+    const missingQuery = await app.inject({
+      method: 'POST',
+      url: `/m/${slug}/echo/42`,
+      payload: { name: 'neo' },
+    })
+    expect(missingQuery.statusCode).toBe(400)
+    expect(missingQuery.json().error.code).toBe('missing_param')
+
+    const missingField = await app.inject({
+      method: 'POST',
+      url: `/m/${slug}/echo/42?q=hello`,
+      payload: {},
+    })
+    expect(missingField.statusCode).toBe(400)
+    expect(missingField.json().error.message).toContain('name')
+  })
+
   it('imports an OpenAPI 3 document into a new mock server', async () => {
     const openapi = {
       openapi: '3.0.0',

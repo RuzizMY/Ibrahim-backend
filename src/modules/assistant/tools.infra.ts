@@ -79,10 +79,25 @@ interface ContainerReport {
   status?: string
   cpuPct?: number
   memMb?: number
+  memLimitMb?: number
+  health?: string
   restarts?: number
 }
 
 const containersOf = (row: InfraNodeRow): ContainerReport[] => ((row.containers as ContainerReport[]) ?? [])
+
+/**
+ * Capacity, so a model can answer "can this host take another service". A percentage
+ * alone cannot: 80% of two cores and 80% of sixty-four are the same number and a
+ * different decision, and `loadAvg` only means anything divided by `cpuCores`.
+ */
+interface HostCapacity {
+  cpuCores?: number
+  memTotalMb?: number
+  diskTotalGb?: number
+  loadAvg?: number[]
+}
+const hostOf = (row: InfraNodeRow): HostCapacity | null => (row.host as HostCapacity | null) ?? null
 
 // ---- fleet ------------------------------------------------------------------------------------
 
@@ -123,6 +138,8 @@ const listNodes: AssistantTool<z.infer<typeof listNodesInput>> = {
         lastSeenAt: row.lastSeenAt,
         agentVersion: row.agentVersion,
         containers: containersOf(row).length,
+        cpuCores: hostOf(row)?.cpuCores ?? null,
+        memTotalMb: hostOf(row)?.memTotalMb ?? null,
         provider: cloud(row)?.provider ?? null,
         region: cloud(row)?.region ?? null,
         instanceType: cloud(row)?.instanceType ?? null,
@@ -217,7 +234,7 @@ const listContainersInput = z.object({ node: z.string().min(1).max(200), limit: 
 const listContainers: AssistantTool<z.infer<typeof listContainersInput>> = {
   name: 'listContainers',
   description:
-    'The containers the agent last reported on one host: name, image, state, CPU, memory and restart count. ' +
+    'The containers the agent last reported on one host: name, image, state, CPU, memory, memory limit, health and restart count, alongside the host capacity (cores, total memory) they are competing for. ' +
     'A climbing restart count is a crash loop; a container the host is missing is one that is not running there at all.',
   risk: 'read',
   input: listContainersInput,
@@ -234,12 +251,20 @@ const listContainers: AssistantTool<z.infer<typeof listContainersInput>> = {
       // the report is a snapshot pushed by the agent, so its age is part of it
       reportedAt: row.lastSeenAt,
       total: all.length,
+      // capacity beside consumption: "this container uses 1.2 GB" is only actionable
+      // next to how much the machine has
+      host: hostOf(row),
+      running: all.filter((c) => String(c.status ?? '').toLowerCase().startsWith('running')).length,
       items: all.slice(0, limit).map((container) => ({
         name: container.name ?? container.id ?? null,
         image: container.image ?? null,
         status: container.status ?? null,
         cpuPct: container.cpuPct ?? null,
         memMb: container.memMb ?? null,
+        // absent or 0 = no cgroup limit, so this container is bounded by the host and
+        // is the one that can take the machine down
+        memLimitMb: container.memLimitMb ?? null,
+        health: container.health ?? null,
         restarts: container.restarts ?? null,
       })),
       ...(all.length > limit ? { truncated: true } : {}),

@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { APP_RUNTIMES, SCRIPT_RECIPES } from './recipes.js'
 import { drainSchema } from '../deployments/schemas.js'
 
 /**
@@ -81,11 +82,70 @@ export const appConfigSchema = z
     nodeVersion: z.string().max(32).nullable().optional(),
     /** which A7 template generates this app's pipeline definition */
     template: z.enum(['simple', 'automatic', 'safe', 'enterprise']).optional(),
+    /**
+     * PLAN_13 S0 — HOW it runs, beside the target's WHERE. Absent reads as
+     * `container`, which is what every application stored before this shipped.
+     */
+    runtime: z.enum(APP_RUNTIMES).optional(),
+    /** `runtime: 'script'` only — which starting script we generate */
+    scriptRecipe: z.enum(SCRIPT_RECIPES).optional(),
+    /** where releases are unpacked on the host (script / static runtimes) */
+    installDir: z.string().max(512).nullable().optional(),
+    /** `runtime: 'static'` only — the web root the host already serves */
+    webRoot: z.string().max(512).nullable().optional(),
+    /** `runtime: 'static'` only — the folder the build writes, relative to rootDir */
+    outputDir: z.string().max(512).nullable().optional(),
   })
   .passthrough()
 
 export type AppConfig = z.infer<typeof appConfigSchema>
 export type AppDetected = z.infer<typeof detectedSchema>
+
+export const trafficRouterSchema = z
+  .object({
+    type: z.enum(['none', 'aws_alb', 'kubernetes_ingress', 'host_proxy']),
+    strategy: z.enum(['instant', 'rolling', 'gradual']),
+    preset: z.enum(['5-25-50-100', '10-50-100', 'manual']).optional(),
+    autoRollback: z.boolean().optional(),
+    healthCheckPath: z.string().min(1).max(500).optional(),
+    aws: z
+      .object({
+        cloudAccountId: z.string().uuid().optional(),
+        region: z.string().min(1).max(80).optional(),
+        listenerArn: z.string().min(1).max(2048).optional(),
+        ruleArn: z.string().min(1).max(2048).optional(),
+        stableTargetGroupArn: z.string().min(1).max(2048).optional(),
+        canaryTargetGroupArn: z.string().min(1).max(2048).optional(),
+        stickinessSeconds: z.number().int().min(1).max(604800).optional(),
+      })
+      .optional(),
+    hostProxy: z
+      .object({
+        kind: z.enum(['nginx', 'haproxy', 'traefik']).optional(),
+        configPath: z.string().max(1024).optional(),
+        reloadCommand: z.string().max(2000).optional(),
+      })
+      .optional(),
+  })
+  .superRefine((val, ctx) => {
+    if (val.type === 'none' && val.strategy === 'gradual') {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['strategy'], message: 'gradual rollout needs a traffic router' })
+    }
+    if (val.type === 'aws_alb') {
+      if (val.strategy !== 'gradual') {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['strategy'], message: 'aws_alb requires strategy=gradual' })
+      }
+      for (const key of ['cloudAccountId', 'region', 'ruleArn', 'stableTargetGroupArn', 'canaryTargetGroupArn'] as const) {
+        if (!val.aws?.[key]) {
+          ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['aws', key], message: `${key} is required for aws_alb` })
+        }
+      }
+    }
+    if (val.type === 'kubernetes_ingress' && val.strategy !== 'gradual') {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['strategy'], message: 'kubernetes_ingress requires strategy=gradual' })
+    }
+  })
+export type TrafficRouterConfig = z.infer<typeof trafficRouterSchema>
 
 const envBase = {
   name: z.string().min(1).max(80),
@@ -93,6 +153,7 @@ const envBase = {
   branchPattern: z.string().min(1).max(200).default('main'),
   autoDeploy: z.boolean().default(false),
   targetId: z.string().uuid().nullable().optional(),
+  trafficRouter: trafficRouterSchema.nullable().default(null),
   requiresApproval: z.boolean().default(false),
   order: z.number().int().min(0).max(999).default(0),
 }
@@ -105,6 +166,7 @@ export const patchEnvironmentSchema = z.object({
   branchPattern: z.string().min(1).max(200).optional(),
   autoDeploy: z.boolean().optional(),
   targetId: z.string().uuid().nullable().optional(),
+  trafficRouter: trafficRouterSchema.nullable().optional(),
   requiresApproval: z.boolean().optional(),
   order: z.number().int().min(0).max(999).optional(),
 })
@@ -408,3 +470,13 @@ export type ApplicationSource = z.infer<typeof applicationSourceSchema>
 export type CreateApplicationInput = z.infer<typeof createApplicationSchema>
 export type PatchApplicationInput = z.infer<typeof patchApplicationSchema>
 export type AdoptApplicationInput = z.infer<typeof adoptApplicationSchema>
+
+/** PLAN_13 S0 — preview the deploy script a runtime would generate. */
+export const runtimeScriptSchema = z.object({
+  slug: z
+    .string()
+    .min(1)
+    .max(120)
+    .regex(/^[a-z0-9][a-z0-9-]*$/, 'slug must be lowercase alphanumeric with dashes'),
+  config: appConfigSchema,
+})

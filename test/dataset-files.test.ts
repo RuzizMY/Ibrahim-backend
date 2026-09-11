@@ -1,10 +1,5 @@
 import { deflateRawSync } from 'node:zlib'
 import { describe, expect, it } from 'vitest'
-import { AppError } from '../src/lib/errors.js'
-import { executeOverRows, truncateTo } from '../src/modules/analytics/rows.js'
-import { unrestricted, type FieldCatalog, type ResolvedField } from '../src/modules/analytics/plan.js'
-import { planQuery } from '../src/modules/analytics/plan.js'
-import { analyticsQuerySchema } from '../src/modules/analytics/schemas.js'
 import { parseCsv, sniffDelimiter } from '../src/modules/datasets/files/csv.js'
 import { parseTabularFile, toFieldKey } from '../src/modules/datasets/files/index.js'
 import { parseXlsx } from '../src/modules/datasets/files/xlsx.js'
@@ -15,11 +10,10 @@ import { datasetSourceOf, type DatasetRow } from '../src/modules/datasets/servic
 /**
  * PLAN_12 D0.2 — datasets that are a FILE rather than a connection.
  *
- * Everything here is pure: files are built in memory and the plan executor runs
- * over plain objects, so the whole path is exercised without S3, a database or
- * a server. What the suite is really asserting is that the file path answers
- * the SAME question the SQL path answers — the same planner, the same filter
- * semantics, the same NULL rules — and refuses, loudly, whatever it cannot.
+ * Everything here is pure: files are built in memory, so the whole path is
+ * exercised without S3, a database or a server. Executing a plan over the rows
+ * a file yields moved to `analytics-duck.test.ts` with FEDERATED_QUERY Tier B —
+ * the broker now answers what the in-process executor refused.
  */
 
 // ── CSV ─────────────────────────────────────────────────────────────────────
@@ -264,141 +258,5 @@ describe('dataset source', () => {
     ).toBe(true)
     expect(createDatasetSchema.safeParse({ label: 'a' }).success).toBe(false)
     expect(previewBodySchema.safeParse({ variables: {} }).success).toBe(false)
-  })
-})
-
-// ── the in-process compiler ─────────────────────────────────────────────────
-
-const field = (over: Partial<ResolvedField> & { key: string }): ResolvedField => ({
-  label: over.key,
-  kind: 'dimension',
-  expression: over.key,
-  agg: null,
-  percentile: null,
-  semanticType: 'text',
-  format: null,
-  sensitive: false,
-  hidden: false,
-  derived: true,
-  ...over,
-})
-
-const catalog = (fields: ResolvedField[], joins: FieldCatalog['joins'] = []): FieldCatalog =>
-  unrestricted({
-    dataset: { id: 'ds', workspaceId: 'ws', query: '', sourceId: null } as unknown as DatasetRow,
-    joins,
-    fields: new Map(fields.map((f) => [f.key, f])),
-  })
-
-const SALES = [
-  { region: 'EU', amount: 10, at: '2024-01-05T00:00:00Z' },
-  { region: 'EU', amount: 30, at: '2024-01-20T00:00:00Z' },
-  { region: 'US', amount: 5, at: '2024-02-01T00:00:00Z' },
-  { region: 'US', amount: null, at: '2024-02-02T00:00:00Z' },
-  { region: null, amount: 7, at: null },
-]
-
-const plan = (query: Record<string, unknown>, fields: ResolvedField[], joins: FieldCatalog['joins'] = []) =>
-  planQuery(analyticsQuerySchema.parse({ datasetId: '00000000-0000-0000-0000-000000000000', ...query }), catalog(fields, joins))
-
-const fields = [
-  field({ key: 'region' }),
-  field({ key: 'amount', kind: 'metric', agg: 'sum', semanticType: 'number' }),
-  field({ key: 'at', semanticType: 'datetime' }),
-]
-
-describe('executing a plan over rows', () => {
-  it('groups, aggregates and orders the way the SQL compiler would', () => {
-    const result = executeOverRows(plan({ dimensions: [{ field: 'region' }], metrics: [{ field: 'amount' }] }, fields), SALES)
-    expect(result.rows).toEqual([
-      { region: 'EU', amount: 40 },
-      { region: null, amount: 7 },
-      { region: 'US', amount: 5 },
-    ])
-  })
-
-  it('sums nothing to NULL, not to zero — "no rows" is a different answer from "zero"', () => {
-    const result = executeOverRows(
-      plan(
-        { dimensions: [{ field: 'region' }], metrics: [{ field: 'amount', agg: 'sum' }], filters: [{ field: 'region', operator: 'equals', value: 'US' }] },
-        fields,
-      ),
-      [{ region: 'US', amount: null }],
-    )
-    expect(result.rows).toEqual([{ region: 'US', amount: null }])
-  })
-
-  it('counts non-null values and distinct values, as COUNT does', () => {
-    const result = executeOverRows(
-      plan({ metrics: [{ field: 'amount', agg: 'count' }, { field: 'region', agg: 'count_distinct', alias: 'regions' }] }, fields),
-      SALES,
-    )
-    expect(result.rows).toEqual([{ amount: 4, regions: 2 }])
-  })
-
-  it('interpolates a median the way percentile_cont does', () => {
-    const rows = [{ n: 1 }, { n: 2 }, { n: 3 }, { n: 4 }]
-    const result = executeOverRows(
-      plan({ metrics: [{ field: 'n', agg: 'median' }] }, [field({ key: 'n', kind: 'metric', agg: 'sum', semanticType: 'number' })]),
-      rows,
-    )
-    expect(result.rows[0]!.n).toBe(2.5)
-  })
-
-  it('buckets a date the way date_trunc does, with weeks starting on Monday', () => {
-    expect(truncateTo('2024-03-14T13:45:00Z', 'week')).toBe('2024-03-11T00:00:00.000Z')
-    expect(truncateTo('2024-05-17T00:00:00Z', 'quarter')).toBe('2024-04-01T00:00:00.000Z')
-    const result = executeOverRows(
-      plan({ dimensions: [{ field: 'at', granularity: 'month' }], metrics: [{ field: 'amount' }], orderBy: [{ key: 'at', direction: 'asc' }] }, fields),
-      SALES,
-    )
-    expect(result.rows).toEqual([
-      { at: '2024-01-01T00:00:00.000Z', amount: 40 },
-      { at: '2024-02-01T00:00:00.000Z', amount: 5 },
-      { at: null, amount: 7 },
-    ])
-  })
-
-  it('excludes a NULL from every comparison, and only is_null finds it', () => {
-    const notEu = executeOverRows(
-      plan({ dimensions: [{ field: 'region' }], filters: [{ field: 'region', operator: 'not_equals', value: 'EU' }] }, fields),
-      SALES,
-    )
-    expect(notEu.rows).toEqual([{ region: 'US' }])
-    const missing = executeOverRows(
-      plan({ dimensions: [{ field: 'region' }], filters: [{ field: 'region', operator: 'is_null' }] }, fields),
-      SALES,
-    )
-    expect(missing.rows).toEqual([{ region: null }])
-  })
-
-  it('matches contains case-sensitively, as LIKE does in PostgreSQL', () => {
-    const result = executeOverRows(
-      plan({ dimensions: [{ field: 'region' }], filters: [{ field: 'region', operator: 'contains', value: 'eu' }] }, fields),
-      SALES,
-    )
-    expect(result.rows).toEqual([])
-  })
-
-  it('applies a time range and reports truncation past the limit', () => {
-    const ranged = executeOverRows(
-      plan({ dimensions: [{ field: 'at' }], timeRange: { field: 'at', from: '2024-01-10T00:00:00Z' } }, fields),
-      SALES,
-    )
-    expect(ranged.rows.map((r) => r.at)).toEqual(['2024-01-20T00:00:00Z', '2024-02-01T00:00:00Z', '2024-02-02T00:00:00Z'])
-
-    const limited = executeOverRows(plan({ dimensions: [{ field: 'region' }], limit: 1 }, fields), SALES)
-    expect(limited.rows).toHaveLength(1)
-    expect(limited.truncated).toBe(true)
-  })
-
-  it('refuses a join and a calculated field rather than approximating either', () => {
-    const joins = [{ alias: '_j0', on: [{ left: 'region', right: 'region' }], kind: 'left' }] as unknown as FieldCatalog['joins']
-    expect(() => executeOverRows(plan({ dimensions: [{ field: 'region' }] }, fields, joins), SALES)).toThrow(AppError)
-
-    const calculated = [field({ key: 'net', kind: 'metric', agg: 'sum', derived: false, expression: 'amount * 0.9' })]
-    expect(() => executeOverRows(plan({ metrics: [{ field: 'net' }] }, calculated), SALES)).toThrow(
-      /calculated field/,
-    )
   })
 })

@@ -41,6 +41,20 @@ export const infraNodes = dbSchema.table(
     ssh: jsonb('ssh'),
     /** latest per-container report from the agent (§14.1) — {id,name,image,status,cpuPct,memMb,restarts}[] */
     containers: jsonb('containers').notNull().default([]),
+    /**
+     * Static capacity the agent reports about the machine itself — cores, total
+     * memory, total disk, load average. The metric series says how busy the host is;
+     * this says how much host there is, which is the other half of "can it take
+     * another service". Null until an agent new enough to report it heartbeats.
+     */
+    host: jsonb('host'),
+    /**
+     * Top processes by CPU, as of the last heartbeat. A host that deploys with pm2,
+     * systemd or a bare process has no containers, and answering "what is running
+     * here" with an empty container table would be answering the wrong question.
+     * A snapshot, never a series — the timeseries lives in the metric store.
+     */
+    processes: jsonb('processes'),
     /** sha256 of the one-time enrollment join token; cleared once the agent registers */
     joinTokenHash: text('join_token_hash'),
     /** sha256 of the long-lived agent token minted at registration (metric ingest auth) */

@@ -34,6 +34,8 @@ export const assistantScopeKindSchema = z.enum([
   'workflow',
   // PLAN_10 Phase 4 — the support case drawer + triage/investigation endpoints
   'support_case',
+  // the /cloud Cost tab's "Explain this" — one connected provider account
+  'cloud_account',
 ])
 export type AssistantScopeKind = z.infer<typeof assistantScopeKindSchema>
 

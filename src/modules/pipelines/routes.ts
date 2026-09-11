@@ -23,6 +23,7 @@ import { enqueuePipelineRun, pipelineCancelKey, removePipelineSchedules, syncPip
 import {
   detectFramework,
   driverForProject,
+  latestRunsBySha,
   loadConnection,
   loadProject,
   loadRun,
@@ -297,23 +298,9 @@ export async function pipelineRoutes(app: FastifyInstance): Promise<void> {
     const driver = await driverForProject(project)
     const commits = await driver.listCommits(project.repo, query.branch ?? project.defaultBranch, query.limit)
 
-    const shas = commits.map((c) => c.sha)
-    const runRows = shas.length
-      ? await db
-          .select({ id: pipelineRuns.id, number: pipelineRuns.number, status: pipelineRuns.status, sha: sql<string>`${pipelineRuns.commit}->>'sha'`, createdAt: pipelineRuns.createdAt })
-          .from(pipelineRuns)
-          .where(and(eq(pipelineRuns.projectId, id), inArray(sql`${pipelineRuns.commit}->>'sha'`, shas)))
-          .orderBy(desc(pipelineRuns.createdAt))
-      : []
-    const latestBySha = new Map<string, (typeof runRows)[number]>()
-    for (const run of runRows) if (!latestBySha.has(run.sha)) latestBySha.set(run.sha, run)
+    const latestBySha = await latestRunsBySha(id, commits.map((c) => c.sha))
 
-    return {
-      items: commits.map((c) => {
-        const run = latestBySha.get(c.sha)
-        return { ...c, run: run ? { id: run.id, number: run.number, status: run.status } : null }
-      }),
-    }
+    return { items: commits.map((c) => ({ ...c, run: latestBySha.get(c.sha) ?? null })) }
   })
 
   /**

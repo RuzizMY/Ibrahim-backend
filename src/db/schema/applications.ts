@@ -107,6 +107,8 @@ export const appEnvironments = dbSchema.table(
     autoDeploy: boolean('auto_deploy').notNull().default(false),
     /** → `deploy_targets`. Null means "inherit the app's service target". */
     targetId: uuid('target_id'),
+    /** how user traffic moves between releases; targetId still says where it runs */
+    trafficRouter: jsonb('traffic_router'),
     /** the A4 gate the A7 "Safe" template consumes */
     requiresApproval: boolean('requires_approval').notNull().default(false),
     /** render order in the UI — low first */

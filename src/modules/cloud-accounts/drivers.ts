@@ -1,6 +1,13 @@
 import { createSign } from 'node:crypto'
 import { config } from '../../config.js'
 import { listAwsResourcesDeep, resolveAwsCreds } from './aws-deep.js'
+import {
+  awsCostBreakdown,
+  awsCostExtras,
+  awsDimensionValues,
+  azureCostBreakdown,
+  doCostBreakdown,
+} from './cost-detail.js'
 import { signRequest, type AwsCreds } from './aws-sigv4.js'
 import { listDigitalOceanResourcesDeep } from './digitalocean-deep.js'
 import type { Provider } from './registry.js'
@@ -80,6 +87,126 @@ export interface CostPeriod {
   to: string
 }
 
+// --- cost detail (the dimension under a summary line item) -----------------
+
+/**
+ * A dimension a bill can be sliced by. Not every provider can group by every
+ * one — `COST_CAPABILITIES` in cost-detail.ts says which, and a dimension a
+ * provider cannot express is REFUSED rather than approximated with a near-miss.
+ */
+export type CostGroupBy =
+  | 'service'
+  | 'usage_type'
+  | 'region'
+  | 'instance_type'
+  | 'linked_account'
+  | 'record_type'
+  | 'operation'
+  | 'purchase_type'
+  | 'resource_group'
+  | 'resource'
+  | 'tag'
+
+export type CostGranularity = 'DAILY' | 'MONTHLY'
+
+export interface CostBreakdownQuery {
+  from: string
+  to: string
+  groupBy: CostGroupBy
+  /** required when groupBy is 'tag' */
+  tagKey?: string
+  granularity: CostGranularity
+  /** narrow to one service — this is the drill-down from a summary row */
+  service?: string
+  /** how many groups are named before the rest fold into `truncated` */
+  limit: number
+  /** also read the preceding window of equal length, for a per-key delta */
+  compare: boolean
+}
+
+export interface CostGroupRow {
+  key: string
+  cost: number
+  /** fraction of the window's total, 0..1 */
+  share: number
+  /** null when no comparison was asked for */
+  prevCost: number | null
+  /** null when there is nothing to compare against — "new", not "+infinity%" */
+  changePct: number | null
+}
+
+export interface CostSeriesPoint {
+  start: string
+  end: string
+  groups: Array<{ key: string; cost: number }>
+}
+
+export interface CostBreakdownReport {
+  provider: Provider
+  dimension: CostGroupBy
+  tagKey: string | null
+  granularity: CostGranularity
+  currency: string
+  total: number
+  prevTotal: number | null
+  items: CostGroupRow[]
+  series: CostSeriesPoint[]
+  period: { from: string; to: string }
+  /** the tail the caller's limit cut off — named, never silently dropped */
+  truncated: { count: number; cost: number } | null
+  /** the service this drill was narrowed to, if any */
+  service: string | null
+}
+
+export interface CostAnomaly {
+  id: string
+  service: string
+  region: string | null
+  usageType: string | null
+  startDate: string
+  endDate: string | null
+  totalImpact: number
+  impactPct: number | null
+}
+
+export interface RightsizingRec {
+  resourceId: string
+  name: string
+  service: string
+  region: string | null
+  action: 'terminate' | 'modify'
+  currentType: string | null
+  recommendedType: string | null
+  monthlyCost: number | null
+  estimatedMonthlySaving: number | null
+  currency: string
+}
+
+/**
+ * The parts of an invoice the per-service summary never showed. Every field is
+ * independently degradable: `null` means the provider would not tell us, which
+ * is a different answer from zero and must render differently.
+ */
+export interface CostExtras {
+  credits: CostItem[] | null
+  savingsPlans: {
+    utilizationPct: number
+    totalCommitment: number
+    usedCommitment: number
+    unusedCommitment: number
+    netSavings: number | null
+  } | null
+  reservations: {
+    utilizationPct: number
+    purchasedHours: number
+    usedHours: number
+    netSavings: number | null
+  } | null
+  anomalies: CostAnomaly[]
+  rightsizing: RightsizingRec[]
+  forecast: { amount: number; currency: string; from: string; to: string } | null
+}
+
 /** Provider failure kind → route status mapping (§14.2). */
 export type ProviderErrorKind = 'unreachable' | 'wrong_credentials' | 'billing_scope_missing'
 
@@ -97,11 +224,27 @@ export interface CloudDriver {
   ping(config: Config, secrets: Secrets): Promise<PingResult>
   listResources(config: Config, secrets: Secrets, filter: ResourceFilter): Promise<CloudResource[]>
   getCost(config: Config, secrets: Secrets, period: CostPeriod): Promise<CostReport>
+  /**
+   * One dimension under the summary. OPTIONAL on purpose: a provider with no
+   * cost dimension API has no honest answer here, and the route turns the
+   * missing method into `cost_breakdown_unsupported` rather than an empty chart
+   * that reads like "this cost nothing".
+   */
+  getCostBreakdown?(config: Config, secrets: Secrets, query: CostBreakdownQuery): Promise<CostBreakdownReport>
+  /** credits, commitments, anomalies, rightsizing, forecast — all best-effort */
+  getCostExtras?(config: Config, secrets: Secrets, period: CostPeriod): Promise<CostExtras>
+  /** real values a dimension took in the window, for the drill picker */
+  getCostDimensionValues?(
+    config: Config,
+    secrets: Secrets,
+    period: CostPeriod,
+    dimension: CostGroupBy,
+  ): Promise<string[]>
 }
 
 // --- shared helpers -------------------------------------------------------
 
-async function timedFetch(url: string, init: RequestInit): Promise<Response> {
+export async function timedFetch(url: string, init: RequestInit): Promise<Response> {
   const ctrl = new AbortController()
   const timer = setTimeout(() => ctrl.abort(), config.CLOUD_PROVIDER_TIMEOUT_MS)
   try {
@@ -187,6 +330,10 @@ const doDriver: CloudDriver = {
       items: [{ service: 'all', sku: 'month-to-date', cost: total, currency: 'USD', unit: 'USD' }],
       period,
     }
+  },
+  async getCostBreakdown(_config, secrets, query) {
+    requireSecrets(secrets, ['token'])
+    return doCostBreakdown(secrets.token!, query)
   },
 }
 
@@ -412,6 +559,9 @@ const azureDriver: CloudDriver = {
       period,
     }
   },
+  async getCostBreakdown(cfg, secrets, query) {
+    return azureCostBreakdown(cfg, query, await azureToken(cfg, secrets))
+  },
 }
 
 // --- AWS ------------------------------------------------------------------
@@ -425,7 +575,7 @@ function awsEndpoint(service: string, region: string): string {
   return `https://${service}.${region}.amazonaws.com`
 }
 
-async function awsPost(
+export async function awsPost(
   service: string,
   region: string,
   creds: AwsCreds,
@@ -534,6 +684,10 @@ const awsDriver: CloudDriver = {
       budgets,
     }
   },
+  getCostBreakdown: awsCostBreakdown,
+  getCostExtras: awsCostExtras,
+  getCostDimensionValues: (cfg, secrets, period, dimension) =>
+    awsDimensionValues(cfg, secrets, period, dimension),
 }
 
 // --- GCP ------------------------------------------------------------------

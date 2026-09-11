@@ -1,3 +1,4 @@
+import { createServer, type Server } from 'node:http'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import type { FastifyInstance, InjectOptions } from 'fastify'
 import { buildApp } from '../src/app.js'
@@ -69,6 +70,100 @@ afterAll(async () => {
   await closeAllPools()
   await closeQueues()
   await closeDb()
+})
+
+/**
+ * The one outbound test that actually contacts a provider. It uses a slack
+ * connector because its endpoint is a `webhookUrl` SECRET — entirely
+ * caller-supplied — so the mock binds a port of its own rather than the shared
+ * TELEGRAM_API_BASE another test file already owns.
+ */
+describe('support channels — outbound delivery strips commit references', () => {
+  const PORT = 59988
+  const PROJECT = '9f3a1c2e-4b7d-4a11-9c8e-2d5f60ab1234'
+  const SHA = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678'
+  let slackMock: Server
+  let delivered: string[] = []
+  let caseId = ''
+  let channelId = ''
+
+  beforeAll(async () => {
+    slackMock = createServer((req, res) => {
+      let body = ''
+      req.on('data', (chunk) => (body += chunk))
+      req.on('end', () => {
+        delivered.push(body)
+        res.writeHead(200, { 'content-type': 'text/plain' })
+        res.end('ok')
+      })
+    })
+    await new Promise<void>((r) => slackMock.listen(PORT, '127.0.0.1', () => r()))
+
+    const source = await app.inject(
+      asOwner({
+        method: 'POST',
+        url: '/api/v1/data-sources',
+        payload: {
+          slug: `sc-slack-out-${run}`,
+          name: 'slack out',
+          type: 'slack',
+          config: {},
+          secrets: { webhookUrl: `http://127.0.0.1:${PORT}/hook` },
+        },
+      }),
+    )
+    expect(source.statusCode, source.body).toBe(201)
+
+    const channel = await app.inject(
+      asOwner({
+        method: 'POST',
+        url: '/api/v1/support/channels',
+        payload: { name: 'Slack out', kind: 'slack', sourceId: source.json().id },
+      }),
+    )
+    expect(channel.statusCode, channel.body).toBe(201)
+    channelId = channel.json().id
+
+    const created = await app.inject(
+      asOwner({ method: 'POST', url: '/api/v1/support/cases', payload: { title: 'checkout regression' } }),
+    )
+    caseId = created.json().id
+  })
+
+  afterAll(async () => {
+    await new Promise<void>((r) => slackMock.close(() => r()))
+  })
+
+  it('a reply written through a workflow or the API never carries the token to the provider', async () => {
+    delivered = []
+    // The message route refuses an outbound token outright, so this exercises the
+    // OTHER door: deliverReply itself, which is what the `support` workflow action
+    // calls with a body no HTTP validation ever saw.
+    const { deliverReply, loadChannel } = await import('../src/modules/support/channels.js')
+    const { loadCase } = await import('../src/modules/support/service.js')
+    const channel = await loadChannel(owner.workspaceId, channelId)
+    const caseRow = await loadCase(owner.workspaceId, caseId)
+
+    await deliverReply(owner.workspaceId, channel, caseRow, `fixed in [[commit:${PROJECT}:${SHA}]] — thanks`)
+
+    expect(delivered).toHaveLength(1)
+    expect(delivered[0]).not.toContain(SHA)
+    expect(delivered[0]).not.toContain('[[commit:')
+    expect(delivered[0]).toContain('fixed in')
+    expect(delivered[0]).toContain('thanks')
+  })
+
+  it('refuses an outbound reply carrying a commit token at the API', async () => {
+    const res = await app.inject(
+      asOwner({
+        method: 'POST',
+        url: `/api/v1/support/cases/${caseId}/messages`,
+        payload: { body: `shipped [[commit:${PROJECT}:${SHA}]]`, direction: 'outbound', channelId },
+      }),
+    )
+    expect(res.statusCode).toBe(400)
+    expect(res.json().error.code).toBe('commit_token_outbound')
+  })
 })
 
 describe('support channels — CRUD', () => {

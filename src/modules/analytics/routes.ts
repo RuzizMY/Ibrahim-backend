@@ -605,13 +605,10 @@ export async function analyticsRoutes(app: FastifyInstance): Promise<void> {
     if (body.targetDatasetId === id) {
       throw errors.badRequest('self_join', 'a dataset cannot join itself')
     }
-    const target = await loadDataset(req.workspaceId!, body.targetDatasetId)
-    if (!dataset.sourceId || !target.sourceId || target.sourceId !== dataset.sourceId) {
-      throw errors.badRequest(
-        'cross_source_join',
-        'both datasets must live on the same data source — one statement cannot span two connections',
-      )
-    }
+    // FEDERATED_QUERY Tier B — a target on another source, or a file, is a
+    // join the broker answers; only a dataset joining itself is refused. The
+    // target must still exist in this workspace.
+    await loadDataset(req.workspaceId!, body.targetDatasetId)
     const existing = await listJoins(req.workspaceId!, id)
     if (existing.some((join) => join.alias === body.alias)) {
       throw errors.conflict('alias_taken', `This dataset already declares ${body.alias}`)

@@ -41,6 +41,8 @@ export type LinkTargetType =
   | 'service'
   | 'pod'
   | 'dashboard'
+  /** a git commit in an application's repository — chosen, never suggested */
+  | 'commit'
 
 /** How far back from the first symptom a deployment can still be a candidate. */
 const DEPLOY_WINDOW_MINUTES = 180
@@ -680,7 +682,7 @@ export async function correlateCase(workspaceId: string, row: CaseRow): Promise<
 
 export interface TechnicalTimelineEntry {
   at: string
-  kind: 'case' | 'evidence' | 'log' | 'trace' | 'deployment' | 'alert' | 'link' | 'message'
+  kind: 'case' | 'evidence' | 'log' | 'trace' | 'deployment' | 'alert' | 'commit' | 'link' | 'message'
   title: string
   detail: string
   href: string | null
@@ -747,7 +749,7 @@ export async function technicalTimeline(workspaceId: string, row: CaseRow): Prom
       and(
         eq(supportCaseLinks.caseId, row.id),
         eq(supportCaseLinks.workspaceId, workspaceId),
-        inArray(supportCaseLinks.targetType, ['log', 'trace', 'deployment', 'alert']),
+        inArray(supportCaseLinks.targetType, ['log', 'trace', 'deployment', 'alert', 'commit']),
       ),
     )
     .orderBy(desc(supportCaseLinks.createdAt))
@@ -798,6 +800,7 @@ export async function linkedResources(workspaceId: string, caseId: string): Prom
             'service',
             'pod',
             'dashboard',
+            'commit',
           ]),
         )!,
       ),

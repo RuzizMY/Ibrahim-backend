@@ -8,7 +8,7 @@ import { errors } from '../../lib/errors.js'
 import { registerCountProvider } from '../overview/registry.js'
 import { RANGES, type RangeKey } from '../observe/schemas.js'
 import { METRIC_INDEX } from '../observe/service.js'
-import type { CloudInfo, ContainerStat, NodeMetricKey } from './schemas.js'
+import type { CloudInfo, ContainerStat, HostReport, NodeMetricKey, ProcessStat } from './schemas.js'
 
 export type InfraNodeRow = typeof infraNodes.$inferSelect
 export type InfraFleetTokenRow = typeof infraFleetTokens.$inferSelect
@@ -216,6 +216,8 @@ export async function applyHeartbeat(
   status: InfraNodeRow['status'],
   containers: ContainerStat[],
   agentVersion?: string,
+  host?: HostReport,
+  processes?: ProcessStat[],
 ): Promise<void> {
   await db
     .update(infraNodes)
@@ -224,6 +226,11 @@ export async function applyHeartbeat(
       lastSeenAt: new Date().toISOString(),
       containers,
       ...(agentVersion ? { agentVersion } : {}),
+      // absent means "this agent does not report capacity", not "the host has none":
+      // writing undefined through would blank a report an older agent version left
+      // behind on a downgrade
+      ...(host ? { host } : {}),
+      ...(processes ? { processes } : {}),
     })
     .where(eq(infraNodes.id, node.id))
 }

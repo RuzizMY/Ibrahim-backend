@@ -58,6 +58,47 @@ export interface DeployContext {
    * against someone else's retention policy forever.
    */
   providerRef?: string | null
+  /**
+   * The build outputs of the release being deployed, each with a short-lived
+   * signed URL. Present only for targets that run a SCRIPT (ssh · agent), and
+   * deliberately not folded into `env`: a signed URL is a bearer credential, and
+   * the container drivers write `env` into a workload spec that outlives the
+   * deploy.
+   *
+   * This is what makes a non-container deploy possible at all — a pm2 or systemd
+   * host can fetch what CI built instead of rebuilding on the box.
+   */
+  artifacts?: DeployArtifact[]
+}
+
+export interface DeployArtifact {
+  /** the `with.name` of the upload-artifact step */
+  name: string
+  /** presigned GET, valid for the length of this deploy */
+  url: string
+  /** lowercase hex, computed while the bytes streamed to S3 */
+  sha256: string
+  sizeBytes: number
+}
+
+/**
+ * The artifact half of a deploy script's environment.
+ *
+ * `IBRAHIM_ARTIFACTS` is always the complete answer (a JSON array), and the
+ * singular `IBRAHIM_ARTIFACT_*` variables exist only when there is exactly ONE
+ * artifact — with several, "the artifact" has no meaning, and picking the first
+ * would silently deploy whichever one the pipeline happened to upload first.
+ */
+export function artifactEnv(artifacts: DeployArtifact[] | undefined): Record<string, string> {
+  if (!artifacts || artifacts.length === 0) return {}
+  const env: Record<string, string> = { IBRAHIM_ARTIFACTS: JSON.stringify(artifacts) }
+  if (artifacts.length === 1) {
+    const only = artifacts[0]!
+    env.IBRAHIM_ARTIFACT_NAME = only.name
+    env.IBRAHIM_ARTIFACT_URL = only.url
+    env.IBRAHIM_ARTIFACT_SHA256 = only.sha256
+  }
+  return env
 }
 
 /**
@@ -176,6 +217,133 @@ export function deploymentPatchBody(
       },
     },
   } as V1Deployment
+}
+
+/**
+ * The workload a first deploy creates when the namespace has nothing in it yet.
+ *
+ * Provisioning writes `{ deployment, image, port }` and the driver has always
+ * PATCHED that Deployment, which is correct for a cluster where somebody already
+ * ran `kubectl apply` — and a 404 for every application created by the wizard.
+ * This is the missing half: the smallest Deployment the patch path can then own.
+ *
+ * Deliberately minimal. No probes beyond a TCP readiness check on the detected
+ * port (an HTTP path we do not know fails a healthy rollout — the same reason
+ * `provisionApplication` chooses a tcp health check), no resource limits, no
+ * strategy override: everything else is the cluster's default, and a field we
+ * invent here is a field the user has to discover and undo.
+ */
+export function newDeploymentBody(
+  name: string,
+  namespace: string,
+  containerName: string,
+  image: string,
+  opts: { port?: number; replicas?: number; imagePullSecret?: string; identity?: DeployContext['identity'] },
+): V1Deployment {
+  // the selector is IMMUTABLE once created, so it carries only what will never
+  // need to change — never the identity labels, which a redeploy rewrites
+  const selector = { 'app.kubernetes.io/name': name, 'app.kubernetes.io/managed-by': 'ibrahim' }
+  const port = opts.port
+  return {
+    apiVersion: 'apps/v1',
+    kind: 'Deployment',
+    metadata: { name, namespace, labels: selector },
+    spec: {
+      replicas: opts.replicas ?? 1,
+      selector: { matchLabels: selector },
+      template: {
+        metadata: { labels: { ...selector, ...(opts.identity?.labels ?? {}) } },
+        spec: {
+          ...(opts.imagePullSecret ? { imagePullSecrets: [{ name: opts.imagePullSecret }] } : {}),
+          containers: [
+            {
+              name: containerName,
+              image,
+              ...(port ? { ports: [{ containerPort: port, name: 'http' }] } : {}),
+              ...(port
+                ? {
+                    readinessProbe: {
+                      tcpSocket: { port },
+                      initialDelaySeconds: 5,
+                      periodSeconds: 5,
+                      failureThreshold: 12,
+                    },
+                  }
+                : {}),
+              ...(Object.keys(opts.identity?.env ?? {}).length
+                ? { env: Object.entries(opts.identity!.env).map(([k, v]) => ({ name: k, value: v })) }
+                : {}),
+            },
+          ],
+        },
+      },
+    },
+  } as V1Deployment
+}
+
+/**
+ * Create the Deployment (and, only when we created it, a ClusterIP Service) if
+ * the cluster has neither. Returns true when something was made.
+ *
+ * The Service is created on the CREATE path only: a Deployment somebody else
+ * wrote is routed by whatever they already put in front of it, and adding a
+ * Service beside it is not this driver's business. `applications/domains.ts`
+ * still ensures one when a domain is added, which covers the adopted case.
+ */
+async function ensureWorkload(
+  kc: KubeConfig,
+  namespace: string,
+  name: string,
+  containerName: string,
+  image: string,
+  cfg: Record<string, unknown>,
+  ctx: DeployContext,
+): Promise<boolean> {
+  const apps = kc.makeApiClient(AppsV1Api)
+  const existing = await apps.readNamespacedDeployment({ name, namespace }).catch((err: unknown) => {
+    // only "it is not there" is ours to fix — a 403 or an unreachable API server
+    // must surface as itself rather than as a confusing create attempt
+    const code = (err as { code?: number; statusCode?: number })?.code ?? (err as { statusCode?: number })?.statusCode
+    if (code === 404) return null
+    throw err
+  })
+  if (existing) return false
+
+  const port = typeof cfg.port === 'number' ? cfg.port : undefined
+  const replicas = typeof cfg.replicas === 'number' ? cfg.replicas : undefined
+  const imagePullSecret = typeof cfg.imagePullSecret === 'string' ? cfg.imagePullSecret : undefined
+  ctx.log('system', `deployment ${namespace}/${name} does not exist — creating it`)
+  await apps.createNamespacedDeployment({
+    namespace,
+    body: newDeploymentBody(name, namespace, containerName, image, {
+      port,
+      replicas,
+      imagePullSecret,
+      identity: ctx.identity,
+    }),
+  })
+
+  if (port) {
+    const core = kc.makeApiClient(CoreV1Api)
+    const service = await core.readNamespacedService({ name, namespace }).catch(() => null)
+    if (!service) {
+      ctx.log('system', `service ${namespace}/${name} does not exist — creating it (ClusterIP :${port})`)
+      await core.createNamespacedService({
+        namespace,
+        body: {
+          apiVersion: 'v1',
+          kind: 'Service',
+          metadata: { name, namespace, labels: { 'app.kubernetes.io/managed-by': 'ibrahim' } },
+          spec: {
+            type: 'ClusterIP',
+            selector: { 'app.kubernetes.io/name': name, 'app.kubernetes.io/managed-by': 'ibrahim' },
+            ports: [{ name: 'http', port, targetPort: port, protocol: 'TCP' }],
+          },
+        },
+      })
+    }
+  }
+  return true
 }
 
 async function setDeploymentImage(
@@ -352,6 +520,9 @@ const kubernetesDriver: DeployDriver = {
     }
     const image = cfg.image.replaceAll('{version}', ctx.deployment.version)
     const container = typeof cfg.container === 'string' && cfg.container ? cfg.container : undefined
+    // first deploy into an empty namespace: make the workload the patch below
+    // needs, instead of 404ing on something nobody was told to create by hand
+    await ensureWorkload(kc, namespace, cfg.deployment, container ?? cfg.deployment, image, cfg, ctx)
     await setDeploymentImage(kc, namespace, cfg.deployment, container, image, ctx)
   },
 
@@ -559,8 +730,13 @@ async function runSshScript(ctx: DeployContext, script: string): Promise<void> {
       IBRAHIM_VERSION: ctx.deployment.version,
       IBRAHIM_COMMIT_SHA: ctx.deployment.commitSha,
       IBRAHIM_DEPLOYMENT_ID: ctx.deployment.id,
+      ...artifactEnv(ctx.artifacts),
     }
-    const exit = await sshExec(client, script, env, ctx.log)
+    // `{version}` is the platform's release placeholder everywhere else a deploy
+    // config carries one (`cfg.image` on kubernetes, swarm and railway). The
+    // generated ssh script has always contained it and nothing ever substituted
+    // it, so an app on an ssh target ran `docker pull repo/app:{version}`.
+    const exit = await sshExec(client, script.replaceAll('{version}', ctx.deployment.version), env, ctx.log)
     if (exit !== 0) throw new Error(`deploy script exited with code ${exit}`)
   } finally {
     client.end()

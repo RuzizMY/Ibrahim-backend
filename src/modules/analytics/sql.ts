@@ -1,6 +1,6 @@
 import { errors } from '../../lib/errors.js'
 import { bindSqlVariables, normalizeVariables, type VariableValue } from '../datasets/interpolate.js'
-import { qualifyExpression } from './expr.js'
+import { qualifyExpression, validateExpression } from './expr.js'
 import type { PlannedFilter, QueryPlan, ResolvedField } from './plan.js'
 import type { Granularity, SemanticAgg } from './schemas.js'
 
@@ -28,7 +28,7 @@ export interface CompiledSql {
 
 export const DATASET_ALIAS = '_ds'
 
-const quotePg = (identifier: string): string => `"${identifier.replace(/"/g, '""')}"`
+export const quotePg = (identifier: string): string => `"${identifier.replace(/"/g, '""')}"`
 const quoteMysql = (identifier: string): string => `\`${identifier.replace(/`/g, '``')}\``
 
 const quoteFor = (dialect: SqlDialect) => (dialect === 'postgresql' ? quotePg : quoteMysql)
@@ -258,4 +258,57 @@ function compileFilter(
     case 'relative_date':
       return `${expr} >= ${bind(resolveTimeToken(String(value), now).toISOString())}`
   }
+}
+
+// ── federation: the pushed-down half of a plan ──────────────────────────────
+
+/**
+ * FEDERATED_QUERY Tier B — what a connection-backed side sends DOWN when the
+ * rest of the plan runs in the broker.
+ *
+ * A cross-source join cannot be one statement, so the primary dataset is read
+ * out and joined in DuckDB. What must not happen is reading the WHOLE dataset
+ * out: every filter and the time range that reference only this side travel
+ * with it as a WHERE over the dataset's own subquery, bound exactly as the
+ * single-source compiler binds them. Aggregation stays in the broker (the grain
+ * after the join is not the grain before it), so this returns rows, not groups.
+ *
+ * A filter whose expression reaches into a join alias cannot be pushed — the
+ * alias does not exist on this side — and is left for the broker.
+ */
+export function compileSideSql(plan: QueryPlan, dialect: SqlDialect, opts: { now?: Date } = {}): CompiledSql & { pushed: number } {
+  const params: unknown[] = []
+  const bind = (value: unknown): string => {
+    params.push(value)
+    return dialect === 'postgresql' ? `$${params.length}` : '?'
+  }
+  const variables = normalizeVariables(plan.variables as Record<string, VariableValue>)
+  const inline = (query: string): string => bindSqlVariables(query, variables, (value) => bind(value))
+
+  const allowedAliases = plan.joins.map((join) => join.alias)
+  const local = (field: ResolvedField): boolean =>
+    field.derived || validateExpression(field.expression, { allowedAliases }).aliases.length === 0
+
+  const where: string[] = []
+  for (const filter of plan.filters) {
+    if (local(filter.field)) where.push(compileFilter(filter, dialect, bind, opts.now))
+  }
+  if (plan.timeRange && local(plan.timeRange.field)) {
+    const expr = baseExpression(plan.timeRange.field, dialect)
+    if (plan.timeRange.from) {
+      where.push(`${expr} >= ${bind(resolveTimeToken(plan.timeRange.from, opts.now).toISOString())}`)
+    }
+    if (plan.timeRange.to) {
+      where.push(`${expr} <= ${bind(resolveTimeToken(plan.timeRange.to, opts.now).toISOString())}`)
+    }
+  }
+
+  const text = [
+    `SELECT ${DATASET_ALIAS}.*`,
+    `FROM (${inline(plan.dataset.query)}) AS ${DATASET_ALIAS}`,
+    where.length ? `WHERE ${where.join(' AND ')}` : '',
+  ]
+    .filter(Boolean)
+    .join(' ')
+  return { text, params, pushed: where.length }
 }

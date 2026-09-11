@@ -85,6 +85,14 @@ export function extractText(content: unknown): string {
     const node = content as Record<string, unknown>
     // {type:'text', text:'…'} | {type:'link', content:[…]} | tableContent {rows:[{cells:[…]}]}
     if (typeof node.text === 'string') return node.text
+    // Byte-identical to the frontend's mapping.ts branch, and above the `content`
+    // one for the same reason: a content:'none' node carries a present-but-
+    // undefined `content` key, which that branch would swallow. This is what makes
+    // "find the page mentioning a1b2c3d" work through plain_text → search_tsv.
+    if (node.type === 'commitRef') {
+      const p = (node.props ?? {}) as Record<string, unknown>
+      return `${String(p.shortSha ?? '')} ${String(p.message ?? '')}`.trim()
+    }
     if ('content' in node) return extractText(node.content)
     if (Array.isArray(node.rows)) return (node.rows as unknown[]).map(extractText).join(' ')
     if (Array.isArray(node.cells)) return (node.cells as unknown[]).map(extractText).join(' ')

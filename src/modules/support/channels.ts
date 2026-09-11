@@ -11,6 +11,7 @@ import {
 import { errors } from '../../lib/errors.js'
 import { loadSource, loadSourceSecrets } from '../data-sources/service.js'
 import { sendNotificationDetailed, type NotificationMessage, type SendResult } from '../data-sources/senders.js'
+import { stripCommitTokens } from './commit-tokens.js'
 import { CASE_PRIORITIES, CHANNEL_SOURCE_TYPES, type ChannelKind } from './schemas.js'
 import { defaultSlaPolicy, nextCaseNumber, recordCaseEvent, slaDueTimes } from './service.js'
 import { caseEventPayload, fireSupportWorkflows } from './workflow-triggers.js'
@@ -486,8 +487,12 @@ export async function deliverReply(
   workspaceId: string,
   channel: ChannelRow,
   caseRow: typeof supportCases.$inferSelect,
-  text: string,
+  rawText: string,
 ): Promise<{ result: SendResult; conversationId: string | null }> {
+  // Stripped here rather than at the call sites, so every caller — the message
+  // route, the `support` workflow action, and whatever calls this next — is
+  // covered by one edit. A commit reference is never the customer's to read.
+  const text = stripCommitTokens(rawText)
   if (!channel.enabled) throw errors.badRequest('channel_disabled', `Channel "${channel.name}" is disabled`)
   if (!channel.sourceId) {
     throw errors.badRequest('channel_not_configured', `Channel "${channel.name}" has no connector for outbound delivery`)

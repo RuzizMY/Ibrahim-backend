@@ -19,6 +19,7 @@ import type { Role } from '../../plugins/auth.js'
 import { ASSISTANT_ACTION_TOOLS, ASSISTANT_DRAFT_TOOLS } from './actions.js'
 import { ASSISTANT_ANALYTICS_TOOLS } from './tools.analytics.js'
 import { ASSISTANT_APP_TOOLS } from './tools.apps.js'
+import { ASSISTANT_CLOUD_TOOLS } from './tools.cloud.js'
 import { ASSISTANT_INFRA_TOOLS } from './tools.infra.js'
 import { ASSISTANT_K8S_TOOLS } from './tools.k8s.js'
 import { ASSISTANT_PIPELINE_TOOLS } from './tools.pipelines.js'
@@ -1238,6 +1239,7 @@ export const ASSISTANT_TOOLS: AssistantTool<never>[] = [
   ...ASSISTANT_WORKFLOW_TOOLS,
   ...ASSISTANT_INFRA_TOOLS,
   ...ASSISTANT_PIPELINE_TOOLS,
+  ...ASSISTANT_CLOUD_TOOLS,
 ] as unknown as AssistantTool<never>[]
 
 /**

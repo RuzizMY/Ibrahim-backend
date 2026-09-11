@@ -273,6 +273,40 @@ or RECOMMENDATION (what to do next). Never present an inference as certain.`,
     retrievalTopic: 'support case resolution runbook known issue troubleshooting',
     brief: { tool: 'getSupportCase', input: idInput('caseId') },
   },
+
+  cloud_account: {
+    kind: 'cloud_account',
+    label: 'cloud account',
+    mode: 'ops',
+    tools: [
+      'getCloudCost',
+      'getCloudCostBreakdown',
+      'getCloudCostSignals',
+      'listCloudAccountResources',
+      'listCloudResources',
+      'listNodes',
+    ],
+    guidance: `This session is about one connected cloud provider account and, usually, what it costs.
+
+Work from the bill down: getCloudCost is the total and the per-service split, getCloudCostBreakdown slices ONE
+service by usage type, region or instance type (that is where "S3 went up" becomes "S3 GET requests in eu-west-1
+went up"), and getCloudCostSignals is everything that did not need a model — stopped instances still holding
+disks, load balancers with nothing healthy behind them, unused commitment, and the provider's own rightsizing
+and anomaly findings. listCloudAccountResources says what is actually running.
+
+Rules for money, which matter more here than anywhere else:
+- NEVER state a saving, a price or a percentage that a tool did not return. You have no pricing catalogue. If a
+  change would obviously save money but nothing priced it, say that it is not priced.
+- A cost rise next to a deploy or a new resource is a CORRELATION. Say so; do not call it the cause.
+- A tool that reports null for credits, commitments or recommendations means the provider would not tell us. That
+  is not zero, and it is not "everything is fine".
+- Compare like with like: a month-to-date total is not smaller than last month's, it is younger.
+
+You can read this account and you cannot change anything in it. There is no stop, resize, delete or purchase
+available to you and you must not imply otherwise — hand the operator the resource id and what to check.`,
+    retrievalTopic: 'cloud cost billing budget rightsizing savings plan optimization',
+    brief: { tool: 'getCloudCost', input: idInput('account') },
+  },
 }
 
 export const scopeRecipe = (scope: AssistantScope | null | undefined): ScopeRecipe | null =>

@@ -80,8 +80,54 @@ export const containerStatSchema = z.object({
   cpuPct: z.number().min(0).default(0),
   memMb: z.number().min(0).default(0),
   restarts: z.number().int().min(0).default(0),
+  /**
+   * Everything below is optional so an agent that predates it keeps validating and
+   * reports exactly what it always did. `memLimitMb` is 0 or absent for an
+   * unconstrained container — the distinction matters, because a container with no
+   * limit is bounded by the HOST and is the one that can take the machine down.
+   */
+  memLimitMb: z.number().min(0).optional(),
+  /** container start time (ISO) — uptime, and how a restart loop reads as one */
+  startedAt: z.string().max(40).optional(),
+  /** docker HEALTHCHECK verdict: healthy | unhealthy | starting */
+  health: z.string().max(40).optional(),
 })
 export type ContainerStat = z.infer<typeof containerStatSchema>
+
+/**
+ * What the machine IS. Reported by the agent every heartbeat, stored on the node row
+ * rather than the metric stream: none of it is a timeseries, and a chart of a core
+ * count is not a thing anybody reads. Every field is optional and degrades on its own
+ * — a Windows agent has no load average, a container-hosted one may not see the host
+ * disk — so a partial report is stored partially instead of being refused.
+ */
+export const hostReportSchema = z.object({
+  cpuCores: z.number().int().min(0).max(8192).optional(),
+  memTotalMb: z.number().min(0).optional(),
+  diskTotalGb: z.number().min(0).optional(),
+  /** 1/5/15-minute load average; compare against cpuCores, never against 100 */
+  loadAvg: z.array(z.number().min(0)).max(3).optional(),
+  uptimeSeconds: z.number().min(0).optional(),
+  os: z.string().max(120).optional(),
+  kernel: z.string().max(120).optional(),
+  arch: z.string().max(40).optional(),
+})
+export type HostReport = z.infer<typeof hostReportSchema>
+
+/**
+ * One process, from the agent's `ps` snapshot. Truncated to the busiest few by the
+ * agent: the whole table is hundreds of rows of kernel threads and says nothing, and
+ * the question this answers is "what is eating this machine".
+ */
+export const processStatSchema = z.object({
+  pid: z.number().int().min(0),
+  name: z.string().max(200).default(''),
+  user: z.string().max(80).optional(),
+  cpuPct: z.number().min(0).default(0),
+  memPct: z.number().min(0).default(0),
+  memMb: z.number().min(0).default(0),
+})
+export type ProcessStat = z.infer<typeof processStatSchema>
 
 export const agentRegisterSchema = z.object({
   joinToken: z.string().min(10).max(400),
@@ -120,6 +166,10 @@ export const agentIngestSchema = z.object({
     })
     .default({}),
   containers: z.array(containerStatSchema).max(1000).default([]),
+  /** capacity of the machine (cores, RAM, load). Optional — omitted by older agents. */
+  host: hostReportSchema.optional(),
+  /** busiest processes on the host. Optional for the same reason. */
+  processes: z.array(processStatSchema).max(50).optional(),
   /**
    * PLAN_7 T1 — health of the supervised data-plane collectors. Additive and
    * optional: an agent that predates the supervisor omits it, and an agent whose

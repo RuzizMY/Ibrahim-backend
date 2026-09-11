@@ -17,6 +17,8 @@ import { canaryAnalysisSchema, drainSchema } from '../src/modules/deployments/sc
 import { canaryIngressName, deployDrivers, deploymentPatchBody, routingFromControllers } from '../src/modules/deployments/drivers.js'
 import { vercelTargetFor } from '../src/modules/deployments/providers.js'
 import { swarmUpdateSpec } from '../src/modules/deployments/swarm.js'
+import { artifactEnv, newDeploymentBody } from '../src/modules/deployments/drivers.js'
+import { deployConfigFor } from '../src/modules/applications/provision.js'
 import { validateTargetInput } from '../src/modules/deployments/schemas.js'
 import {
   breaches,
@@ -873,4 +875,105 @@ describe('job services (§18)', () => {
       }),
     ).rejects.toThrow(/not ready/)
   }, 180_000)
+})
+
+describe('first deploy into an empty target', () => {
+  it('builds a Deployment the image patch can then own', () => {
+    const body = newDeploymentBody('checkout', 'apps', 'checkout', 'registry.test/checkout:v1', {
+      port: 8080,
+      imagePullSecret: 'ibrahim-registry',
+      identity: { labels: { 'ibrahim.app-id': 'app-1' }, env: { IBRAHIM_APP_ID: 'app-1' } },
+    })
+    const selector = body.spec!.selector.matchLabels!
+    // the selector is immutable, so the identity must NOT be in it — a redeploy
+    // rewrites those labels and an immutable field cannot follow
+    expect(selector['app.kubernetes.io/name']).toBe('checkout')
+    expect(selector['ibrahim.app-id']).toBeUndefined()
+    expect(body.spec!.template.metadata!.labels!['ibrahim.app-id']).toBe('app-1')
+
+    const container = body.spec!.template.spec!.containers[0]!
+    expect(container.image).toBe('registry.test/checkout:v1')
+    expect(container.ports?.[0]?.containerPort).toBe(8080)
+    expect(container.readinessProbe?.tcpSocket?.port).toBe(8080)
+    expect(body.spec!.template.spec!.imagePullSecrets?.[0]?.name).toBe('ibrahim-registry')
+    expect(body.spec!.replicas).toBe(1)
+  })
+
+  it('writes no probe and no port when the port was never detected', () => {
+    const container = newDeploymentBody('worker', 'apps', 'worker', 'i', {}).spec!.template.spec!.containers[0]!
+    // a queue worker listens on nothing; a readiness probe against a made-up
+    // port would fail a healthy rollout
+    expect(container.ports).toBeUndefined()
+    expect(container.readinessProbe).toBeUndefined()
+  })
+
+  it('provisions a swarm target with the config the swarm driver actually reads', () => {
+    const app = { slug: 'checkout' } as never
+    const cfg = deployConfigFor('docker_swarm', app, 'registry.test/checkout', { port: 8080 }, 'default')
+    // the driver requires { service, image } and threw on the ssh shape this
+    // used to write, so an app on a swarm target could never deploy
+    expect(cfg.service).toBe('checkout')
+    expect(cfg.image).toBe('registry.test/checkout:{version}')
+    expect(cfg.publishPort).toBe(8080)
+    expect(cfg.deployScript).toBeUndefined()
+  })
+
+  it('provisions the hosted providers with WHERE to deploy, not a shell script', () => {
+    const app = { slug: 'checkout' } as never
+    // Vercel builds the repository itself and Railway points a service it owns
+    // at a reference — neither runs the image, so neither reads a script
+    const vercel = deployConfigFor('vercel', app, 'r/c', {}, 'default', { project: 'acme-web', teamId: 'team_1' })
+    expect(vercel).toEqual({ project: 'acme-web', teamId: 'team_1' })
+
+    const railway = deployConfigFor('railway', app, 'registry.test/checkout', {}, 'default', {
+      serviceId: 'svc_1',
+      environmentId: 'env_1',
+    })
+    expect(railway.serviceId).toBe('svc_1')
+    expect(railway.environmentId).toBe('env_1')
+    expect(railway.image).toBe('registry.test/checkout:{version}')
+    expect(railway.deployScript).toBeUndefined()
+  })
+
+  it('falls back to the app slug for a vercel project, and omits ids nobody supplied', () => {
+    const app = { slug: 'checkout' } as never
+    expect(deployConfigFor('vercel', app, 'r/c', {}, 'default').project).toBe('checkout')
+    // an id we do not have is left out rather than invented — the driver's own
+    // message then names exactly what is missing
+    expect(deployConfigFor('railway', app, 'r/c', {}, 'default').serviceId).toBeUndefined()
+  })
+
+  it('still gives ssh and agent targets a shell script, and kubernetes a deployment', () => {
+    const app = { slug: 'checkout' } as never
+    expect(deployConfigFor('ssh', app, 'r/c', { port: 3000 }, 'default').deployScript).toContain('docker run -d')
+    expect(deployConfigFor('agent', app, 'r/c', { port: 3000 }, 'default').deployScript).toContain('docker run -d')
+    expect(deployConfigFor('kubernetes', app, 'r/c', { port: 3000 }, 'apps').deployment).toBe('checkout')
+  })
+})
+
+describe('deploying without a container (script targets)', () => {
+  const one = { name: 'bundle', url: 'https://s3.test/bundle.tgz?sig=abc', sha256: 'aa', sizeBytes: 12 }
+
+  it('gives a script the one artifact by name, url and checksum', () => {
+    const env = artifactEnv([one])
+    expect(env.IBRAHIM_ARTIFACT_NAME).toBe('bundle')
+    expect(env.IBRAHIM_ARTIFACT_URL).toBe(one.url)
+    expect(env.IBRAHIM_ARTIFACT_SHA256).toBe('aa')
+    // the complete answer is always there too, so one script shape works for both
+    expect(JSON.parse(env.IBRAHIM_ARTIFACTS!)).toEqual([one])
+  })
+
+  it('refuses to name "the" artifact when a build produced several', () => {
+    const env = artifactEnv([one, { ...one, name: 'assets' }])
+    // picking the first would silently deploy whichever one was uploaded first
+    expect(env.IBRAHIM_ARTIFACT_URL).toBeUndefined()
+    expect(env.IBRAHIM_ARTIFACT_NAME).toBeUndefined()
+    expect(JSON.parse(env.IBRAHIM_ARTIFACTS!)).toHaveLength(2)
+  })
+
+  it('exports nothing at all when the release uploaded no artifacts', () => {
+    // a container deploy does not care, so an absent artifact is not an error
+    expect(artifactEnv(undefined)).toEqual({})
+    expect(artifactEnv([])).toEqual({})
+  })
 })

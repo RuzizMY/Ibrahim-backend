@@ -1,6 +1,6 @@
 import { v7 as newId } from 'uuid'
 import { errors } from '../../lib/errors.js'
-import { httpMethodSchema, type MockRoute } from './schemas.js'
+import { httpMethodSchema, type MockRequest, type MockRoute } from './schemas.js'
 
 /**
  * §15.5 OpenAPI 3 / Swagger 2 → mock-server routes. For each operation, pick the
@@ -120,6 +120,72 @@ function convertPath(path: string): string {
   return path.replace(/\{([^}]+)\}/g, (_m, name: string) => `:${name.replace(/[^a-zA-Z0-9_]/g, '_')}`)
 }
 
+/** Map a request content type to the body kind the mock editor shows. */
+function requestBodyKind(contentType: string): MockRequest['bodyType'] {
+  if (contentType.includes('json')) return 'json'
+  if (contentType.includes('x-www-form-urlencoded')) return 'x-www-form-urlencoded'
+  if (contentType.includes('multipart/form-data')) return 'form-data'
+  if (contentType.includes('xml')) return 'xml'
+  return 'raw'
+}
+
+/**
+ * What the operation says it ACCEPTS — parameters and request body. Swagger 2
+ * spells a body as a `body` parameter; OpenAPI 3 gives it its own object.
+ */
+function requestFromOperation(doc: OpenApiDoc, pathItem: Record<string, unknown>, operation: Record<string, unknown>): MockRequest {
+  const request: MockRequest = { params: [], bodyType: 'none', fields: [], example: '', validate: false }
+  const declared = [
+    ...(Array.isArray(pathItem.parameters) ? pathItem.parameters : []),
+    ...(Array.isArray(operation.parameters) ? operation.parameters : []),
+  ]
+
+  for (const raw of declared) {
+    const p = (typeof raw === 'object' && raw !== null && typeof (raw as { $ref?: string }).$ref === 'string'
+      ? resolveRef(doc, (raw as { $ref: string }).$ref)
+      : raw) as Record<string, unknown> | undefined
+    if (!p || typeof p.name !== 'string') continue
+    const where = p.in
+    if (where === 'query' || where === 'path' || where === 'header') {
+      if (request.params.length >= 50) break
+      const example = exampleFromSchema(doc, p.schema ?? p, 0)
+      request.params.push({
+        name: p.name,
+        in: where,
+        required: p.required === true,
+        example: example == null ? '' : String(typeof example === 'object' ? JSON.stringify(example) : example),
+      })
+    } else if (where === 'body') {
+      // Swagger 2
+      request.bodyType = 'json'
+      request.example = serializeBody('json', exampleFromSchema(doc, p.schema, 0))
+    } else if (where === 'formData') {
+      request.bodyType = 'form-data'
+      if (request.fields.length < 50) request.fields.push({ name: p.name, required: p.required === true, example: '' })
+    }
+  }
+
+  const body = operation.requestBody as { content?: Record<string, Record<string, unknown>> } | undefined
+  const content = body?.content
+  if (content) {
+    const ct = Object.keys(content).find((k) => k.includes('json')) ?? Object.keys(content)[0]
+    if (ct) {
+      const media = content[ct] ?? {}
+      request.bodyType = requestBodyKind(ct)
+      const example = mediaExample(doc, media)
+      if (request.bodyType === 'form-data' || request.bodyType === 'x-www-form-urlencoded') {
+        const obj = example && typeof example === 'object' ? (example as Record<string, unknown>) : {}
+        request.fields = Object.keys(obj)
+          .slice(0, 50)
+          .map((name) => ({ name, required: false, example: String(obj[name] ?? '') }))
+      } else {
+        request.example = serializeBody(request.bodyType === 'json' ? 'json' : 'text', example)
+      }
+    }
+  }
+  return request
+}
+
 function serializeBody(bodyType: MockRoute['bodyType'], example: unknown): string {
   if (example === null || example === undefined) return ''
   if (bodyType === 'json') return JSON.stringify(example, null, 2)
@@ -155,6 +221,7 @@ export function parseOpenApi(data: Record<string, unknown>): { name: string; rou
         contentType: picked.contentType,
         headers: [],
         enabled: true,
+        request: requestFromOperation(doc, pathItem as Record<string, unknown>, operation as Record<string, unknown>),
       })
     }
   }

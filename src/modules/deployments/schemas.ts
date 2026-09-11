@@ -23,7 +23,7 @@ export type TargetType = (typeof TARGET_TYPES)[number]
  * and Railway promote a whole deployment or none of it. Reporting that as
  * `replicas` would be a second, quieter version of the same lie.
  */
-export const TRAFFIC_ROUTING = ['ingress-nginx', 'traefik', 'replicas', 'none'] as const
+export const TRAFFIC_ROUTING = ['ingress-nginx', 'traefik', 'aws-alb', 'replicas', 'none'] as const
 export type TrafficRouting = (typeof TRAFFIC_ROUTING)[number]
 export const trafficRoutingSchema = z.enum(TRAFFIC_ROUTING)
 

@@ -177,6 +177,17 @@ const envSchema = z.object({
   AZURE_LOGIN_BASE: z.string().default('https://login.microsoftonline.com'),
   /** §14.2 cloud provider call wall-clock cap (ping/resources/cost) */
   CLOUD_PROVIDER_TIMEOUT_MS: z.coerce.number().int().min(100).default(10_000),
+  /**
+   * Cost-detail read cache. AWS Cost Explorer bills $0.01 PER REQUEST and its
+   * data only refreshes every 8-24h, so an uncached drill-down would charge the
+   * customer for re-asking a question whose answer cannot have changed. This is
+   * a cache, never a store: nothing here is the record of anybody's bill.
+   */
+  CLOUD_COST_CACHE_TTL_SECONDS: z.coerce.number().int().min(0).default(3600),
+  /** commitments, anomalies and rightsizing move slower than the bill does */
+  CLOUD_COST_EXTRAS_TTL_SECONDS: z.coerce.number().int().min(0).default(21_600),
+  /** a cost analysis is cached against its billing window, never stored */
+  CLOUD_COST_ANALYSIS_TTL_SECONDS: z.coerce.number().int().min(0).default(86_400),
   /** CLOUDFLARE C0 — read cache TTL for the Cloudflare REST API (per account + path) */
   CLOUDFLARE_CACHE_TTL_MS: z.coerce.number().int().min(0).default(60_000),
   /** CLOUDFLARE C0 — self-imposed ceiling per account per 5 min. Cloudflare's own
@@ -219,6 +230,21 @@ const envSchema = z.object({
   DATASET_R2_ENDPOINT: z.string().optional(),
   DATASET_R2_ACCESS_KEY: z.string().optional(),
   DATASET_R2_SECRET_KEY: z.string().optional(),
+  /**
+   * FEDERATED_QUERY Tier B — the DuckDB broker that aggregates file datasets and
+   * joins across sources. One embedded instance per process, bounded HARD: a
+   * dashboard panel must not be able to OOM the API. Memory past the limit
+   * spills to the temp directory; a query past the timeout is interrupted.
+   * `enable_external_access` is switched off and the configuration locked at
+   * startup, so no statement can ever read a path or a URL.
+   */
+  ANALYTICS_DUCKDB_MEMORY_MB: z.coerce.number().int().min(64).default(1024),
+  ANALYTICS_DUCKDB_THREADS: z.coerce.number().int().min(1).max(64).default(2),
+  /** queries the broker runs at once; the rest wait in order */
+  ANALYTICS_DUCKDB_CONCURRENCY: z.coerce.number().int().min(1).max(32).default(2),
+  ANALYTICS_DUCKDB_TIMEOUT_MS: z.coerce.number().int().min(1000).default(30_000),
+  /** where the broker spills past its memory limit; defaults to the OS temp dir */
+  ANALYTICS_DUCKDB_TEMP_DIR: z.string().optional(),
   /** §16.2 prediction log payload sampling: store inputs on every Nth prediction (PII) */
   MODEL_LOG_SAMPLE_EVERY: z.coerce.number().int().min(1).default(10),
   /** PLAN_9 N0 — chat wall-clock cap. Deliberately not MODEL_PREDICT_TIMEOUT_MS: a

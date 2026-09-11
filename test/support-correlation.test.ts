@@ -1,3 +1,4 @@
+import { createServer, type Server } from 'node:http'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import type { FastifyInstance, InjectOptions } from 'fastify'
 import { eq } from 'drizzle-orm'
@@ -5,6 +6,8 @@ import { buildApp } from '../src/app.js'
 import { closeDb, db } from '../src/db/index.js'
 import { deployments, deployTargets, servicesDeploy } from '../src/db/schema/deployments.js'
 import { alertRules, alerts } from '../src/db/schema/alerts.js'
+import { gitConnections, projects } from '../src/db/schema/pipelines.js'
+import { vault } from '../src/lib/vault.js'
 import { supportCases } from '../src/db/schema/support.js'
 import { closeAllPools } from '../src/modules/data-sources/pools.js'
 import { closeSupportSweepRedis } from '../src/modules/support/scheduling.js'
@@ -115,14 +118,83 @@ async function seedAlert(minutesAgo: number): Promise<string> {
   return alert!.id
 }
 
+// ---- git provider mock ------------------------------------------------------
+//
+// On its own port and reached through the connection's `baseUrl` rather than
+// GITHUB_API_BASE: vitest runs files in parallel workers, and the pipelines test
+// already owns the port that env var pins. This is also the only test that
+// exercises the self-hosted baseUrl path.
+const GIT_MOCK_PORT = 59987
+const COMMIT_SHA = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678'
+const COMMIT_URL = `https://github.test/acme/web/commit/${COMMIT_SHA}`
+const COMMIT_DATE = '2026-08-01T09:15:00.000Z'
+let gitMock: Server
+
+function startGitMock(): Promise<void> {
+  gitMock = createServer((req, res) => {
+    const url = req.url ?? ''
+    if (url.includes('/commits/')) {
+      const sha = url.split('/commits/')[1]!
+      if (!COMMIT_SHA.startsWith(sha)) {
+        res.writeHead(404, { 'content-type': 'application/json' })
+        res.end('{"message":"Not Found"}')
+        return
+      }
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(
+        JSON.stringify({
+          sha: COMMIT_SHA,
+          html_url: COMMIT_URL,
+          commit: { message: 'fix: guard the null cart total\n\nlonger body', author: { name: 'Rin', date: COMMIT_DATE } },
+          author: { login: 'rin', avatar_url: 'https://avatars.test/rin.png' },
+        }),
+      )
+      return
+    }
+    res.writeHead(404, { 'content-type': 'application/json' })
+    res.end('{"message":"Not Found"}')
+  })
+  return new Promise((resolve) => gitMock.listen(GIT_MOCK_PORT, '127.0.0.1', () => resolve()))
+}
+
+/** A git connection pointed at the mock, plus a project on it. */
+async function seedProject(workspaceId: string, slug: string): Promise<string> {
+  const [conn] = await db
+    .insert(gitConnections)
+    .values({
+      workspaceId,
+      provider: 'github',
+      authType: 'pat',
+      accountLogin: 'acme',
+      baseUrl: `http://127.0.0.1:${GIT_MOCK_PORT}`,
+    })
+    .returning()
+  await vault.put(workspaceId, 'pipeline', conn!.id, 'token', 'test-token')
+  const [project] = await db
+    .insert(projects)
+    .values({
+      workspaceId,
+      slug,
+      name: slug,
+      gitConnectionId: conn!.id,
+      repo: 'acme/web',
+      pipelineSource: { type: 'visual', definition: { jobs: [] } },
+      webhookToken: `wt-${slug}`,
+    })
+    .returning()
+  return project!.id
+}
+
 beforeAll(async () => {
   app = await buildApp()
   await app.ready()
   owner = await register('owner')
+  await startGitMock()
 })
 
 afterAll(async () => {
   await app.close()
+  await new Promise<void>((resolve) => gitMock.close(() => resolve()))
   await closeSupportSweepRedis()
   await closeAllPools()
   await closeQueues()
@@ -269,6 +341,124 @@ describe('alert correlation', () => {
       }),
     )
     expect(res.statusCode).toBe(404)
+  })
+})
+
+describe('commit links', () => {
+  it('links a commit with a server-built snapshot', async () => {
+    const projectId = await seedProject(owner.workspaceId, `web-${run}`)
+    const caseId = await createCase({ title: 'cart total is NaN' })
+
+    // the request names a project and a sha; title, author, date and permalink
+    // are all read from the provider, never taken from the body
+    const link = await app.inject(
+      asOwner({
+        method: 'POST',
+        url: `/api/v1/support/cases/${caseId}/link-commit`,
+        payload: { projectId, sha: COMMIT_SHA.slice(0, 7), note: 'the fix' },
+      }),
+    )
+    expect(link.statusCode, link.body).toBe(201)
+    const data = link.json().data
+    expect(data.title).toContain('fix: guard the null cart total')
+    expect(data.title).not.toContain('longer body') // subject line only
+    expect(data.detail).toContain('Rin')
+    expect(data.url).toBe(COMMIT_URL)
+    expect(data.href).toBeNull() // a permalink is not an internal route
+    expect(data.at).toBe(COMMIT_DATE)
+    expect(data.degraded).toBe(false)
+    // the abbreviated sha in the request expands to the canonical one, or the
+    // two spellings would become two rows for one commit
+    expect(link.json().targetId).toBe(`${projectId}:${COMMIT_SHA}`)
+
+    const again = await app.inject(
+      asOwner({
+        method: 'POST',
+        url: `/api/v1/support/cases/${caseId}/link-commit`,
+        payload: { projectId, sha: COMMIT_SHA },
+      }),
+    )
+    expect(again.statusCode).toBe(201)
+    const links = await app.inject(asOwner({ method: 'GET', url: `/api/v1/support/cases/${caseId}/technical-links` }))
+    expect(links.json().items.filter((l: { targetType: string }) => l.targetType === 'commit')).toHaveLength(1)
+  })
+
+  it('refuses a commit from another workspace’s project', async () => {
+    const other = await register('commit-outsider')
+    const theirProject = await seedProject(other.workspaceId, `theirs-${run}`)
+    const caseId = await createCase({ title: 'cross tenant commit' })
+
+    const res = await app.inject(
+      asOwner({
+        method: 'POST',
+        url: `/api/v1/support/cases/${caseId}/link-commit`,
+        payload: { projectId: theirProject, sha: COMMIT_SHA },
+      }),
+    )
+    expect(res.statusCode).toBe(404)
+
+    // the auto-linker resolves through the same loader, so a token naming another
+    // tenant's project writes nothing rather than reaching across the boundary
+    const note = await app.inject(
+      asOwner({
+        method: 'POST',
+        url: `/api/v1/support/cases/${caseId}/messages`,
+        payload: { body: `see [[commit:${theirProject}:${COMMIT_SHA}]]`, direction: 'internal' },
+      }),
+    )
+    expect(note.statusCode).toBe(201)
+    const links = await app.inject(asOwner({ method: 'GET', url: `/api/v1/support/cases/${caseId}/technical-links` }))
+    expect(links.json().items.filter((l: { targetType: string }) => l.targetType === 'commit')).toHaveLength(0)
+  })
+
+  it('turns a token in an internal note into a link row, and refuses one on a reply', async () => {
+    const projectId = await seedProject(owner.workspaceId, `notes-${run}`)
+    const caseId = await createCase({ title: 'checkout regression' })
+
+    const note = await app.inject(
+      asOwner({
+        method: 'POST',
+        url: `/api/v1/support/cases/${caseId}/messages`,
+        payload: { body: `rolled back by [[commit:${projectId}:${COMMIT_SHA}]]`, direction: 'internal' },
+      }),
+    )
+    expect(note.statusCode, note.body).toBe(201)
+    // the token survives in the body verbatim — the chip is rendered from the link
+    expect(note.json().body).toContain(`[[commit:${projectId}:`)
+
+    const links = await app.inject(asOwner({ method: 'GET', url: `/api/v1/support/cases/${caseId}/technical-links` }))
+    const commitLink = links.json().items.find((l: { targetType: string }) => l.targetType === 'commit')
+    expect(commitLink.targetId).toBe(`${projectId}:${COMMIT_SHA}`)
+    expect(commitLink.data.shortSha).toBe(COMMIT_SHA.slice(0, 7))
+
+    // a reply to the customer carrying one is refused outright, not silently stripped
+    const reply = await app.inject(
+      asOwner({
+        method: 'POST',
+        url: `/api/v1/support/cases/${caseId}/messages`,
+        payload: { body: `fixed in [[commit:${projectId}:${COMMIT_SHA}]]`, direction: 'outbound' },
+      }),
+    )
+    expect(reply.statusCode).toBe(400)
+    expect(reply.json().error.code).toBe('commit_token_outbound')
+
+    // a resolution summary may carry one; it links the same way
+    const resolved = await app.inject(
+      asOwner({
+        method: 'PATCH',
+        url: `/api/v1/support/cases/${caseId}`,
+        payload: { status: 'resolved', resolutionSummary: `shipped [[commit:${projectId}:${COMMIT_SHA}]]` },
+      }),
+    )
+    expect(resolved.statusCode, resolved.body).toBe(200)
+
+    // and it sits in the timeline at the COMMIT's date, not at link time
+    const timeline = await app.inject(
+      asOwner({ method: 'GET', url: `/api/v1/support/cases/${caseId}/technical-timeline` }),
+    )
+    const entry = timeline.json().items.find((i: { kind: string }) => i.kind === 'commit')
+    expect(entry.at).toBe(COMMIT_DATE)
+    expect(entry.at < timeline.json().items[0].at || entry.at < new Date().toISOString()).toBe(true)
   })
 })
 

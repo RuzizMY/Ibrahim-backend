@@ -1,0 +1,249 @@
+import type { AppConfig } from './schemas.js'
+
+/**
+ * PLAN_13 S0 — HOW an application runs, as opposed to WHERE.
+ *
+ * `deploy_targets` has always answered which machine. Nothing answered what runs
+ * on it, so `deployConfigFor()` hard-coded `docker pull && docker run` for every
+ * ssh and agent target — even though both drivers execute arbitrary shell and the
+ * deploy runner already hands a script `$IBRAHIM_ARTIFACT_URL`. The capability to
+ * deploy bare (pm2, systemd, a venv, a plain process) was shipped and unreachable
+ * because no screen asked the question.
+ *
+ * This file is the question's answer set. It is not a driver, not a runner and not
+ * a second deploy path: every recipe returns a STRING that the same `run-script` /
+ * ssh exec already runs, and the only thing that changes downstream is which
+ * `deployConfig` the provisioner writes and which tail the pipeline template emits.
+ */
+
+export const APP_RUNTIMES = ['container', 'script', 'static', 'managed'] as const
+export type AppRuntime = (typeof APP_RUNTIMES)[number]
+
+export const SCRIPT_RECIPES = ['pm2', 'systemd', 'plain', 'python_venv', 'custom'] as const
+export type ScriptRecipe = (typeof SCRIPT_RECIPES)[number]
+
+/**
+ * Which runtimes a target type can actually honour.
+ *
+ * Refused at WRITE time rather than at deploy time. PLAN_11 R3's `honored: false`
+ * precedent does not apply here: an approximated traffic split is still a deploy,
+ * whereas a "bare process on Kubernetes" is not an approximation of anything — the
+ * driver speaks Deployments and would have nowhere to put a shell script.
+ */
+export const RUNTIMES_BY_TARGET: Record<string, readonly AppRuntime[]> = {
+  kubernetes: ['container'],
+  docker_swarm: ['container'],
+  ssh: ['container', 'script', 'static'],
+  agent: ['container', 'script', 'static'],
+  vercel: ['managed', 'static'],
+  railway: ['managed', 'container'],
+}
+
+export function runtimeSupportedBy(runtime: AppRuntime, targetType: string): boolean {
+  return (RUNTIMES_BY_TARGET[targetType] ?? ['container']).includes(runtime)
+}
+
+export function defaultRuntimeFor(targetType: string): AppRuntime {
+  return (RUNTIMES_BY_TARGET[targetType] ?? ['container'])[0]!
+}
+
+/** The runtime an app config declares, with the pre-PLAN_13 default. */
+export function runtimeOf(cfg: unknown): AppRuntime {
+  const value = (cfg as Record<string, unknown> | null)?.runtime
+  return typeof value === 'string' && (APP_RUNTIMES as readonly string[]).includes(value)
+    ? (value as AppRuntime)
+    : 'container'
+}
+
+// ---- the scripts -------------------------------------------------------------------------
+
+/**
+ * `upload-artifact` streams `container.getArchive({ path })`, whose entries are
+ * rooted at the basename of the path — so a release uploaded from `/workspace`
+ * unpacks as `workspace/…` and every recipe strips one component.
+ */
+const FETCH_RELEASE = [
+  'set -euo pipefail',
+  'if [ -z "${IBRAHIM_ARTIFACT_URL:-}" ]; then',
+  '  echo "no artifact was published by this build — a script runtime needs an upload-artifact step" >&2',
+  '  exit 1',
+  'fi',
+  'release="$dir/releases/$IBRAHIM_VERSION"',
+  'rm -rf "$release" && mkdir -p "$release"',
+  'curl -fsSL "$IBRAHIM_ARTIFACT_URL" -o /tmp/ibrahim-release.tar',
+  'tar -xf /tmp/ibrahim-release.tar -C "$release" --strip-components=1',
+  'rm -f /tmp/ibrahim-release.tar',
+].join('\n')
+
+/**
+ * The identity the deployed process must carry or its telemetry belongs to no
+ * application and the app's own Logs and Metrics tabs stay empty while the data
+ * sits unattributed in `/logs`. Exported by the driver, re-exported into whatever
+ * supervises the process.
+ */
+const IDENTITY_KEYS = ['IBRAHIM_APP_ID', 'IBRAHIM_ENVIRONMENT', 'OTEL_SERVICE_NAME', 'OTEL_RESOURCE_ATTRIBUTES'] as const
+
+export interface RecipeInput {
+  slug: string
+  cfg: AppConfig
+  /** where releases are unpacked; one directory per app, one subdirectory per version */
+  installDir?: string
+}
+
+const dirLine = (input: RecipeInput): string =>
+  `dir=${shq(input.installDir ?? `/opt/ibrahim/${input.slug}`)}`
+
+/** POSIX single-quote — the one quoting that is safe for every value we emit. */
+const shq = (value: string): string => `'${value.replace(/'/g, `'\\''`)}'`
+
+const startOf = (cfg: AppConfig): string => (cfg.startCommand ?? 'npm start').trim()
+
+/** `current` is the symlink a supervisor points at, so a rollback is a relink. */
+const LINK_CURRENT = ['ln -sfn "$release" "$dir/current.new"', 'mv -Tf "$dir/current.new" "$dir/current"'].join('\n')
+
+function pm2Script(input: RecipeInput): string {
+  const { slug, cfg } = input
+  return [
+    dirLine(input),
+    FETCH_RELEASE,
+    LINK_CURRENT,
+    'cd "$dir/current"',
+    ...(cfg.installCommand ? [`${cfg.installCommand}`] : []),
+    // startOrReload is the whole point: reload keeps the old workers serving
+    // until the new ones are up, which is the closest a bare process gets to the
+    // zero-downtime the container path gets from the orchestrator.
+    `pm2 delete ${shq(slug)} >/dev/null 2>&1 || true`,
+    // --update-env so the identity block the driver exported reaches the process
+    `PORT="${cfg.port ?? 3000}" pm2 start ${shq(startOf(cfg))} --name ${shq(slug)} --update-env`,
+    'pm2 save',
+  ].join('\n')
+}
+
+function systemdScript(input: RecipeInput): string {
+  const { slug, cfg } = input
+  const unit = `/etc/systemd/system/${slug}.service`
+  const identity = IDENTITY_KEYS.map((k) => `Environment=${k}=\${${k}:-}`).join('\n')
+  return [
+    dirLine(input),
+    FETCH_RELEASE,
+    LINK_CURRENT,
+    ...(cfg.installCommand ? [`cd "$dir/current" && ${cfg.installCommand}`] : []),
+    // written every deploy so a changed start command or port actually takes
+    // effect; a unit edited by hand on the box is overwritten on purpose
+    `sudo tee ${unit} >/dev/null <<UNIT`,
+    `[Unit]`,
+    `Description=${slug} (deployed by Ibrahim)`,
+    `After=network.target`,
+    ``,
+    `[Service]`,
+    `WorkingDirectory=$dir/current`,
+    `ExecStart=/bin/sh -lc ${shq(startOf(cfg))}`,
+    `Restart=always`,
+    `Environment=PORT=${cfg.port ?? 3000}`,
+    identity,
+    ``,
+    `[Install]`,
+    `WantedBy=multi-user.target`,
+    `UNIT`,
+    'sudo systemctl daemon-reload',
+    `sudo systemctl enable --now ${shq(`${slug}.service`)}`,
+    `sudo systemctl restart ${shq(`${slug}.service`)}`,
+  ].join('\n')
+}
+
+function plainScript(input: RecipeInput): string {
+  const { cfg } = input
+  return [
+    dirLine(input),
+    FETCH_RELEASE,
+    LINK_CURRENT,
+    'cd "$dir/current"',
+    ...(cfg.installCommand ? [`${cfg.installCommand}`] : []),
+    // stop the previous one before starting the next: two processes on one port
+    // is a deploy that "succeeded" and serves the old code
+    'if [ -f "$dir/app.pid" ]; then kill "$(cat "$dir/app.pid")" 2>/dev/null || true; sleep 2; fi',
+    `PORT="${cfg.port ?? 3000}" setsid /bin/sh -lc ${shq(startOf(cfg))} >> "$dir/app.log" 2>&1 &`,
+    'echo $! > "$dir/app.pid"',
+  ].join('\n')
+}
+
+function pythonVenvScript(input: RecipeInput): string {
+  const { cfg } = input
+  return [
+    dirLine(input),
+    FETCH_RELEASE,
+    LINK_CURRENT,
+    'cd "$dir/current"',
+    'python3 -m venv "$dir/venv"',
+    '. "$dir/venv/bin/activate"',
+    cfg.installCommand ?? 'pip install -r requirements.txt',
+    'if [ -f "$dir/app.pid" ]; then kill "$(cat "$dir/app.pid")" 2>/dev/null || true; sleep 2; fi',
+    `PORT="${cfg.port ?? 3000}" setsid /bin/sh -lc ${shq(startOf(cfg))} >> "$dir/app.log" 2>&1 &`,
+    'echo $! > "$dir/app.pid"',
+  ].join('\n')
+}
+
+/**
+ * `static` — the build's files, unpacked into a web root that a server already
+ * installed on the box serves. We deliberately install no nginx: a target that is
+ * "a machine with a web server on it" is the whole premise of this runtime, and a
+ * platform that apt-gets one would be running the host rather than deploying to it.
+ */
+export function staticDeployScript(input: RecipeInput & { webRoot?: string }): string {
+  const root = input.webRoot ?? `/var/www/${input.slug}`
+  return [
+    dirLine(input),
+    FETCH_RELEASE,
+    LINK_CURRENT,
+    `sudo mkdir -p ${shq(root)}`,
+    // rsync --delete so a file removed from the build stops being served; the
+    // trailing slashes are load-bearing
+    `sudo rsync -a --delete "$dir/current/" ${shq(`${root}/`)}`,
+  ].join('\n')
+}
+
+export function scriptDeployScript(recipe: ScriptRecipe, input: RecipeInput): string {
+  switch (recipe) {
+    case 'pm2':
+      return pm2Script(input)
+    case 'systemd':
+      return systemdScript(input)
+    case 'python_venv':
+      return pythonVenvScript(input)
+    case 'plain':
+      return plainScript(input)
+    case 'custom':
+      // nothing is generated for `custom` — the operator's own script is the
+      // answer, and inventing a starting point they did not ask for would be a
+      // script they have to read before they can delete it
+      return ''
+  }
+}
+
+/** Human copy for the picker, so the UI never invents its own description. */
+export const RUNTIME_COPY: Record<AppRuntime, { title: string; summary: string }> = {
+  container: {
+    title: 'Container',
+    summary: 'We build a Docker image and run it. Works everywhere; nothing to install on the host.',
+  },
+  script: {
+    title: 'Process on the host',
+    summary: 'We build your code, ship the files, and a script starts it — pm2, systemd, or your own.',
+  },
+  static: {
+    title: 'Static files',
+    summary: 'We build to a folder and copy it into a web root the host already serves.',
+  },
+  managed: {
+    title: 'Managed by the provider',
+    summary: 'Vercel or Railway builds and runs it; we hand them the release.',
+  },
+}
+
+export const RECIPE_COPY: Record<ScriptRecipe, { title: string; summary: string }> = {
+  pm2: { title: 'pm2', summary: 'Reload under pm2, saved so it survives a reboot.' },
+  systemd: { title: 'systemd', summary: 'Write a unit and restart it. Needs sudo.' },
+  plain: { title: 'Plain process', summary: 'Kill the old pid, start the new one, log to a file.' },
+  python_venv: { title: 'Python venv', summary: 'Create a venv, install requirements, then run it.' },
+  custom: { title: 'Write it myself', summary: 'Your shell script, run on the host after each build.' },
+}

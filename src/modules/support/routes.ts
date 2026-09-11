@@ -59,7 +59,8 @@ import {
 import { supportEvidenceRoutes } from './evidence-routes.js'
 import { supportChannelWebhookRoutes } from './channel-webhooks.js'
 import { supportAiRoutes } from './ai-routes.js'
-import { supportCorrelationRoutes } from './correlation-routes.js'
+import { autoLinkCommitTokens, supportCorrelationRoutes } from './correlation-routes.js'
+import { hasCommitToken } from './commit-tokens.js'
 import { supportPortalRoutes } from './portal-routes.js'
 import { assertSupportModel, loadSupportSettings, serializeSupportSettings } from './settings.js'
 import { SIGNING_SECRET_KEY } from './webhook-verify.js'
@@ -521,6 +522,10 @@ export async function supportRoutes(app: FastifyInstance): Promise<void> {
       })
     if (changes.length === 0)
       changes.push({ type: 'case.updated', message: 'Case updated', data: { fields: Object.keys(body) } })
+    // A resolution summary may name the commits that fixed it. No outbound guard
+    // here — this field IS portal-visible, and `portalCase` strips the tokens;
+    // refusing the write instead would make the field useless for its purpose.
+    if (typeof body.resolutionSummary === 'string') await autoLinkCommitTokens(req, id, body.resolutionSummary)
     for (const change of changes) {
       await recordCaseEvent({
         workspaceId: req.workspaceId!,
@@ -575,6 +580,15 @@ export async function supportRoutes(app: FastifyInstance): Promise<void> {
     if (body.channelId && body.direction !== 'outbound') {
       throw errors.badRequest('invalid_channel_use', 'channelId is only valid on outbound replies')
     }
+    // A hard refusal rather than a silent strip: an agent must never believe they
+    // sent a commit reference they did not send. The delivery and portal layers
+    // strip as well, but that is defence in depth for bodies arriving elsewhere.
+    if (body.direction !== 'internal' && hasCommitToken(body.body)) {
+      throw errors.badRequest(
+        'commit_token_outbound',
+        'Commit references are internal-only and cannot be sent to a customer',
+      )
+    }
 
     // Phase 3 — deliver through the original channel first; the message row is
     // only written once the provider accepted it, so a failed send is retryable
@@ -616,6 +630,8 @@ export async function supportRoutes(app: FastifyInstance): Promise<void> {
         .set({ firstResponseAt: row.createdAt })
         .where(and(eq(supportCases.id, id), eq(supportCases.workspaceId, req.workspaceId!)))
     }
+    // after the note is safely written — a provider stall must not cost it
+    if (body.direction === 'internal') await autoLinkCommitTokens(req, id, body.body)
     await recordCaseEvent({
       workspaceId: req.workspaceId!,
       caseId: id,

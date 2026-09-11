@@ -72,7 +72,7 @@ export function clearFileCache(): void {
 
 /**
  * Every row of a file-backed dataset, typed. The whole file: aggregation
- * happens over it in `analytics/rows.ts`, and answering "revenue by month" from
+ * happens over it in `analytics/duck.ts`, and answering "revenue by month" from
  * a prefix of the file would be a wrong number, not a partial one.
  */
 export async function loadFileRows(workspaceId: string, source: DatasetSource): Promise<TabularData> {

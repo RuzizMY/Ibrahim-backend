@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto'
-import { and, eq, sql } from 'drizzle-orm'
+import { and, desc, eq, inArray, sql } from 'drizzle-orm'
 import { db } from '../../db/index.js'
 import { gitConnections, pipelineRuns, projects } from '../../db/schema/pipelines.js'
 import { errors } from '../../lib/errors.js'
@@ -52,6 +52,33 @@ export async function driverForConnection(conn: GitConnectionRow): Promise<GitPr
 export async function driverForProject(project: ProjectRow): Promise<GitProviderDriver> {
   const conn = await loadConnection(project.workspaceId, project.gitConnectionId)
   return driverForConnection(conn)
+}
+
+/**
+ * Latest pipeline run per commit sha for a project — the "did this commit build"
+ * status the commit list and a linked commit both render. The sha lives inside
+ * the `commit` jsonb, so this is a JSON-path lookup rather than a column join.
+ */
+export async function latestRunsBySha(
+  projectId: string,
+  shas: string[],
+): Promise<Map<string, { id: string; number: number; status: string }>> {
+  const latest = new Map<string, { id: string; number: number; status: string }>()
+  if (shas.length === 0) return latest
+  const rows = await db
+    .select({
+      id: pipelineRuns.id,
+      number: pipelineRuns.number,
+      status: pipelineRuns.status,
+      sha: sql<string>`${pipelineRuns.commit}->>'sha'`,
+      createdAt: pipelineRuns.createdAt,
+    })
+    .from(pipelineRuns)
+    .where(and(eq(pipelineRuns.projectId, projectId), inArray(sql`${pipelineRuns.commit}->>'sha'`, shas)))
+    .orderBy(desc(pipelineRuns.createdAt))
+  // ordered newest first, so the first row seen for a sha is the latest one
+  for (const run of rows) if (!latest.has(run.sha)) latest.set(run.sha, { id: run.id, number: run.number, status: run.status })
+  return latest
 }
 
 export const newProjectToken = (): string => 'plt_' + randomBytes(24).toString('base64url')

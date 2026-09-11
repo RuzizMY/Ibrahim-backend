@@ -494,6 +494,8 @@ export async function materializeSql(
 
 export interface SqlStreamRequest {
   query: string
+  /** bound parameters — a dataset's `$variables`, or a pushed-down filter value */
+  params?: unknown[]
   /** rows handed to the sink per batch — the memory ceiling of the whole walk */
   batchRows?: number
   /** hard stop; the sink is told the result was truncated */
@@ -529,7 +531,7 @@ export async function streamSql(
 
   if (pool.kind === 'postgresql') {
     await pool.client.begin('read only', async (tx) => {
-      const cursor = tx.unsafe(select).cursor(batch)
+      const cursor = tx.unsafe(select, (req.params ?? []) as never).cursor(batch)
       for await (const rows of cursor) {
         const slice = count + rows.length > maxRows ? rows.slice(0, maxRows - count) : rows
         count += slice.length
@@ -548,7 +550,7 @@ export async function streamSql(
     await conn.query('START TRANSACTION READ ONLY')
     // the promise wrapper has no streaming API — the core connection under it does
     const core = conn.connection as unknown as MysqlCoreConnection
-    const stream = core.query(select).stream({ highWaterMark: batch })
+    const stream = core.query(select, req.params ?? []).stream({ highWaterMark: batch })
     let pending: Record<string, unknown>[] = []
     await new Promise<void>((resolve, reject) => {
       const flush = (done: () => void) => {

@@ -109,6 +109,89 @@ async function updateService(
   await service.update({ ...mutate(current.Spec), version: current.Version.Index })
 }
 
+/**
+ * Create the service when the swarm has none.
+ *
+ * The driver has always UPDATED an existing service, which is right for a swarm
+ * somebody already runs `docker service create` against — and an error for every
+ * application the wizard provisions. This is the create half, kept as small as
+ * the k8s one: image, replicas, the identity, and the published port so the
+ * ingress mesh actually routes to it.
+ *
+ * No registry auth is sent: the manager pulls with whatever credentials it
+ * already holds (`docker login` on the manager, or an unauthenticated registry),
+ * the same assumption the ssh and agent drivers make about their host.
+ */
+async function ensureService(
+  docker: Docker,
+  name: string,
+  image: string,
+  cfg: Record<string, unknown>,
+  ctx: DeployContext,
+): Promise<boolean> {
+  const existing = await docker
+    .getService(name)
+    .inspect()
+    .catch(() => null)
+  if (existing) return false
+
+  const port = typeof cfg.port === 'number' ? cfg.port : undefined
+  const published = typeof cfg.publishPort === 'number' ? cfg.publishPort : port
+  const replicas = typeof cfg.replicas === 'number' ? cfg.replicas : 1
+  const drain = (ctx.service.drain as DrainConfig) ?? null
+
+  ctx.log('system', `swarm: service ${name} does not exist — creating it`)
+  await docker.createService({
+    Name: name,
+    TaskTemplate: {
+      ContainerSpec: {
+        Image: image,
+        ...(ctx.identity ? { Labels: { ...ctx.identity.labels } } : {}),
+        ...(ctx.identity
+          ? { Env: Object.entries(ctx.identity.env).map(([key, value]) => `${key}=${value}`) }
+          : {}),
+        ...(drain ? { StopGracePeriod: drain.gracePeriodSeconds * 1_000_000_000 } : {}),
+      },
+    },
+    Mode: { Replicated: { Replicas: replicas } },
+    ...(port && published
+      ? { EndpointSpec: { Ports: [{ Protocol: 'tcp', TargetPort: port, PublishedPort: published, PublishMode: 'ingress' }] } }
+      : {}),
+  } as unknown as Docker.CreateServiceOptions)
+  return true
+}
+
+/**
+ * A brand-new service has no `UpdateStatus` at all, so `watchUpdate` would read
+ * it as "completed" the instant it was created and report a rollout that has not
+ * happened yet. Converging on the TASKS is the only honest answer for a create.
+ */
+async function watchConverge(docker: Docker, name: string, replicas: number, ctx: DeployContext): Promise<void> {
+  const deadline = Date.now() + config.DEPLOY_ROLLOUT_TIMEOUT_MS
+  let last = ''
+  for (;;) {
+    if (ctx.isCanceled?.()) throw new Error('deployment canceled')
+    const tasks = (await docker.listTasks({ filters: { service: [name] } })) as Array<{
+      Status?: { State?: string; Err?: string }
+      DesiredState?: string
+    }>
+    const wanted = tasks.filter((t) => t.DesiredState === 'running')
+    const running = wanted.filter((t) => t.Status?.State === 'running').length
+    const failed = wanted.find((t) => t.Status?.State === 'failed' || t.Status?.State === 'rejected')
+    const state = `${running}/${replicas} running`
+    if (state !== last) {
+      ctx.log('system', `swarm: ${name} ${state}`)
+      last = state
+    }
+    if (running >= replicas) return
+    if (failed) throw new Error(`swarm task ${failed.Status?.State}${failed.Status?.Err ? `: ${failed.Status.Err}` : ''}`)
+    if (Date.now() > deadline) {
+      throw new Error(`swarm service ${name} did not converge within ${config.DEPLOY_ROLLOUT_TIMEOUT_MS}ms (${state})`)
+    }
+    await sleep(2000)
+  }
+}
+
 async function watchUpdate(docker: Docker, name: string, ctx: DeployContext): Promise<void> {
   const deadline = Date.now() + config.DEPLOY_ROLLOUT_TIMEOUT_MS
   let last = ''
@@ -165,6 +248,10 @@ export const dockerSwarmDriver: DeployDriver = {
 
     const docker = await swarmClient(ctx.target, ctx.secrets)
     ctx.log('system', `swarm: ${name} → ${image}${drain ? ` (stop grace ${drain.gracePeriodSeconds}s)` : ''}`)
+    if (await ensureService(docker, name, image, cfg, ctx)) {
+      await watchConverge(docker, name, typeof cfg.replicas === 'number' ? cfg.replicas : 1, ctx)
+      return
+    }
     await updateService(docker, name, (spec) => swarmUpdateSpec(spec, image, ctx.identity, drain))
     await watchUpdate(docker, name, ctx)
   },

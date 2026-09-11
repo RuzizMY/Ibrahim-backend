@@ -16,6 +16,7 @@ import { config } from '../../config.js'
 import { errors } from '../../lib/errors.js'
 import { loadSource, loadSourceSecrets } from '../data-sources/service.js'
 import { sendNotificationDetailed } from '../data-sources/senders.js'
+import { stripCommitTokens } from './commit-tokens.js'
 import type { CaseRow } from './service.js'
 
 /**
@@ -294,18 +295,23 @@ const PUBLIC_STATUS: Record<string, string> = {
  * The case as the customer may see it. Note what is *absent*: assignee, severity,
  * SLA due times, tags, metadata (which is where the AI analysis lives), the
  * internal status, and every outward id into the technical platform.
+ *
+ * Both free-text fields are stripped of commit tokens: `description` is editable
+ * through `patchCaseSchema` and `resolutionSummary` is where an engineer names
+ * what fixed it, and neither our repository layout nor a sha is the customer's.
  */
 export const portalCase = (row: CaseRow) => ({
   id: row.id,
   key: `SUP-${row.number}`,
   title: row.title,
-  description: row.description,
+  description: stripCommitTokens(row.description),
   status: PUBLIC_STATUS[row.status] ?? 'in_progress',
   /** true while we are the ones who owe a reply — drives the portal's own nudge */
   awaitingYou: row.status === 'waiting_customer',
   priority: row.priority,
   channel: row.channel,
-  resolutionSummary: row.status === 'resolved' || row.status === 'closed' ? row.resolutionSummary : '',
+  resolutionSummary:
+    row.status === 'resolved' || row.status === 'closed' ? stripCommitTokens(row.resolutionSummary) : '',
   resolvedAt: row.resolvedAt,
   closedAt: row.closedAt,
   createdAt: row.createdAt,
@@ -322,7 +328,8 @@ export const portalMessage = (row: typeof supportCaseMessages.$inferSelect) => (
   direction: row.direction as 'inbound' | 'outbound',
   /** "you" or the tenant's brand — never the agent's name or user id */
   author: row.direction === 'inbound' ? 'you' : 'support',
-  body: row.body,
+  /** internal notes never reach here, so this only ever catches an outbound body written elsewhere */
+  body: stripCommitTokens(row.body),
   attachments: row.attachments,
   createdAt: row.createdAt,
 })

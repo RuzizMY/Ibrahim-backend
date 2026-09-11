@@ -3,13 +3,12 @@ import type { Redis } from 'ioredis'
 import { emitEvent, esClient } from '../../events/index.js'
 import { errors } from '../../lib/errors.js'
 import { loadSource } from '../data-sources/service.js'
-import { loadFileRows } from '../datasets/source.js'
-import { datasetSourceOf, loadDataset } from '../datasets/service.js'
+import { datasetSourceOf, type DatasetRow } from '../datasets/service.js'
 import { queryProxy } from '../query-proxy/service.js'
 import { compileEs, flattenEs } from './es.js'
+import { explainFederated, loadJoinTargets, needsBroker, runFederated } from './federate.js'
 import { loadCatalog, planFields, planQuery, type QueryPlan } from './plan.js'
 import type { PolicyEffect, SecurityContext } from './policy.js'
-import { executeOverRows } from './rows.js'
 import { compileSql, type SqlDialect } from './sql.js'
 import type { AnalyticsQuery } from './schemas.js'
 
@@ -140,21 +139,15 @@ function recordExecution(entry: {
 }
 
 /**
- * Load the queries the plan's joins point at. A join across two data sources is
- * refused: a single statement cannot span two connections, and pulling both
- * sides into the API to join them in memory is the "load the whole dataset into
- * the app" failure §28 exists to prevent.
+ * The queries the plan's joins point at, for the single-statement path. Every
+ * target here is on the primary's own connection — `needsBroker` has already
+ * sent anything else to the federator — so one statement can span them.
  */
-async function loadJoinQueries(workspaceId: string, plan: QueryPlan): Promise<Map<string, string>> {
+function joinQueriesOf(plan: QueryPlan, targets: Map<string, DatasetRow>): Map<string, string> {
   const out = new Map<string, string>()
   for (const join of plan.joins) {
-    const target = await loadDataset(workspaceId, join.targetDatasetId)
-    if (!target.sourceId || !plan.dataset.sourceId || target.sourceId !== plan.dataset.sourceId) {
-      throw errors.badRequest(
-        'cross_source_join',
-        `join ${join.alias} points at a dataset on a different data source; joins must stay inside one source`,
-      )
-    }
+    const target = targets.get(join.alias)
+    if (!target) throw errors.internal(`join ${join.alias} was planned without its target`)
     out.set(join.alias, target.query)
   }
   return out
@@ -208,27 +201,27 @@ export async function runAnalyticsQuery(
   try {
     let result: Omit<AnalyticsResult, 'queryId' | 'fromCache'>
 
-    if (datasetSource.kind !== 'connection') {
-      // The file compiler. There is nothing underneath a file to push the
-      // aggregation into, so it happens here — bounded by the row ceiling the
-      // reader enforces, and refusing (joins, calculated fields) whatever it
-      // cannot answer exactly.
-      const data = await loadFileRows(workspaceId, datasetSource)
-      const executed = executeOverRows(plan, data.rows, { now: opts.now })
+    // FEDERATED_QUERY Tier B — which engine answers. A connection-backed plan
+    // whose joins stay on its own connection pushes down as one statement; a
+    // file dataset, or any join a single statement cannot reach (another
+    // source, a file, anything at all off Elasticsearch), goes to the broker,
+    // where each side is read by its own engine and joined in DuckDB.
+    const targets = await loadJoinTargets(workspaceId, plan)
+    if (needsBroker(plan, source?.type ?? null, targets)) {
+      const federated = await runFederated(workspaceId, plan, targets, { now: opts.now })
       result = {
         fields,
-        rows: executed.rows,
-        rowCount: executed.rowCount,
-        truncated: executed.truncated,
-        elapsedMs: Date.now() - started,
-        ...(opts.explain
-          ? { sql: `aggregated in-process over ${data.rows.length} rows read from the ${datasetSource.kind} source` }
-          : {}),
+        rows: federated.rows,
+        rowCount: federated.rowCount,
+        truncated: federated.truncated,
+        elapsedMs: federated.elapsedMs,
+        ...(opts.explain ? { sql: explainFederated(federated) } : {}),
       }
+    } else if (datasetSource.kind !== 'connection') {
+      throw errors.internal('a non-connection dataset escaped the broker dispatch')
     } else if (SQL_DIALECTS[source!.type]) {
       const dialect = SQL_DIALECTS[source!.type]!
-      const joinQueries = await loadJoinQueries(workspaceId, plan)
-      const compiled = compileSql(plan, dialect, { joinQueries, now: opts.now })
+      const compiled = compileSql(plan, dialect, { joinQueries: joinQueriesOf(plan, targets), now: opts.now })
       const res = await queryProxy.sql.execute(workspaceId, datasetSource.sourceId, {
         query: compiled.text,
         params: compiled.params,

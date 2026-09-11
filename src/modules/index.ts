@@ -33,6 +33,7 @@ import { queryProxyRoutes } from './query-proxy/routes.js'
 import { realtimeRoutes } from './realtime/routes.js'
 import { remediationRoutes } from './remediation/routes.js'
 import { savedSearchRoutes } from './saved-searches/routes.js'
+import { sqlScriptRoutes } from './sql-scripts/routes.js'
 import { sheddingRoutes } from './shedding/routes.js'
 import { secretRoutes } from './secrets/routes.js'
 import { stateMachineRoutes } from './state-machines/routes.js'
@@ -58,6 +59,7 @@ export const apiModules: RoutePlugin[] = [
   secretRoutes,
   queryProxyRoutes,
   savedSearchRoutes,
+  sqlScriptRoutes,
   overviewRoutes,
   observeRoutes,
   realtimeRoutes,

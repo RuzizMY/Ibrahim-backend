@@ -28,6 +28,15 @@ import { closeQueues } from '../src/queue/index.js'
 let app: FastifyInstance
 const run = Date.now()
 
+/**
+ * The commit the fix shipped in. The project deliberately does not exist, so the
+ * auto-linker cannot resolve a snapshot and the token stays in the text as
+ * written — which is the harder case for step 11: the strip has to hold whether
+ * or not a link row was ever created.
+ */
+const FIX_PROJECT_ID = '9f3a1c2e-4b7d-4a11-9c8e-2d5f60ab1234'
+const FIX_COMMIT_SHA = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678'
+
 interface Actor {
   cookie: string
   workspaceId: string
@@ -336,12 +345,27 @@ describe('PLAN_10 §42 — Definition of Done', () => {
     const answered = await app.inject(asOwner({ method: 'GET', url: `/api/v1/support/cases/${caseId}` }))
     expect(answered.json().firstResponseAt).toBeTruthy()
 
-    // ── 9. resolved, with a summary ─────────────────────────────────────────
+    // ── 9. resolved, with a summary naming the commit that fixed it ─────────
+    // The reference is written as a token in both the note and the summary. It is
+    // internal: step 11 proves it never reaches the customer through either.
+    const commitToken = `[[commit:${FIX_PROJECT_ID}:${FIX_COMMIT_SHA}]]`
+    const fixNote = await app.inject(
+      asOwner({
+        method: 'POST',
+        url: `/api/v1/support/cases/${caseId}/messages`,
+        payload: { body: `pool size raised in ${commitToken}`, direction: 'internal' },
+      }),
+    )
+    expect(fixNote.statusCode, fixNote.body).toBe(201)
+
     const resolved = await app.inject(
       asOwner({
         method: 'PATCH',
         url: `/api/v1/support/cases/${caseId}`,
-        payload: { status: 'resolved', resolutionSummary: 'Connection pool exhaustion; pool size raised in v1.9.4.' },
+        payload: {
+          status: 'resolved',
+          resolutionSummary: `Connection pool exhaustion; pool size raised in v1.9.4. ${commitToken}`,
+        },
       }),
     )
     expect(resolved.statusCode).toBe(200)
@@ -409,6 +433,10 @@ describe('PLAN_10 §42 — Definition of Done', () => {
     expect(portalCase.body).not.toContain('deadbeefcafebabe') // the commit sha
     expect(portalCase.body).not.toContain('payment-service')
     expect(portalCase.body).not.toContain('sk-live-DEADBEEF12345678')
+    // the referenced commit, and the token's own scaffolding: stripping the sha
+    // but leaving "[[commit:…]]" behind would be its own kind of leak
+    expect(portalCase.body).not.toContain(FIX_COMMIT_SHA)
+    expect(portalCase.body).not.toContain('[[commit:')
 
     // the published article is searchable from the portal
     const kb = await app.inject({ method: 'GET', url: '/api/v1/portal/knowledge', headers: { cookie: portalCookie } })

@@ -33,6 +33,7 @@
     "@aws-sdk/client-s3": "^3.1079.0",
     "@aws-sdk/credential-providers": "^3.1080.0",
     "@aws-sdk/s3-request-presigner": "^3.1079.0",
+    "@duckdb/node-api": "^1.4.5-r.1",
     "@elastic/elasticsearch": "^8.15.0",
     "@fastify/cookie": "^11.0.2",
     "@fastify/cors": "^10.1.0",

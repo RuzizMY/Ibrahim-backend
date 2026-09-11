@@ -1,5 +1,6 @@
 import { errors } from '../../lib/errors.js'
 import type { AppConfig, AppDetected } from './schemas.js'
+import type { AppRuntime } from './recipes.js'
 
 /**
  * PLAN_6 A7 — the four pipeline templates (§11).
@@ -83,6 +84,13 @@ export interface TemplateResult {
 
 export interface TemplateInput {
   imageRef: string
+  /**
+   * PLAN_13 S0 — what the deploy will actually run. `container` (the default,
+   * and what every stored application reads as) ends the build job with an
+   * image; `script` and `static` end it with an artifact, because there is no
+   * registry in the middle when the host runs the process itself.
+   */
+  runtime?: AppRuntime
   config: AppConfig
   detected: AppDetected
   /** deploy_environment slot the generated `deploy` step targets */
@@ -214,16 +222,46 @@ const staticAssetsFor = (input: TemplateInput): { path: string; urlPath: string 
   return { path: `${root}${dirs.path}`, urlPath: dirs.urlPath }
 }
 
+/**
+ * What a non-container build publishes.
+ *
+ * `script` ships the whole checkout — the process runs from it, and guessing a
+ * subset would drop the one file somebody's start command needs. `static` ships
+ * only what the build wrote, because copying a repo into a web root would serve
+ * the source.
+ */
+const STATIC_OUTPUT_DIRS: Record<string, string> = {
+  nextjs: 'out',
+  nuxt: '.output/public',
+  vite: 'dist',
+  react: 'build',
+  astro: 'dist',
+  svelte: 'build',
+  angular: 'dist',
+}
+
+function artifactPathFor(input: TemplateInput): string {
+  const root = input.rootDir ? `/workspace/${input.rootDir.replace(/^\/+|\/+$/g, '')}` : '/workspace'
+  if ((input.runtime ?? 'container') !== 'static') return root
+  const dir =
+    input.config.outputDir?.trim() || STATIC_OUTPUT_DIRS[input.detected.framework ?? ''] || 'dist'
+  return `${root}/${dir.replace(/^\/+|\/+$/g, '')}`
+}
+
 /** checkout → (install → build) → write a Dockerfile when the repo has none. */
 function buildSteps(input: TemplateInput, opts: { withTests: boolean; scanImage?: boolean }): PipelineStepDef[] {
   const { config: cfg, detected } = input
   const cd = cdPrefix(input.rootDir)
+  const usesImage = (input.runtime ?? 'container') === 'container' || (input.runtime ?? 'container') === 'managed'
   const steps: PipelineStepDef[] = [{ uses: 'checkout', name: 'Get the code' }]
 
   // a committed Dockerfile owns the build — install/test/build inside the job
   // container would just be a slower duplicate of what it already does
   const assets = staticAssetsFor(input)
-  if (!hasDockerfile(input)) {
+  // a committed Dockerfile only owns the build when an image is what we are
+  // making: a `script` runtime still needs install/build to run in the job,
+  // because the FILES are what ships
+  if (!hasDockerfile(input) || !usesImage) {
     if (cfg.installCommand) steps.push({ name: 'Install dependencies', run: `${cd}${cfg.installCommand}` })
     if (opts.withTests && detected.testCommand) steps.push({ name: 'Run tests', run: `${cd}${detected.testCommand}` })
     if (cfg.buildCommand) {
@@ -246,14 +284,36 @@ function buildSteps(input: TemplateInput, opts: { withTests: boolean; scanImage?
         with: { path: assets.path, urlPath: assets.urlPath },
       })
     }
+    if (usesImage) {
+      steps.push({
+        name: 'Prepare container image',
+        run: `${cd}cat > Dockerfile <<'IBRAHIM_EOF'\n${generateDockerfile(
+          detected.language ?? null,
+          cfg,
+          cfg.nodeVersion ?? detected.nodeVersion,
+        )}\nIBRAHIM_EOF`,
+      })
+    }
+  }
+
+  // PLAN_13 S0 — a host-run process or a folder of files needs no registry in
+  // the middle. The build ends by publishing what it made, which the deploy
+  // script downloads from `$IBRAHIM_ARTIFACT_URL` — an env the deploy runner has
+  // exported since PLAN_11 R2 §21 and nothing generated a pipeline to fill.
+  if (!usesImage) {
+    if (opts.scanImage) {
+      steps.push({
+        uses: 'scan',
+        name: 'Scan the code',
+        with: { kind: 'filesystem', severity: 'medium', failOn: 'critical' },
+      })
+    }
     steps.push({
-      name: 'Prepare container image',
-      run: `${cd}cat > Dockerfile <<'IBRAHIM_EOF'\n${generateDockerfile(
-        detected.language ?? null,
-        cfg,
-        cfg.nodeVersion ?? detected.nodeVersion,
-      )}\nIBRAHIM_EOF`,
+      uses: 'upload-artifact',
+      name: 'Publish the release',
+      with: { name: 'release', path: artifactPathFor(input) },
     })
+    return steps
   }
 
   steps.push({

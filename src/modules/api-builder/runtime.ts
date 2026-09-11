@@ -8,6 +8,7 @@ import { loadSource } from '../data-sources/service.js'
 import { queryProxy } from '../query-proxy/service.js'
 import { cacheGet, cacheKey, cacheSet } from './cache.js'
 import { verifyEndpointAuth } from './endpoint-auth.js'
+import { bodyFields, bodyText, registerRuntimeBodyParsers } from './request-body.js'
 import type { EndpointCache, EndpointCors, EndpointSource } from './schemas.js'
 import { bindQuery, coerceBodyParam, coerceParam, matchPath, sourceStatements, type DeployedEndpointRow } from './service.js'
 
@@ -17,6 +18,11 @@ import { bindQuery, coerceBodyParam, coerceParam, matchPath, sourceStatements, t
  * workspace (header or host subdomain) → endpoint (method + path with path
  * params) → CORS → rate limit → auth → param binding → cache → SQL via
  * query-proxy with bound params → JSON.
+ *
+ * A param binds from the URL (`query` / `path`), from a named field of the
+ * parsed body (`body` — JSON, multipart and urlencoded all present fields, so
+ * one source covers every shape a client sends) or from the whole unparsed body
+ * (`body_raw` — text/plain, XML, anything else).
  */
 
 const RUNTIME_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'] as const
@@ -117,6 +123,7 @@ function singleValueQuery(raw: unknown): Record<string, string> {
 }
 
 export async function endpointRuntimeRoutes(app: FastifyInstance): Promise<void> {
+  await registerRuntimeBodyParsers(app)
   app.route({
     method: [...RUNTIME_METHODS],
     url: '/x/*',
@@ -186,13 +193,14 @@ async function execute(
   const source = endpoint.source as EndpointSource
   const cache = endpoint.cache as EndpointCache
   const query = singleValueQuery(req.query)
-  const body = (req.body ?? {}) as Record<string, unknown>
+  const body = bodyFields(req.body)
+  const rawBody = bodyText(req.body)
 
   // declared params only, validated per type/required → bound SQL params (§22.5)
   const values: Record<string, unknown> = {}
   for (const param of source.params) {
-    if (param.in === 'body') {
-      const raw = body[param.name]
+    if (param.in === 'body' || param.in === 'body_raw') {
+      const raw = param.in === 'body_raw' ? rawBody : body[param.name]
       if (raw === undefined || raw === null || raw === '') {
         if (param.required) throw errors.badRequest('missing_param', `Required param "${param.name}" is missing`)
         values[param.name] = null

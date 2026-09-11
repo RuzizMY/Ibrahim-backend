@@ -41,12 +41,12 @@ import { pipeline } from 'node:stream/promises'
 import { request as httpRequest } from 'node:http'
 import { request as httpsRequest } from 'node:https'
 import { spawn } from 'node:child_process'
-import { cpus, freemem, hostname, totalmem } from 'node:os'
+import { arch, cpus, freemem, hostname, loadavg, platform, release, totalmem, uptime } from 'node:os'
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sign as edSign, verify as edVerify } from 'node:crypto'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
 
-const AGENT_VERSION = '2.3.0'
+const AGENT_VERSION = '2.4.0'
 
 // ---- CONFIG — edit this block ---------------------------------------------------------
 //
@@ -403,6 +403,11 @@ function windowsDiskPct() {
   })
 }
 
+// Total size of "/" in GB, learned from the same df call that yields the percentage.
+// Kept in a module variable rather than spawned twice: the host report wants the
+// denominator the percentage was computed against, and a second df could disagree.
+let lastDiskTotalGb = null
+
 async function diskPct() {
   if (IS_WINDOWS) return windowsDiskPct()
   // best-effort: statfs of "/" via df is not available without a binary; use /proc/mounts + statvfs shim
@@ -414,24 +419,242 @@ async function diskPct() {
     df.on('close', () => {
       const line = out.trim().split('\n').pop() ?? ''
       const cols = line.split(/\s+/)
+      const totalKb = Number(cols[1])
+      if (Number.isFinite(totalKb) && totalKb > 0) lastDiskTotalGb = totalKb / 1024 / 1024
       const pct = Number((cols[4] ?? '0').replace('%', ''))
       resolve(Number.isNaN(pct) ? 0 : pct)
     })
   })
 }
 
+/**
+ * What the machine IS: cores, memory, disk, load. The four percentages the agent
+ * already reports say how busy the host is and never how much host there is, and
+ * "80% CPU" is a different decision on two cores than on sixty-four.
+ *
+ * Load average is the honest capacity signal on Linux and has no Windows equivalent,
+ * so it is simply omitted there rather than faked from the CPU percentage — every
+ * field degrades on its own and the plane stores what arrives.
+ */
+function hostReport() {
+  const cores = cpus().length
+  const report = {
+    cpuCores: cores > 0 ? cores : undefined,
+    memTotalMb: totalmem() > 0 ? Math.round(totalmem() / 1024 / 1024) : undefined,
+    diskTotalGb: lastDiskTotalGb != null ? Number(lastDiskTotalGb.toFixed(1)) : undefined,
+    uptimeSeconds: Math.round(uptime()),
+    os: `${platform()} ${release()}`.slice(0, 120),
+    arch: arch(),
+  }
+  if (!IS_WINDOWS) {
+    const load = loadavg()
+    if (load.some((n) => Number.isFinite(n) && n > 0)) report.loadAvg = load.map((n) => Number(n.toFixed(2)))
+  }
+  for (const key of Object.keys(report)) if (report[key] === undefined) delete report[key]
+  return report
+}
+
+/**
+ * Per-container CPU is a RATE, and a rate needs two samples. `stats?stream=false`
+ * makes the daemon hold the request open for a second to take the second sample
+ * itself — once per container, serialized behind the heartbeat, on a host running
+ * thirty of them that is thirty seconds. So we ask for `one-shot=true` (cumulative
+ * counters, returns immediately) and keep the previous sample here, differencing
+ * across heartbeats exactly the way `cpuPct()` already differences /proc/stat.
+ *
+ * The first heartbeat after a start therefore reports 0% for every container, same
+ * as the host series does, and the second reports the true average over the interval.
+ */
+const prevContainerCpu = new Map()
+
+/** How many container reads are in flight at once against the docker socket. */
+const DOCKER_STAT_CONCURRENCY = 8
+/** Stats are only collected for this many containers; the rest still get listed. */
+const DOCKER_STAT_MAX = 100
+
+async function mapLimit(items, limit, fn) {
+  const out = new Array(items.length)
+  let cursor = 0
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    for (;;) {
+      const i = cursor++
+      if (i >= items.length) return
+      out[i] = await fn(items[i], i)
+    }
+  })
+  await Promise.all(workers)
+  return out
+}
+
+/**
+ * cgroup v1 and v2 shape `memory_stats` differently and both over-report: `usage`
+ * includes the page cache, which is reclaimable and is not what the container needs.
+ * Subtracting inactive file-backed pages is what `docker stats` itself does.
+ */
+function containerMemMb(memory) {
+  const usage = Number(memory?.usage ?? 0)
+  if (!Number.isFinite(usage) || usage <= 0) return 0
+  const stats = memory?.stats ?? {}
+  const cache = Number(stats.inactive_file ?? stats.total_inactive_file ?? 0)
+  const used = Math.max(0, usage - (Number.isFinite(cache) ? cache : 0))
+  return Math.round((used / 1024 / 1024) * 10) / 10
+}
+
+function containerCpuPct(id, cpu, hostCores) {
+  const total = Number(cpu?.cpu_usage?.total_usage ?? NaN)
+  const system = Number(cpu?.system_cpu_usage ?? NaN)
+  // Windows containers report neither counter in this shape; report nothing rather
+  // than a number derived from a field that does not mean what it is named
+  if (!Number.isFinite(total) || !Number.isFinite(system)) return 0
+  const prev = prevContainerCpu.get(id)
+  prevContainerCpu.set(id, { total, system })
+  if (!prev) return 0
+  const dTotal = total - prev.total
+  const dSystem = system - prev.system
+  // a counter that went backwards means the container was recreated under the same
+  // id or the daemon restarted; drop the sample instead of reporting a negative
+  if (!(dTotal > 0) || !(dSystem > 0)) return 0
+  const cores = Number(cpu?.online_cpus) || cpu?.cpu_usage?.percpu_usage?.length || hostCores || 1
+  const pct = (dTotal / dSystem) * cores * 100
+  if (!Number.isFinite(pct) || pct < 0) return 0
+  // one container can legitimately exceed 100% (it is percent of ONE core, summed),
+  // but never more than the machine has
+  return Math.round(Math.min(pct, cores * 100) * 10) / 10
+}
+
+/**
+ * Top processes by CPU, read straight out of /proc rather than shelling out to `ps`.
+ *
+ * `ps -eo pcpu` reports CPU averaged over the whole LIFETIME of the process, which
+ * for a server started three weeks ago is a number that cannot move and answers a
+ * question nobody asked. This differences the per-process tick counters between
+ * heartbeats — the same thing `cpuPct()` does for the host — so the figure means
+ * "over the last interval", which is what a capacity question is about.
+ *
+ * Only `comm` (the executable name) is reported, never the command line: an argv is
+ * where credentials passed as flags live, and this document is stored on the node row.
+ */
+const CLOCK_TICKS = 100 // USER_HZ — 100 on every Linux kernel this agent supports
+const PAGE_SIZE = 4096
+const PROCESS_REPORT_MAX = 12
+/** Below this a process is noise: no CPU since the last sample and under 16 MB resident. */
+const PROCESS_MIN_MEM_KB = 16 * 1024
+
+let prevProcCpu = new Map()
+let prevProcAt = 0
+
+async function collectProcesses() {
+  if (IS_WINDOWS) return undefined
+  const entries = await readdir(PROC).catch(() => null)
+  if (!entries) return undefined
+
+  const now = Date.now()
+  const elapsedSec = prevProcAt ? (now - prevProcAt) / 1000 : 0
+  const next = new Map()
+  const rows = []
+
+  for (const entry of entries) {
+    if (!/^\d+$/.test(entry)) continue
+    // a process can exit between the readdir and the read; that is normal and not an error
+    const text = await readFile(`${PROC}/${entry}/stat`, 'utf8').catch(() => null)
+    if (!text) continue
+    // comm is parenthesised and may itself contain spaces or brackets, so split on the
+    // LAST ")" rather than on whitespace
+    const close = text.lastIndexOf(')')
+    const open = text.indexOf('(')
+    if (open < 0 || close < open) continue
+    const name = text.slice(open + 1, close)
+    const fields = text.slice(close + 2).split(' ')
+    // fields[] is offset by 3 against the procfs numbering (pid, comm and state are gone):
+    // utime is field 14 → index 11, stime 15 → 12, rss 24 → 21
+    const ticks = Number(fields[11]) + Number(fields[12])
+    const rssKb = (Number(fields[21]) * PAGE_SIZE) / 1024
+    if (!Number.isFinite(ticks) || !Number.isFinite(rssKb)) continue
+    const pid = Number(entry)
+    next.set(pid, ticks)
+    const prev = prevProcCpu.get(pid)
+    // a pid reused by a new process reads as a counter going backwards; drop the sample
+    const cpuPct =
+      prev != null && elapsedSec > 0 && ticks >= prev
+        ? ((ticks - prev) / CLOCK_TICKS / elapsedSec) * 100
+        : 0
+    if (cpuPct <= 0 && rssKb < PROCESS_MIN_MEM_KB) continue
+    rows.push({
+      pid,
+      name: name.slice(0, 200),
+      cpuPct: Math.round(cpuPct * 10) / 10,
+      memPct: totalmem() > 0 ? Math.round((rssKb / (totalmem() / 1024)) * 1000) / 10 : 0,
+      memMb: Math.round((rssKb / 1024) * 10) / 10,
+    })
+  }
+
+  prevProcCpu = next
+  prevProcAt = now
+  // busiest first, memory breaking the tie — on an idle host every CPU figure is 0 and
+  // "the twelve biggest resident processes" is still the useful answer
+  rows.sort((a, b) => b.cpuPct - a.cpuPct || b.memMb - a.memMb)
+  const top = rows.slice(0, PROCESS_REPORT_MAX)
+  return top.length > 0 ? top : undefined
+}
+
 async function collectContainers() {
   const list = await dockerGet('/containers/json?all=1')
   if (!Array.isArray(list)) return []
-  return list.slice(0, 200).map((c) => ({
-    id: (c.Id ?? '').slice(0, 12),
-    name: (c.Names?.[0] ?? '').replace(/^\//, ''),
-    image: c.Image ?? '',
-    status: c.State ?? c.Status ?? '',
-    cpuPct: 0, // per-container cpu needs a stats stream; kept 0 in the lightweight agent
-    memMb: 0,
-    restarts: 0,
-  }))
+  // The DAEMON's machine, not ours. On Docker Desktop (and any daemon in a VM) they
+  // differ — the agent sees 16 GB of macOS while the daemon has 7.75 GB of Linux —
+  // and an unconstrained container's `memory_stats.limit` is the daemon's number.
+  // Comparing it against ours would report that VM size as a limit somebody chose.
+  const info = await dockerGet('/info')
+  const hostCores = Number(info?.NCPU) || cpus().length
+  const hostMemBytes = Number(info?.MemTotal) || totalmem()
+  const rows = list.slice(0, 200)
+
+  // forget containers that are gone, so a long-lived agent does not accumulate a
+  // sample per container it has ever seen
+  const live = new Set(rows.map((c) => c.Id))
+  for (const id of prevContainerCpu.keys()) if (!live.has(id)) prevContainerCpu.delete(id)
+
+  return mapLimit(rows, DOCKER_STAT_CONCURRENCY, async (c, index) => {
+    const base = {
+      id: (c.Id ?? '').slice(0, 12),
+      name: (c.Names?.[0] ?? '').replace(/^\//, ''),
+      image: c.Image ?? '',
+      status: c.State ?? c.Status ?? '',
+      cpuPct: 0,
+      memMb: 0,
+      restarts: 0,
+    }
+    // a stopped container consumes nothing and inspecting every one of them on a host
+    // with a long history of exited jobs is the cost this cap avoids
+    if (base.status !== 'running' || index >= DOCKER_STAT_MAX) return base
+
+    const [stats, detail] = await Promise.all([
+      dockerGet(`/containers/${encodeURIComponent(c.Id)}/stats?stream=false&one-shot=true`).catch(() => null),
+      dockerGet(`/containers/${encodeURIComponent(c.Id)}/json`).catch(() => null),
+    ])
+
+    if (stats) {
+      base.cpuPct = containerCpuPct(c.Id, stats.cpu_stats, hostCores)
+      base.memMb = containerMemMb(stats.memory_stats)
+      const limit = Number(stats.memory_stats?.limit ?? 0)
+      // docker reports the DAEMON's memory as the limit of an unconstrained container;
+      // passing that on would draw every container as comfortably under a limit
+      // nobody set
+      if (Number.isFinite(limit) && limit > 0 && limit < hostMemBytes * 0.95) {
+        base.memLimitMb = Math.round(limit / 1024 / 1024)
+      }
+    }
+    if (detail) {
+      const restarts = Number(detail.RestartCount ?? 0)
+      if (Number.isFinite(restarts) && restarts > 0) base.restarts = restarts
+      const startedAt = detail.State?.StartedAt
+      // docker writes the zero time for a container that has never run
+      if (typeof startedAt === 'string' && !startedAt.startsWith('0001-')) base.startedAt = startedAt
+      const health = detail.State?.Health?.Status
+      if (typeof health === 'string' && health) base.health = health
+    }
+    return base
+  })
 }
 
 // ---- agent-side guards (PLAN_2 P6 acceptance) ---------------------------------------
@@ -1742,12 +1965,13 @@ async function main() {
 
   for (;;) {
     try {
-      const [cpu, memory, disk, network, containers] = await Promise.all([
+      const [cpu, memory, disk, network, containers, processes] = await Promise.all([
         cpuPct(),
         memoryPct(),
         diskPct(),
         networkKbps(),
         collectContainers(),
+        collectProcesses().catch(() => undefined),
       ])
       // PLAN_7 T1: reconcile the data plane, then report it. Both are wrapped — the
       // control plane's heartbeat must go out even when the collectors are broken.
@@ -1755,7 +1979,8 @@ async function main() {
         console.error('collector reconcile failed:', err.message),
       )
       const collectors = await collectorReports(collectorStateDir).catch(() => undefined)
-      const payload = { agentVersion: AGENT_VERSION, status: 'online', metrics: { cpu, memory, disk, network }, containers, ...(collectors ? { collectors } : {}) }
+      // hostReport() is read AFTER diskPct() resolves — it reuses the total that call parsed
+      const payload = { agentVersion: AGENT_VERSION, status: 'online', metrics: { cpu, memory, disk, network }, containers, host: hostReport(), ...(processes ? { processes } : {}), ...(collectors ? { collectors } : {}) }
       if (socket.ready) {
         socket.ws.send(JSON.stringify({ type: 'ingest', payload }))
       } else {

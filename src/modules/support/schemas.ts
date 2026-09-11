@@ -70,6 +70,8 @@ export const LINK_TARGET_TYPES = [
   'service',
   'pod',
   'dashboard',
+  /** a git commit — `targetId` is `<projectId>:<sha>`, since a sha alone repeats across repos */
+  'commit',
 ] as const
 
 const attachmentSchema = z.object({

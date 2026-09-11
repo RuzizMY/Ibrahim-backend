@@ -14,7 +14,8 @@ import {
   rejectDeploy,
   serializeApproval,
 } from './approvals.js'
-import { resolveDefaultTargetId } from '../deployments/service.js'
+import { loadTarget, resolveDefaultTargetId } from '../deployments/service.js'
+import { loadAccount } from '../cloud-accounts/service.js'
 import { applyAutofix } from './autofix.js'
 import { detectRepo } from './detect.js'
 import { proposePipeline, recommendTemplate } from './generate.js'
@@ -53,7 +54,17 @@ import {
 import { enqueueDomainCheck } from './scheduling.js'
 import { findFailureByRef, listFailures, loadFailure, seedBuiltinFailureRules, serializeFailure } from './explain.js'
 import { latestAttempt, loadLogs, simplify } from './logs.js'
-import { deployApplication, provisionApplication, resolveEnvironment } from './provision.js'
+import { assertRuntimeCompatible, deployApplication, provisionApplication, resolveEnvironment } from './provision.js'
+import {
+  APP_RUNTIMES,
+  RECIPE_COPY,
+  RUNTIMES_BY_TARGET,
+  RUNTIME_COPY,
+  SCRIPT_RECIPES,
+  runtimeOf,
+  scriptDeployScript,
+  staticDeployScript,
+} from './recipes.js'
 import { getMemberRole } from '../../plugins/auth.js'
 import {
   appChannel,
@@ -91,7 +102,9 @@ import {
   timelineQuerySchema,
   patchApplicationSchema,
   patchEnvironmentSchema,
+  runtimeScriptSchema,
   type AppKind,
+  type TrafficRouterConfig,
 } from './schemas.js'
 import type { TemplateInput } from './templates.js'
 import {
@@ -115,6 +128,36 @@ import {
   type ApplicationRow,
   type AppEnvironmentRow,
 } from './service.js'
+
+async function assertTrafficRouterCompatible(
+  workspaceId: string,
+  targetId: string | null | undefined,
+  router: TrafficRouterConfig | null | undefined,
+): Promise<void> {
+  if (!router || router.type === 'none') return
+  if (router.type === 'aws_alb') {
+    const accountId = router.aws?.cloudAccountId
+    if (!accountId) throw errors.badRequest('traffic_router_invalid', 'AWS load balancer routing requires an AWS account')
+    const account = await loadAccount(workspaceId, accountId)
+    if (account.provider !== 'aws') {
+      throw errors.badRequest('traffic_router_invalid', 'AWS load balancer routing must use an AWS cloud account')
+    }
+    return
+  }
+  if (router.type === 'kubernetes_ingress') {
+    if (!targetId) throw errors.badRequest('traffic_router_invalid', 'Kubernetes ingress routing needs a Kubernetes target')
+    const target = await loadTarget(workspaceId, targetId)
+    if (target.type !== 'kubernetes') {
+      throw errors.badRequest('traffic_router_invalid', 'Kubernetes ingress routing can only be used with a Kubernetes target')
+    }
+    const routing = (target.config as Record<string, unknown> | null)?.trafficRouting
+    if (routing !== 'ingress-nginx' && routing !== 'traefik') {
+      throw errors.badRequest('traffic_router_invalid', 'Test the Kubernetes target first; weighted ingress routing was not detected')
+    }
+    return
+  }
+  throw errors.badRequest('traffic_router_invalid', 'Host proxy routing is not implemented yet')
+}
 
 /**
  * PLAN_6 A0 API — `/applications/*`.
@@ -170,6 +213,39 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
       metadata,
       ip: req.ip,
     })
+
+  /**
+   * PLAN_13 S0 — the catalog behind the "how it runs" half of the placement
+   * question. Served rather than duplicated in the client: which runtimes a
+   * target can honour is a property of the DRIVERS, and a second copy in the UI
+   * would be a second answer that drifts.
+   */
+  app.get('/applications/runtimes', { preHandler: read }, async () => ({
+    runtimes: APP_RUNTIMES.map((id) => ({
+      id,
+      ...RUNTIME_COPY[id],
+      targets: Object.entries(RUNTIMES_BY_TARGET)
+        .filter(([, list]) => list.includes(id))
+        .map(([type]) => type),
+    })),
+    recipes: SCRIPT_RECIPES.map((id) => ({ id, ...RECIPE_COPY[id] })),
+    byTarget: RUNTIMES_BY_TARGET,
+  }))
+
+  /**
+   * The script a given runtime + recipe would generate, for a config that may not
+   * be saved yet (the wizard). Generates only — nothing is written, nothing is
+   * read, and the answer is a pure function of the body.
+   */
+  app.post('/applications/runtime-script', { preHandler: read }, async (req) => {
+    const body = runtimeScriptSchema.parse(req.body ?? {})
+    const cfg = body.config
+    const runtime = runtimeOf(cfg)
+    const input = { slug: body.slug, cfg, installDir: cfg.installDir ?? undefined }
+    if (runtime === 'static') return { script: staticDeployScript({ ...input, webRoot: cfg.webRoot ?? undefined }) }
+    if (runtime === 'script') return { script: scriptDeployScript(cfg.scriptRecipe ?? 'pm2', input) }
+    return { script: '' }
+  })
 
   // ---- applications ---------------------------------------------------------------------
 
@@ -228,6 +304,12 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
 
     // A1 — binding a repository writes the CI project row first, so the
     // Application never exists pointing at a project that failed to create
+    // PLAN_13 S0 — refuse an impossible (runtime, target) pair before anything is
+    // written, not on the first deploy. Checked here rather than only in the
+    // wizard because any client can POST this.
+    const createTargetId = body.targetId ?? (await resolveDefaultTargetId(req.workspaceId!))
+    await assertRuntimeCompatible(req.workspaceId!, runtimeOf(body.config), createTargetId)
+
     const project = body.source
       ? await createProjectForApplication(
           req.workspaceId!,
@@ -262,7 +344,7 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
     // run and its first Deploy answers `target_required`.
     const envs = await createDefaultEnvironments(req.workspaceId!, row.id, body.environments, {
       defaultBranch: project?.defaultBranch,
-      targetId: body.targetId ?? (await resolveDefaultTargetId(req.workspaceId!)),
+      targetId: createTargetId,
     })
     await audit(req, 'application.create', row.id, {
       name: row.name,
@@ -438,6 +520,13 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
     const body = patchApplicationSchema.parse(req.body ?? {})
     const existing = await loadApplication(req.workspaceId!, id)
     await assertLinksInWorkspace(req.workspaceId!, { projectId: body.projectId, serviceId: body.serviceId })
+
+    if (body.config !== undefined) {
+      const runtime = runtimeOf(body.config)
+      for (const env of await listEnvironments(req.workspaceId!, id)) {
+        await assertRuntimeCompatible(req.workspaceId!, runtime, env.targetId)
+      }
+    }
 
     const patch: Partial<typeof applications.$inferInsert> = {}
     for (const key of ['name', 'description', 'kind', 'projectId', 'serviceId', 'detected', 'config', 'labels'] as const) {
@@ -685,11 +774,14 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
   app.post('/applications/:id/environments', { preHandler: write }, async (req, reply) => {
     const { id } = req.params as { id: string }
     const body = createEnvironmentSchema.parse(req.body)
-    await loadApplication(req.workspaceId!, id)
+    const appRow = await loadApplication(req.workspaceId!, id)
     const existing = await listEnvironments(req.workspaceId!, id)
     if (existing.some((e) => e.name.toLowerCase() === body.name.toLowerCase())) {
       throw errors.conflict('environment_exists', `Environment "${body.name}" already exists`)
     }
+    const targetId = body.targetId ?? (await resolveDefaultTargetId(req.workspaceId!))
+    await assertRuntimeCompatible(req.workspaceId!, runtimeOf(appRow.config), targetId)
+    await assertTrafficRouterCompatible(req.workspaceId!, targetId, body.trafficRouter)
     const [row] = await db
       .insert(appEnvironments)
       .values({
@@ -699,7 +791,8 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
         slot: body.slot,
         branchPattern: body.branchPattern,
         autoDeploy: body.autoDeploy,
-        targetId: body.targetId ?? (await resolveDefaultTargetId(req.workspaceId!)),
+        targetId,
+        trafficRouter: body.trafficRouter,
         requiresApproval: body.requiresApproval,
         order: body.order,
       })
@@ -712,8 +805,16 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
   app.patch('/applications/:id/environments/:envId', { preHandler: write }, async (req) => {
     const { id, envId } = req.params as { id: string; envId: string }
     const body = patchEnvironmentSchema.parse(req.body ?? {})
-    await loadApplication(req.workspaceId!, id)
+    const appRow = await loadApplication(req.workspaceId!, id)
     const existing = await loadEnvironment(req.workspaceId!, id, envId)
+    if (body.targetId !== undefined) {
+      await assertRuntimeCompatible(req.workspaceId!, runtimeOf(appRow.config), body.targetId)
+    }
+    await assertTrafficRouterCompatible(
+      req.workspaceId!,
+      body.targetId !== undefined ? body.targetId : existing.targetId,
+      body.trafficRouter !== undefined ? body.trafficRouter : ((existing.trafficRouter as TrafficRouterConfig | null) ?? null),
+    )
 
     const patch: Partial<typeof appEnvironments.$inferInsert> = {}
     for (const key of [
@@ -722,6 +823,7 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
       'branchPattern',
       'autoDeploy',
       'targetId',
+      'trafficRouter',
       'requiresApproval',
       'order',
     ] as const) {

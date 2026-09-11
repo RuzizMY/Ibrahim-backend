@@ -59,7 +59,7 @@ interface RunOptions {
 }
 
 /** ES dataset queries are stored as a JSON search request: { index, query?, size?, sort? }. */
-function parseEsDatasetQuery(query: string): EsSearchRequest {
+export function parseEsDatasetQuery(query: string): EsSearchRequest {
   let parsed: unknown
   try {
     parsed = JSON.parse(query)

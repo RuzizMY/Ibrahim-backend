@@ -66,6 +66,14 @@ const httpRequestSchema = z.object({
   headers: z.array(keyValueSchema).max(100).default([]),
   query: z.array(keyValueSchema).max(100).default([]),
   body: z.string().max(1_000_000).optional(),
+  /**
+   * How the editor was composing that body. Optional, because every item stored
+   * before this existed has only the string — those keep loading as raw text,
+   * exactly as they do today.
+   */
+  bodyMode: z.enum(['none', 'json', 'form-data', 'x-www-form-urlencoded', 'raw']).optional(),
+  /** form-data / urlencoded: the rows behind the serialized body, disabled ones included. */
+  bodyForm: z.array(keyValueSchema).max(200).optional(),
   auth: itemAuthSchema.default({ type: 'none' }),
   postResponse: z.array(extractRuleSchema).max(50).optional(),
 })
@@ -188,6 +196,14 @@ export const adhocSendSchema = z.object({
   headers: z.array(keyValueSchema).max(100).default([]),
   query: z.array(keyValueSchema).max(100).default([]),
   body: z.string().max(1_000_000).optional(),
+  /**
+   * How the editor was composing that body. Optional, because every item stored
+   * before this existed has only the string — those keep loading as raw text,
+   * exactly as they do today.
+   */
+  bodyMode: z.enum(['none', 'json', 'form-data', 'x-www-form-urlencoded', 'raw']).optional(),
+  /** form-data / urlencoded: the rows behind the serialized body, disabled ones included. */
+  bodyForm: z.array(keyValueSchema).max(200).optional(),
   auth: itemAuthSchema.default({ type: 'none' }),
   /** Substituted server-side into every field, exactly as a stored send does. */
   variables: z.record(z.string()).optional(),
@@ -217,6 +233,40 @@ export const patchEnvironmentSchema = z.object({
 
 // ---- mock servers (§15.5) ----------------------------------------------------
 
+/**
+ * §15.5 — what a mock route ACCEPTS. Declaring inputs does two things: the
+ * response body may echo them (`{{query.x}}`, `{{body.user.id}}`), and with
+ * `validate` on, a request missing a required one gets a 400 instead of the
+ * canned answer. Every field defaults, so a route stored before this existed
+ * parses unchanged and behaves exactly as it did.
+ */
+export const mockParamSchema = z.object({
+  name: z.string().min(1).max(200),
+  in: z.enum(['query', 'path', 'header']),
+  required: z.boolean().default(false),
+  example: z.string().max(2_000).default(''),
+})
+export type MockParam = z.infer<typeof mockParamSchema>
+
+export const mockBodyFieldSchema = z.object({
+  name: z.string().min(1).max(200),
+  required: z.boolean().default(false),
+  example: z.string().max(2_000).default(''),
+})
+
+export const mockRequestSchema = z.object({
+  params: z.array(mockParamSchema).max(50).default([]),
+  /** How the caller is expected to send a body. `none` = the route ignores it. */
+  bodyType: z.enum(['none', 'json', 'form-data', 'x-www-form-urlencoded', 'raw', 'xml']).default('none'),
+  /** form-data / x-www-form-urlencoded: the fields the route expects. */
+  fields: z.array(mockBodyFieldSchema).max(50).default([]),
+  /** json / raw / xml: an example payload, used by the editor's preview. */
+  example: z.string().max(100_000).default(''),
+  /** Refuse (400) a request missing a required declared input, rather than answering anyway. */
+  validate: z.boolean().default(false),
+})
+export type MockRequest = z.infer<typeof mockRequestSchema>
+
 export const mockRouteSchema = z.object({
   id: z.string().min(1).max(100),
   name: z.string().max(200).default(''),
@@ -230,6 +280,7 @@ export const mockRouteSchema = z.object({
   contentType: z.string().max(200).optional(),
   headers: z.array(keyValueSchema).max(50).default([]),
   enabled: z.boolean().default(true),
+  request: mockRequestSchema.default({}),
 })
 export type MockRoute = z.infer<typeof mockRouteSchema>
 
@@ -255,8 +306,11 @@ export const importMockSchema = z.object({
 
 export const endpointParamSchema = z.object({
   name: z.string().regex(/^[a-zA-Z_][a-zA-Z0-9_]*$/, 'param name must be an identifier'),
-  // `body` reads a JSON field of the request body (write endpoints); path/query read the URL.
-  in: z.enum(['query', 'path', 'body']),
+  // `body` reads a field of the parsed request body — JSON, form-data and
+  // x-www-form-urlencoded all present named fields, so one source covers all
+  // three. `body_raw` binds the entire unparsed body (text/plain, XML, any
+  // unrecognized content type) to a single param. path/query read the URL.
+  in: z.enum(['query', 'path', 'body', 'body_raw']),
   type: z.enum(['string', 'number', 'boolean']).default('string'),
   required: z.boolean().default(false),
 })

@@ -486,6 +486,67 @@ describe('pages — search', () => {
   })
 })
 
+describe('pages — commit references', () => {
+  it('indexes a commitRef for search and re-saving it writes nothing', async () => {
+    const page = await createPage({ title: `Feature spec ${run}` })
+    const blockId = `commit-${run}`
+    const upsert = {
+      id: blockId,
+      parentId: null,
+      type: 'paragraph',
+      content: [
+        { type: 'text', text: 'implemented in ', styles: {} },
+        {
+          type: 'commitRef',
+          props: {
+            projectId: '9f3a1c2e-4b7d-4a11-9c8e-2d5f60ab1234',
+            sha: 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678',
+            shortSha: `zz${run}`,
+            repo: 'acme/web',
+            branch: 'main',
+            message: 'feat: quarterly rollup',
+            author: 'Rin',
+            date: '2026-08-01T09:15:00.000Z',
+            url: 'https://github.test/acme/web/commit/a1b2c3d',
+            runStatus: 'ready',
+            appName: 'Shop',
+          },
+        },
+      ],
+      position: 'a0',
+    }
+
+    const first = await patchBlocks(page.id, { upserts: [upsert] })
+    expect(first.statusCode, first.body).toBe(200)
+    const version = first.json().version
+
+    // the chip's own text reaches plain_text → search_tsv, so "which page mentions
+    // this commit" is answerable
+    const search = await app.inject(
+      asActor(owner, { method: 'GET', url: `/api/v1/pages/search?q=${encodeURIComponent(`zz${run}`)}` }),
+    )
+    expect(search.json().items.some((i: { id: string }) => i.id === page.id)).toBe(true)
+    const rollup = await app.inject(
+      asActor(owner, { method: 'GET', url: '/api/v1/pages/search?q=quarterly' }),
+    )
+    expect(rollup.json().items.some((i: { id: string }) => i.id === page.id)).toBe(true)
+
+    // The node survives the jsonb round trip byte for byte — which is what lets
+    // the client's snapshot hash match the server's and keeps an untouched
+    // document producing an EMPTY batch. (That the diff emits nothing is asserted
+    // where the diff lives: lib/blocknote/mapping.test.ts in the web repo.)
+    const rows = await app.inject(asActor(owner, { method: 'GET', url: `/api/v1/pages/${page.id}/blocks` }))
+    const stored = rows.json().items.find((b: { id: string }) => b.id === blockId)
+    expect(stored.content).toEqual(upsert.content)
+
+    // re-sending the identical block changes nothing about it
+    const again = await patchBlocks(page.id, { upserts: [upsert] }, { baseVersion: version })
+    expect(again.statusCode, again.body).toBe(200)
+    const after = await app.inject(asActor(owner, { method: 'GET', url: `/api/v1/pages/${page.id}/blocks` }))
+    expect(after.json().items.find((b: { id: string }) => b.id === blockId).content).toEqual(upsert.content)
+  })
+})
+
 describe('pages — attachments', () => {
   it('uploads, serves through a self-authenticating redirect, and rejects tampering', async () => {
     if (!s3Up) return // minio down — uploads self-skip like other infra-dependent suites
