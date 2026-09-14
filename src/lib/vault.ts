@@ -63,7 +63,18 @@ function unwrapDataKey(blob: Buffer, keyVersion: number): Buffer {
   const wrappedKey = blob.subarray(WRAP_IV + WRAP_TAG, WRAP_IV + WRAP_TAG + WRAPPED_KEY)
   const unwrapper = createDecipheriv('aes-256-gcm', masterKey(keyVersion), wrapIv)
   unwrapper.setAuthTag(wrapTag)
-  return Buffer.concat([unwrapper.update(wrappedKey), unwrapper.final()])
+  try {
+    return Buffer.concat([unwrapper.update(wrappedKey), unwrapper.final()])
+  } catch {
+    // GCM auth failure on the WRAP layer means the master key for this version is
+    // not the one the row was written with — a VAULT_MASTER_KEY mismatch, not
+    // corrupt data. Say so instead of surfacing Node's crypto message.
+    throw new AppError(
+      'vault_key_mismatch',
+      `Secret was encrypted with a different vault master key (key version ${keyVersion}). Check VAULT_MASTER_KEY on this server.`,
+      500,
+    )
+  }
 }
 
 function decrypt(blob: Buffer, keyVersion: number): string {
