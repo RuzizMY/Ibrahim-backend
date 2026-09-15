@@ -1,16 +1,35 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify'
 import { z } from 'zod'
-import { and, eq } from 'drizzle-orm'
+import argon2 from 'argon2'
+import { and, eq, inArray } from 'drizzle-orm'
 import { db } from '../../db/index.js'
 import { users, workspaces, workspaceMembers } from '../../db/schema/auth.js'
-import { errors } from '../../lib/errors.js'
+import { AppError, errors } from '../../lib/errors.js'
 import { writeAudit } from '../../lib/audit.js'
 import { ROLE_ORDER, getMemberRole, type Role } from '../../plugins/auth.js'
 import { createWorkspaceWithOwner } from '../auth/routes.js'
+import { revokeUserSessions } from '../auth/sessions.js'
 
 const roleSchema = z.enum(['owner', 'admin', 'editor', 'viewer'])
 const createSchema = z.object({ name: z.string().min(1).max(120) })
-const addMemberSchema = z.object({ email: z.string().email(), role: roleSchema })
+const passwordSchema = z.string().min(8).max(200)
+/**
+ * `name` + `password` create the account when nobody has one under that email —
+ * an admin-issued starting password. Both or neither: half an account is refused.
+ * They are never applied to an account that already exists (see the route).
+ */
+const addMemberSchema = z
+  .object({
+    email: z.string().email(),
+    role: roleSchema,
+    name: z.string().min(1).max(120).optional(),
+    password: passwordSchema.optional(),
+  })
+  .refine((b) => (b.name === undefined) === (b.password === undefined), {
+    message: 'name and password are sent together to create an account',
+    path: ['password'],
+  })
+const resetPasswordSchema = z.object({ password: passwordSchema })
 const patchMemberSchema = z.object({ role: roleSchema })
 
 /**
@@ -33,6 +52,84 @@ async function countOwners(workspaceId: string): Promise<number> {
     .from(workspaceMembers)
     .where(and(eq(workspaceMembers.workspaceId, workspaceId), eq(workspaceMembers.role, 'owner')))
   return rows.length
+}
+
+const isUniqueViolation = (err: unknown): boolean => {
+  const e = err as { code?: string; cause?: { code?: string } }
+  return e?.code === '23505' || e?.cause?.code === '23505'
+}
+
+/**
+ * Why an admin may NOT reset each target's password (null = allowed).
+ *
+ * An account is not scoped to one workspace: the same login opens every
+ * workspace its owner belongs to. So a reset is only allowed when the actor
+ * administers EVERY workspace the target is in — and owns each one the target
+ * owns. Otherwise an admin of workspace A could set the password of someone who
+ * also belongs to B and sign in to B as them.
+ *
+ * One implementation for the member list (so the UI can say why a button is
+ * disabled) and for the reset route (which enforces it).
+ */
+async function passwordResetBlocks(
+  workspaceId: string,
+  actor: { userId: string; kind: 'session' | 'token'; role: Role },
+  targetIds: string[],
+): Promise<Map<string, string | null>> {
+  const out = new Map<string, string | null>()
+  if (targetIds.length === 0) return out
+
+  const blanket =
+    actor.kind === 'token'
+      ? 'Password resets need a signed-in session, not an API token'
+      : ROLE_ORDER[actor.role] < ROLE_ORDER.admin
+        ? 'Only an admin or owner can reset passwords'
+        : null
+  if (blanket) {
+    for (const id of targetIds) out.set(id, blanket)
+    return out
+  }
+
+  const [accounts, targetMemberships, actorMemberships] = await Promise.all([
+    db.select({ id: users.id, passwordHash: users.passwordHash }).from(users).where(inArray(users.id, targetIds)),
+    db
+      .select({ userId: workspaceMembers.userId, workspaceId: workspaceMembers.workspaceId, role: workspaceMembers.role })
+      .from(workspaceMembers)
+      .where(inArray(workspaceMembers.userId, targetIds)),
+    db
+      .select({ workspaceId: workspaceMembers.workspaceId, role: workspaceMembers.role })
+      .from(workspaceMembers)
+      .where(eq(workspaceMembers.userId, actor.userId)),
+  ])
+  const hasPassword = new Map(accounts.map((a) => [a.id, a.passwordHash !== null]))
+  const actorRoleIn = new Map(actorMemberships.map((m) => [m.workspaceId, m.role as Role]))
+
+  for (const id of targetIds) {
+    if (id === actor.userId) {
+      out.set(id, "You can't reset your own password here")
+      continue
+    }
+    if (!hasPassword.get(id)) {
+      out.set(id, 'This account signs in with SSO and has no password')
+      continue
+    }
+    let reason: string | null = null
+    for (const m of targetMemberships) {
+      if (m.userId !== id) continue
+      const here = m.workspaceId === workspaceId
+      const mine = actorRoleIn.get(m.workspaceId)
+      if (!mine || ROLE_ORDER[mine] < ROLE_ORDER.admin) {
+        reason = "They also belong to a workspace you don't administer"
+        break
+      }
+      if (m.role === 'owner' && mine !== 'owner') {
+        reason = here ? "Only an owner can reset an owner's password" : "They own a workspace you don't own"
+        break
+      }
+    }
+    out.set(id, reason)
+  }
+  return out
 }
 
 export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
@@ -77,8 +174,8 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
 
   app.get('/workspaces/:id/members', async (req) => {
     const { id } = req.params as { id: string }
-    await requireMembership(req, id, 'viewer')
-    const items = await db
+    const actorRole = await requireMembership(req, id, 'viewer')
+    const rows = await db
       .select({
         userId: users.id,
         email: users.email,
@@ -89,6 +186,15 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
       .from(workspaceMembers)
       .innerJoin(users, eq(users.id, workspaceMembers.userId))
       .where(eq(workspaceMembers.workspaceId, id))
+    const blocks = await passwordResetBlocks(
+      id,
+      { userId: req.auth!.userId, kind: req.auth!.kind, role: actorRole },
+      rows.map((r) => r.userId),
+    )
+    const items = rows.map((r) => {
+      const reason = blocks.get(r.userId) ?? null
+      return { ...r, passwordReset: { allowed: reason === null, reason } }
+    })
     return { items }
   })
 
@@ -99,22 +205,52 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
     // only an owner grants the owner role (§4.2)
     if (body.role === 'owner' && actorRole !== 'owner') throw errors.forbidden('Only an owner can grant the owner role')
 
-    const [user] = await db.select({ id: users.id }).from(users).where(eq(users.email, body.email)).limit(1)
-    if (!user) throw errors.notFound('user')
-    const existing = await getMemberRole(id, user.id)
-    if (existing) throw errors.conflict('already_member', 'User is already a member of this workspace')
-
-    await db.insert(workspaceMembers).values({ workspaceId: id, userId: user.id, role: body.role })
+    const [found] = await db.select({ id: users.id }).from(users).where(eq(users.email, body.email)).limit(1)
+    let userId: string
+    let accountCreated = false
+    if (found) {
+      // an existing account's password belongs to its owner — setting it here
+      // would be a takeover path, so it is refused rather than silently ignored
+      if (body.password !== undefined) {
+        throw errors.conflict(
+          'account_exists',
+          'An account with this email already exists. Add them without a starting password.',
+        )
+      }
+      if (await getMemberRole(id, found.id)) {
+        throw errors.conflict('already_member', 'User is already a member of this workspace')
+      }
+      await db.insert(workspaceMembers).values({ workspaceId: id, userId: found.id, role: body.role })
+      userId = found.id
+    } else {
+      if (body.password === undefined || body.name === undefined) {
+        throw new AppError('user_not_found', 'No account uses this email yet', 404)
+      }
+      const passwordHash = await argon2.hash(body.password, { type: argon2.argon2id })
+      const { name } = body
+      try {
+        userId = await db.transaction(async (tx) => {
+          const [user] = await tx.insert(users).values({ email: body.email, passwordHash, name }).returning({ id: users.id })
+          if (!user) throw errors.internal('user insert failed')
+          await tx.insert(workspaceMembers).values({ workspaceId: id, userId: user.id, role: body.role })
+          return user.id
+        })
+      } catch (err) {
+        if (isUniqueViolation(err)) throw errors.conflict('email_taken', 'An account with this email was just created')
+        throw err
+      }
+      accountCreated = true
+    }
     await writeAudit({
       workspaceId: id,
       actorId: req.auth!.userId,
       action: 'member.add',
       resourceType: 'workspace_member',
-      resourceId: user.id,
-      metadata: { role: body.role },
+      resourceId: userId,
+      metadata: { role: body.role, accountCreated },
       ip: req.ip,
     })
-    return reply.status(201).send({ userId: user.id, role: body.role })
+    return reply.status(201).send({ userId, role: body.role, accountCreated })
   })
 
   app.patch('/workspaces/:id/members/:userId', async (req) => {
@@ -147,6 +283,31 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
       ip: req.ip,
     })
     return { userId, role: body.role }
+  })
+
+  app.post('/workspaces/:id/members/:userId/password', async (req) => {
+    const { id, userId } = req.params as { id: string; userId: string }
+    const body = resetPasswordSchema.parse(req.body)
+    const actorRole = await requireMembership(req, id, 'admin')
+    if (!(await getMemberRole(id, userId))) throw errors.notFound('member')
+
+    const blocks = await passwordResetBlocks(id, { userId: req.auth!.userId, kind: req.auth!.kind, role: actorRole }, [userId])
+    const reason = blocks.get(userId)
+    if (reason) throw errors.forbidden(reason)
+
+    const passwordHash = await argon2.hash(body.password, { type: argon2.argon2id })
+    await db.update(users).set({ passwordHash }).where(eq(users.id, userId))
+    // whoever was signed in as them — possibly the reason for the reset — is signed out
+    await revokeUserSessions(app.redis, userId)
+    await writeAudit({
+      workspaceId: id,
+      actorId: req.auth!.userId,
+      action: 'member.password_reset',
+      resourceType: 'workspace_member',
+      resourceId: userId,
+      ip: req.ip,
+    })
+    return { userId, signedOut: true }
   })
 
   app.delete('/workspaces/:id/members/:userId', async (req, reply) => {
