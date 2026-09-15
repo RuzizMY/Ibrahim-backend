@@ -8,6 +8,7 @@ import { config } from '../../config.js'
 import { createRedis } from '../../redis.js'
 import { vault } from '../../lib/vault.js'
 import { writeAudit } from '../../lib/audit.js'
+import { platformS3Region } from '../../lib/storage.js'
 import { issueCommand } from './command-service.js'
 import { PUSH_CHANNEL } from './commands.js'
 import { loadNode, type InfraNodeRow } from './service.js'
@@ -88,7 +89,7 @@ async function uploadRecording(sessionId: string, workspaceId: string, transcrip
   }
   const client = new S3Client({
     endpoint: config.S3_ENDPOINT,
-    region: 'us-east-1',
+    region: platformS3Region(),
     forcePathStyle: true,
     credentials: { accessKeyId: config.S3_ACCESS_KEY, secretAccessKey: config.S3_SECRET_KEY },
   })

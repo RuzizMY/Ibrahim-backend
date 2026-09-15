@@ -12,7 +12,7 @@ import { closeQueues } from '../src/queue/index.js'
 /**
  * PLAN_2 P0 acceptance. Postgres + Redis required; no ES or agent binary involved —
  * the agent side is simulated with raw injects against the agent-token endpoints,
- * exactly as the `.mjs` prototype talks to the plane.
+ * exactly as the Go agent (`agent-go`) talks to the plane.
  *
  * Criteria under test:
  *   - issue → poll → result round-trip

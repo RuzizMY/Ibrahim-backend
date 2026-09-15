@@ -13,6 +13,9 @@ import { vault } from '../../lib/vault.js'
 import { getMemberRole } from '../../plugins/auth.js'
 import { openStream } from '../realtime/routes.js'
 import {
+  agentSelftestSchema,
+  createAgentRolloutSchema,
+  resumeAgentRolloutSchema,
   agentCommandResultSchema,
   agentCredentialSchema,
   agentIngestSchema,
@@ -42,7 +45,23 @@ import {
 } from './schemas.js'
 import { drainCommands, isAgentConnected, loadLogRequest, storeLogRequest } from './commands.js'
 import { TERMINAL_ACTION, commandRequestSchema } from './protocol.js'
-import { activeCredential, issueNodeCredential, revokeNodeCredentials, serializeCredential } from './credentials.js'
+import {
+  activeCredential,
+  issueNodeCredential,
+  revokeNodeCredentials,
+  serializeCredential,
+  verifySelftestProof,
+} from './credentials.js'
+import { listAgentReleases, loadVerifiedRelease, releasePublicKey } from './releases.js'
+import {
+  cancelRollout,
+  createRollout,
+  fleetUpgradeView,
+  listRollouts,
+  loadRolloutDetail,
+  pauseRollout,
+  resumeRollout,
+} from './rollouts.js'
 import { agentWsUrl } from './agent-ws.js'
 import {
   commandChannel,
@@ -215,6 +234,7 @@ export async function infraRoutes(app: FastifyInstance): Promise<void> {
       clusterName: body.clusterName,
       environment: body.environment ?? fleetEnvironment,
       resource: body.resource,
+      agentVersion: body.agentVersion,
     }).catch((err: Error) => {
       // enrollment must survive a data-plane hiccup: a node that cannot be given a
       // collector row still has an agent, a token and a command channel
@@ -285,7 +305,18 @@ export async function infraRoutes(app: FastifyInstance): Promise<void> {
    */
   app.get('/infra/agent/telemetry-config', async (req) => {
     const node = await authAgent(req)
-    return agentTelemetryConfig(node)
+    // DATADOG_IMPLT_2 A2 — `?capabilities=pipeline.logs` is the agent describing its own
+    // build on this request; absent (an older agent) falls back to the stored heartbeat
+    const raw = (req.query as { capabilities?: unknown }).capabilities
+    const live =
+      typeof raw === 'string'
+        ? raw
+            .split(',')
+            .map((c) => c.trim())
+            .filter((c) => c && c.length <= 64)
+            .slice(0, 32)
+        : undefined
+    return agentTelemetryConfig(node, live)
   })
 
   // agent poll: pending commands — drained on read, then marked dispatched (PLAN_2 §3.1)
@@ -296,10 +327,36 @@ export async function infraRoutes(app: FastifyInstance): Promise<void> {
     return { commands }
   })
 
-  // the agent verifies every envelope signature against this key before executing (§2.2)
+  // the agent verifies every envelope signature against this key before executing (§2.2).
+  // DATADOG_IMPLT_2 O5: `releasePublicKey` is the deployment-wide key agent release manifests
+  // are signed with — a separate key, so a workspace command key alone cannot name a binary.
   app.get('/infra/agent/pubkey', async (req) => {
     const node = await authAgent(req)
-    return { algorithm: 'ed25519', publicKey: await workspacePublicKey(node.workspaceId) }
+    return {
+      algorithm: 'ed25519',
+      publicKey: await workspacePublicKey(node.workspaceId),
+      releasePublicKey: await releasePublicKey().catch((err: Error) => {
+        req.log.warn({ err: err.message }, 'release public key unavailable')
+        return null
+      }),
+    }
+  })
+
+  /**
+   * DATADOG_IMPLT_2 O5 — the probe a downloaded agent binary must pass before it replaces the
+   * running one (`ibrahim-agent selftest`). The bearer token proves the state file's token; the
+   * signature proves the private key beside it still matches the live credential. A binary that
+   * cannot do both would take a working host off the plane.
+   */
+  app.post('/infra/agent/selftest', async (req) => {
+    const node = await authAgent(req)
+    const body = agentSelftestSchema.parse(req.body)
+    const proof = await verifySelftestProof(node.id, body.ts, body.signature)
+    if (!proof.ok) {
+      if (proof.reason === 'bad_signature') throw errors.unauthorized('Self-test signature does not match the node credential')
+      throw errors.conflict(`selftest_${proof.reason}`, `Self-test refused: ${proof.reason.replace(/_/g, ' ')}`)
+    }
+    return { ok: true, nodeId: node.id, credentialExpiresAt: proof.credential.expiresAt }
   })
 
   // agent → plane: outcome of one command. Idempotent — a retried POST is a no-op.
@@ -649,6 +706,73 @@ export async function infraRoutes(app: FastifyInstance): Promise<void> {
       requiresApproval: policy.requiresApproval,
     })
     return policy
+  })
+
+  // ---- agent upgrades (DATADOG_IMPLT_2 O5) ------------------------------------------------
+  //
+  // Reads are viewer-level: which version every host runs is inventory. Starting, pausing,
+  // resuming and cancelling a rollout are admin-only and audited — an upgrade replaces the
+  // binary that executes every other command on the host.
+
+  app.get('/infra/agent-releases', { preHandler: read }, async (req) => {
+    // an unreachable bucket is reported beside the fleet, not as a 500 that hides the fleet too
+    const [releases, fleet] = await Promise.all([
+      listAgentReleases().then(
+        (items) => ({ items, storageError: null as string | null }),
+        (err: Error) => ({ items: [], storageError: err.message }),
+      ),
+      fleetUpgradeView(req.workspaceId!),
+    ])
+    return {
+      items: releases.items,
+      storageError: releases.storageError,
+      fleet,
+      minUpgradableVersion: config.AGENT_UPGRADE_MIN_VERSION,
+      storageConfigured: storageConfigured(),
+    }
+  })
+
+  app.get('/infra/agent-rollouts', { preHandler: read }, async (req) => {
+    return { items: await listRollouts(req.workspaceId!) }
+  })
+
+  app.get('/infra/agent-rollouts/:id', { preHandler: read }, async (req) => {
+    const { id } = req.params as { id: string }
+    if (!UUID_RE.test(id)) throw errors.badRequest('invalid_rollout', 'rollout id must be a uuid')
+    return loadRolloutDetail(req.workspaceId!, id)
+  })
+
+  app.post('/infra/agent-rollouts', { preHandler: admin }, async (req, reply) => {
+    const body = createAgentRolloutSchema.parse(req.body)
+    const release = await loadVerifiedRelease(body.targetVersion)
+    const result = await createRollout({
+      ...body,
+      redis: app.redis,
+      workspaceId: req.workspaceId!,
+      userId: req.auth!.userId,
+      ip: req.ip,
+      release,
+    })
+    return reply.status(201).send(result)
+  })
+
+  app.post('/infra/agent-rollouts/:id/pause', { preHandler: admin }, async (req) => {
+    const { id } = req.params as { id: string }
+    if (!UUID_RE.test(id)) throw errors.badRequest('invalid_rollout', 'rollout id must be a uuid')
+    return pauseRollout(req.workspaceId!, id, req.auth!.userId, req.ip)
+  })
+
+  app.post('/infra/agent-rollouts/:id/resume', { preHandler: admin }, async (req) => {
+    const { id } = req.params as { id: string }
+    if (!UUID_RE.test(id)) throw errors.badRequest('invalid_rollout', 'rollout id must be a uuid')
+    const body = resumeAgentRolloutSchema.parse(req.body ?? {})
+    return resumeRollout(app.redis, req.workspaceId!, id, req.auth!.userId, body, req.ip)
+  })
+
+  app.post('/infra/agent-rollouts/:id/cancel', { preHandler: admin }, async (req) => {
+    const { id } = req.params as { id: string }
+    if (!UUID_RE.test(id)) throw errors.badRequest('invalid_rollout', 'rollout id must be a uuid')
+    return cancelRollout(req.workspaceId!, id, req.auth!.userId, req.ip)
   })
 
   // ---- file browser (PLAN_2 P6) --------------------------------------------------------

@@ -2,9 +2,10 @@ import type { estypes } from '@elastic/elasticsearch'
 import { pino } from 'pino'
 import { config } from '../../config.js'
 import { esClient } from '../../events/index.js'
-import { buildQuery, searchOrInvalidQuery } from './search.js'
-import { TRACE_INDEX } from './store.js'
-import type { ServiceEdgeInput, TraceSearchInput } from './schemas.js'
+import { arrivalIndex, buildQuery, searchOrInvalidQuery, shardFailures } from './search.js'
+import { esTimeout, esTransport } from './query-guard.js'
+import { TRACE_READ_INDEX } from './store.js'
+import type { ServiceEdgeInput, TelemetryFilter, TraceSearchInput } from './schemas.js'
 
 /**
  * PLAN_7 T3 — trace assembly, waterfall shape and the service-edge rollup.
@@ -71,7 +72,7 @@ export interface TraceSummary {
 export async function searchTraces(
   workspaceId: string,
   input: TraceSearchInput,
-): Promise<{ items: TraceSummary[]; total: number }> {
+): Promise<{ items: TraceSummary[]; total: number; timedOut: boolean; partial: boolean }> {
   const filters = [...(input.filters ?? [])]
   if (input.service) filters.push({ field: 'service.name', op: 'eq', value: input.service })
   if (input.operation) filters.push({ field: 'name', op: 'eq', value: input.operation })
@@ -79,9 +80,10 @@ export async function searchTraces(
   const query = buildQuery({ workspaceId, q: input.q, filters, from: input.from, to: input.to })
 
   const res = await searchOrInvalidQuery(() => esClient.search({
-    index: TRACE_INDEX,
+    index: TRACE_READ_INDEX,
     size: 0,
     query,
+    timeout: esTimeout(),
     ignore_unavailable: true,
     aggregations: {
       traces: {
@@ -108,7 +110,7 @@ export async function searchTraces(
       },
       distinct: { cardinality: { field: 'trace_id' } },
     },
-  }), input.q)
+  }, esTransport()), input.q)
 
   const buckets =
     (
@@ -145,7 +147,12 @@ export async function searchTraces(
   }
 
   const total = (res.aggregations?.distinct as { value?: number })?.value ?? items.length
-  return { items: items.slice(input.offset, input.offset + input.limit), total }
+  return {
+    items: items.slice(input.offset, input.offset + input.limit),
+    total,
+    timedOut: res.timed_out ?? false,
+    partial: (res.timed_out ?? false) || shardFailures(res) > 0,
+  }
 }
 
 // ---- one trace ---------------------------------------------------------------------------
@@ -173,13 +180,14 @@ export interface AssembledTrace {
 }
 
 export async function getTrace(workspaceId: string, traceId: string): Promise<AssembledTrace | null> {
-  const res = await esClient.search<SpanDoc>({
-    index: TRACE_INDEX,
+  const res = await searchOrInvalidQuery(() => esClient.search<SpanDoc>({
+    index: TRACE_READ_INDEX,
     size: MAX_SPANS,
     sort: [{ startTime: { order: 'asc' } }],
     query: { bool: { filter: [{ term: { workspaceId } }, { term: { trace_id: traceId } }] } },
+    timeout: esTimeout(),
     ignore_unavailable: true,
-  })
+  }, esTransport()))
   const spans = res.hits.hits.map((h) => h._source!).filter(Boolean)
   if (spans.length === 0) return null
 
@@ -290,13 +298,14 @@ export async function serviceEdges(
   const res = await esClient.search<
     Pick<SpanDoc, 'span_id' | 'parent_span_id' | 'durationMs' | 'status'> & { 'service.name'?: string }
   >({
-    index: TRACE_INDEX,
+    index: TRACE_READ_INDEX,
     size: input.sampleSize,
     sort: [{ '@timestamp': { order: 'desc' } }],
     query: { bool: { filter } },
     _source: ['span_id', 'parent_span_id', 'service.name', 'durationMs', 'status'],
+    timeout: esTimeout(),
     ignore_unavailable: true,
-  })
+  }, esTransport())
 
   const spans = res.hits.hits.map((h) => h._source!).filter(Boolean)
   const total = typeof res.hits.total === 'number' ? res.hits.total : (res.hits.total?.value ?? spans.length)
@@ -371,15 +380,16 @@ export async function traceOperations(
   const filter: estypes.QueryDslQueryContainer[] = [{ term: { workspaceId } }]
   if (service) filter.push({ term: { 'service.name': service } })
   const res = await esClient.search({
-    index: TRACE_INDEX,
+    index: TRACE_READ_INDEX,
     size: 0,
     query: { bool: { filter } },
+    timeout: esTimeout(),
     ignore_unavailable: true,
     aggregations: {
       services: { terms: { field: 'service.name', size: 100 } },
       operations: { terms: { field: 'name', size: 200 } },
     },
-  })
+  }, esTransport())
   const keys = (agg: unknown): string[] =>
     ((agg as { buckets?: Array<{ key: string }> })?.buckets ?? []).map((b) => String(b.key))
   return {
@@ -387,6 +397,10 @@ export async function traceOperations(
     operations: keys(res.aggregations?.operations),
   }
 }
+
+/** O7 — the onboarding probe for a signal with no nodeId (see `arrivalIndex`). */
+export const traceArrival = (workspaceId: string, input: { filters?: TelemetryFilter[]; from: string }) =>
+  arrivalIndex({ index: TRACE_READ_INDEX }, workspaceId, input)
 
 // ---- helpers ---------------------------------------------------------------------------------
 

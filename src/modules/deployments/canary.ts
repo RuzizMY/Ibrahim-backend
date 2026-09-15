@@ -1,6 +1,6 @@
 import { esClient } from '../../events/index.js'
 import { METRIC_INDEX } from '../observe/service.js'
-import { TRACE_INDEX } from '../telemetry/store.js'
+import { TRACE_READ_INDEX } from '../telemetry/store.js'
 import type { CanaryAnalysisConfig } from './schemas.js'
 
 /**
@@ -58,7 +58,7 @@ interface TraceAggs {
 async function observeTraces(window: ObserveWindow): Promise<CanaryObservation | null> {
   try {
     const res = await esClient.search({
-      index: TRACE_INDEX,
+      index: TRACE_READ_INDEX,
       size: 0,
       track_total_hits: true,
       query: {

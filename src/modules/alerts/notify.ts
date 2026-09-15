@@ -8,6 +8,7 @@ import { monitoredServices } from '../../db/schema/observe.js'
 import { emitEvent } from '../../events/index.js'
 import { getQueue } from '../../queue/index.js'
 import type { QueuePayloads } from '../../queue/types.js'
+import { sendPagerDutyEvent } from '../data-sources/pagerduty.js'
 import { sendNotification } from '../data-sources/senders.js'
 import { loadSource, loadSourceSecrets } from '../data-sources/service.js'
 import { queryProxy } from '../query-proxy/service.js'
@@ -29,7 +30,8 @@ const log = pino({ name: 'alert-notify', level: config.LOG_LEVEL })
 export const MAX_NOTIFY_ATTEMPTS = 3
 const BACKOFF_BASE_MS = 1_000
 
-export type NotificationKind = 'fire' | 'escalate' | 'resolve'
+/** `warn` (O4): the rule crossed its warning threshold — there is no alert instance */
+export type NotificationKind = 'fire' | 'escalate' | 'resolve' | 'warn'
 
 /** Default message: rule name, severity, value vs threshold, link (plan 07 task 4). */
 const DEFAULT_TEMPLATE =
@@ -102,12 +104,13 @@ export function buildAlertScope(
   const query = condition.query ?? {}
   return {
     kind,
-    verb: kind === 'resolve' ? 'resolved' : kind === 'escalate' ? 'escalated' : 'firing',
+    verb: kind === 'resolve' ? 'resolved' : kind === 'escalate' ? 'escalated' : kind === 'warn' ? 'warning' : 'firing',
     severity: alert.severity,
     value: alert.value,
     threshold: alert.threshold,
     operator: condition.operator ?? '',
-    link: `${config.PUBLIC_URL}/alerts/${alert.id}`,
+    // a warning has no alert instance to link to
+    link: alert.id ? `${config.PUBLIC_URL}/alerts/${alert.id}` : `${config.PUBLIC_URL}/alerts`,
     time: alert.status === 'resolved' ? (alert.resolvedAt ?? alert.triggeredAt) : alert.triggeredAt,
     rule: {
       id: rule.id,
@@ -219,24 +222,61 @@ export async function enqueueAlertNotifications(
   }
 }
 
-/** Deliver through the plan-06 dispatchers, keyed by the connector's type. */
-async function deliver(workspaceId: string, sourceId: string, message: string, alert: AlertRow): Promise<void> {
+/**
+ * O4 — the warning stage notifies through the rule's own channels. There is no alert to
+ * silence or escalate, so the job carries the value and warning threshold itself.
+ */
+export async function enqueueWarnNotifications(rule: AlertRuleRow, value: number, threshold: number): Promise<void> {
+  const queue = getQueue('notifications')
+  for (const channel of (rule.channels ?? []) as AlertChannel[]) {
+    await queue.add('alert-notification', {
+      meta: { workspaceId: rule.workspaceId, enqueuedAt: new Date().toISOString() },
+      channelSourceId: channel.sourceId,
+      alertId: null,
+      ruleId: rule.id,
+      kind: 'warn',
+      template: channel.template ?? null,
+      attempt: 1,
+      value,
+      threshold,
+    })
+  }
+}
+
+/** What a delivery needs to know about the thing being announced — an alert, or a warning. */
+type Deliverable = TemplateAlert & { ruleId: string }
+
+const PD_SEVERITY: Record<string, 'critical' | 'warning' | 'info'> = { critical: 'critical', warning: 'warning', info: 'info' }
+
+/**
+ * Deliver through the connector's own sender, keyed by its type. Returns `skipped` when
+ * the channel has nothing meaningful to do with this kind (a warning on PagerDuty).
+ */
+async function deliver(
+  workspaceId: string,
+  sourceId: string,
+  message: string,
+  alert: Deliverable,
+  kind: NotificationKind,
+  rule: AlertRuleRow,
+): Promise<'sent' | 'skipped'> {
   const source = await loadSource(workspaceId, sourceId)
   // dispatchAction renders templates itself — pass the pre-rendered message
   // through a var-free action + empty context so it goes out verbatim
   const emptyTpl: TemplateContext = {
-    run: { id: alert.id, trigger: 'alert', startedAt: alert.triggeredAt },
+    run: { id: alert.id || rule.id, trigger: 'alert', startedAt: alert.triggeredAt },
     workflow: { id: alert.ruleId, name: '', slug: '' },
     rows: [],
     output: null,
     ctx: null,
     tasks: {},
   }
+  const status = kind === 'warn' ? 'warning' : alert.status
   switch (source.type) {
     case 'telegram': {
       const action = { type: 'telegram' as const, sourceId, template: message }
       await dispatchAction(workspaceId, action, renderAction(action, emptyTpl), emptyTpl)
-      return
+      return 'sent'
     }
     case 'bearer': {
       // webhook-style connector: POST the alert payload to the source's baseUrl
@@ -244,9 +284,10 @@ async function deliver(workspaceId: string, sourceId: string, message: string, a
         method: 'POST',
         path: '/',
         body: {
-          alertId: alert.id,
+          alertId: alert.id || null,
           ruleId: alert.ruleId,
-          status: alert.status,
+          kind,
+          status,
           severity: alert.severity,
           value: alert.value,
           threshold: alert.threshold,
@@ -254,20 +295,39 @@ async function deliver(workspaceId: string, sourceId: string, message: string, a
         },
       })
       if (res.status >= 400) throw new Error(`webhook channel failed: HTTP ${res.status}`)
-      return
+      return 'sent'
     }
+    // O4 — slack, teams and whatsapp always had a sender in `senders.ts` (PLAN_10 Phase 3);
+    // alert delivery was the one caller that still threw the plan-17 stub
     case 'email_smtp':
-    case 'resend': {
+    case 'resend':
+    case 'slack':
+    case 'teams':
+    case 'whatsapp': {
       const secrets = await loadSourceSecrets(source.id)
       await sendNotification(source.type, source.config as Record<string, string>, secrets, {
-        subject: `[${alert.severity}] alert ${alert.status}`,
+        subject: `[${alert.severity}] ${rule.name} ${status}`,
         text: message,
       })
-      return
+      return 'sent'
     }
-    case 'slack':
-      // same stub boundary as workflow actions — connectors land in plan 17
-      throw new Error(`${source.type} delivery lands with the connector work (plan 17)`)
+    case 'pagerduty': {
+      // PagerDuty pages people. A warning is the stage BEFORE anyone should be woken, so it
+      // is not sent — and it is recorded as skipped, not as a delivery that happened.
+      if (kind === 'warn' || !alert.id) return 'skipped'
+      const secrets = await loadSourceSecrets(source.id)
+      await sendPagerDutyEvent(secrets, {
+        // escalate re-triggers the same dedup_key: PagerDuty updates, it never duplicates
+        action: kind === 'resolve' ? 'resolve' : 'trigger',
+        dedupKey: alert.id,
+        summary: message.split('\n')[0] || `${rule.name} ${status}`,
+        severity: PD_SEVERITY[alert.severity] ?? 'warning',
+        source: `ibrahim · ${rule.name}`,
+        link: `${config.PUBLIC_URL}/alerts/${alert.id}`,
+        details: { ruleId: rule.id, alertId: alert.id, value: alert.value, threshold: alert.threshold, message },
+      })
+      return 'sent'
+    }
     default:
       throw new Error(`source type "${source.type}" cannot deliver alert notifications`)
   }
@@ -278,19 +338,47 @@ export async function processAlertNotification(
 ): Promise<void> {
   const { channelSourceId, alertId, ruleId, kind, template, attempt } = job.data
   try {
-    const [alert] = await db.select().from(alerts).where(eq(alerts.id, alertId)).limit(1)
     const [rule] = await db.select().from(alertRules).where(eq(alertRules.id, ruleId)).limit(1)
-    if (!alert || !rule) return // deleted since enqueue
-    if (isSilenced(alert)) return // silenced between enqueue and delivery (§9.3)
+    if (!rule) return // deleted since enqueue
+
+    let subject: Deliverable
+    if (kind === 'warn') {
+      // O4 — nothing stored to load: the job carries what the evaluator measured
+      subject = {
+        id: '',
+        ruleId: rule.id,
+        status: 'active',
+        severity: rule.severity,
+        value: job.data.value ?? 0,
+        threshold: job.data.threshold ?? 0,
+        triggeredAt: job.data.meta.enqueuedAt,
+        resolvedAt: null,
+      }
+    } else {
+      const [alert] = alertId ? await db.select().from(alerts).where(eq(alerts.id, alertId)).limit(1) : []
+      if (!alert) return // deleted since enqueue
+      if (isSilenced(alert)) return // silenced between enqueue and delivery (§9.3)
+      subject = alert
+    }
 
     const service = await serviceForRule(rule)
-    const message = renderAlertMessage(template ?? defaultTemplateFor(rule), rule, alert, kind, service)
+    const message = renderAlertMessage(template ?? defaultTemplateFor(rule), rule, subject, kind, service)
     try {
-      await deliver(rule.workspaceId, channelSourceId, message, alert)
-      await recordAttempt(rule.workspaceId, alertId, channelSourceId, kind, attempt, 'sent', null)
+      const outcome = await deliver(rule.workspaceId, channelSourceId, message, subject, kind, rule)
+      if (outcome === 'skipped') {
+        emitEvent({
+          workspaceId: rule.workspaceId,
+          kind: 'alert.notification.skipped',
+          resourceType: 'alert_rule',
+          resourceId: rule.id,
+          payload: { channelSourceId, notificationKind: kind, alertId },
+        })
+        return
+      }
+      await recordAttempt(rule.workspaceId, rule.id, alertId, channelSourceId, kind, attempt, 'sent', null)
     } catch (err) {
       const errorMsg = (err as Error).message
-      await recordAttempt(rule.workspaceId, alertId, channelSourceId, kind, attempt, 'failed', errorMsg)
+      await recordAttempt(rule.workspaceId, rule.id, alertId, channelSourceId, kind, attempt, 'failed', errorMsg)
       if (attempt < MAX_NOTIFY_ATTEMPTS) {
         await getQueue('notifications').add(
           'alert-notification',
@@ -301,25 +389,26 @@ export async function processAlertNotification(
     }
   } catch (err) {
     // NFR 7.3 backstop — a notification must never crash the worker
-    log.error({ err: (err as Error).message, alertId, channelSourceId }, 'notification pipeline escaped')
+    log.error({ err: (err as Error).message, alertId, ruleId, channelSourceId }, 'notification pipeline escaped')
   }
 }
 
 async function recordAttempt(
   workspaceId: string,
-  alertId: string,
+  ruleId: string,
+  alertId: string | null,
   channelSourceId: string,
   kind: NotificationKind,
   attempt: number,
   status: 'sent' | 'failed',
   error: string | null,
 ): Promise<void> {
-  await db.insert(alertNotifications).values({ alertId, channelSourceId, kind, status, error, attempt })
+  await db.insert(alertNotifications).values({ alertId, ruleId, channelSourceId, kind, status, error, attempt })
   emitEvent({
     workspaceId,
     kind: `alert.notification.${status}`,
-    resourceType: 'alert',
-    resourceId: alertId,
+    resourceType: alertId ? 'alert' : 'alert_rule',
+    resourceId: alertId ?? ruleId,
     payload: { channelSourceId, notificationKind: kind, attempt, error: error ?? undefined },
   })
 }

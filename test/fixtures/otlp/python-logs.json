@@ -1,0 +1,151 @@
+{
+  "resourceLogs": [
+    {
+      "resource": {
+        "attributes": [
+          {
+            "key": "telemetry.sdk.language",
+            "value": {
+              "stringValue": "python"
+            }
+          },
+          {
+            "key": "telemetry.sdk.name",
+            "value": {
+              "stringValue": "opentelemetry"
+            }
+          },
+          {
+            "key": "telemetry.sdk.version",
+            "value": {
+              "stringValue": "1.44.0"
+            }
+          },
+          {
+            "key": "service.instance.id",
+            "value": {
+              "stringValue": "33a31f34-1d99-4db5-871f-6e6ec0637bf1"
+            }
+          },
+          {
+            "key": "service.name",
+            "value": {
+              "stringValue": "orders-litestar"
+            }
+          },
+          {
+            "key": "deployment.environment",
+            "value": {
+              "stringValue": "staging"
+            }
+          }
+        ]
+      },
+      "scopeLogs": [
+        {
+          "scope": {
+            "name": "orders"
+          },
+          "logRecords": [
+            {
+              "timeUnixNano": "1789391867133975040",
+              "severityNumber": "SEVERITY_NUMBER_ERROR",
+              "severityText": "ERROR",
+              "body": {
+                "stringValue": "order lookup failed"
+              },
+              "attributes": [
+                {
+                  "key": "order_id",
+                  "value": {
+                    "intValue": "17"
+                  }
+                },
+                {
+                  "key": "code.file.path",
+                  "value": {
+                    "stringValue": "/private/tmp/claude-501/-Users-haqim-asolution-website-ibrahim/e919345d-d1e1-4530-addd-b4548ed5fcd7/scratchpad/gen_py.py"
+                  }
+                },
+                {
+                  "key": "code.function.name",
+                  "value": {
+                    "stringValue": "<module>"
+                  }
+                },
+                {
+                  "key": "code.line.number",
+                  "value": {
+                    "intValue": "77"
+                  }
+                }
+              ],
+              "flags": 3,
+              "traceId": "LY+RntgR1wyEOAlldesoHA==",
+              "spanId": "gkATCg9sMy4=",
+              "observedTimeUnixNano": "1789391867134003000"
+            },
+            {
+              "timeUnixNano": "1789391867134046976",
+              "severityNumber": "SEVERITY_NUMBER_WARN",
+              "severityText": "WARN",
+              "body": {
+                "stringValue": "{\"event\":\"slow query\",\"ms\":812}"
+              },
+              "attributes": [
+                {
+                  "key": "code.file.path",
+                  "value": {
+                    "stringValue": "/private/tmp/claude-501/-Users-haqim-asolution-website-ibrahim/e919345d-d1e1-4530-addd-b4548ed5fcd7/scratchpad/gen_py.py"
+                  }
+                },
+                {
+                  "key": "code.function.name",
+                  "value": {
+                    "stringValue": "<module>"
+                  }
+                },
+                {
+                  "key": "code.line.number",
+                  "value": {
+                    "intValue": "79"
+                  }
+                }
+              ],
+              "observedTimeUnixNano": "1789391867134058000"
+            },
+            {
+              "timeUnixNano": "1789391867134081024",
+              "severityNumber": "SEVERITY_NUMBER_INFO",
+              "severityText": "INFO",
+              "body": {
+                "stringValue": "served /orders/17"
+              },
+              "attributes": [
+                {
+                  "key": "code.file.path",
+                  "value": {
+                    "stringValue": "/private/tmp/claude-501/-Users-haqim-asolution-website-ibrahim/e919345d-d1e1-4530-addd-b4548ed5fcd7/scratchpad/gen_py.py"
+                  }
+                },
+                {
+                  "key": "code.function.name",
+                  "value": {
+                    "stringValue": "<module>"
+                  }
+                },
+                {
+                  "key": "code.line.number",
+                  "value": {
+                    "intValue": "80"
+                  }
+                }
+              ],
+              "observedTimeUnixNano": "1789391867134108000"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

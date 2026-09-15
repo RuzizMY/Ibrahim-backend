@@ -49,9 +49,13 @@ export interface QueuePayloads {
   notifications: {
     meta: JobMeta
     channelSourceId: string
-    alertId: string
+    /** null for `warn` (O4) — a warning has no alert instance */
+    alertId: string | null
     ruleId: string
-    kind: 'fire' | 'escalate' | 'resolve'
+    kind: 'fire' | 'escalate' | 'resolve' | 'warn'
+    /** `warn` only: the measured value and the warning threshold it crossed */
+    value?: number
+    threshold?: number
     /** channel template override — null uses the default alert message */
     template?: string | null
     /** 1-based; retried up to 3 attempts with exponential backoff (§9.3) */
@@ -63,6 +67,8 @@ export interface QueuePayloads {
   'machine-actions': { meta: JobMeta; historyId: string; actionIndex: number }
   /** plan 16: periodic sweep marking nodes offline past the heartbeat timeout */
   'infra-node-sweep': { meta: JobMeta }
+  /** DATADOG_IMPLT_2 O5: advance running agent rollouts and settle in-flight upgrades */
+  'agent-rollout-ticks': { meta: JobMeta }
   /**
    * PLAN_2 P4: two shapes on one queue — `{ policyId }` is an evaluation tick for
    * a metric-triggered policy, `{ policyId, nodeId }` executes it on that host.
@@ -101,6 +107,8 @@ export interface QueuePayloads {
     meta: JobMeta
     signal: 'logs' | 'traces' | 'metrics'
     docs: unknown[]
+    /** DATADOG_IMPLT_2 O3b: the log retention tier stream, chosen at accept time; absent = default */
+    stream?: string
   }
   /**
    * PLAN_7 T4: one drain of the service-discovery window. The job IS the sweep for
@@ -147,6 +155,7 @@ export const QUEUE_NAMES: QueueName[] = [
   'metric-scrapes',
   'machine-actions',
   'infra-node-sweep',
+  'agent-rollout-ticks',
   'remediation-runs',
   'shedding-ticks',
   'k8s-sync',

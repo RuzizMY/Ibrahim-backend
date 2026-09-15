@@ -9,6 +9,7 @@ import { registerCountProvider } from '../overview/registry.js'
 import { RANGES, type RangeKey } from '../observe/schemas.js'
 import { METRIC_INDEX } from '../observe/service.js'
 import type { CloudInfo, ContainerStat, HostReport, NodeMetricKey, ProcessStat } from './schemas.js'
+import { markAgentLink, noteHeartbeat } from './agent-events.js'
 
 export type InfraNodeRow = typeof infraNodes.$inferSelect
 export type InfraFleetTokenRow = typeof infraFleetTokens.$inferSelect
@@ -204,7 +205,12 @@ export async function sweepStaleNodes(): Promise<number> {
     .update(infraNodes)
     .set({ status: 'offline' })
     .where(and(sql`${infraNodes.status} <> 'offline'`, lt(infraNodes.lastSeenAt, cutoff)))
-    .returning({ id: infraNodes.id })
+    .returning({ id: infraNodes.id, workspaceId: infraNodes.workspaceId, lastSeenAt: infraNodes.lastSeenAt })
+  // O7: the heartbeat timeout is the disconnect every agent has, socket or not. A socket
+  // close that already marked the link down makes this a no-op — one event per outage.
+  for (const row of res) {
+    await markAgentLink(row, 'down', 'heartbeat_timeout', { lastSeenAt: row.lastSeenAt })
+  }
   return res.length
 }
 
@@ -219,10 +225,21 @@ export async function applyHeartbeat(
   host?: HostReport,
   processes?: ProcessStat[],
 ): Promise<void> {
+  // O7: the row as it was — the node object a socket holds was loaded at its handshake, so
+  // diffing against it would compare this heartbeat with one from hours ago
+  const [prev] = await db
+    .select({ lastSeenAt: infraNodes.lastSeenAt, host: infraNodes.host, containers: infraNodes.containers })
+    .from(infraNodes)
+    .where(eq(infraNodes.id, node.id))
+    .limit(1)
   await db
     .update(infraNodes)
     .set({
-      status,
+      // DATADOG_IMPLT_2 O5: a node mid-upgrade stays `upgrading` while it still reports the
+      // version it had — the old process keeps heartbeating until it hands over — and flips
+      // back to what the agent says the moment a different version reports in. A rollout
+      // that sees the upgrade fail puts it back itself (rollouts.ts releaseNodeStatus).
+      status: sql`case when ${infraNodes.status} = 'upgrading' and ${infraNodes.agentVersion} is not distinct from coalesce(${agentVersion ?? null}::text, ${infraNodes.agentVersion}) then ${infraNodes.status} else ${status} end`,
       lastSeenAt: new Date().toISOString(),
       containers,
       ...(agentVersion ? { agentVersion } : {}),
@@ -233,6 +250,13 @@ export async function applyHeartbeat(
       ...(processes ? { processes } : {}),
     })
     .where(eq(infraNodes.id, node.id))
+  noteHeartbeat(
+    node,
+    prev
+      ? { lastSeenAt: prev.lastSeenAt, host: (prev.host as HostReport | null) ?? null, containers: (prev.containers as ContainerStat[] | null) ?? null }
+      : null,
+    { host, containers },
+  )
 }
 
 /** Bulk-write node metric points to the shared metric datastream (serviceId = node id). */

@@ -1,7 +1,7 @@
 import type { estypes } from '@elastic/elasticsearch'
 import { esClient } from '../../events/index.js'
 import { SEVERITIES } from '../telemetry/schemas.js'
-import { LOG_INDEX, TRACE_INDEX } from '../telemetry/store.js'
+import { LOG_READ_INDEX, TRACE_READ_INDEX } from '../telemetry/store.js'
 import { METRIC_INDEX } from './service.js'
 import type { MetricPoint, ScrapeContext } from './drivers.js'
 import type { MetricKey, TelemetryMetricDef } from './schemas.js'
@@ -26,8 +26,8 @@ const SEVERITY_ORDER = new Map<string, number>(SEVERITIES.map((s, i) => [s, i]))
 const NUMERIC = /^-?\d+(\.\d+)?$/
 
 const INDEX_FOR_SOURCE: Record<TelemetrySource, string> = {
-  logs: LOG_INDEX,
-  traces: TRACE_INDEX,
+  logs: LOG_READ_INDEX,
+  traces: TRACE_READ_INDEX,
   metrics: METRIC_INDEX,
 }
 

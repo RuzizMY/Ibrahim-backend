@@ -1,6 +1,13 @@
 import { Client, type estypes } from '@elastic/elasticsearch'
 import { pino } from 'pino'
 import { config } from '../config.js'
+import {
+  configuredLogTiers,
+  lifecycleFor,
+  MIN_LIFECYCLE_VERSION,
+  retentionForStream,
+  supportsLifecycle,
+} from './retention.js'
 
 const log = pino({ name: 'event-store', level: config.LOG_LEVEL })
 
@@ -124,10 +131,27 @@ const DATASTREAMS: Array<{ name: string; props: Record<string, estypes.MappingPr
   { name: 'ibrahim-traces', props: TRACE_PROPS },
 ]
 
-/** Idempotent index-template bootstrap; logs and continues when ES is down. */
+/**
+ * Idempotent index-template bootstrap; logs and continues when ES is down.
+ *
+ * DATADOG_IMPLT_2 O3 — also owns retention: a lifecycle on every managed template, a
+ * higher-priority template per log retention tier (the base `ibrahim-logs*` pattern matches
+ * `ibrahim-logs-7d` too, and ES refuses two overlapping templates at one priority), and the
+ * same lifecycle pushed onto streams that already exist.
+ */
 export async function bootstrapEventStore(): Promise<boolean> {
   try {
+    const info = await esClient.info()
+    const lifecycle = supportsLifecycle(info.version?.number, info.version?.build_flavor)
+    if (!lifecycle) {
+      log.error(
+        { version: info.version?.number, required: MIN_LIFECYCLE_VERSION },
+        'Elasticsearch is too old for data stream lifecycle — telemetry retention is NOT applied; documents are kept until deleted by hand',
+      )
+    }
+
     for (const { name, props } of DATASTREAMS) {
+      const retention = retentionForStream(name)
       await esClient.indices.putIndexTemplate({
         name: `${name}-template`,
         index_patterns: [`${name}*`],
@@ -136,10 +160,41 @@ export async function bootstrapEventStore(): Promise<boolean> {
           mappings: {
             properties: props,
           },
+          ...(lifecycle && retention !== undefined ? { lifecycle: lifecycleFor(retention) } : {}),
         },
       })
     }
-    log.info('event store templates ready')
+
+    const tiers = configuredLogTiers()
+    for (const tier of tiers) {
+      await esClient.indices.putIndexTemplate({
+        name: `ibrahim-logs-${tier}-template`,
+        index_patterns: [`ibrahim-logs-${tier}`],
+        data_stream: {},
+        priority: 100,
+        template: {
+          mappings: { properties: LOG_PROPS },
+          ...(lifecycle ? { lifecycle: lifecycleFor(tier) } : {}),
+        },
+      })
+    }
+
+    if (lifecycle) {
+      const existing: Array<[string, string]> = [
+        ...DATASTREAMS.flatMap(({ name }): Array<[string, string]> => {
+          const retention = retentionForStream(name)
+          return retention === undefined ? [] : [[name, retention]]
+        }),
+        ...tiers.map((tier): [string, string] => [`ibrahim-logs-${tier}`, tier]),
+      ]
+      // one call per stream: a stream that does not exist yet is a 404 we expect, and it
+      // will inherit the template's lifecycle the moment its first document lands
+      for (const [name, retention] of existing) {
+        await esClient.indices.putDataLifecycle({ name, ...lifecycleFor(retention) }, { ignore: [404] })
+      }
+    }
+
+    log.info({ retention: lifecycle, tiers }, 'event store templates ready')
     return true
   } catch (err) {
     log.warn({ err: (err as Error).message }, 'event store unavailable — events will be dropped')

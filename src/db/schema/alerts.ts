@@ -15,7 +15,8 @@ export const alertSeverityEnum = dbSchema.enum('alert_severity', ['critical', 'w
 
 export const alertStatusEnum = dbSchema.enum('alert_status', ['active', 'acknowledged', 'resolved'])
 
-export const alertNotificationKindEnum = dbSchema.enum('alert_notification_kind', ['fire', 'escalate', 'resolve'])
+// O4 — `warn`: a rule crossed its warning threshold. No alert row exists for it.
+export const alertNotificationKindEnum = dbSchema.enum('alert_notification_kind', ['fire', 'escalate', 'resolve', 'warn'])
 
 export const alertNotificationStatusEnum = dbSchema.enum('alert_notification_status', ['sent', 'failed'])
 
@@ -79,7 +80,10 @@ export const alertNotifications = dbSchema.table(
   'alert_notifications',
   {
     id: uuid('id').primaryKey().$defaultFn(newId),
-    alertId: uuid('alert_id').notNull(),
+    /** null for a `warn` delivery — a warning never creates an alert (O4) */
+    alertId: uuid('alert_id'),
+    /** O4 — set on every row written since 0065, so a warn delivery still says which rule */
+    ruleId: uuid('rule_id'),
     channelSourceId: uuid('channel_source_id').notNull(),
     kind: alertNotificationKindEnum('kind').notNull(),
     status: alertNotificationStatusEnum('status').notNull(),
@@ -89,4 +93,29 @@ export const alertNotifications = dbSchema.table(
     attemptedAt: timestamp('attempted_at', { withTimezone: true, mode: 'string' }).notNull().defaultNow(),
   },
   (t) => [index('alert_notifications_alert_idx').on(t.alertId, t.attemptedAt)],
+)
+
+/**
+ * DATADOG_IMPLT_2 O4 — every change of a rule's evaluation status, append-only.
+ *
+ * Written by the evaluator right after the state write, best-effort: the state row is the
+ * source of truth for what the rule IS; this is the record of how it got there. `alertId`
+ * is set where an alert instance was involved (fired, resolved). Routes only read it.
+ */
+export const alertTransitions = dbSchema.table(
+  'alert_transitions',
+  {
+    id: uuid('id').primaryKey().$defaultFn(newId),
+    workspaceId: uuid('workspace_id').notNull(),
+    ruleId: uuid('rule_id').notNull(),
+    alertId: uuid('alert_id'),
+    /** 'ok' | 'warning' | 'pending' | 'firing' */
+    from: text('from').notNull(),
+    to: text('to').notNull(),
+    /** null when a person resolved it and nothing was measured */
+    value: doublePrecision('value'),
+    threshold: doublePrecision('threshold'),
+    at: timestamp('at', { withTimezone: true, mode: 'string' }).notNull().defaultNow(),
+  },
+  (t) => [index('alert_transitions_rule_at_idx').on(t.ruleId, t.at)],
 )

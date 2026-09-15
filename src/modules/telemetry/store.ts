@@ -1,6 +1,7 @@
 import { pino } from 'pino'
 import { config } from '../../config.js'
 import { esClient } from '../../events/index.js'
+import { configuredLogTiers } from '../../events/retention.js'
 import { METRIC_INDEX } from '../observe/service.js'
 import type { LogDocument, MetricDocument, TraceDocument } from './schemas.js'
 
@@ -12,8 +13,35 @@ import type { LogDocument, MetricDocument, TraceDocument } from './schemas.js'
 
 const log = pino({ name: 'telemetry-store', level: config.LOG_LEVEL })
 
+/** the default WRITE target; a workspace on a retention tier writes to `ibrahim-logs-<tier>` */
 export const LOG_INDEX = 'ibrahim-logs'
 export const TRACE_INDEX = 'ibrahim-traces'
+
+/**
+ * DATADOG_IMPLT_2 O3b — the READ target. Retention is a property of a data stream, so a
+ * per-workspace retention tier means logs live in more than one stream; every read goes
+ * through these patterns and never through the exact write name, or a workspace moved to
+ * a tier would see its logs vanish from every explorer. The index templates already own
+ * the `ibrahim-logs*` prefix, so the wildcard cannot pick up a stranger's index. A pattern
+ * matching nothing (a fresh cluster) is an empty result, not a 404.
+ */
+export const LOG_READ_INDEX = `${LOG_INDEX}*`
+export const TRACE_READ_INDEX = `${TRACE_INDEX}*`
+
+/** The tier stream name. Tiers are `TELEMETRY_LOG_RETENTION_TIERS`, bounded on purpose (D11). */
+export const logTierStream = (tier: string): string => `${LOG_INDEX}-${tier}`
+
+/**
+ * Where a workspace's logs are written. A tier the deployment does not define writes to
+ * the default stream rather than minting a stream nobody configured a retention for —
+ * and says so (`tierUnknown`), so the settings page can name the mismatch instead of
+ * pretending the tier applies.
+ */
+export function logStreamFor(tier: string | null | undefined): { stream: string; tier: string | null; tierUnknown: boolean } {
+  if (!tier) return { stream: LOG_INDEX, tier: null, tierUnknown: false }
+  if (!configuredLogTiers().includes(tier)) return { stream: LOG_INDEX, tier, tierUnknown: true }
+  return { stream: logTierStream(tier), tier, tierUnknown: false }
+}
 
 export type TelemetrySignal = 'logs' | 'traces' | 'metrics'
 
@@ -41,9 +69,11 @@ export interface BulkResult {
 export async function bulkWrite(
   signal: TelemetrySignal,
   docs: Array<LogDocument | TraceDocument | MetricDocument>,
+  /** O3b: a tier stream chosen at accept time; only ever an `ibrahim-logs-*` name */
+  stream?: string,
 ): Promise<BulkResult> {
   if (docs.length === 0) return { indexed: 0, failed: 0 }
-  const index = INDEX_FOR[signal]
+  const index = signal === 'logs' && stream?.startsWith(`${LOG_INDEX}-`) ? stream : INDEX_FOR[signal]
   const operations = docs.flatMap((doc) => [{ create: {} }, doc])
   const res = await esClient.bulk({ index, refresh: false, operations })
   if (!res.errors) return { indexed: docs.length, failed: 0 }

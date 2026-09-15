@@ -38,7 +38,8 @@ export const CASE_SEVERITIES = ['critical', 'high', 'medium', 'low'] as const
 export type CaseSeverity = (typeof CASE_SEVERITIES)[number]
 
 /** doors a case/message can come through — grows with the channel phases */
-export const CASE_CHANNELS = ['manual', 'api', 'email', 'portal', 'web_chat', 'browser_sdk', 'slack', 'telegram', 'whatsapp', 'teams'] as const
+// `alert` (DATADOG_IMPLT_2 O4) — an incident an alert rule opened
+export const CASE_CHANNELS = ['manual', 'api', 'email', 'portal', 'web_chat', 'browser_sdk', 'slack', 'telegram', 'whatsapp', 'teams', 'alert'] as const
 export type CaseChannel = (typeof CASE_CHANNELS)[number]
 
 export const MESSAGE_DIRECTIONS = ['inbound', 'outbound', 'internal'] as const

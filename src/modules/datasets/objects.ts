@@ -1,6 +1,7 @@
 import { GetObjectCommand, HeadObjectCommand, S3Client } from '@aws-sdk/client-s3'
 import { config } from '../../config.js'
 import { AppError, errors } from '../../lib/errors.js'
+import { platformS3Region } from '../../lib/storage.js'
 import type { DatasetStorageProvider } from './schemas.js'
 
 /**
@@ -46,7 +47,7 @@ function providerConfig(provider: DatasetStorageProvider): ProviderConfig {
       // The common single-bucket deployment: the platform's own object storage.
       return {
         endpoint: config.S3_ENDPOINT,
-        region: 'us-east-1',
+        region: platformS3Region(),
         accessKey: config.S3_ACCESS_KEY,
         secretKey: config.S3_SECRET_KEY,
         vars: 'S3_ENDPOINT / S3_ACCESS_KEY / S3_SECRET_KEY',

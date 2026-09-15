@@ -26,6 +26,8 @@ export async function enqueueTelemetry(
   workspaceId: string,
   signal: TelemetrySignal,
   docs: TelemetryDoc[],
+  /** O3b: a log retention tier stream; omitted for the default stream so old jobs and new look alike */
+  stream?: string,
 ): Promise<number> {
   if (docs.length === 0) return 0
   const queue = getQueue('telemetry-ingest')
@@ -34,7 +36,12 @@ export async function enqueueTelemetry(
   for (let i = 0; i < docs.length; i += config.TELEMETRY_BATCH_MAX_DOCS) {
     jobs.push({
       name: signal,
-      data: { meta: { workspaceId, enqueuedAt }, signal, docs: docs.slice(i, i + config.TELEMETRY_BATCH_MAX_DOCS) },
+      data: {
+        meta: { workspaceId, enqueuedAt },
+        signal,
+        docs: docs.slice(i, i + config.TELEMETRY_BATCH_MAX_DOCS),
+        ...(stream ? { stream } : {}),
+      },
       opts: {
         // the batch is already durable in Redis; retries exist to ride out an ES
         // restart, and the backoff is what stops a retry storm from being the outage
@@ -91,7 +98,7 @@ export async function processTelemetryIngest(job: Job<QueuePayloads['telemetry-i
   indexed: number
   failed: number
 }> {
-  const { signal, docs, meta } = job.data
+  const { signal, docs, meta, stream } = job.data
   const started = Date.now()
   // T5: docker lines know their container ID and nothing else — the name lives in the
   // agent's heartbeat. Joined here, in the worker, so the HTTP path stays DB-free.
@@ -102,7 +109,7 @@ export async function processTelemetryIngest(job: Job<QueuePayloads['telemetry-i
   if (signal === 'logs' || signal === 'traces') {
     await enrichApplicationIdentity(meta.workspaceId, docs as Array<LogDocument | TraceDocument>)
   }
-  const result = await bulkWrite(signal as TelemetrySignal, docs as TelemetryDoc[])
+  const result = await bulkWrite(signal as TelemetrySignal, docs as TelemetryDoc[], stream)
   // T2 live tail — AFTER the durable write, so a watcher never sees a line that
   // then failed to land. Sampled and fire-and-forget (see tail.ts).
   if (signal === 'logs') publishTail(meta.workspaceId, docs as LogDocument[])

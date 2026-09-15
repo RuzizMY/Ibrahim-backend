@@ -7,7 +7,9 @@ import { bootstrapEventStore } from './events/index.js'
 import { newId } from './lib/ids.js'
 import { registerErrorHandler } from './plugins/error-handler.js'
 import { closeQueues } from './queue/index.js'
-import { telemetryIngestRoutes } from './modules/telemetry/ingest-routes.js'
+import { otlpRootRoutes, telemetryIngestRoutes } from './modules/telemetry/ingest-routes.js'
+import { closeTelemetryGuards } from './modules/telemetry/guards.js'
+import { startOtlpGrpcServer, type OtlpGrpcServer } from './modules/telemetry/otlp-grpc.js'
 import { telemetryQueueDepth } from './modules/telemetry/queue.js'
 
 /**
@@ -40,6 +42,9 @@ export async function buildIngestApp(): Promise<FastifyInstance> {
   // same /api/v1 prefix as the API process, so one telemetryIngestUrl() shape serves
   // both the inline (dev) and split (production) deployments
   await app.register(telemetryIngestRoutes, { prefix: '/api/v1' })
+  // DATADOG_IMPLT_2 O1: `/v1/<signal>` at the root too, so a dedicated ingest host is a
+  // complete OTEL_EXPORTER_OTLP_ENDPOINT with no path. Ingest process only.
+  await app.register(otlpRootRoutes)
 
   // Liveness is deliberately independent of Elasticsearch: ingest stays healthy
   // through an ES outage by design — the backlog is the queue's problem, not a
@@ -64,9 +69,19 @@ async function main(): Promise<void> {
   await app.listen({ port: config.INGEST_PORT, host: bindHost })
   app.log.info(`ibrahim ingest listening on ${bindHost}:${config.INGEST_PORT}`)
 
+  // O1: on the dedicated ingest process a receiver that cannot bind is a boot failure —
+  // this process exists to receive, and half a receiver would look healthy to /healthz
+  let otlpGrpc: OtlpGrpcServer | null = null
+  if (config.INGEST_GRPC_ENABLED) {
+    otlpGrpc = await startOtlpGrpcServer({ host: bindHost, port: config.INGEST_GRPC_PORT, log: app.log })
+    app.log.info(`ibrahim otlp/grpc listening on ${bindHost}:${otlpGrpc.port}`)
+  }
+
   for (const signal of ['SIGINT', 'SIGTERM'] as const) {
     process.on(signal, async () => {
       app.log.info({ signal }, 'ingest shutting down')
+      await otlpGrpc?.close()
+      closeTelemetryGuards()
       await app.close()
       await closeQueues()
       await closeDb()

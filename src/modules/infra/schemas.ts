@@ -111,6 +111,18 @@ export const hostReportSchema = z.object({
   os: z.string().max(120).optional(),
   kernel: z.string().max(120).optional(),
   arch: z.string().max(40).optional(),
+  /**
+   * DATADOG_IMPLT_2 O5 — the agent binary's own build target (Go GOOS/GOARCH). `os`/`arch`
+   * above describe the machine ("ubuntu 22.04", "x86_64"); a release is chosen by these.
+   */
+  agentOs: z.string().max(20).optional(),
+  agentArch: z.string().max(20).optional(),
+  /**
+   * DATADOG_IMPLT_2 A2 — what this agent build can run, e.g. `pipeline.logs` (log sources in
+   * the embedded collector). Stored with the rest of `host` (no migration); a heartbeat from
+   * an older agent carries a `host` without it, which reads as "no capabilities" on purpose.
+   */
+  capabilities: z.array(z.string().max(64)).max(32).optional(),
 })
 export type HostReport = z.infer<typeof hostReportSchema>
 
@@ -298,3 +310,39 @@ export const commandListQuerySchema = z.object({
 
 /** agent → plane: outcome of one command (§3.3) */
 export const agentCommandResultSchema = commandResultSchema
+
+// ---- DATADOG_IMPLT_2 O5: agent upgrades ---------------------------------------------------------
+
+/** agent → plane: prove the state file's credential still works (the new binary's check) */
+export const agentSelftestSchema = z.object({
+  ts: z.string().datetime(),
+  /** base64url Ed25519 over `ibrahim-selftest:<nodeId>:<ts>` with the node credential */
+  signature: z.string().min(1).max(200),
+})
+
+export const DEFAULT_ROLLOUT_STAGES = [5, 25, 50, 100]
+
+export const createAgentRolloutSchema = z.object({
+  targetVersion: z.string().min(1).max(60),
+  /** cumulative percentages of the eligible nodes — ascending, ending at 100 */
+  stages: z
+    .array(z.number().int().min(1).max(100))
+    .min(1)
+    .max(10)
+    .default(DEFAULT_ROLLOUT_STAGES)
+    .refine((s) => s.every((v, i) => i === 0 || v > s[i - 1]!), 'stages must be strictly ascending')
+    .refine((s) => s[s.length - 1] === 100, 'the last stage must be 100'),
+  soakMinutes: z.number().int().min(0).max(24 * 60).default(10),
+  maxFailures: z.number().int().min(0).max(1000).default(0),
+  upgradeTimeoutSeconds: z.number().int().min(60).max(3600).default(300),
+  /** upgrade only these nodes; omitted = every eligible node in the workspace */
+  nodeIds: z.array(z.string().uuid()).min(1).max(1000).optional(),
+})
+export type CreateAgentRollout = z.infer<typeof createAgentRolloutSchema>
+
+export const resumeAgentRolloutSchema = z.object({
+  /** raise the tolerance that paused it */
+  maxFailures: z.number().int().min(0).max(1000).optional(),
+  /** put failed and rolled-back nodes back to pending, to be tried again in their stage */
+  retryFailed: z.boolean().default(false),
+})

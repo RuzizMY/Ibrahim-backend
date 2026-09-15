@@ -1,23 +1,28 @@
-import type { FastifyInstance, preHandlerHookHandler } from 'fastify'
+import type { FastifyInstance, FastifyReply, FastifyRequest, preHandlerHookHandler } from 'fastify'
 import { and, desc, eq } from 'drizzle-orm'
 import { db } from '../../db/index.js'
 import { telemetryCollectors, telemetryServices } from '../../db/schema/telemetry.js'
 import { writeAudit } from '../../lib/audit.js'
 import { errors } from '../../lib/errors.js'
 import { getMemberRole } from '../../plugins/auth.js'
-import { telemetryIngestUrl } from '../../config.js'
+import { telemetryIngestGrpcUrl, telemetryIngestUrl } from '../../config.js'
 import { openStream } from '../realtime/routes.js'
 import { issueCommand } from '../infra/command-service.js'
 import { loadNode } from '../infra/service.js'
 import { TELEMETRY_APPLY_ACTION } from '../infra/protocol.js'
+import { registerTelemetryLimitRoutes } from './limits-routes.js'
+import { registerTelemetryRetentionRoutes } from './retention-routes.js'
 import {
   configOf,
   loadCollectorRow,
   putCollectorConfig,
+  nodeCapabilities,
   renderCollectors,
+  supportsPipelineLogs,
   serializeCollector,
 } from './collectors.js'
 import {
+  arrivalSchema,
   collectorConfigSchema,
   detectedListQuerySchema,
   logFacetsSchema,
@@ -35,8 +40,10 @@ import {
   type PromoteInput,
 } from './discovery.js'
 import { validateTelemetryMapping } from '../observe/schemas.js'
-import { logFacets, logFields, logHistogram, logsForTrace, searchLogs } from './search.js'
-import { getTrace, searchTraces, serviceEdges, traceOperations } from './traces.js'
+import { logArrival, logFacets, logFields, logHistogram, logsForTrace, searchLogs } from './search.js'
+import { eventFacets, eventFields, eventHistogram, searchEvents } from './events.js'
+import { resolveAnchor, runGuardedQuery, type QuerySignal, type RangeRule } from './query-guard.js'
+import { getTrace, searchTraces, serviceEdges, traceArrival, traceOperations } from './traces.js'
 import { tailChannel } from './tail.js'
 import { INGEST_SCOPE } from './ingest-routes.js'
 
@@ -58,6 +65,23 @@ import { INGEST_SCOPE } from './ingest-routes.js'
 export async function telemetryRoutes(app: FastifyInstance): Promise<void> {
   const read: preHandlerHookHandler[] = [app.requireRole('viewer'), app.requireScope('read:infra')]
   const write: preHandlerHookHandler[] = [app.requireRole('editor'), app.requireScope('write:infra')]
+
+  /**
+   * DATADOG_IMPLT_2 O7 — every read below goes through the query guard: the time range rule,
+   * a per-workspace concurrency slot, and a `telemetry.query` metric point. The Elasticsearch
+   * timeout itself is applied inside search.ts / traces.ts / events.ts.
+   */
+  const guard = <T>(
+    req: FastifyRequest,
+    reply: FastifyReply,
+    signal: QuerySignal,
+    op: string,
+    range: { from?: string; to?: string },
+    rule: RangeRule,
+    run: () => Promise<T>,
+    hitsOf?: (result: T) => number,
+  ): Promise<T> =>
+    runGuardedQuery({ redis: app.redis, workspaceId: req.workspaceId!, signal, op, range, rule, reply }, run, hitsOf)
 
   /** Every route resolves the node first — that is also the workspace-ownership check. */
   const nodeOf = async (req: { workspaceId?: string | null; params: unknown }) => {
@@ -94,6 +118,7 @@ export async function telemetryRoutes(app: FastifyInstance): Promise<void> {
       nodeId: node.id,
       cfg,
       actorId: req.auth!.userId,
+      pipelineLogs: supportsPipelineLogs(nodeCapabilities(node)),
     })
     await writeAudit({
       workspaceId: node.workspaceId,
@@ -121,6 +146,11 @@ export async function telemetryRoutes(app: FastifyInstance): Promise<void> {
     return {
       url: base,
       scope: INGEST_SCOPE,
+      // O1: what OTEL_EXPORTER_OTLP_ENDPOINT should say. The SDK appends `/v1/<signal>`,
+      // so this is `…/otlp` — handing out `url` made every SDK post to `/api/v1/v1/traces`
+      otlpEndpoint: `${base}/otlp`,
+      // null when the receiver is off; http/protobuf and http/json both use otlpEndpoint
+      grpc: telemetryIngestGrpcUrl(),
       endpoints: {
         traces: `${base}/otlp/v1/traces`,
         logs: `${base}/otlp/v1/logs`,
@@ -130,6 +160,15 @@ export async function telemetryRoutes(app: FastifyInstance): Promise<void> {
     }
   })
 
+  // DATADOG_IMPLT_2 O2 — usage against limits, metric cardinality, label drop rules.
+  // Drop rules change what gets stored for the whole workspace, so writing them is admin.
+  const admin: preHandlerHookHandler[] = [app.requireRole('admin'), app.requireScope('write:infra')]
+  registerTelemetryLimitRoutes(app, { read, admin })
+
+  // O3 — retention (read-only: env + the workspace_limits tier) and direct-OTLP sampling
+  // (the workspace's own policy, admin-written)
+  registerTelemetryRetentionRoutes(app, { read, admin })
+
   /**
    * The rendered files, exactly as the agent will write them (§T6 "Advanced": hide the
    * implementation, never lock it away). Safe to show verbatim — the agent token is a
@@ -138,7 +177,10 @@ export async function telemetryRoutes(app: FastifyInstance): Promise<void> {
   app.get('/telemetry/collectors/:nodeId/rendered', { preHandler: read }, async (req) => {
     const node = await nodeOf(req)
     const row = await loadCollectorRow(node.workspaceId, node.id)
-    const { files, hash } = renderCollectors(configOf(row), row?.version ?? 0)
+    // A2: the shape THIS node is served — pipeline.yaml for an agent reporting `pipeline.logs`
+    const { files, hash } = renderCollectors(configOf(row), row?.version ?? 0, {
+      pipelineLogs: supportsPipelineLogs(nodeCapabilities(node)),
+    })
     return { version: row?.version ?? 0, hash, files }
   })
 
@@ -174,23 +216,34 @@ export async function telemetryRoutes(app: FastifyInstance): Promise<void> {
   // returns a field list. What it does NOT mirror is the input — that stays structured
   // rather than Elasticsearch DSL (see schemas.ts).
 
-  app.post('/telemetry/logs/search', { preHandler: read }, async (req) => {
+  app.post('/telemetry/logs/search', { preHandler: read }, async (req, reply) => {
     const input = logSearchSchema.parse(req.body ?? {})
-    return searchLogs(req.workspaceId!, input)
+    return guard(req, reply, 'logs', 'search', input, 'required', () => searchLogs(req.workspaceId!, input), (r) => r.items.length)
   })
 
-  app.post('/telemetry/logs/histogram', { preHandler: read }, async (req) => {
+  app.post('/telemetry/logs/histogram', { preHandler: read }, async (req, reply) => {
     const input = logHistogramSchema.parse(req.body ?? {})
-    return logHistogram(req.workspaceId!, input)
+    return guard(req, reply, 'logs', 'histogram', input, 'required', () => logHistogram(req.workspaceId!, input))
   })
 
-  app.get('/telemetry/logs/fields', { preHandler: read }, async (req) => {
-    return logFields(req.workspaceId!)
+  app.get('/telemetry/logs/fields', { preHandler: read }, async (req, reply) => {
+    return guard(req, reply, 'logs', 'fields', {}, 'none', () => logFields(req.workspaceId!))
   })
 
-  app.post('/telemetry/logs/facets', { preHandler: read }, async (req) => {
+  app.post('/telemetry/logs/facets', { preHandler: read }, async (req, reply) => {
     const input = logFacetsSchema.parse(req.body ?? {})
-    return logFacets(req.workspaceId!, input, input.size)
+    return guard(req, reply, 'logs', 'facets', input, 'required', () => logFacets(req.workspaceId!, input, input.size))
+  })
+
+  /**
+   * O7 — "has anything arrived since `from`". Stops at the first match (`terminate_after`), so its
+   * cost does not grow with the window and it is exempt from the range ceiling; `from` is still
+   * required and still has to parse.
+   */
+  app.post('/telemetry/logs/arrival', { preHandler: read }, async (req, reply) => {
+    const input = arrivalSchema.parse(req.body ?? {})
+    resolveAnchor(input.from, Date.now())
+    return guard(req, reply, 'logs', 'arrival', input, 'none', () => logArrival(req.workspaceId!, input))
   })
 
   /**
@@ -213,15 +266,21 @@ export async function telemetryRoutes(app: FastifyInstance): Promise<void> {
 
   // ---- T3: traces -----------------------------------------------------------------------
 
-  app.post('/telemetry/traces/search', { preHandler: read }, async (req) => {
+  app.post('/telemetry/traces/search', { preHandler: read }, async (req, reply) => {
     const input = traceSearchSchema.parse(req.body ?? {})
-    return searchTraces(req.workspaceId!, input)
+    return guard(req, reply, 'traces', 'search', input, 'required', () => searchTraces(req.workspaceId!, input), (r) => r.items.length)
+  })
+
+  app.post('/telemetry/traces/arrival', { preHandler: read }, async (req, reply) => {
+    const input = arrivalSchema.parse(req.body ?? {})
+    resolveAnchor(input.from, Date.now())
+    return guard(req, reply, 'traces', 'arrival', input, 'none', () => traceArrival(req.workspaceId!, input))
   })
 
   /** Services and operations seen in the trace store — the list page's pickers. */
-  app.get('/telemetry/traces/operations', { preHandler: read }, async (req) => {
+  app.get('/telemetry/traces/operations', { preHandler: read }, async (req, reply) => {
     const { service } = (req.query ?? {}) as { service?: string }
-    return traceOperations(req.workspaceId!, service)
+    return guard(req, reply, 'traces', 'operations', {}, 'none', () => traceOperations(req.workspaceId!, service))
   })
 
   /**
@@ -229,23 +288,49 @@ export async function telemetryRoutes(app: FastifyInstance): Promise<void> {
    * segment, but keeping the order explicit means a future `:traceId` pattern change
    * cannot silently shadow it.
    */
-  app.get('/telemetry/traces/service-edges', { preHandler: read }, async (req) => {
+  app.get('/telemetry/traces/service-edges', { preHandler: read }, async (req, reply) => {
     const input = serviceEdgeQuerySchema.parse(req.query ?? {})
-    return serviceEdges(req.workspaceId!, input)
+    // bounded by its sample size, so a range is optional — but one that is given must fit
+    return guard(req, reply, 'traces', 'service-edges', input, 'optional', () => serviceEdges(req.workspaceId!, input))
   })
 
-  app.get('/telemetry/traces/:traceId', { preHandler: read }, async (req) => {
+  app.get('/telemetry/traces/:traceId', { preHandler: read }, async (req, reply) => {
     const { traceId } = req.params as { traceId: string }
-    const trace = await getTrace(req.workspaceId!, traceId)
+    const trace = await guard(req, reply, 'traces', 'trace', {}, 'none', () => getTrace(req.workspaceId!, traceId))
     if (!trace) throw errors.notFound('trace', traceId)
     return trace
   })
 
   /** Correlated logs — the other half of "a log line links to its trace". */
-  app.get('/telemetry/traces/:traceId/logs', { preHandler: read }, async (req) => {
+  app.get('/telemetry/traces/:traceId/logs', { preHandler: read }, async (req, reply) => {
     const { traceId } = req.params as { traceId: string }
     const { spanId, limit } = traceLogsSchema.parse(req.query ?? {})
-    return logsForTrace(req.workspaceId!, traceId, spanId, limit)
+    return guard(req, reply, 'logs', 'trace-logs', {}, 'none', () => logsForTrace(req.workspaceId!, traceId, spanId, limit))
+  })
+
+  // ---- O7: events -----------------------------------------------------------------------
+  //
+  // `ibrahim-events` — alerts, deployments, audit entries and the agent lifecycle. Viewer +
+  // read:infra like every read here: the service timeline on /observe already shows audit
+  // entries to viewers, and §21 mirrors audit into the event store to be searchable.
+
+  app.post('/telemetry/events/search', { preHandler: read }, async (req, reply) => {
+    const input = logSearchSchema.parse(req.body ?? {})
+    return guard(req, reply, 'events', 'search', input, 'required', () => searchEvents(req.workspaceId!, input), (r) => r.items.length)
+  })
+
+  app.post('/telemetry/events/histogram', { preHandler: read }, async (req, reply) => {
+    const input = logHistogramSchema.parse(req.body ?? {})
+    return guard(req, reply, 'events', 'histogram', input, 'required', () => eventHistogram(req.workspaceId!, input))
+  })
+
+  app.post('/telemetry/events/facets', { preHandler: read }, async (req, reply) => {
+    const input = logFacetsSchema.parse(req.body ?? {})
+    return guard(req, reply, 'events', 'facets', input, 'required', () => eventFacets(req.workspaceId!, input, input.size))
+  })
+
+  app.get('/telemetry/events/fields', { preHandler: read }, async (req, reply) => {
+    return guard(req, reply, 'events', 'fields', {}, 'none', () => eventFields(req.workspaceId!))
   })
 
   // ---- T4: discovered services ----------------------------------------------------------

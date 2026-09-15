@@ -1,8 +1,9 @@
-# PLAN_7 T5 — the agent on every node, supervising Fluent Bit and the OTel Collector.
+# PLAN_7 T5 — the agent on every node.
 #
-# One container, three programs (see deploy/docker/Dockerfile): splitting the collectors
-# into sidecars would give them a lifecycle the agent does not control, and "the agent
-# supervises them" is the whole design (PLAN_7 D3).
+# One container, one binary, two processes (see agent-go/Dockerfile): the agent, and the
+# same file re-exec'd as `ibrahim-agent pipeline` doing pod logs and OTLP receive
+# (DATADOG_IMPLT_2 A3). Splitting the pipeline into a sidecar would give it a lifecycle the
+# agent does not control, and "the agent supervises it" is the whole design (PLAN_7 D3).
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -22,7 +23,8 @@ spec:
         # the config lives in the plane, so a ConfigMap change must still restart the
         # pod that reads it at startup (the URL and cluster name, not the collectors)
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
-        # our own stdout would otherwise become log lines about shipping log lines
+        # our pipeline excludes this pod by its log path; this keeps a Fluent Bit somebody
+        # else runs in the cluster from shipping our stdout as well
         fluentbit.io/exclude: "true"
         {{- with .Values.podAnnotations }}{{- toYaml . | nindent 8 }}{{- end }}
     spec:
@@ -47,7 +49,7 @@ spec:
                 secretKeyRef:
                   name: {{ include "ibrahim-agent.secretName" . }}
                   key: {{ .Values.ibrahim.existingSecretKey }}
-            # scopes the collector's k8sattributes processor to THIS node — without it
+            # scopes the pipeline's k8sattributes processors to THIS node — without it
             # every DaemonSet member lists every pod, and a big cluster melts its API server
             - name: KUBE_NODE_NAME
               valueFrom:
@@ -87,8 +89,9 @@ spec:
             - name: containerlogs
               mountPath: {{ .Values.hostPaths.containerLogs }}
               readOnly: true
-            # /var/log/containers is a tree of symlinks INTO /var/log/pods — mounting
-            # only the first gives Fluent Bit dangling links and no logs at all
+            # the pipeline tails /var/log/pods directly — that layout is where it reads the
+            # pod, namespace and container from. /var/log/containers is a tree of symlinks
+            # INTO it, so mounting only that one gives dangling links and no logs at all
             - name: podlogs
               mountPath: {{ .Values.hostPaths.podLogs }}
               readOnly: true
@@ -102,6 +105,18 @@ spec:
               mountPath: /var/lib/ibrahim
             - name: collectorconfig
               mountPath: /etc/ibrahim/collectors
+            {{- if .Values.journald.enabled }}
+            # journalctl in the image, the node's journal underneath it (values.yaml `journald`)
+            - name: journal
+              mountPath: /var/log/journal
+              readOnly: true
+            - name: runjournal
+              mountPath: /run/log/journal
+              readOnly: true
+            - name: machineid
+              mountPath: /etc/machine-id
+              readOnly: true
+            {{- end }}
       tolerations: {{- toYaml .Values.tolerations | nindent 8 }}
       {{- with .Values.nodeSelector }}
       nodeSelector: {{- toYaml . | nindent 8 }}
@@ -118,10 +133,20 @@ spec:
           hostPath: { path: {{ .Values.hostPaths.dockerContainers }}, type: DirectoryOrCreate }
         - name: hostproc
           hostPath: { path: /proc }
-        # the node's identity and its collectors' offset DBs. A hostPath, not emptyDir:
+        # the node's identity and its pipeline's checkpoints. A hostPath, not emptyDir:
         # a restarted pod must resume where it stopped tailing instead of re-shipping
         # every file it can see — and must keep the agent token it enrolled with.
         - name: state
           hostPath: { path: /var/lib/ibrahim, type: DirectoryOrCreate }
         - name: collectorconfig
           emptyDir: {}
+        {{- if .Values.journald.enabled }}
+        # no `type` on the two directories: a node keeps one or the other, and a check
+        # would refuse to schedule on the node that lacks it. The machine id always exists.
+        - name: journal
+          hostPath: { path: {{ .Values.hostPaths.journal }} }
+        - name: runjournal
+          hostPath: { path: {{ .Values.hostPaths.runJournal }} }
+        - name: machineid
+          hostPath: { path: {{ .Values.hostPaths.machineId }}, type: File }
+        {{- end }}

@@ -169,3 +169,40 @@ export async function verifyHandshake(
     .where(eq(infraNodeCredentials.id, credential.id))
   return { ok: true, credential }
 }
+
+// ---- self-test (DATADOG_IMPLT_2 O5) --------------------------------------------------------------
+
+/** What the agent signs to prove its credential: the node id and a fresh timestamp. */
+export const selftestMessage = (nodeId: string, ts: string): string => `ibrahim-selftest:${nodeId}:${ts}`
+
+const SELFTEST_SKEW_MS = 120_000
+
+export type SelftestFailure = 'stale' | 'no_credential' | 'credential_expired' | 'bad_signature'
+
+/**
+ * The check a freshly downloaded agent binary runs before it may replace the one that works:
+ * the state file's token authenticated the request, and this proves the private key beside it
+ * still matches the node's live credential. Read-only and harmless to replay, so a timestamp
+ * window is enough — it spends no nonce the running agent's socket handshake might need.
+ */
+export async function verifySelftestProof(
+  nodeId: string,
+  ts: string,
+  signature: string,
+): Promise<{ ok: true; credential: NodeCredentialRow } | { ok: false; reason: SelftestFailure }> {
+  if (Math.abs(Date.now() - Date.parse(ts)) > SELFTEST_SKEW_MS) return { ok: false, reason: 'stale' }
+  const credential = await activeCredential(nodeId)
+  if (!credential) return { ok: false, reason: 'no_credential' }
+  if (Date.parse(credential.expiresAt) < Date.now()) return { ok: false, reason: 'credential_expired' }
+  try {
+    const ok = edVerify(
+      null,
+      Buffer.from(selftestMessage(nodeId, ts), 'utf8'),
+      createPublicKey(credential.publicKey),
+      Buffer.from(signature, 'base64url'),
+    )
+    return ok ? { ok: true, credential } : { ok: false, reason: 'bad_signature' }
+  } catch {
+    return { ok: false, reason: 'bad_signature' }
+  }
+}

@@ -15,7 +15,15 @@ import { queryProxy } from '../query-proxy/service.js'
 import { createRedis } from '../../redis.js'
 import { runAnalyticsQuery } from '../analytics/execute.js'
 import { analyticsQuerySchema } from '../analytics/schemas.js'
-import { parseDuration, type AlertChannel, type AlertCondition, type AlertEscalation, type Operator } from './schemas.js'
+import {
+  parseDuration,
+  type AlertChannel,
+  type AlertCondition,
+  type AlertEscalation,
+  type CompositeAlertQuery,
+  type Operator,
+  type RuleEvalState,
+} from './schemas.js'
 
 /**
  * The analytics result cache lives in Redis, and an alert may be evaluated by
@@ -235,8 +243,27 @@ async function evaluateAnalyticsCheck(
   return ((current - previous) / Math.abs(previous)) * 100
 }
 
+/**
+ * O4 — a composite's value: how many member rules are firing, from their stored state.
+ * A paused member counts as not firing (its state is frozen at whatever it last was), and
+ * a member that no longer exists is an eval error rather than a silent "not firing" — an
+ * `and` over a deleted rule would otherwise never fire and never say why.
+ */
+async function evaluateCompositeCheck(workspaceId: string, query: CompositeAlertQuery): Promise<number> {
+  const rows = await db
+    .select({ id: alertRules.id, enabled: alertRules.enabled, evalState: alertRules.evalState })
+    .from(alertRules)
+    .where(and(eq(alertRules.workspaceId, workspaceId), inArray(alertRules.id, query.ruleIds)))
+  if (rows.length !== query.ruleIds.length) {
+    const found = new Set(rows.map((r) => r.id))
+    throw new Error(`member rule ${query.ruleIds.find((id) => !found.has(id))} no longer exists`)
+  }
+  return rows.filter((r) => r.enabled && (r.evalState as RuleEvalState).status === 'firing').length
+}
+
 export async function extractConditionValue(workspaceId: string, condition: AlertCondition): Promise<number> {
   const { query } = condition
+  if (query.kind === 'composite') return evaluateCompositeCheck(workspaceId, query)
   if (query.kind === 'metric') return extractMetricValue(workspaceId, query)
   // PLAN_5 K3: a Kubernetes check reads the platform's own cluster health and
   // resource cache, so like `metric` it needs no data source

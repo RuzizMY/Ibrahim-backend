@@ -2,7 +2,7 @@ import type { FastifyInstance, preHandlerHookHandler } from 'fastify'
 import { and, asc, desc, eq, lt, or, sql } from 'drizzle-orm'
 import { z } from 'zod'
 import { db } from '../../db/index.js'
-import { alertNotifications, alertRules, alerts } from '../../db/schema/alerts.js'
+import { alertNotifications, alertRules, alerts, alertTransitions } from '../../db/schema/alerts.js'
 import { writeAudit } from '../../lib/audit.js'
 import { errors } from '../../lib/errors.js'
 import { DEFAULT_LIMIT, MAX_LIMIT, decodeCursor, toPage } from '../../lib/pagination.js'
@@ -30,6 +30,7 @@ import {
 } from './schemas.js'
 import { cancelEscalation, removeAlertSchedule, syncAlertSchedule } from './scheduling.js'
 import { createAlertRule, validateRefs } from './create.js'
+import { listTransitions, recordTransitions } from './transitions.js'
 import { compareValue, extractConditionValue, loadAlert, loadRule, type AlertRow, type AlertRuleRow } from './service.js'
 
 /**
@@ -60,7 +61,7 @@ const previewBodySchema = z.object({
   condition: conditionSchema,
   template: z.string().max(20_000).optional(),
   labels: z.record(z.string().max(255)).default({}),
-  kind: z.enum(['fire', 'escalate', 'resolve']).default('fire'),
+  kind: z.enum(['fire', 'escalate', 'resolve', 'warn']).default('fire'),
 })
 
 const listAlertsQuerySchema = z.object({
@@ -102,6 +103,8 @@ const serializeRule = (row: AlertRuleRow) => {
       lastEvaluatedAt: state.lastEvaluatedAt ?? null,
       lastError: state.lastError ?? null,
       activeAlertId: state.activeAlertId ?? null,
+      /** O4 — the incident case repeated firings append to, while it is open */
+      incidentCaseId: state.incidentCaseId ?? null,
     },
     createdBy: row.createdBy,
     createdAt: row.createdAt,
@@ -197,6 +200,7 @@ export async function alertRoutes(app: FastifyInstance): Promise<void> {
       (body.condition ?? existing.condition) as AlertCondition,
       (body.channels ?? existing.channels ?? []) as AlertChannel[],
       (body.escalation !== undefined ? body.escalation : existing.escalation) as AlertEscalation | null,
+      id,
     )
     if (Object.keys(body).length === 0) return serializeRule(existing)
     const [row] = await db
@@ -213,6 +217,23 @@ export async function alertRoutes(app: FastifyInstance): Promise<void> {
   app.delete('/alert-rules/:id', { preHandler: write }, async (req, reply) => {
     const { id } = req.params as { id: string }
     await loadRule(req.workspaceId!, id)
+    // O4 — a composite over a deleted rule can never be decided again; refuse and name it,
+    // the way a data source in use is refused (§5.2)
+    const composites = (
+      await db
+        .select({ id: alertRules.id, name: alertRules.name, condition: alertRules.condition })
+        .from(alertRules)
+        .where(eq(alertRules.workspaceId, req.workspaceId!))
+    ).filter((r) => {
+      const query = (r.condition as AlertCondition).query
+      return query.kind === 'composite' && query.ruleIds.includes(id)
+    })
+    if (composites.length) {
+      throw errors.conflict(
+        'rule_in_use',
+        `Used by composite rule${composites.length === 1 ? '' : 's'}: ${composites.map((c) => c.name).join(', ')}`,
+      )
+    }
     await removeAlertSchedule(id).catch(() => {})
     // instances + their notification log go with the rule
     const ruleAlerts = await db.select({ id: alerts.id }).from(alerts).where(eq(alerts.ruleId, id))
@@ -220,10 +241,21 @@ export async function alertRoutes(app: FastifyInstance): Promise<void> {
       await cancelEscalation(a.id)
       await db.delete(alertNotifications).where(eq(alertNotifications.alertId, a.id))
     }
+    // warn deliveries have no alert — they hang off the rule (O4)
+    await db.delete(alertNotifications).where(eq(alertNotifications.ruleId, id))
+    await db.delete(alertTransitions).where(eq(alertTransitions.ruleId, id))
     await db.delete(alerts).where(eq(alerts.ruleId, id))
     await db.delete(alertRules).where(and(eq(alertRules.id, id), eq(alertRules.workspaceId, req.workspaceId!)))
     await audit(req, 'alert_rule.delete', 'alert_rule', id)
     return reply.status(204).send()
+  })
+
+  // O4 — how the rule's status changed over time, newest first
+  app.get('/alert-rules/:id/transitions', { preHandler: read }, async (req) => {
+    const { id } = req.params as { id: string }
+    const { limit } = z.object({ limit: z.coerce.number().int().min(1).max(500).default(100) }).parse(req.query)
+    await loadRule(req.workspaceId!, id)
+    return { items: await listTransitions(req.workspaceId!, id, limit) }
   })
 
   // §9.2: evaluate immediately — no state change, no notifications
@@ -346,8 +378,12 @@ export async function alertRoutes(app: FastifyInstance): Promise<void> {
     if (state.activeAlertId === id) {
       await db
         .update(alertRules)
-        .set({ evalState: { ...state, status: 'ok', activeAlertId: null, pendingSince: null } })
+        .set({ evalState: { ...state, status: 'ok', activeAlertId: null, pendingSince: null, warnNotified: false } })
         .where(eq(alertRules.id, rule.id))
+      // a person resolved it: nothing was measured, so the transition carries no value
+      await recordTransitions(rule, [
+        { from: state.status ?? 'firing', to: 'ok', value: null, threshold: alert.threshold, alertId: id },
+      ])
     }
     await audit(req, 'alert.resolve', 'alert', id, body.note ? { note: body.note } : undefined)
     return serializeAlert(resolved)

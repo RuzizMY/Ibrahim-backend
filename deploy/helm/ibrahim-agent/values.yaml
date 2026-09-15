@@ -3,7 +3,7 @@
 # What is deliberately NOT here: log sources, parsers, filters, exporters. The plane
 # owns the collector config and renders it per node (T1); this chart's job is to get an
 # enrolled agent onto every node with the permissions and mounts it needs. Anything you
-# would put in a fluent-bit.conf belongs in Ibrahim, not in these values.
+# would put in a collector config belongs in Ibrahim, not in these values.
 
 ibrahim:
   # Base URL of the API, including the /api/v1 prefix.
@@ -34,10 +34,20 @@ ibrahim:
   # OTLP receive for apps in this cluster. Off by default: switching it on binds the
   # collector to the node (hostPort) rather than loopback, which is a real widening of
   # what can reach it. Turn it on from Ibrahim once you want in-cluster tracing.
+  #
+  # This is the one platform where Ibrahim does NOT turn OTLP on at enrollment (Linux,
+  # Windows and Docker hosts get it on loopback by default since agent 2.6.0).
   otlp:
     enabled: false
     grpcPort: 4317
     httpPort: 4318
+
+# Mount the node's systemd journal so a `journald` log source (kubelet, containerd, sshd)
+# can read it. Off by default: the auto-created source is pod logs, and the journal is
+# host-wide — it is a real widening of what this pod can read, so it is asked for.
+# The image carries `journalctl`; the journal itself comes from the node.
+journald:
+  enabled: false
 
 image:
   repository: ghcr.io/ibrahim/agent
@@ -86,6 +96,12 @@ hostPaths:
   containerLogs: /var/log/containers
   podLogs: /var/log/pods
   dockerContainers: /var/lib/docker/containers
+  # journald only (see `journald.enabled`). The persistent journal, the volatile one a
+  # node without persistent storage writes instead, and the machine id journalctl uses to
+  # pick the node's own journal files out of the directory.
+  journal: /var/log/journal
+  runJournal: /run/log/journal
+  machineId: /etc/machine-id
 
 podAnnotations: {}
 podLabels: {}

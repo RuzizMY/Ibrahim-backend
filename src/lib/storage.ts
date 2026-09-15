@@ -7,6 +7,7 @@ import {
   DeleteObjectCommand,
   GetObjectCommand,
   HeadObjectCommand,
+  ListObjectsV2Command,
   PutObjectCommand,
   S3Client,
   UploadPartCommand,
@@ -32,6 +33,25 @@ export function s3Configured(): boolean {
   return Boolean(config.S3_ENDPOINT && config.S3_ACCESS_KEY && config.S3_SECRET_KEY)
 }
 
+/**
+ * The platform bucket's signing region: `S3_REGION`, else the region named in an AWS endpoint
+ * host (`s3.<region>.amazonaws.com` / `s3-<region>…` / `s3.dualstack.<region>…`), else
+ * `us-east-1` — what MinIO and most S3-compatible stores accept. Every client of the
+ * platform's S3_* configuration signs with this; a hardcoded `us-east-1` made AWS refuse
+ * every request against a bucket anywhere else.
+ */
+export function platformS3Region(): string {
+  if (config.S3_REGION) return config.S3_REGION
+  try {
+    const host = new URL(config.S3_ENDPOINT ?? '').hostname
+    const m = /^(?:[^.]+\.)?s3[.-](?:dualstack\.)?([a-z]{2}(?:-[a-z]+)+-\d)\.amazonaws\.com(?:\.cn)?$/.exec(host)
+    if (m) return m[1]!
+  } catch {
+    /* not a URL — fall through */
+  }
+  return 'us-east-1'
+}
+
 export function s3(): S3Client {
   if (!s3Configured()) {
     throw new AppError('s3_not_configured', 'Object storage requires S3_ENDPOINT/S3_ACCESS_KEY/S3_SECRET_KEY', 503)
@@ -39,7 +59,7 @@ export function s3(): S3Client {
   if (!client) {
     client = new S3Client({
       endpoint: config.S3_ENDPOINT,
-      region: 'us-east-1',
+      region: platformS3Region(),
       forcePathStyle: true, // minio
       credentials: { accessKeyId: config.S3_ACCESS_KEY!, secretAccessKey: config.S3_SECRET_KEY! },
     })
@@ -131,6 +151,46 @@ export async function signedPutUrl(key: string, contentType: string, expiresIn =
     new PutObjectCommand({ Bucket: config.S3_BUCKET, Key: key, ContentType: contentType }),
     { expiresIn },
   )
+}
+
+/**
+ * The "directories" directly under `prefix` (S3 CommonPrefixes with a `/` delimiter),
+ * each returned with the trailing slash. Pages through the whole listing.
+ */
+export async function listPrefixes(prefix: string): Promise<string[]> {
+  const out: string[] = []
+  let token: string | undefined
+  do {
+    const res = await s3().send(
+      new ListObjectsV2Command({ Bucket: config.S3_BUCKET, Prefix: prefix, Delimiter: '/', ContinuationToken: token }),
+    )
+    for (const p of res.CommonPrefixes ?? []) if (p.Prefix) out.push(p.Prefix)
+    token = res.IsTruncated ? res.NextContinuationToken : undefined
+  } while (token)
+  return out
+}
+
+/** Read a small object whole. Null when it does not exist; refuses one past `maxBytes`. */
+export async function getObjectBuffer(key: string, maxBytes: number): Promise<Buffer | null> {
+  let stream: Readable
+  try {
+    stream = await getObjectStream(key)
+  } catch (err) {
+    const name = (err as { name?: string }).name
+    if (name === 'NoSuchKey' || name === 'NotFound') return null
+    throw err
+  }
+  const chunks: Buffer[] = []
+  let size = 0
+  for await (const chunk of stream) {
+    size += (chunk as Buffer).length
+    if (size > maxBytes) {
+      stream.destroy()
+      throw new AppError('object_too_large', `${key} is larger than ${maxBytes} bytes`, 502)
+    }
+    chunks.push(chunk as Buffer)
+  }
+  return Buffer.concat(chunks)
 }
 
 export async function deleteObject(key: string): Promise<void> {

@@ -41,6 +41,8 @@ import { reconcileK8sSchedulers, runK8sTick } from './modules/k8s/scheduling.js'
 import { closeK8sSync } from './modules/k8s/watch.js'
 import { sweepStaleNodes } from './modules/infra/service.js'
 import { expireStaleCommands } from './modules/infra/command-service.js'
+import { tickAgentRollouts } from './modules/infra/rollouts.js'
+import { closeAgentEvents } from './modules/infra/agent-events.js'
 import { reconcilePipelineSchedulers } from './modules/pipelines/scheduling.js'
 import { closeRemediationEngine } from './modules/remediation/engine.js'
 import { processRemediationRun } from './modules/remediation/runner.js'
@@ -112,6 +114,18 @@ workers.push(
     const timedOut = await expireStaleCommands()
     return { offlined, timedOut }
   }),
+)
+
+// DATADOG_IMPLT_2 O5: agent rollouts. Concurrency 1 and a per-rollout Redis lock — the tick
+// issues upgrade commands, and two overlapping ticks must never start one stage twice. Its own
+// Redis connection: issueCommand publishes to the agent socket fan-out.
+let rolloutRedis: ReturnType<typeof createRedis> | null = null
+workers.push(
+  createWorker(
+    'agent-rollout-ticks',
+    async () => tickAgentRollouts((rolloutRedis ??= createRedis('agent-rollouts'))),
+    { concurrency: 1 },
+  ),
 )
 
 if (has('workflow')) {
@@ -266,9 +280,11 @@ for (const signal of ['SIGINT', 'SIGTERM'] as const) {
     closeSheddingController()
     closeK8sSync()
     closeTelemetryTail()
+    closeAgentEvents()
     closeTelemetryDiscovery()
     closeAssistantIndexer()
     closeAssistantActions()
+    rolloutRedis?.disconnect()
     await closeAllPools()
     await closeQueues()
     await closeDb()

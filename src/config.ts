@@ -21,6 +21,13 @@ const envFlag = (fallback: boolean) =>
     .optional()
     .transform((v) => (v === undefined || v === '' ? fallback : /^(1|true|yes|on)$/i.test(v)))
 
+/** An Elasticsearch retention duration (`30d`, `12h`), or blank for keep-forever. */
+const RETENTION_RE = /^\d+(d|h|m|s)$/
+const esRetention = z
+  .string()
+  .transform((v) => v.trim())
+  .refine((v) => v === '' || RETENTION_RE.test(v), 'an ES duration like 30d or 12h, or blank to keep forever')
+
 const envSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   PORT: z.coerce.number().default(3000),
@@ -58,6 +65,12 @@ const envSchema = z.object({
   S3_ACCESS_KEY: z.string().optional(),
   S3_SECRET_KEY: z.string().optional(),
   S3_BUCKET: z.string().default('ibrahim'),
+  /**
+   * SigV4 signing region of the platform bucket. Unset = read it off an AWS endpoint
+   * (`https://s3.ap-southeast-5.amazonaws.com`), else `us-east-1`, which MinIO accepts.
+   * A wrong region is a hard refusal from AWS, not a slow path.
+   */
+  S3_REGION: z.string().optional(),
   VAULT_MASTER_KEY: z.string().optional(),
   VAULT_MASTER_KEY_PREVIOUS: z.string().optional(),
   VAULT_KEY_VERSION: z.coerce.number().int().min(1).default(1),
@@ -69,6 +82,8 @@ const envSchema = z.object({
   /** PLAN_10 Phase 3 — same override seam for the slack / whatsapp senders */
   SLACK_API_BASE: z.string().default('https://slack.com/api'),
   WHATSAPP_API_BASE: z.string().default('https://graph.facebook.com/v20.0'),
+  /** DATADOG_IMPLT_2 O4 — PagerDuty Events API v2; overridable so tests can point it at a stub */
+  PAGERDUTY_EVENTS_URL: z.string().default('https://events.pagerduty.com/v2/enqueue'),
   WORKFLOW_MAX_OUTPUT_BYTES: z.coerce.number().int().default(256 * 1024),
   /**
    * WORKFLOW_DAG W3 — a task output past WORKFLOW_MAX_OUTPUT_BYTES spills to
@@ -351,6 +366,12 @@ const envSchema = z.object({
   INFRA_AGENT_WS_MAX_PAYLOAD_BYTES: z.coerce.number().int().min(1024).default(2 * 1024 * 1024),
   /** outbound buffer ceiling before the socket is dropped rather than buffered into the heap */
   INFRA_AGENT_WS_MAX_BUFFER_BYTES: z.coerce.number().int().min(1024).default(4 * 1024 * 1024),
+  /** DATADOG_IMPLT_2 O5: how often running agent rollouts are advanced */
+  AGENT_ROLLOUT_TICK_MS: z.coerce.number().int().min(1000).default(15_000),
+  /** oldest agent that can upgrade itself — anything below has no `agent-upgrade` handler */
+  AGENT_UPGRADE_MIN_VERSION: z.string().default('2.5.0'),
+  /** presigned binary URL lifetime inside an `agent-upgrade` command */
+  AGENT_RELEASE_URL_TTL_SECONDS: z.coerce.number().int().min(60).max(24 * 3600).default(900),
   /** PLAN_2 P5: fleet shedding tick interval — the per-node dwell timers do the real pacing */
   SHEDDING_TICK_SECONDS: z.coerce.number().int().min(5).max(3600).default(30),
   /** a metric point older than this is "no data" — the controller idles rather than shedding blind */
@@ -393,6 +414,20 @@ const envSchema = z.object({
   INGEST_INLINE: envFlag(process.env.NODE_ENV !== 'production'),
   /** port the standalone ingest entrypoint binds — 4318 is the OTLP/HTTP convention */
   INGEST_PORT: z.coerce.number().default(4318),
+  /**
+   * DATADOG_IMPLT_2 O1: the OTLP/gRPC receiver, started by the ingest process (and by
+   * the API process while INGEST_INLINE is on). 4317 is the OTLP/gRPC convention.
+   */
+  INGEST_GRPC_ENABLED: envFlag(true),
+  INGEST_GRPC_PORT: z.coerce.number().int().min(0).max(65535).default(4317),
+  /** PEM paths; both or neither. Without them the receiver is plaintext behind a TLS proxy */
+  INGEST_GRPC_TLS_CERT: z.string().optional(),
+  INGEST_GRPC_TLS_KEY: z.string().optional(),
+  /**
+   * Public OTLP/gRPC endpoint shown to exporters. Blank = the ingest host on
+   * INGEST_GRPC_PORT; a proxy that terminates gRPC elsewhere sets it explicitly.
+   */
+  TELEMETRY_INGEST_GRPC_URL: z.string().default(''),
   /** queue depth past which ingest answers 429 + Retry-After instead of enqueuing */
   TELEMETRY_QUEUE_MAX: z.coerce.number().int().min(100).default(50_000),
   /** documents per queue job — a larger POST is split across several jobs */
@@ -418,6 +453,58 @@ const envSchema = z.object({
    * 0 disables the tail entirely.
    */
   TELEMETRY_TAIL_MAX_PER_SECOND: z.coerce.number().int().min(0).default(50),
+  // ---- DATADOG_IMPLT_2 O2: ingest guards ---------------------------------------------
+  /**
+   * Refuse over-limit ingest with 429. Off by default — release 1 ships the counters,
+   * the settings page and the "would have refused" tally; release 2 turns this on
+   * (the counters-before-enforcement rule, MULTI_TENANT T1.6).
+   */
+  TELEMETRY_ENFORCE_LIMITS: envFlag(false),
+  /** defaults for a workspace whose `workspace_limits` column is null. 0 = unlimited */
+  TELEMETRY_DEFAULT_BYTES_PER_DAY: z.coerce.number().int().min(0).default(10 * 1024 ** 3),
+  TELEMETRY_DEFAULT_RECORDS_PER_SECOND: z.coerce.number().int().min(0).default(20_000),
+  /** bytes/s has no per-workspace column: it protects the ingest process, not a plan */
+  TELEMETRY_DEFAULT_BYTES_PER_SECOND: z.coerce.number().int().min(0).default(32 * 1024 ** 2),
+  TELEMETRY_DEFAULT_METRIC_SERIES_PER_DAY: z.coerce.number().int().min(0).default(100_000),
+  /** a token bucket holds this many seconds of the rate, so a burst after idle is not refused */
+  TELEMETRY_RATE_BURST_SECONDS: z.coerce.number().int().min(1).max(3600).default(10),
+  /** attribute bounds per document: excess keys dropped, long values clipped, both named in `_truncated` */
+  TELEMETRY_MAX_ATTRIBUTES: z.coerce.number().int().min(8).default(128),
+  TELEMETRY_MAX_ATTRIBUTE_BYTES: z.coerce.number().int().min(64).default(8 * 1024),
+  /** metric names tracked per workspace per day; names past it share one `__overflow__` estimate */
+  TELEMETRY_CARDINALITY_MAX_METRICS: z.coerce.number().int().min(10).default(2_000),
+  /** a label needs at least this many distinct values before it is proposed for dropping */
+  TELEMETRY_CARDINALITY_SUSPECT_MIN: z.coerce.number().int().min(2).default(100),
+  /** how long a process trusts its copy of a workspace's limits and drop rules */
+  TELEMETRY_LIMITS_CACHE_MS: z.coerce.number().int().min(0).default(30_000),
+  /**
+   * DATADOG_IMPLT_2 O7 — the query guard. A telemetry search / histogram / facet request must
+   * carry a time range no wider than its signal's ceiling; each workspace runs at most
+   * TELEMETRY_QUERY_CONCURRENCY reads at once; every Elasticsearch read is bounded by the timeout.
+   */
+  TELEMETRY_QUERY_MAX_RANGE_LOGS: z.string().regex(/^\d+(s|m|h|d|w)$/).default('7d'),
+  TELEMETRY_QUERY_MAX_RANGE_TRACES: z.string().regex(/^\d+(s|m|h|d|w)$/).default('7d'),
+  TELEMETRY_QUERY_MAX_RANGE_EVENTS: z.string().regex(/^\d+(s|m|h|d|w)$/).default('90d'),
+  TELEMETRY_QUERY_TIMEOUT_MS: z.coerce.number().int().min(1000).default(30_000),
+  TELEMETRY_QUERY_CONCURRENCY: z.coerce.number().int().min(1).default(8),
+  // ---- DATADOG_IMPLT_2 O3: retention + sampling -------------------------------------
+  /**
+   * Data stream lifecycle retention per signal (Elasticsearch ≥ 8.14). An ES duration —
+   * `30d`, `12h` — or blank to keep forever. Applied to the index templates AND to
+   * streams that already exist, because a template change never reaches an existing one.
+   */
+  TELEMETRY_RETENTION_LOGS: esRetention.default('30d'),
+  TELEMETRY_RETENTION_TRACES: esRetention.default('14d'),
+  TELEMETRY_RETENTION_METRICS: esRetention.default('90d'),
+  EVENTS_RETENTION: esRetention.default('90d'),
+  /**
+   * O3b: the log retention tiers a workspace can be placed on (`workspace_limits.log_retention_tier`).
+   * Each is one `ibrahim-logs-<tier>` stream with that retention — bounded, never a stream per tenant.
+   */
+  TELEMETRY_LOG_RETENTION_TIERS: z
+    .string()
+    .default('7d,30d,90d')
+    .refine((v) => v.split(',').every((t) => !t.trim() || RETENTION_RE.test(t.trim())), 'tiers are ES durations, e.g. 7d,30d,90d'),
   /**
    * PLAN_7 T4 — how often the discovery window is drained into `telemetry_services`,
    * and (in the ingest worker) how long one observed service is suppressed before it
@@ -532,3 +619,21 @@ export const bindHost = config.HOST ?? (isProd ? '0.0.0.0' : '127.0.0.1')
  */
 export const telemetryIngestUrl = (): string =>
   `${(config.TELEMETRY_INGEST_URL || config.PUBLIC_URL).replace(/\/$/, '')}/api/v1`
+
+/**
+ * DATADOG_IMPLT_2 O1 — the OTLP/gRPC endpoint an exporter dials, or null when the
+ * receiver is off. Derived from the ingest host unless set: the scheme follows OUR
+ * listener (TLS configured ⇒ https), not PUBLIC_URL's, because a plaintext receiver
+ * advertised as https is an exporter that can never connect.
+ */
+export const telemetryIngestGrpcUrl = (): string | null => {
+  if (!config.INGEST_GRPC_ENABLED) return null
+  if (config.TELEMETRY_INGEST_GRPC_URL) return config.TELEMETRY_INGEST_GRPC_URL.replace(/\/$/, '')
+  try {
+    const host = new URL(config.TELEMETRY_INGEST_URL || config.PUBLIC_URL).hostname
+    const scheme = config.INGEST_GRPC_TLS_CERT ? 'https' : 'http'
+    return `${scheme}://${host}:${config.INGEST_GRPC_PORT}`
+  } catch {
+    return null
+  }
+}

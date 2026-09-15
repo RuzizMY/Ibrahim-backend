@@ -1,3 +1,4 @@
+import { sql } from 'drizzle-orm'
 import { index, integer, jsonb, pgEnum, pgSchema, pgTable, text, timestamp, uniqueIndex, uuid } from 'drizzle-orm/pg-core'
 // bare-package import only: drizzle-kit loads schema files via CJS require and
 // cannot resolve relative ".js" ESM specifiers — do not import app code here
@@ -21,7 +22,9 @@ const updatedAt = () =>
     .defaultNow()
     .$onUpdateFn(() => new Date().toISOString())
 
-export const infraNodeStatusEnum = dbSchema.enum('infra_node_status', ['online', 'offline', 'degraded'])
+// `upgrading` (DATADOG_IMPLT_2 O5): between an `agent-upgrade` command and the node's first
+// heartbeat on the new version. Kept by the heartbeat while the reported version is unchanged.
+export const infraNodeStatusEnum = dbSchema.enum('infra_node_status', ['online', 'offline', 'degraded', 'upgrading'])
 
 export const infraNodes = dbSchema.table(
   'infra_nodes',
@@ -298,4 +301,92 @@ export const infraNodePolicy = dbSchema.table(
     updatedAt: updatedAt(),
   },
   (t) => [uniqueIndex('infra_node_policy_node_idx').on(t.nodeId)],
+)
+
+// ---- DATADOG_IMPLT_2 O5: agent upgrades with staged rollout ---------------------------------
+//
+// A rollout upgrades a workspace's Fleet Agents to one release in stages (default 5 → 25 →
+// 50 → 100 % of the eligible nodes), advancing only when every node of a stage is on the
+// new version and has heartbeated healthily for `soakMinutes`. More than `maxFailures`
+// failures pauses it. The release manifest and its signature are snapshotted at creation,
+// so what ships at stage four is byte-for-byte what the admin approved at stage one.
+
+export const agentRolloutStatusEnum = dbSchema.enum('agent_rollout_status', [
+  'running',
+  'paused',
+  'completed',
+  /** the snapshotted release could no longer be served (signature or object gone) */
+  'failed',
+  'cancelled',
+])
+
+export const agentRolloutNodeStatusEnum = dbSchema.enum('agent_rollout_node_status', [
+  'pending',
+  /** command issued; waiting for a heartbeat on the target version */
+  'upgrading',
+  'applied',
+  'failed',
+  /** the new binary could not complete its check and the agent restored the previous one */
+  'rolled_back',
+  /** not touched — offline when its stage came, or `agent-upgrade` not in its policy; see `error` */
+  'skipped',
+])
+
+export const agentRollouts = dbSchema.table(
+  'agent_rollouts',
+  {
+    id: id(),
+    workspaceId: uuid('workspace_id').notNull(),
+    /** exactly the version string the agent reports, e.g. `2.5.0-go` */
+    targetVersion: text('target_version').notNull(),
+    /** the signed release manifest as read at creation — { version, createdAt, artifacts[] } */
+    manifest: jsonb('manifest').notNull(),
+    /** `ed25519:<base64url>` over canonicalJson(manifest), by the platform release key */
+    manifestSignature: text('manifest_signature').notNull(),
+    /** cumulative percentages of the eligible nodes, ascending, ending at 100 */
+    stages: jsonb('stages').notNull().default([5, 25, 50, 100]),
+    soakMinutes: integer('soak_minutes').notNull().default(10),
+    maxFailures: integer('max_failures').notNull().default(0),
+    /** per node: no heartbeat on the target version within this window is a failure */
+    upgradeTimeoutSeconds: integer('upgrade_timeout_seconds').notNull().default(300),
+    status: agentRolloutStatusEnum('status').notNull().default('running'),
+    /** index into `stages` of the stage currently being upgraded or soaked */
+    currentStage: integer('current_stage').notNull().default(0),
+    /** why it paused / failed / was cancelled — shown on the Updates tab */
+    statusReason: text('status_reason'),
+    createdBy: uuid('created_by'),
+    completedAt: timestamp('completed_at', { withTimezone: true, mode: 'string' }),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (t) => [
+    index('agent_rollouts_ws_created_idx').on(t.workspaceId, t.createdAt),
+    // one live rollout per workspace: two would race each other for the same nodes
+    uniqueIndex('agent_rollouts_ws_active_idx')
+      .on(t.workspaceId)
+      .where(sql`${t.status} in ('running', 'paused')`),
+  ],
+)
+
+export const agentRolloutNodes = dbSchema.table(
+  'agent_rollout_nodes',
+  {
+    id: id(),
+    rolloutId: uuid('rollout_id').notNull(),
+    workspaceId: uuid('workspace_id').notNull(),
+    nodeId: uuid('node_id').notNull(),
+    fromVersion: text('from_version'),
+    stage: integer('stage').notNull(),
+    status: agentRolloutNodeStatusEnum('status').notNull().default('pending'),
+    /** the `agent-upgrade` command that moved this node */
+    commandId: uuid('command_id'),
+    error: text('error'),
+    startedAt: timestamp('started_at', { withTimezone: true, mode: 'string' }),
+    appliedAt: timestamp('applied_at', { withTimezone: true, mode: 'string' }),
+    updatedAt: updatedAt(),
+  },
+  (t) => [
+    uniqueIndex('agent_rollout_nodes_rollout_node_idx').on(t.rolloutId, t.nodeId),
+    index('agent_rollout_nodes_node_idx').on(t.nodeId, t.updatedAt),
+  ],
 )

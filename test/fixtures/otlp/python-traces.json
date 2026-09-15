@@ -1,0 +1,122 @@
+{
+  "resourceSpans": [
+    {
+      "resource": {
+        "attributes": [
+          {
+            "key": "telemetry.sdk.language",
+            "value": {
+              "stringValue": "python"
+            }
+          },
+          {
+            "key": "telemetry.sdk.name",
+            "value": {
+              "stringValue": "opentelemetry"
+            }
+          },
+          {
+            "key": "telemetry.sdk.version",
+            "value": {
+              "stringValue": "1.44.0"
+            }
+          },
+          {
+            "key": "service.instance.id",
+            "value": {
+              "stringValue": "33a31f34-1d99-4db5-871f-6e6ec0637bf1"
+            }
+          },
+          {
+            "key": "service.name",
+            "value": {
+              "stringValue": "orders-litestar"
+            }
+          },
+          {
+            "key": "deployment.environment",
+            "value": {
+              "stringValue": "staging"
+            }
+          }
+        ]
+      },
+      "scopeSpans": [
+        {
+          "scope": {
+            "name": "litestar.middleware",
+            "version": "2.12.0"
+          },
+          "spans": [
+            {
+              "traceId": "LY+RntgR1wyEOAlldesoHA==",
+              "spanId": "gkATCg9sMy4=",
+              "parentSpanId": "sKnwOXVy+/A=",
+              "name": "SELECT orders",
+              "kind": "SPAN_KIND_CLIENT",
+              "startTimeUnixNano": "1786421460003000000",
+              "endTimeUnixNano": "1786421460020000000",
+              "attributes": [
+                {
+                  "key": "db.system",
+                  "value": {
+                    "stringValue": "postgresql"
+                  }
+                }
+              ],
+              "events": [
+                {
+                  "timeUnixNano": "1786421460009000000",
+                  "name": "retry",
+                  "attributes": [
+                    {
+                      "key": "attempt",
+                      "value": {
+                        "intValue": "2"
+                      }
+                    }
+                  ]
+                }
+              ],
+              "status": {
+                "message": "timeout",
+                "code": "STATUS_CODE_ERROR"
+              },
+              "flags": 256
+            },
+            {
+              "traceId": "LY+RntgR1wyEOAlldesoHA==",
+              "spanId": "sKnwOXVy+/A=",
+              "name": "GET /orders/{order_id}",
+              "kind": "SPAN_KIND_SERVER",
+              "startTimeUnixNano": "1786421460000000000",
+              "endTimeUnixNano": "1786421460025000000",
+              "attributes": [
+                {
+                  "key": "http.route",
+                  "value": {
+                    "stringValue": "/orders/{order_id}"
+                  }
+                },
+                {
+                  "key": "http.response.status_code",
+                  "value": {
+                    "intValue": "200"
+                  }
+                },
+                {
+                  "key": "cached",
+                  "value": {
+                    "boolValue": true
+                  }
+                }
+              ],
+              "status": {},
+              "flags": 256
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

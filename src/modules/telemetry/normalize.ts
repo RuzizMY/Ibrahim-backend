@@ -1,5 +1,6 @@
 import { config } from '../../config.js'
 import { parseLine } from './parsers.js'
+import { rawLogRecordSchema } from './schemas.js'
 import type {
   LogDocument,
   LogFormat,
@@ -51,11 +52,77 @@ function severityFromNumber(n: number): Severity | null {
   return 'FATAL'
 }
 
+// ---- attribute bounds (DATADOG_IMPLT_2 O2) ----------------------------------------------------
+
+/** Names what `boundAttributes` shortened or removed — never silently. */
+export const TRUNCATED_KEY = '_truncated'
+const MAX_TRUNCATED_NAMES = 64
+
+/**
+ * At most TELEMETRY_MAX_ATTRIBUTES keys and TELEMETRY_MAX_ATTRIBUTE_BYTES per value.
+ * ES `flattened` already stops a mapping explosion; this bounds DOCUMENT size, which is
+ * what one client with a 2 MB stack trace in an attribute would otherwise blow up.
+ *
+ * Deterministic and always on — it refuses nothing, so the counters-before-enforcement
+ * rule does not apply. Keys past the cap are dropped in insertion order, an oversized
+ * value is clipped at a UTF-8 boundary (an object/array becomes its clipped JSON), and
+ * every affected key is listed in `_truncated`. An input needing no change is returned
+ * as-is, without a copy.
+ */
+export function boundAttributes(attrs: Record<string, unknown>): Record<string, unknown> {
+  const maxKeys = config.TELEMETRY_MAX_ATTRIBUTES
+  const maxBytes = config.TELEMETRY_MAX_ATTRIBUTE_BYTES
+  const keys = Object.keys(attrs)
+  if (keys.length <= maxKeys && !keys.some((key) => oversize(attrs[key], maxBytes))) return attrs
+
+  const out: Record<string, unknown> = {}
+  const truncated: string[] = []
+  let kept = 0
+  for (const key of keys) {
+    if (key === TRUNCATED_KEY) continue
+    if (kept >= maxKeys) {
+      truncated.push(key)
+      continue
+    }
+    kept++
+    const value = attrs[key]
+    if (oversize(value, maxBytes)) {
+      out[key] = clipUtf8(typeof value === 'string' ? value : JSON.stringify(value), maxBytes)
+      truncated.push(key)
+    } else {
+      out[key] = value
+    }
+  }
+  out[TRUNCATED_KEY] =
+    truncated.length > MAX_TRUNCATED_NAMES
+      ? [...truncated.slice(0, MAX_TRUNCATED_NAMES), `+${truncated.length - MAX_TRUNCATED_NAMES} more`]
+      : truncated
+  return out
+}
+
+function oversize(value: unknown, maxBytes: number): boolean {
+  // one UTF-16 unit is at most 3 UTF-8 bytes, so a short string needs no byte count
+  if (typeof value === 'string') return value.length * 3 > maxBytes && Buffer.byteLength(value) > maxBytes
+  if (value !== null && typeof value === 'object') {
+    const json = JSON.stringify(value)
+    return json !== undefined && json.length * 3 > maxBytes && Buffer.byteLength(json) > maxBytes
+  }
+  return false
+}
+
+function clipUtf8(text: string, maxBytes: number): string {
+  const buf = Buffer.from(text, 'utf8')
+  if (buf.length <= maxBytes) return text
+  // a cut through a multi-byte character decodes to U+FFFD — drop it rather than store it
+  return buf.subarray(0, maxBytes).toString('utf8').replace(/�+$/, '')
+}
+
 /** Normalized once, at ingest. The raw value survives at `attributes.rawSeverity` (§4). */
 export function normalizeSeverity(raw: unknown): Severity {
   if (typeof raw === 'number') return severityFromNumber(raw) ?? 'INFO'
   if (typeof raw !== 'string' || !raw) return 'INFO'
-  const key = raw.trim().toLowerCase()
+  // proto3 JSON writes the enum NAME (`SEVERITY_NUMBER_WARN2`); the band is the word after it
+  const key = raw.trim().toLowerCase().replace(/^severity_number_/, '')
   if (SEVERITY_ALIASES[key]) return SEVERITY_ALIASES[key]
   const numeric = Number(key)
   if (Number.isFinite(numeric)) return severityFromNumber(numeric) ?? 'INFO'
@@ -291,7 +358,13 @@ export function normalizeRawLog(record: RawLogRecord, ctx: IngestContext): LogDo
   } = record
 
   const rawBody = body ?? message ?? log ?? ''
-  const parsed = parseLine(rawBody, (ibr_format as LogFormat | undefined) ?? 'auto')
+  // a journald record carries its journal fields at the top level (Fluent Bit's `systemd`
+  // input, and the A2 pipeline's journald receiver once unwrapped): the line is MESSAGE,
+  // not `log`. Without this the document's body was empty and PRIORITY never became a severity.
+  const journal = body === undefined && message === undefined && log === undefined && typeof extra.MESSAGE === 'string'
+  const parsed = journal
+    ? parseLine(JSON.stringify(extra), 'journald')
+    : parseLine(rawBody, (ibr_format as LogFormat | undefined) ?? 'auto')
   // T5: the kubernetes filter's metadata is lifted out BEFORE the generic split, so
   // its own field names never leak into `attributes` as unmapped noise
   const { kubernetes, ...withoutKube } = extra as Record<string, unknown>
@@ -390,6 +463,19 @@ export function normalizeOtlpLogs(payload: unknown, ctx: IngestContext): LogDocu
       for (const lr of scope.logRecords ?? []) {
         const record = lr as Record<string, unknown>
         const attrs = attributeBag(record.attributes)
+        // DATADOG_IMPLT_2 A2 — a line the agent's pipeline tailed for a configured source. It
+        // is turned back into the record Fluent Bit would have POSTed and normalized by the
+        // same function, so a host on the pipeline and a host on Fluent Bit index the same
+        // document. The `ibr_*` keys are trusted exactly as far as they are on that route:
+        // correlation only, never tenancy. A record that route would refuse (a malformed
+        // `ibr_app_id`) is not dropped here — it falls through and is kept as a plain OTLP log.
+        if (typeof attrs.ibr_source_id === 'string') {
+          const fromSource = rawLogRecordSchema.safeParse(rawRecordFromPipeline(resource, attrs, record))
+          if (fromSource.success) {
+            docs.push(normalizeRawLog(fromSource.data as RawLogRecord, ctx))
+            continue
+          }
+        }
         const { identity, rest } = splitIdentity({ ...resource, ...attrs })
         const bodyValue = anyValue(record.body)
         const bodyText = typeof bodyValue === 'string' ? bodyValue : JSON.stringify(bodyValue ?? '')
@@ -420,6 +506,91 @@ export function normalizeOtlpLogs(payload: unknown, ctx: IngestContext): LogDocu
     }
   }
   return docs
+}
+
+/**
+ * The collector's names for what Fluent Bit's `kubernetes` filter calls these. Folded back
+ * into a `kubernetes` object so `fromKubernetesMetadata` — service from pod labels, environment
+ * label, app id label, `container.name` — runs unchanged on both shapes.
+ */
+const KUBE_FROM_PIPELINE: Record<string, string> = {
+  'k8s.namespace.name': 'namespace_name',
+  'k8s.pod.name': 'pod_name',
+  'k8s.container.name': 'container_name',
+  'k8s.pod.uid': 'pod_id',
+  'container.id': 'docker_id',
+  'container.image.name': 'container_image',
+  'k8s.node.name': 'host',
+}
+/** `render/pipeline.ts` extracts every pod label under this prefix */
+const POD_LABEL_PREFIX = 'k8s.pod.label.'
+
+/**
+ * An A2 pipeline log record (resource + attributes + body) → the raw record Fluent Bit's
+ * rendered config produces for the same line. Exported for the parity test.
+ */
+export function rawRecordFromPipeline(
+  resource: Record<string, unknown>,
+  attrs: Record<string, unknown>,
+  record: Record<string, unknown>,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {}
+  const kube: Record<string, unknown> = {}
+  const labels: Record<string, unknown> = {}
+  const isKube = attrs.ibr_source_kind === 'kubernetes'
+
+  // resource first, record attributes over it — the static resource block and the source
+  // binding both land at the record's top level, as `record_modifier` put them
+  for (const [key, value] of Object.entries({ ...resource, ...attrs })) {
+    if (isKube && key in KUBE_FROM_PIPELINE) {
+      kube[KUBE_FROM_PIPELINE[key]!] = value
+      continue
+    }
+    if (isKube && key.startsWith(POD_LABEL_PREFIX)) {
+      labels[key.slice(POD_LABEL_PREFIX.length)] = value
+      continue
+    }
+    switch (key) {
+      case 'ibr_source_kind':
+        out.source = value
+        break
+      case 'log.file.path':
+        out.sourcePath = value
+        break
+      // Fluent Bit's `cri`/`docker` multiline parsers name these `stream` and `_p`
+      case 'log.iostream':
+        out.stream = value
+        break
+      case 'logtag':
+        out._p = value
+        break
+      // path-derived bookkeeping Fluent Bit never had
+      case 'log.file.name':
+      case 'k8s.container.restart_count':
+        break
+      default:
+        out[key] = value
+    }
+  }
+  if (Object.keys(kube).length || Object.keys(labels).length) {
+    out.kubernetes = { ...kube, ...(Object.keys(labels).length ? { labels } : {}) }
+  }
+
+  const body = anyValue(record.body)
+  if (typeof body === 'string') {
+    out.log = body
+  } else if (body && typeof body === 'object' && !Array.isArray(body)) {
+    // journald / Windows event: the receiver's body is the record's field map. `__CURSOR` and
+    // the other double-underscore journal addresses are not fields Fluent Bit ever emitted.
+    for (const [key, value] of Object.entries(body as Record<string, unknown>)) {
+      if (!key.startsWith('__') && !(key in out)) out[key] = value
+    }
+  }
+
+  const millis = nanosToMs(record.timeUnixNano) || nanosToMs(record.observedTimeUnixNano)
+  // Fluent Bit's `Json_date_key @timestamp`: the time the collector assigned the record
+  if (millis) out['@timestamp'] = millis
+  return out
 }
 
 const SPAN_KINDS = ['unspecified', 'internal', 'server', 'client', 'producer', 'consumer'] as const
@@ -485,7 +656,7 @@ export function normalizeOtlpTraces(payload: unknown, ctx: IngestContext): Trace
           ...(message ? { statusMessage: message } : {}),
           ...(events?.length ? { events } : {}),
           ...(ts.late ? { late: true } : {}),
-          attributes: ts.raw !== undefined ? { ...rest, rawTimestamp: ts.raw } : rest,
+          attributes: boundAttributes(ts.raw !== undefined ? { ...rest, rawTimestamp: ts.raw } : rest),
         })
       }
     }
@@ -568,7 +739,7 @@ function metricDoc(
     serviceId,
     metric,
     value,
-    labels: { ...baseLabels, ...attributeBag(point.attributes) },
+    labels: boundAttributes({ ...baseLabels, ...attributeBag(point.attributes) }),
   }
 }
 
@@ -622,6 +793,6 @@ function finishLog(parts: LogParts, ctx: IngestContext): LogDocument {
     ...(parts.sourceId ? { sourceId: parts.sourceId } : {}),
     ...(parts.sourcePath ? { sourcePath: parts.sourcePath } : {}),
     ...(parts.timestamp.late ? { late: true } : {}),
-    attributes,
+    attributes: boundAttributes(attributes),
   }
 }

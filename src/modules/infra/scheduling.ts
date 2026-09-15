@@ -18,4 +18,10 @@ export async function reconcileInfraSchedulers(): Promise<void> {
     { every },
     { name: 'infra-node-sweep', data: { meta: { workspaceId: 'system', enqueuedAt: new Date().toISOString() } } },
   )
+  // DATADOG_IMPLT_2 O5: one fleet-wide tick; each rollout is advanced under its own lock
+  await getQueue('agent-rollout-ticks').upsertJobScheduler(
+    'agent-rollout-ticks',
+    { every: config.AGENT_ROLLOUT_TICK_MS },
+    { name: 'agent-rollout-ticks', data: { meta: { workspaceId: 'system', enqueuedAt: new Date().toISOString() } } },
+  )
 }

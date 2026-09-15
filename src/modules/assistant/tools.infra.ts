@@ -102,7 +102,7 @@ const hostOf = (row: InfraNodeRow): HostCapacity | null => (row.host as HostCapa
 // ---- fleet ------------------------------------------------------------------------------------
 
 const listNodesInput = z.object({
-  status: z.enum(['online', 'offline', 'degraded']).optional(),
+  status: z.enum(['online', 'offline', 'degraded', 'upgrading']).optional(),
   limit: limitSchema,
 })
 
@@ -114,7 +114,7 @@ const listNodes: AssistantTool<z.infer<typeof listNodesInput>> = {
   risk: 'read',
   input: listNodesInput,
   parameters: objectSchema({
-    status: { type: 'string', enum: ['online', 'offline', 'degraded'], description: 'only nodes in this state' },
+    status: { type: 'string', enum: ['online', 'offline', 'degraded', 'upgrading'], description: 'only nodes in this state' },
     limit: limitField('how many nodes to return (default 20)'),
   }),
   async run(ctx, input) {

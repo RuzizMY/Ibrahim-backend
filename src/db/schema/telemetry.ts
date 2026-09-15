@@ -16,7 +16,7 @@ const updatedAt = () =>
 /**
  * PLAN_7 T1 — desired state for one node's telemetry data plane.
  *
- * The agent (`agent/ibrahim-agent.mjs`) stays the control plane; Fluent Bit and the
+ * The agent (`backend-service/agent-go`) stays the control plane; Fluent Bit and the
  * OpenTelemetry Collector are child processes it supervises. This row is the contract
  * between the two: the plane writes `sources`/`otlp`/`resource` and bumps `version`,
  * the agent compares `desiredHash` on every heartbeat, applies, and reports back into

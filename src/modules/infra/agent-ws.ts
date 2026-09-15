@@ -12,6 +12,7 @@ import { TERM_NODE_KEY, TERM_OUT_CHANNEL } from './terminal.js'
 import { agentIngestSchema, agentLogsSchema, type ContainerStat } from './schemas.js'
 import { commandResultSchema } from './protocol.js'
 import { applyHeartbeat, nodeByAgentToken, writeNodeMetrics, type InfraNodeRow } from './service.js'
+import { markAgentLink } from './agent-events.js'
 import { recordCollectorReport } from '../telemetry/collectors.js'
 
 /**
@@ -162,6 +163,9 @@ export function setupAgentWebSocket(app: FastifyInstance): void {
         set.delete(ws)
         if (set.size === 0) {
           sockets.delete(node.id)
+          // O7: this process's last socket for the node — the agent may still be heartbeating
+          // over HTTP, in which case the next heartbeat marks the link up again
+          void markAgentLink(node, 'down', 'socket')
           void sub.unsubscribe(PUSH_CHANNEL(node.id)).catch(() => {})
           void app.redis.del(PRESENCE_KEY(node.id)).catch(() => {})
         }
@@ -204,6 +208,7 @@ export function setupAgentWebSocket(app: FastifyInstance): void {
           set = new Set()
           sockets.set(node.id, set)
           await sub.subscribe(PUSH_CHANNEL(node.id))
+          void markAgentLink(node, 'up', 'socket')
         }
         set.add(ws)
         await touchPresence()

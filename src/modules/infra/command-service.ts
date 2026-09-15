@@ -12,6 +12,7 @@ import { publishRealtimeEvent } from '../../realtime/hub.js'
 import { isActuationHalted } from '../remediation/service.js'
 import { pushCommand, pushCommandToSocket } from './commands.js'
 import {
+  AGENT_UPGRADE_ACTION,
   ALWAYS_ALLOWED_ACTIONS,
   DUAL_CONTROL_ACTIONS,
   PATH_ACTIONS,
@@ -184,6 +185,12 @@ export interface IssueCommandArgs {
   ip?: string
   /** skip the allowlist — reserved for the internal log-stream path, never a route */
   bypassPolicy?: boolean
+  /**
+   * DATADOG_IMPLT_2 O5 — `agent-upgrade` is refused unless the caller is the rollout engine.
+   * Checked here, at the one choke point, so a workflow action or remediation step that lets
+   * a user pick an action can never name it: its params must come from a verified release.
+   */
+  fromRollout?: boolean
 }
 
 export interface IssuedCommand {
@@ -192,6 +199,9 @@ export interface IssuedCommand {
 }
 
 export async function issueCommand(args: IssueCommandArgs): Promise<IssuedCommand> {
+  if (args.action === AGENT_UPGRADE_ACTION && !args.fromRollout) {
+    throw errors.badRequest('agent_upgrade_via_rollout', 'Agent upgrades are issued by a rollout — start one from Fleet Agents → Updates')
+  }
   const params = parseParams(args.action, args.params)
 
   /**

@@ -238,7 +238,23 @@ export const analyticsQueryConditionSchema = z.object({
   compare: z.enum(['none', 'percent', 'absolute']).default('none'),
 })
 
+/**
+ * DATADOG_IMPLT_2 O4 — a rule over other rules. It runs no query: the value is how many
+ * member rules are firing right now, read from their stored `eval_state`. `and` breaches
+ * when every member fires, `or` when any does; the operator/threshold half is pinned to
+ * say exactly that (see `conditionSchema`), so a composite compares like every other rule.
+ */
+export const COMPOSITE_OPS = ['and', 'or'] as const
+
+const compositeQuerySchema = z.object({
+  kind: z.literal('composite'),
+  ruleIds: z.array(z.string().uuid()).min(2).max(20),
+  op: z.enum(COMPOSITE_OPS),
+})
+export type CompositeAlertQuery = z.infer<typeof compositeQuerySchema>
+
 export const conditionQuerySchema = z.discriminatedUnion('kind', [
+  compositeQuerySchema,
   analyticsQueryConditionSchema,
   k8sQuerySchema,
   workflowQuerySchema,
@@ -286,7 +302,14 @@ export const conditionQuerySchema = z.discriminatedUnion('kind', [
  * `analytics` reads a customer source, but names it through its DATASET, so a
  * `sourceId` beside it would be a second answer to the same question.
  */
-export const OWN_STORE_QUERY_KINDS = ['metric', 'k8s', 'workflow', 'logs', 'traces', 'analytics'] as const
+export const OWN_STORE_QUERY_KINDS = ['metric', 'k8s', 'workflow', 'logs', 'traces', 'analytics', 'composite'] as const
+
+/**
+ * O4 — the kinds whose value is a measurement on a scale, so "close to the threshold"
+ * means something. k8s and workflow count offending objects (one is already the problem),
+ * http extracts an arbitrary number, and a composite counts rules.
+ */
+export const WARNING_KINDS = ['metric', 'logs', 'traces', 'analytics', 'es', 'sql'] as const
 
 export const OPERATORS = ['>', '>=', '<', '<=', '==', '!='] as const
 export type Operator = (typeof OPERATORS)[number]
@@ -302,8 +325,54 @@ export const conditionSchema = z
     /** must breach continuously this long before firing; "0s" fires on first breach */
     forDuration: durationField.default('0s'),
     evaluateEvery: durationField.refine((v) => parseDuration(v) >= 1_000, 'evaluateEvery must be at least 1s'),
+    /**
+     * O4 — a second, earlier threshold. Crossing it moves the rule to `warning` and sends
+     * one `warn` notification; it never creates an alert — an alert still means "firing".
+     */
+    warning: z.object({ threshold: z.number().finite() }).optional(),
+    /** O4 — open a support case of type `incident` when this fires (one per open incident) */
+    openIncident: z.boolean().optional(),
   })
   .superRefine((c, ctx) => {
+    if (c.warning) {
+      if (!(WARNING_KINDS as readonly string[]).includes(c.query.kind)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['warning'],
+          message: `a ${c.query.kind} condition has no scale to warn on — warnings apply to ${WARNING_KINDS.join(', ')}`,
+        })
+      } else if (c.operator === '==' || c.operator === '!=') {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['warning'],
+          message: `"${c.operator}" has no direction, so no value is "before" the threshold`,
+        })
+      } else {
+        // the warning must be reached BEFORE the threshold, or it could never be seen
+        const rising = c.operator === '>' || c.operator === '>='
+        const before = rising ? c.warning.threshold < c.threshold : c.warning.threshold > c.threshold
+        if (!before) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['warning', 'threshold'],
+            message: `with "${c.operator} ${c.threshold}" the warning threshold must be ${rising ? 'below' : 'above'} ${c.threshold}`,
+          })
+        }
+      }
+    }
+    if (c.query.kind === 'composite') {
+      if (new Set(c.query.ruleIds).size !== c.query.ruleIds.length) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['query', 'ruleIds'], message: 'a rule is listed twice' })
+      }
+      const threshold = c.query.op === 'and' ? c.query.ruleIds.length : 1
+      if (c.operator !== '>=' || c.threshold !== threshold) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['threshold'],
+          message: `a composite "${c.query.op}" over ${c.query.ruleIds.length} rules compares ">= ${threshold}" (rules firing)`,
+        })
+      }
+    }
     if (!(OWN_STORE_QUERY_KINDS as readonly string[]).includes(c.query.kind) && !c.sourceId) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
@@ -386,7 +455,12 @@ export const resolveBodySchema = z.object({ note: z.string().max(2000).optional(
 
 /** Evaluator-owned per-rule state (alert_rules.eval_state). */
 export interface RuleEvalState {
-  status?: 'ok' | 'pending' | 'firing'
+  /** O4 adds `warning`: past `condition.warning.threshold`, not past `threshold` */
+  status?: 'ok' | 'warning' | 'pending' | 'firing'
+  /** O4 — the open incident case this rule's firings append to */
+  incidentCaseId?: string | null
+  /** O4 — a warn notification went out since the rule was last `ok`, so it is not repeated */
+  warnNotified?: boolean
   /** ISO — set when a breach streak starts, cleared on reset/fire */
   pendingSince?: string | null
   /** open alert (active|acknowledged) created by this rule */

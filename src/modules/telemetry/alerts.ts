@@ -1,7 +1,7 @@
 import type { estypes } from '@elastic/elasticsearch'
 import { esClient } from '../../events/index.js'
 import { buildQuery, searchOrInvalidQuery } from './search.js'
-import { LOG_INDEX, TRACE_INDEX } from './store.js'
+import { LOG_READ_INDEX, TRACE_READ_INDEX } from './store.js'
 import type { LogsAlertQuery, TracesAlertQuery } from '../alerts/schemas.js'
 import { parseDuration } from '../alerts/schemas.js'
 
@@ -51,7 +51,7 @@ export async function evaluateLogsCheck(workspaceId: string, query: LogsAlertQue
     const res = await searchOrInvalidQuery(
       () =>
         esClient.search({
-          index: LOG_INDEX,
+          index: LOG_READ_INDEX,
           size: 0,
           // an exact count past 10k costs a full scan; a rule whose threshold sits
           // above that should be counting something narrower
@@ -67,7 +67,7 @@ export async function evaluateLogsCheck(workspaceId: string, query: LogsAlertQue
   const res = await searchOrInvalidQuery(
     () =>
       esClient.search({
-        index: LOG_INDEX,
+        index: LOG_READ_INDEX,
         size: 0,
         query: esQuery,
         ignore_unavailable: true,
@@ -112,7 +112,7 @@ export async function evaluateTracesCheck(workspaceId: string, query: TracesAler
   const res = await searchOrInvalidQuery(
     () =>
       esClient.search({
-        index: TRACE_INDEX,
+        index: TRACE_READ_INDEX,
         size: 0,
         track_total_hits: 10_000,
         query:

@@ -8,6 +8,7 @@ import { config } from '../../config.js'
 import { db } from '../../db/index.js'
 import { assistantContextSources } from '../../db/schema.js'
 import { AppError } from '../../lib/errors.js'
+import { platformS3Region } from '../../lib/storage.js'
 import { createRedis } from '../../redis.js'
 import {
   indexDocument,
@@ -188,7 +189,7 @@ function providerConfig(kind: ContextSourceKind): ProviderConfig {
     case 'minio':
       return {
         endpoint: config.S3_ENDPOINT,
-        region: 'us-east-1',
+        region: platformS3Region(),
         accessKey: config.S3_ACCESS_KEY,
         secretKey: config.S3_SECRET_KEY,
         forcePathStyle: true,

@@ -4,8 +4,9 @@ import { z } from 'zod'
 /**
  * PLAN_2 §3 — agent protocol v2. This file is the single source of truth for the
  * command envelope, the per-action parameter shapes, and the result payload; the
- * agent (`agent/ibrahim-agent.mjs`) mirrors it. Keep it dependency-free apart from
- * zod and node:crypto — no db, no vault, no fastify — so both sides can import it.
+ * Go agent (`backend-service/agent-go`) mirrors it — `canonical.go` must stay byte-identical
+ * to `canonicalJson` here. Keep it dependency-free apart from zod and node:crypto — no db,
+ * no vault, no fastify.
  *
  * Invariant (PLAN_2 §2.2): a stolen agent token must not be enough to actuate. The
  * plane signs every envelope with a per-workspace Ed25519 key and the agent verifies
@@ -42,6 +43,12 @@ export const COMMAND_ACTIONS = [
    * is NOT dual-control; it is still allowlisted per node like every other action.
    */
   'telemetry-apply',
+  /**
+   * DATADOG_IMPLT_2 O5 — replace the agent binary with a signed release. Issued only by a
+   * rollout (never through POST /infra/nodes/:id/commands), admin-started and audited: it
+   * replaces the program that executes every other command, so it is not a routine action.
+   */
+  'agent-upgrade',
 ] as const
 export type CommandAction = (typeof COMMAND_ACTIONS)[number]
 
@@ -92,6 +99,9 @@ export const TERMINAL_ACTION: CommandAction = 'terminal-open'
 
 /** PLAN_7 T1 — nudge the collector supervisor to reconcile against the plane now. */
 export const TELEMETRY_APPLY_ACTION: CommandAction = 'telemetry-apply'
+
+/** DATADOG_IMPLT_2 O5 — in-place binary upgrade; rollouts are its only issuer. */
+export const AGENT_UPGRADE_ACTION: CommandAction = 'agent-upgrade'
 
 // ---- per-action params ---------------------------------------------------------------
 
@@ -179,6 +189,26 @@ export const commandParamsByAction = {
   'telemetry-apply': z.object({
     version: z.number().int().min(0),
     hash: z.string().max(80).optional(),
+  }),
+  /**
+   * The agent trusts nothing here on its own. `manifest` is the release manifest exactly as
+   * the platform release key signed it (canonical JSON), and the agent verifies
+   * `manifestSignature` against the release public key it fetches over its own channel, finds
+   * its own os/arch in it, and requires that entry's sha256 to equal `sha256` — then checks the
+   * downloaded bytes against it. So neither a leaked workspace command key nor a replaced object
+   * in storage is enough on its own to put a binary on a host.
+   */
+  'agent-upgrade': z.object({
+    version: z.string().min(1).max(60).regex(/^[0-9A-Za-z.+-]+$/, 'invalid version'),
+    os: z.enum(['linux', 'darwin', 'windows']),
+    arch: z.enum(['amd64', 'arm64']),
+    url: z.string().url().max(4096),
+    sha256: z.string().regex(/^[a-f0-9]{64}$/),
+    size: z.number().int().min(1).max(512 * 1024 * 1024),
+    manifest: z.string().min(2).max(64_000),
+    manifestSignature: z.string().regex(/^ed25519:[A-Za-z0-9_-]+$/),
+    /** the new binary must pass its own enrollment check within this window, or it is rolled back */
+    timeoutSeconds: z.number().int().min(60).max(3600).default(300),
   }),
 } as const satisfies Record<CommandAction, z.ZodTypeAny>
 

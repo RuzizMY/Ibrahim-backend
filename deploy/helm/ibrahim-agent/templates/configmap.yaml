@@ -1,7 +1,7 @@
 # Non-secret agent settings. The COLLECTOR config is deliberately absent: the plane
-# renders fluent-bit.conf and otelcol.yaml per node and the agent writes them itself
-# (PLAN_7 T1), so a config change is a version bump on the next heartbeat rather than a
-# chart upgrade and a rolling restart of the fleet.
+# renders the pipeline config per node and the agent writes it itself (PLAN_7 T1), so a
+# config change is a version bump on the next heartbeat rather than a chart upgrade and a
+# rolling restart of the fleet.
 apiVersion: v1
 kind: ConfigMap
 metadata:

@@ -1,3 +1,4 @@
+import { eq } from 'drizzle-orm'
 import { db } from '../../db/index.js'
 import { alertRules } from '../../db/schema/alerts.js'
 import { writeAudit } from '../../lib/audit.js'
@@ -32,7 +33,10 @@ export async function validateRefs(
   condition: AlertCondition,
   channels: AlertChannel[],
   escalation: AlertEscalation | null,
+  /** the rule being edited, so a composite cannot be made to include itself */
+  ruleId: string | null = null,
 ): Promise<void> {
+  await validateComposite(workspaceId, condition, ruleId)
   const wanted: Record<string, string[]> = {
     es: ['elasticsearch'],
     sql: ['postgresql', 'mysql'],
@@ -59,13 +63,55 @@ export async function validateRefs(
       throw errors.badRequest('wrong_source_type', `${condition.query.kind} condition requires a ${allowed.join(' or ')} source`)
     }
   }
-  const CHANNEL_TYPES = ['telegram', 'slack', 'email_smtp', 'resend', 'bearer']
+  // O4 — teams, whatsapp and pagerduty join: each has a real sender now
+  const CHANNEL_TYPES = ['telegram', 'slack', 'teams', 'whatsapp', 'email_smtp', 'resend', 'bearer', 'pagerduty']
   for (const channel of [...channels, ...(escalation?.channels ?? [])]) {
     const row = await loadSource(workspaceId, channel.sourceId)
     if (!CHANNEL_TYPES.includes(row.type)) {
       throw errors.badRequest('wrong_source_type', `channel source must be one of: ${CHANNEL_TYPES.join(', ')}`)
     }
   }
+}
+
+/**
+ * O4 — a composite names rules in THIS workspace and never reaches itself. Checked with the
+ * candidate condition standing in for the stored one, so an edit that would close a loop
+ * (A includes B, B is edited to include A) is refused at the edit, not discovered by an
+ * evaluator that can only say "never fires".
+ */
+async function validateComposite(workspaceId: string, condition: AlertCondition, ruleId: string | null): Promise<void> {
+  if (condition.query.kind !== 'composite') return
+  const self = ruleId ?? '(this rule)'
+  if (ruleId && condition.query.ruleIds.includes(ruleId)) {
+    throw errors.badRequest('composite_cycle', 'a composite rule cannot include itself')
+  }
+  const rows = await db
+    .select({ id: alertRules.id, condition: alertRules.condition })
+    .from(alertRules)
+    .where(eq(alertRules.workspaceId, workspaceId))
+  const graph = new Map<string, string[]>()
+  for (const row of rows) {
+    const query = (row.condition as AlertCondition).query
+    graph.set(row.id, query.kind === 'composite' ? query.ruleIds : [])
+  }
+  for (const id of condition.query.ruleIds) {
+    // a rule in another workspace is indistinguishable from one that does not exist
+    if (!graph.has(id)) throw errors.badRequest('unknown_rule', `alert rule ${id} does not exist in this workspace`)
+  }
+  graph.set(self, condition.query.ruleIds)
+
+  const visiting = new Set<string>()
+  const done = new Set<string>()
+  const reaches = (id: string): boolean => {
+    if (id === self && visiting.size > 0) return true
+    if (done.has(id) || visiting.has(id)) return false
+    visiting.add(id)
+    const hit = (graph.get(id) ?? []).some(reaches)
+    visiting.delete(id)
+    done.add(id)
+    return hit
+  }
+  if (reaches(self)) throw errors.badRequest('composite_cycle', 'these rules would include each other, so none could ever be decided')
 }
 
 export async function createAlertRule(ctx: ActorContext, input: CreateAlertRuleInput): Promise<AlertRuleRow> {

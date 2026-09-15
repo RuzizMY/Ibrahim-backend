@@ -1,0 +1,477 @@
+{
+  "resourceLogs": [
+    {
+      "resource": {
+        "attributes": [
+          {
+            "key": "k8s.cluster.name",
+            "value": {
+              "stringValue": "lab"
+            }
+          }
+        ]
+      },
+      "scopeLogs": [
+        {
+          "scope": {},
+          "logRecords": [
+            {
+              "observedTimeUnixNano": "1789442163720869000",
+              "body": {
+                "stringValue": "2026-09-15T01:02:03.456Z INFO listening on 3000"
+              },
+              "attributes": [
+                {
+                  "key": "ibr_environment",
+                  "value": {
+                    "stringValue": "production"
+                  }
+                },
+                {
+                  "key": "ibr_format",
+                  "value": {
+                    "stringValue": "auto"
+                  }
+                },
+                {
+                  "key": "ibr_source_kind",
+                  "value": {
+                    "stringValue": "file"
+                  }
+                },
+                {
+                  "key": "log.file.path",
+                  "value": {
+                    "stringValue": "/var/folders/tm/4t6tzgsj0t9d5vnbrd8fl4l80000gn/T/TestPipelineShipsLogSources3299099020/001/logs/plain/app.log"
+                  }
+                },
+                {
+                  "key": "ibr_source_id",
+                  "value": {
+                    "stringValue": "plain"
+                  }
+                },
+                {
+                  "key": "ibr_service_name",
+                  "value": {
+                    "stringValue": "api $HOME"
+                  }
+                }
+              ],
+              "traceId": "",
+              "spanId": ""
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "resource": {
+        "attributes": [
+          {
+            "key": "k8s.cluster.name",
+            "value": {
+              "stringValue": "lab"
+            }
+          }
+        ]
+      },
+      "scopeLogs": [
+        {
+          "scope": {},
+          "logRecords": [
+            {
+              "observedTimeUnixNano": "1789442163728090000",
+              "body": {
+                "stringValue": "2026-09-15 01:02:04,000 ERROR request failed"
+              },
+              "attributes": [
+                {
+                  "key": "ibr_service_name",
+                  "value": {
+                    "stringValue": "billing"
+                  }
+                },
+                {
+                  "key": "ibr_environment",
+                  "value": {
+                    "stringValue": "staging"
+                  }
+                },
+                {
+                  "key": "ibr_format",
+                  "value": {
+                    "stringValue": "auto"
+                  }
+                },
+                {
+                  "key": "ibr_source_kind",
+                  "value": {
+                    "stringValue": "file"
+                  }
+                },
+                {
+                  "key": "log.file.path",
+                  "value": {
+                    "stringValue": "/var/folders/tm/4t6tzgsj0t9d5vnbrd8fl4l80000gn/T/TestPipelineShipsLogSources3299099020/001/logs/java/app.log"
+                  }
+                },
+                {
+                  "key": "ibr_source_id",
+                  "value": {
+                    "stringValue": "java"
+                  }
+                }
+              ],
+              "traceId": "",
+              "spanId": ""
+            },
+            {
+              "observedTimeUnixNano": "1789442163728226000",
+              "body": {
+                "stringValue": "java.lang.IllegalStateException: boom\n\tat com.acme.Api.handle(Api.java:42)\nCaused by: java.io.IOException: reset\n\t... 3 more"
+              },
+              "attributes": [
+                {
+                  "key": "ibr_source_id",
+                  "value": {
+                    "stringValue": "java"
+                  }
+                },
+                {
+                  "key": "ibr_service_name",
+                  "value": {
+                    "stringValue": "billing"
+                  }
+                },
+                {
+                  "key": "ibr_environment",
+                  "value": {
+                    "stringValue": "staging"
+                  }
+                },
+                {
+                  "key": "ibr_format",
+                  "value": {
+                    "stringValue": "auto"
+                  }
+                },
+                {
+                  "key": "ibr_source_kind",
+                  "value": {
+                    "stringValue": "file"
+                  }
+                },
+                {
+                  "key": "log.file.path",
+                  "value": {
+                    "stringValue": "/var/folders/tm/4t6tzgsj0t9d5vnbrd8fl4l80000gn/T/TestPipelineShipsLogSources3299099020/001/logs/java/app.log"
+                  }
+                }
+              ],
+              "traceId": "",
+              "spanId": ""
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "resource": {
+        "attributes": [
+          {
+            "key": "k8s.cluster.name",
+            "value": {
+              "stringValue": "lab"
+            }
+          }
+        ]
+      },
+      "scopeLogs": [
+        {
+          "scope": {},
+          "logRecords": [
+            {
+              "observedTimeUnixNano": "1789442163736450000",
+              "body": {
+                "stringValue": "{\"level\":\"error\",\"msg\":\"db down\",\"user\":\"u1\"}"
+              },
+              "attributes": [
+                {
+                  "key": "ibr_service_name",
+                  "value": {
+                    "stringValue": "EXPR(env(\"IBRAHIM_AGENT_TOKEN\"))"
+                  }
+                },
+                {
+                  "key": "ibr_environment",
+                  "value": {
+                    "stringValue": "production"
+                  }
+                },
+                {
+                  "key": "ibr_format",
+                  "value": {
+                    "stringValue": "json"
+                  }
+                },
+                {
+                  "key": "ibr_app_id",
+                  "value": {
+                    "stringValue": "6f1c2d3e-4b5a-4c7d-8e9f-0a1b2c3d4e5f"
+                  }
+                },
+                {
+                  "key": "ibr_source_kind",
+                  "value": {
+                    "stringValue": "file"
+                  }
+                },
+                {
+                  "key": "log.file.path",
+                  "value": {
+                    "stringValue": "/var/folders/tm/4t6tzgsj0t9d5vnbrd8fl4l80000gn/T/TestPipelineShipsLogSources3299099020/001/logs/json/app.log"
+                  }
+                },
+                {
+                  "key": "ibr_source_id",
+                  "value": {
+                    "stringValue": "json"
+                  }
+                }
+              ],
+              "traceId": "",
+              "spanId": ""
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "resource": {
+        "attributes": [
+          {
+            "key": "k8s.cluster.name",
+            "value": {
+              "stringValue": "lab"
+            }
+          }
+        ]
+      },
+      "scopeLogs": [
+        {
+          "scope": {},
+          "logRecords": [
+            {
+              "observedTimeUnixNano": "1789442163743582000",
+              "body": {
+                "stringValue": "{\"log\":\"GET /health 200\\n\",\"stream\":\"stdout\",\"time\":\"2026-09-15T01:02:06.000000000Z\"}"
+              },
+              "attributes": [
+                {
+                  "key": "ibr_format",
+                  "value": {
+                    "stringValue": "docker"
+                  }
+                },
+                {
+                  "key": "ibr_source_kind",
+                  "value": {
+                    "stringValue": "docker"
+                  }
+                },
+                {
+                  "key": "log.file.path",
+                  "value": {
+                    "stringValue": "/var/folders/tm/4t6tzgsj0t9d5vnbrd8fl4l80000gn/T/TestPipelineShipsLogSources3299099020/001/docker/containers/3f4e5d6c7b8a99887766554433221100ffeeddccbbaa00112233445566778899/3f4e5d6c7b8a99887766554433221100ffeeddccbbaa00112233445566778899-json.log"
+                  }
+                },
+                {
+                  "key": "ibr_source_id",
+                  "value": {
+                    "stringValue": "docker-containers"
+                  }
+                },
+                {
+                  "key": "ibr_environment",
+                  "value": {
+                    "stringValue": "production"
+                  }
+                }
+              ],
+              "traceId": "",
+              "spanId": ""
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "resource": {
+        "attributes": [
+          {
+            "key": "k8s.container.name",
+            "value": {
+              "stringValue": "app"
+            }
+          },
+          {
+            "key": "k8s.namespace.name",
+            "value": {
+              "stringValue": "default"
+            }
+          },
+          {
+            "key": "k8s.pod.name",
+            "value": {
+              "stringValue": "web-7d9"
+            }
+          },
+          {
+            "key": "k8s.container.restart_count",
+            "value": {
+              "stringValue": "0"
+            }
+          },
+          {
+            "key": "k8s.pod.uid",
+            "value": {
+              "stringValue": "0f2b3c4d-1111-2222-3333-444455556666"
+            }
+          },
+          {
+            "key": "k8s.cluster.name",
+            "value": {
+              "stringValue": "lab"
+            }
+          }
+        ]
+      },
+      "scopeLogs": [
+        {
+          "scope": {},
+          "logRecords": [
+            {
+              "timeUnixNano": "1789434127100000000",
+              "observedTimeUnixNano": "1789442163751372000",
+              "body": {
+                "stringValue": "hello partial world"
+              },
+              "attributes": [
+                {
+                  "key": "ibr_source_kind",
+                  "value": {
+                    "stringValue": "kubernetes"
+                  }
+                },
+                {
+                  "key": "log.file.path",
+                  "value": {
+                    "stringValue": "/var/folders/tm/4t6tzgsj0t9d5vnbrd8fl4l80000gn/T/TestPipelineShipsLogSources3299099020/001/pods/default_web-7d9_0f2b3c4d-1111-2222-3333-444455556666/app/0.log"
+                  }
+                },
+                {
+                  "key": "log.iostream",
+                  "value": {
+                    "stringValue": "stdout"
+                  }
+                },
+                {
+                  "key": "ibr_source_id",
+                  "value": {
+                    "stringValue": "kube-containers"
+                  }
+                },
+                {
+                  "key": "logtag",
+                  "value": {
+                    "stringValue": "P"
+                  }
+                },
+                {
+                  "key": "ibr_environment",
+                  "value": {
+                    "stringValue": "production"
+                  }
+                },
+                {
+                  "key": "ibr_format",
+                  "value": {
+                    "stringValue": "cri"
+                  }
+                }
+              ],
+              "traceId": "",
+              "spanId": ""
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "resource": {
+        "attributes": [
+          {
+            "key": "k8s.cluster.name",
+            "value": {
+              "stringValue": "lab"
+            }
+          }
+        ]
+      },
+      "scopeLogs": [
+        {
+          "scope": {},
+          "logRecords": [
+            {
+              "observedTimeUnixNano": "1789442163728241000",
+              "body": {
+                "stringValue": "2026-09-15 01:02:05,000 INFO next request"
+              },
+              "attributes": [
+                {
+                  "key": "log.file.path",
+                  "value": {
+                    "stringValue": "/var/folders/tm/4t6tzgsj0t9d5vnbrd8fl4l80000gn/T/TestPipelineShipsLogSources3299099020/001/logs/java/app.log"
+                  }
+                },
+                {
+                  "key": "ibr_source_id",
+                  "value": {
+                    "stringValue": "java"
+                  }
+                },
+                {
+                  "key": "ibr_service_name",
+                  "value": {
+                    "stringValue": "billing"
+                  }
+                },
+                {
+                  "key": "ibr_environment",
+                  "value": {
+                    "stringValue": "staging"
+                  }
+                },
+                {
+                  "key": "ibr_format",
+                  "value": {
+                    "stringValue": "auto"
+                  }
+                },
+                {
+                  "key": "ibr_source_kind",
+                  "value": {
+                    "stringValue": "file"
+                  }
+                }
+              ],
+              "traceId": "",
+              "spanId": ""
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

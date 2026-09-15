@@ -15,7 +15,12 @@ import { z } from 'zod'
 export const SEVERITIES = ['TRACE', 'DEBUG', 'INFO', 'WARN', 'ERROR', 'FATAL'] as const
 export type Severity = (typeof SEVERITIES)[number]
 
-export const LOG_SOURCE_KINDS = ['file', 'journald', 'docker', 'otlp', 'windows_event'] as const
+/**
+ * `kubernetes` is what the rendered collector config stamps for a `kubernetes` log source
+ * (`source kubernetes` in Fluent Bit, `ibr_source_kind` in the A2 pipeline). It was missing
+ * here, so `rawLogRecordSchema` refused every such record and `/telemetry/logs` skipped it.
+ */
+export const LOG_SOURCE_KINDS = ['file', 'journald', 'docker', 'kubernetes', 'otlp', 'windows_event'] as const
 export type LogSourceKind = (typeof LOG_SOURCE_KINDS)[number]
 
 export const LOG_FORMATS = ['auto', 'json', 'docker', 'cri', 'journald', 'syslog', 'nginx', 'plain'] as const
@@ -186,11 +191,40 @@ export const logSourceSchema = z
 
 export type LogSource = z.infer<typeof logSourceSchema>
 
-export const otlpConfigSchema = z.object({
+/**
+ * DATADOG_IMPLT_2 O3c — tail sampling in the host's OTLP receiver. Only the agent's
+ * pipeline sees a whole trace before it leaves the host, so this is where "keep the trace
+ * because one span failed or it was slow" can be decided. Errors are always kept.
+ *
+ * Stored inside the `otlp` jsonb (no migration) and OPTIONAL, so every existing row renders
+ * byte-identically and no collector restarts because this field exists.
+ */
+export const traceSamplingSchema = z.object({
   enabled: z.boolean().default(false),
-  grpcPort: z.number().int().min(1).max(65535).default(4317),
-  httpPort: z.number().int().min(1).max(65535).default(4318),
+  /** percent of traces kept that are neither errors nor slow. 100 keeps everything */
+  percent: z.number().min(0).max(100).default(10),
+  /** a trace lasting at least this long is always kept; null = no latency rule */
+  slowMs: z.number().int().min(1).max(3_600_000).nullable().default(null),
 })
+export type TraceSampling = z.infer<typeof traceSamplingSchema>
+
+export const otlpConfigSchema = z
+  .object({
+    enabled: z.boolean().default(false),
+    grpcPort: z.number().int().min(1).max(65535).default(4317),
+    httpPort: z.number().int().min(1).max(65535).default(4318),
+    sampling: traceSamplingSchema.optional(),
+  })
+  .superRefine((v, ctx) => {
+    // refuse rather than store a policy nothing on the host would ever apply
+    if (v.sampling?.enabled && !v.enabled) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['sampling'],
+        message: "trace sampling runs in this host's OTLP receiver — enable OTLP first",
+      })
+    }
+  })
 export type OtlpConfig = z.infer<typeof otlpConfigSchema>
 
 export const collectorConfigSchema = z.object({
@@ -209,7 +243,8 @@ export type CollectorConfig = z.infer<typeof collectorConfigSchema>
 
 /** One supervised child process, as the agent reports it on every heartbeat (§31). */
 export const collectorReportSchema = z.object({
-  name: z.enum(['fluentbit', 'otelcol']),
+  /** `pipeline` — DATADOG_IMPLT_2 A2: one embedded collector doing logs AND OTLP receive */
+  name: z.enum(['fluentbit', 'otelcol', 'pipeline']),
   running: z.boolean().default(false),
   pid: z.number().int().nullable().optional(),
   restarts: z.number().int().min(0).default(0),
@@ -316,6 +351,12 @@ export const traceLogsSchema = z.object({
 
 export const serviceEdgeQuerySchema = serviceEdgeSchema
 
+/** O7 — "has anything arrived since `from`" (terminate_after: 1, so `from` may look back far) */
+export const arrivalSchema = z.object({
+  filters: z.array(telemetryFilterSchema).max(30).default([]),
+  from: timeAnchor,
+})
+
 // ---- T4 service discovery ------------------------------------------------------------
 
 /**
@@ -344,4 +385,39 @@ export const detectedListQuerySchema = z.object({
   status: z.enum(['all', 'monitored', 'unmonitored']).default('all'),
   /** hide services no signal has arrived from in this many hours; 0 disables */
   staleAfterHours: z.coerce.number().int().min(0).max(24 * 90).default(0),
+})
+
+// ---- DATADOG_IMPLT_2 O2: ingest guards ----------------------------------------------------
+
+export const telemetryUsageQuerySchema = z.object({
+  days: z.coerce.number().int().min(1).max(7).default(1),
+})
+
+export const telemetryCardinalityQuerySchema = z.object({
+  /** metrics returned, ranked by estimated series */
+  limit: z.coerce.number().int().min(1).max(200).default(50),
+})
+
+export const dropLabelRuleSchema = z.object({
+  /** a metric name, or a glob over names with `*` and `?` */
+  metric: z
+    .string()
+    .trim()
+    .min(1)
+    .max(200)
+    .regex(/^[A-Za-z0-9_.:\-/*?]+$/, 'metric pattern may use name characters plus * and ?'),
+  label: z.string().trim().min(1).max(200),
+})
+export type DropLabelRule = z.infer<typeof dropLabelRuleSchema>
+
+/** PUT replaces the list — it is the whole policy, not an append log */
+export const putDropLabelsSchema = z.object({
+  rules: z.array(dropLabelRuleSchema).max(200),
+})
+
+// ---- DATADOG_IMPLT_2 O3: server-side sampling ---------------------------------------------
+
+/** `null` removes the workspace's setting — every direct-OTLP trace is kept again */
+export const putTelemetrySamplingSchema = z.object({
+  tracePercent: z.number().min(0).max(100).nullable(),
 })

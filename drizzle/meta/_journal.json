@@ -442,6 +442,34 @@
       "when": 1789203600000,
       "tag": "0062_app_environment_traffic_router",
       "breakpoints": true
+    },
+    {
+      "idx": 63,
+      "version": "7",
+      "when": 1789207200000,
+      "tag": "0063_telemetry_ingest_guards",
+      "breakpoints": true
+    },
+    {
+      "idx": 64,
+      "version": "7",
+      "when": 1789210800000,
+      "tag": "0064_telemetry_sampling",
+      "breakpoints": true
+    },
+    {
+      "idx": 65,
+      "version": "7",
+      "when": 1789214400000,
+      "tag": "0065_alert_transitions_incidents",
+      "breakpoints": true
+    },
+    {
+      "idx": 66,
+      "version": "7",
+      "when": 1789218000000,
+      "tag": "0066_agent_rollouts",
+      "breakpoints": true
     }
   ]
 }
