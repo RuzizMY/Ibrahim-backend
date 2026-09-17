@@ -49,17 +49,24 @@ const LOG_FIELDS = [
   'late',
 ] as const
 
-/** Facet axes — the questions an operator actually asks of a log stream. */
+/**
+ * Facet axes — the questions an operator actually asks of a log stream. Order is display
+ * order in the `/logs` "Filter by" panel: the app first, then where it ran, then how it
+ * got here.
+ */
 export const FACET_FIELDS = [
+  'service.name',
   'severity',
+  'nodeId',
+  // how the line arrived (file / journald / docker / kubernetes / otlp) — the only axis
+  // that tells a Direct-OTLP app's lines apart, since those carry no sourceId
+  'source',
   // the configured log source (LogSourceEditor name) — the axis that splits a node
   // running several tails, where service.name may be shared or absent
   'sourceId',
-  'service.name',
   'host.name',
   'container.name',
   'k8s.namespace.name',
-  'nodeId',
 ] as const
 
 export const MAX_HITS = 500
