@@ -164,7 +164,7 @@ interface SummaryAggs {
   latency?: { doc_count?: number; p?: { values?: Record<string, number | null> } }
   cpu?: Partial<AvgAgg>
   memory?: Partial<AvgAgg>
-  uptime?: { buckets?: Array<{ reqs?: { doc_count?: number } }> }
+  uptime?: { buckets?: Array<{ key?: number; reqs?: { doc_count?: number } }> }
 }
 
 /** SLO thresholds a service is judged against when its own row carries none. */
@@ -182,7 +182,14 @@ export async function getSummary(row: MonitoredServiceRow, range: RangeKey): Pro
   const windowMs = RANGES[range]
   const now = Date.now()
   const from = now - windowMs
-  const uptimeInterval = Math.max(1, Math.floor(windowMs / UPTIME_BUCKETS / 1000))
+  // A bucket shorter than two scrape intervals can be empty on jitter alone, and an
+  // empty bucket reads as downtime.
+  const scrapeIntervalS = Number((row.scrape as { intervalSeconds?: unknown } | null)?.intervalSeconds) || 60
+  const uptimeInterval = Math.max(1, Math.floor(windowMs / UPTIME_BUCKETS / 1000), scrapeIntervalS * 2)
+  const uptimeIntervalMs = uptimeInterval * 1000
+  // Time before the service existed was never scraped; it is not downtime.
+  const createdMs = Date.parse(row.createdAt)
+  const uptimeFrom = Number.isFinite(createdMs) ? Math.max(from, createdMs) : from
 
   const scrapeFailing = row.lastScrapeStatus === 'failing'
 
@@ -215,8 +222,12 @@ export async function getSummary(row: MonitoredServiceRow, range: RangeKey): Pro
           date_histogram: {
             field: '@timestamp',
             fixed_interval: `${uptimeInterval}s`,
+            // boundaries anchored on `now`, not on the epoch: an epoch-aligned oldest
+            // bucket is only partly inside the window, and whenever that slice held
+            // no scrape it read as downtime — the status flapped every bucket width
+            offset: `${now % uptimeIntervalMs}ms`,
             min_doc_count: 0,
-            extended_bounds: { min: from, max: now },
+            extended_bounds: { min: uptimeFrom, max: now },
           },
           aggregations: { reqs: { filter: { term: { metric: 'requests' } } } },
         },
@@ -239,7 +250,11 @@ export async function getSummary(row: MonitoredServiceRow, range: RangeKey): Pro
 
   const errorRate = avgRequests > 0 ? Math.min(100, (avgErrors / avgRequests) * 100) : 0
 
-  const uptimeBuckets = agg?.uptime?.buckets ?? []
+  // only buckets the window covers whole — a partial one at either edge is empty by
+  // construction as often as it is empty because the service was down
+  const uptimeBuckets = (agg?.uptime?.buckets ?? []).filter(
+    (b) => typeof b.key !== 'number' || (b.key >= uptimeFrom && b.key + uptimeIntervalMs <= now + 1),
+  )
   const present = uptimeBuckets.filter((b) => (b.reqs?.doc_count ?? 0) > 0).length
   const uptime = uptimeBuckets.length > 0 ? round((present / uptimeBuckets.length) * 100, 2) : scrapeFailing ? 0 : 100
 

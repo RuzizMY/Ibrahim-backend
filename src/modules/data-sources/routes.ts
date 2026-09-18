@@ -14,7 +14,17 @@ import { describeSqlTable, listEsIndices, listMongoCollections, listSqlSchemas }
 import { invalidatePool } from './pools.js'
 import { CONNECTOR_TYPES, connectorSpec } from './registry.js'
 import { canSend, parseRecipients, sendNotification } from './senders.js'
-import { loadSource, loadSourceSecrets, serializeSource, type DataSourceRow } from './service.js'
+import {
+  applySecretWrites,
+  createDataSource,
+  isSlugConflict,
+  loadSource,
+  loadSourceSecrets,
+  parseConfig,
+  serializeSource,
+  validateSecretKeys,
+  type DataSourceRow,
+} from './service.js'
 
 const slugSchema = z
   .string()
@@ -46,40 +56,6 @@ const listQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(MAX_LIMIT).default(DEFAULT_LIMIT),
   cursor: z.string().optional(),
 })
-
-function parseConfig(type: string, raw: unknown): Record<string, string> {
-  const spec = connectorSpec(type)
-  if (!spec) throw errors.badRequest('unknown_connector_type', `Unknown connector type "${type}"`)
-  const parsed = spec.config.safeParse(raw ?? {})
-  if (!parsed.success) {
-    throw errors.badRequest('invalid_config', `Invalid ${type} config`, { issues: parsed.error.issues })
-  }
-  return parsed.data
-}
-
-function validateSecretKeys(type: string, secretsBody: Record<string, string | null>): void {
-  const spec = connectorSpec(type)!
-  const unknown = Object.keys(secretsBody).filter((k) => !spec.secretKeys.includes(k))
-  if (unknown.length > 0) {
-    throw errors.badRequest('unknown_secret_keys', `Unknown secret keys for ${type}: ${unknown.join(', ')}`, {
-      allowed: [...spec.secretKeys],
-    })
-  }
-}
-
-async function applySecretWrites(
-  workspaceId: string,
-  sourceId: string,
-  writes: Record<string, string | null>,
-): Promise<void> {
-  for (const [key, value] of Object.entries(writes)) {
-    if (value === null) await vault.remove('data_source', sourceId, key)
-    else await vault.put(workspaceId, 'data_source', sourceId, key, value)
-  }
-}
-
-const isSlugConflict = (err: unknown): boolean =>
-  err instanceof Error && 'code' in err && (err as { code: string }).code === '23505'
 
 export async function dataSourceRoutes(app: FastifyInstance): Promise<void> {
   const read: preHandlerHookHandler[] = [app.requireRole('viewer'), app.requireScope('read:connectors')]
@@ -113,39 +89,11 @@ export async function dataSourceRoutes(app: FastifyInstance): Promise<void> {
 
   app.post('/data-sources', { preHandler: write }, async (req, reply) => {
     const body = createSchema.parse(req.body)
-    const spec = connectorSpec(body.type)!
-    const config = parseConfig(body.type, body.config)
-    validateSecretKeys(body.type, body.secrets)
-
-    let row: DataSourceRow | undefined
-    try {
-      ;[row] = await db
-        .insert(dataSources)
-        .values({
-          workspaceId: req.workspaceId!,
-          slug: body.slug,
-          name: body.name,
-          type: body.type,
-          category: spec.category, // derived, never client-supplied (§5.1)
-          config,
-          createdBy: req.auth!.userId,
-        })
-        .returning()
-    } catch (err) {
-      if (isSlugConflict(err)) throw errors.conflict('slug_taken', `Slug "${body.slug}" is already in use`)
-      throw err
-    }
-    if (!row) throw errors.internal('data source insert failed')
-
-    await applySecretWrites(req.workspaceId!, row.id, body.secrets)
-    await writeAudit({
+    const row = await createDataSource({
       workspaceId: req.workspaceId!,
       actorId: req.auth!.userId,
-      action: 'connector.create',
-      resourceType: 'data_source',
-      resourceId: row.id,
-      metadata: { slug: body.slug, type: body.type },
       ip: req.ip,
+      ...body,
     })
     // schedule recurring health checks; best-effort (worker reconciles on lead)
     await upsertHealthSchedule(req.workspaceId!, row.id).catch(() => {})

@@ -1,15 +1,23 @@
 import type { FastifyInstance, preHandlerHookHandler } from 'fastify'
 import { and, desc, eq, inArray, lt, or } from 'drizzle-orm'
+import { z } from 'zod'
 import { db } from '../../db/index.js'
 import { appInstalls } from '../../db/schema/apps.js'
 import { dataSources } from '../../db/schema/data-sources.js'
 import { writeAudit } from '../../lib/audit.js'
 import { errors } from '../../lib/errors.js'
 import { decodeCursor, toPage } from '../../lib/pagination.js'
-import { loadSource } from '../data-sources/service.js'
+import { loadSource, serializeSource } from '../data-sources/service.js'
 import { queryProxy } from '../query-proxy/service.js'
 import { getApp, listApps, type AppDef, type TableDef } from './catalog.js'
 import { diffUpgrade, generateDDL } from './ddl.js'
+import {
+  deployFineract,
+  fineractDeploySchema,
+  fineractManualBundle,
+  fineractStackOptionsSchema,
+  probeFineract,
+} from './fineract-deploy.js'
 import {
   removeInstallCollection,
   removeInstallEndpoints,
@@ -256,5 +264,59 @@ export async function appsRoutes(app: FastifyInstance): Promise<void> {
       additions: diff.additions,
       applied: diff.statements.length,
     }
+  })
+
+  // ---- Apache Fineract server (CORE_BANKING.md) ---------------------------------------
+  // Installs the Fineract server itself; the staging schema above is a separate install.
+
+  /** Manual option: the same compose stack the automated deploy runs, for copy-paste. */
+  app.get('/apps/fineract/manual', { preHandler: read }, async (req) => {
+    return fineractManualBundle(fineractStackOptionsSchema.parse(req.query))
+  })
+
+  /**
+   * Automated option: runs the stack on a fleet node via the agent's `run-script`
+   * (dual-control applies per node policy) and creates the apache_fineract
+   * connector. Fineract keeps starting after this returns — poll /health.
+   */
+  app.post(
+    '/apps/fineract/deploy',
+    { preHandler: [...write, app.requireScope('write:infra'), app.requireScope('write:connectors')] },
+    async (req, reply) => {
+      const input = fineractDeploySchema.parse(req.body)
+      const result = await deployFineract({
+        redis: app.redis,
+        workspaceId: req.workspaceId!,
+        userId: req.auth!.userId,
+        ip: req.ip,
+        input,
+      })
+      await writeAudit({
+        workspaceId: req.workspaceId!,
+        actorId: req.auth!.userId,
+        action: 'fineract.deploy',
+        resourceType: 'node',
+        resourceId: input.nodeId,
+        metadata: {
+          commandId: result.commandId,
+          dataSourceId: result.dataSource.id,
+          dbEngine: input.dbEngine,
+          imageTag: input.imageTag,
+          port: input.port,
+        },
+        ip: req.ip,
+      })
+      return reply.status(202).send({
+        commandId: result.commandId,
+        baseUrl: result.baseUrl,
+        dataSource: await serializeSource(result.dataSource),
+        warnings: result.warnings,
+      })
+    },
+  )
+
+  app.get('/apps/fineract/health', { preHandler: read }, async (req) => {
+    const { dataSourceId } = z.object({ dataSourceId: z.string().uuid() }).parse(req.query)
+    return probeFineract(req.workspaceId!, dataSourceId)
   })
 }

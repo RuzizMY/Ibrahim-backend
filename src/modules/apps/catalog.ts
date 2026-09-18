@@ -85,7 +85,7 @@ export interface AppDocLink {
 }
 
 export interface AppInstallOption {
-  kind: 'docker_compose' | 'helm' | 'source' | 'managed_external'
+  kind: 'fleet_agent' | 'docker_compose' | 'helm' | 'source' | 'managed_external'
   label: string
   url?: string
   notes?: string
@@ -665,10 +665,17 @@ const apacheFineract: AppDef = {
   ],
   installOptions: [
     {
+      kind: 'fleet_agent',
+      label: 'Deploy to a fleet server',
+      notes:
+        'POST /apps/fineract/deploy runs Fineract + MariaDB/PostgreSQL with docker compose on an enrolled node via run-script, then creates the apache_fineract connector.',
+    },
+    {
       kind: 'docker_compose',
-      label: 'Docker Compose development stack',
+      label: 'Docker Compose (manual)',
       url: 'https://github.com/apache/fineract/blob/develop/docker-compose.yml',
-      notes: 'Use for local evaluation and demos; production deployments need a hardened Fineract environment.',
+      notes:
+        'GET /apps/fineract/manual returns the same generated stack for copy-paste. Suited to evaluation; production needs TLS in front and a hardened Fineract environment.',
     },
     {
       kind: 'source',

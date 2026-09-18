@@ -13,6 +13,7 @@ import { DEFAULT_LIMIT, decodeCursor, toPage } from '../../lib/pagination.js'
 import { deleteObject, putObject, s3Configured, sanitizeSegment, signedGetUrl } from '../../lib/storage.js'
 import { getMemberRole } from '../../plugins/auth.js'
 import { publishRealtimeEvent } from '../../realtime/hub.js'
+import { purgeDatabaseData } from '../page-databases/service.js'
 import { applyBlockBatch, publishBlockEvent, restoreVersion } from './blocks.js'
 import {
   attachmentQuerySchema,
@@ -327,6 +328,7 @@ export async function pageRoutes(app: FastifyInstance): Promise<void> {
       await db.delete(pageAttachments).where(inIds(pageAttachments.pageId, ids))
       await db.delete(pageVersions).where(inIds(pageVersions.pageId, ids))
       await db.delete(blocks).where(inIds(blocks.pageId, ids))
+      await purgeDatabaseData(db, ids)
       await db.delete(pages).where(inIds(pages.id, ids))
       await audit(req, 'page.delete', id, { permanent: true, pages: ids.length })
     } else {

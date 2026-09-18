@@ -27,6 +27,8 @@ import { modelRoutes } from './models/routes.js'
 import { observeRoutes } from './observe/routes.js'
 import { overviewRoutes } from './overview/routes.js'
 import { pageRoutes } from './pages/routes.js'
+import { pageTemplateRoutes } from './pages/template-routes.js'
+import { pageDatabaseRoutes } from './page-databases/routes.js'
 import { pipelineRoutes } from './pipelines/routes.js'
 import { staticAssetRoutes } from './pipelines/asset-routes.js'
 import { queryProxyRoutes } from './query-proxy/routes.js'
@@ -90,6 +92,8 @@ export const apiModules: RoutePlugin[] = [
   cloudflareRoutes,
   assistantRoutes,
   supportRoutes,
+  pageTemplateRoutes,
+  pageDatabaseRoutes,
 ]
 
 export const rootModules: RoutePlugin[] = [

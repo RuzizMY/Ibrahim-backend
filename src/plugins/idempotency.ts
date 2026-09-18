@@ -17,6 +17,10 @@ declare module 'fastify' {
     idemKey: string | null
     idemReplay: boolean
   }
+  interface FastifyContextConfig {
+    /** read-only POSTs (e.g. a query with a JSON body) — never store their responses */
+    skipIdempotency?: boolean
+  }
 }
 
 function requestHash(req: { method: string; url: string; body: unknown }): string {
@@ -38,6 +42,7 @@ export function registerIdempotency(app: FastifyInstance, redis: Redis): void {
   app.addHook('preHandler', async (req, reply) => {
     const key = req.headers['idempotency-key']
     if (!MUTATING.has(req.method) || typeof key !== 'string' || key.length === 0) return
+    if (req.routeOptions.config?.skipIdempotency) return
 
     const redisKey = `idem:${req.workspaceId ?? 'global'}:${key}`
     req.idemKey = redisKey

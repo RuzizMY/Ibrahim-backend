@@ -895,7 +895,7 @@ const TEMPLATE_LIST: ObserveTemplate[] = [
         id: 'cpu',
         title: 'Process CPU',
         type: 'gauge',
-        series: [{ key: 'cpu', color: 'primary' }],
+        series: [{ key: 'cpu', color: 'emerald' }],
         unit: 'percent',
         min: 0,
         max: 100,

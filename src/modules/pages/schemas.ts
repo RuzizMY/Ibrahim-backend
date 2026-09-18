@@ -128,6 +128,29 @@ export const downloadQuerySchema = z.object({
 
 export const presenceSchema = z.object({ name: z.string().max(200).optional() })
 
+export const templateIdSchema = z
+  .string()
+  .min(1)
+  .max(64)
+  .regex(/^[a-z0-9-]+$/, 'template id must be [a-z0-9-]{1,64}')
+
+export const templateListQuerySchema = z.object({
+  q: z.string().max(200).optional(),
+  category: z.string().max(64).optional(),
+})
+
+export const instantiateTemplateSchema = z.object({
+  parentId: z.string().uuid().nullish(),
+  title: z.string().max(2000).optional(),
+  variables: z.record(z.string().max(200)).default({}),
+  /** workspace templates: pin an older version; defaults to the latest */
+  version: z.number().int().min(1).optional(),
+})
+
+export const templatePreviewQuerySchema = z.object({
+  version: z.coerce.number().int().min(1).optional(),
+})
+
 export type BlockUpsert = z.infer<typeof blockUpsertSchema>
 export type BlockMove = z.infer<typeof blockMoveSchema>
 export type BlockBatch = z.infer<typeof blockBatchSchema>
