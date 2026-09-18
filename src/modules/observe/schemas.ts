@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { assertExpositionExpr } from './exposition-expr.js'
 import { assertTelemetryExpr, TELEMETRY_SOURCES, type TelemetrySource } from './telemetry-expr.js'
 
 /** §11.1 observe shapes — validated at the route layer, stored as jsonb. */
@@ -76,6 +77,19 @@ const mappingSchema = z
   .refine((m) => Object.keys(m).length <= MAX_METRICS_PER_SERVICE, {
     message: `scrape.mapping accepts at most ${MAX_METRICS_PER_SERVICE} metrics`,
   })
+
+/** The direct `prometheus` scrape's mapping: same shape, but every `expr` must parse
+ * in the exposition grammar (`exposition-expr.ts`) — a bare series name always does,
+ * so every mapping stored before the grammar still validates. */
+const expositionMappingSchema = mappingSchema.superRefine((m, ctx) => {
+  for (const [key, def] of Object.entries(m)) {
+    try {
+      assertExpositionExpr(def.expr)
+    } catch (err) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: [key, 'expr'], message: (err as Error).message })
+    }
+  }
+})
 
 /** Read a stored mapping back in the normalized shape, tolerating legacy strings. */
 export function normalizeMapping(mapping: unknown): Record<string, MetricDef> {
@@ -349,8 +363,8 @@ export const scrapeSchema = z.discriminatedUnion('type', [
     url: z.string().url(),
     intervalSeconds: z.number().int().min(5).max(3600).default(60),
     auth: scrapeAuthSchema.optional(),
-    /** metricKey → prometheus series `__name__` */
-    mapping: mappingSchema,
+    /** metricKey → exposition expression: a series name, or `sum(...)`, `rate(...)`… */
+    mapping: expositionMappingSchema,
   }),
   z.object({
     type: z.literal('promql'),

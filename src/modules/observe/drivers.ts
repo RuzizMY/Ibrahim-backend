@@ -5,6 +5,8 @@ import { getPool } from '../data-sources/pools.js'
 import { loadSourceSecrets } from '../data-sources/service.js'
 import { probeFields, readJsonPath } from './probe.js'
 import { parseExposition, parseInstantQuery } from './prometheus.js'
+import { evaluateExposition, needsCounterState, parseExpositionExpr, type CounterSnapshot } from './exposition-expr.js'
+import { createRedis } from '../../redis.js'
 import {
   normalizeMapping,
   normalizeTelemetryMapping,
@@ -52,6 +54,62 @@ async function authHeaders(ctx: ScrapeContext, auth: ScrapeAuth | undefined): Pr
   const password = secrets[SCRAPE_SECRET_KEYS.password]
   if (!password) throw new Error('basic auth configured but no password is stored')
   return { authorization: `Basic ${Buffer.from(`${auth.username}:${password}`).toString('base64')}` }
+}
+
+// ---- counter state for the direct scrape --------------------------------------------------
+
+/** `rate()`/`mean()` compare against the previous scrape. Kept in Redis rather than
+ * in the worker, because consecutive ticks of one service need not land on the same
+ * process. Outlives a few missed ticks, then lapses — a stale baseline would turn
+ * an hour of traffic into one tick's rate. */
+const COUNTER_STATE_TTL_SECONDS = 2 * 60 * 60
+let counterRedis: ReturnType<typeof createRedis> | null = null
+const counterKey = (serviceId: string) => `observe:counters:${serviceId}`
+
+function redisForCounters() {
+  if (!counterRedis) counterRedis = createRedis('observe-counters')
+  return counterRedis
+}
+
+export function closeObserveCounterState(): void {
+  counterRedis?.disconnect()
+  counterRedis = null
+}
+
+async function readCounterState(serviceId: string, metrics: MetricKey[]): Promise<Record<string, CounterSnapshot>> {
+  if (metrics.length === 0) return {}
+  try {
+    const raw = await redisForCounters().hmget(counterKey(serviceId), ...metrics)
+    const out: Record<string, CounterSnapshot> = {}
+    metrics.forEach((m, i) => {
+      const v = raw[i]
+      if (!v) return
+      try {
+        out[m] = JSON.parse(v) as CounterSnapshot
+      } catch {
+        // an unreadable baseline is the same as none: this tick emits no rate
+      }
+    })
+    return out
+  } catch {
+    // Redis down: rates skip a tick rather than failing the whole scrape
+    return {}
+  }
+}
+
+async function writeCounterState(serviceId: string, next: Record<string, CounterSnapshot>): Promise<void> {
+  const entries = Object.entries(next)
+  if (entries.length === 0) return
+  try {
+    const key = counterKey(serviceId)
+    await redisForCounters()
+      .multi()
+      .hset(key, Object.fromEntries(entries.map(([m, s]) => [m, JSON.stringify(s)])))
+      .expire(key, COUNTER_STATE_TTL_SECONDS)
+      .exec()
+  } catch {
+    // best-effort, as above
+  }
 }
 
 /** Stored mapping → `[key, def]` pairs, normalizing the legacy bare-string shape. */
@@ -204,14 +262,28 @@ export const observeDrivers = {
     })
     if (!res.ok) throw new Error(`prometheus scrape ${res.status}`)
     const samples = parseExposition(await res.text())
+    const now = Date.now()
 
-    const points: MetricPoint[] = []
+    const parsed: Array<[MetricKey, ReturnType<typeof parseExpositionExpr>]> = []
     for (const [metric, def] of mappedMetrics(scrape.mapping)) {
-      // one point per label-set of the matching series (`__name__` selector)
-      for (const s of samples) {
-        if (s.name === def.expr) points.push({ metric, value: s.value, labels: s.labels })
+      try {
+        parsed.push([metric, parseExpositionExpr(def.expr)])
+      } catch {
+        // validated at write time; a row stored before the grammar matched nothing then too
       }
     }
+
+    const stateful = parsed.filter(([, p]) => needsCounterState(p)).map(([metric]) => metric)
+    const prev = await readCounterState(ctx.serviceId, stateful)
+    const next: Record<string, CounterSnapshot> = {}
+
+    const points: MetricPoint[] = []
+    for (const [metric, p] of parsed) {
+      const { values, state } = evaluateExposition(p, samples, now, prev[metric] ?? null)
+      if (state) next[metric] = state
+      for (const v of values) points.push({ metric, value: v.value, labels: v.labels })
+    }
+    await writeCounterState(ctx.serviceId, next)
     return points
   },
 
