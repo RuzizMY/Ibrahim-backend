@@ -311,7 +311,7 @@ export const endpointParamSchema = z.object({
   // three. `body_raw` binds the entire unparsed body (text/plain, XML, any
   // unrecognized content type) to a single param. path/query read the URL.
   in: z.enum(['query', 'path', 'body', 'body_raw']),
-  type: z.enum(['string', 'number', 'boolean']).default('string'),
+  type: z.enum(['string', 'number', 'boolean', 'json']).default('string'),
   required: z.boolean().default(false),
 })
 export type EndpointParam = z.infer<typeof endpointParamSchema>

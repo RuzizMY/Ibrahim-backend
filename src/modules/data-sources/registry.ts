@@ -231,6 +231,19 @@ export const CONNECTOR_REGISTRY: Record<string, ConnectorSpec> = {
   // §18.1 third-party connections (plan 14 task 3) — config-only for now; deep
   // drivers land as channels/features need them
   stripe: { category: 'integration', config: passthroughConfig, secretKeys: ['apiKey', 'webhookSecret'], hasDriver: false },
+  apache_fineract: {
+    category: 'integration',
+    config: z
+      .object({
+        baseUrl: z.string().url(),
+        tenantId: str('default'),
+        apiBasePath: str('/fineract-provider/api/v1'),
+        authMode: z.enum(['basic', 'oauth2', 'bearer']).default('basic'),
+      })
+      .strict(),
+    secretKeys: ['username', 'password', 'clientId', 'clientSecret', 'accessToken'],
+    hasDriver: false,
+  },
   twilio: { category: 'notification', config: passthroughConfig, secretKeys: ['accountSid', 'authToken'], hasDriver: false },
   sendgrid: { category: 'notification', config: passthroughConfig, secretKeys: ['apiKey'], hasDriver: false },
   salesforce: { category: 'integration', config: passthroughConfig, secretKeys: ['clientId', 'clientSecret', 'refreshToken'], hasDriver: false },

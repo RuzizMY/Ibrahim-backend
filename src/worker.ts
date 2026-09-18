@@ -7,6 +7,7 @@ import { closeDb, pingDb } from './db/index.js'
 import { bootstrapEventStore, emitEvent } from './events/index.js'
 import { closeAlertEvaluator, processAlertEval } from './modules/alerts/evaluator.js'
 import { processAppInstall } from './modules/apps/installer.js'
+import { processFineractStreamJob, reconcileFineractSchedulers } from './modules/apps/fineract-runner.js'
 import { closeAssistantActions } from './modules/assistant/actions.js'
 import { closeAssistantIndexer, runIndex } from './modules/assistant/indexer.js'
 import { runRetentionSweep } from './modules/assistant/retention.js'
@@ -173,6 +174,9 @@ if (has('apps')) {
   // plan 14: app installer — DDL jobs into target SQL sources (§18). Low volume,
   // each job is a short schema-create burst.
   workers.push(createWorker('app-installs', processAppInstall, { concurrency: 3 }))
+  // Apache Fineract delivery — one tick scans installed Fineract staging apps
+  // and settles queued events. Low concurrency protects the core banking API.
+  workers.push(createWorker('fineract-streams', processFineractStreamJob, { concurrency: 1 }))
 }
 if (has('observe')) {
   // plan 15: metric scraper — prometheus/es drivers → ibrahim-metrics datastream
@@ -236,6 +240,7 @@ if (schedulerRedis) {
     await reconcileTelemetrySchedulers()
     await reconcileAssistantSchedulers()
     await reconcileSupportSchedulers()
+    await reconcileFineractSchedulers()
   })
 }
 

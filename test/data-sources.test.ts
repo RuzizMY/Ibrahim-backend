@@ -186,6 +186,33 @@ describe('connector CRUD (§5.1–5.2)', () => {
     expect(items.find((s: any) => s.type === 'telegram').category).toBe('notification')
   })
 
+  it('creates an Apache Fineract API connector for open-source integrations', async () => {
+    const res = await app.inject(
+      asActor(owner, {
+        method: 'POST',
+        url: '/api/v1/data-sources',
+        payload: {
+          slug: `fineract-${run}`,
+          name: 'Fineract core',
+          type: 'apache_fineract',
+          config: {
+            baseUrl: 'https://localhost:8443',
+            tenantId: 'default',
+            apiBasePath: '/fineract-provider/api/v1',
+            authMode: 'basic',
+          },
+          secrets: { username: 'mifos-user', password: 'fineract-pass' },
+        },
+      }),
+    )
+    expect(res.statusCode, res.body).toBe(201)
+    const body = res.json()
+    expect(body.category).toBe('integration')
+    expect(body.secrets.username.set).toBe(true)
+    expect(body.secrets.password.set).toBe(true)
+    expect(res.body.includes('fineract-pass')).toBe(false)
+  })
+
   it('filters ?type= and masks secrets in list', async () => {
     const res = await app.inject(asActor(owner, { method: 'GET', url: '/api/v1/data-sources?type=postgresql' }))
     const items = res.json().items

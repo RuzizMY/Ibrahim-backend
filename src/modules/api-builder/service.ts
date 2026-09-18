@@ -247,7 +247,15 @@ export function coerceParam(param: EndpointParam, raw: string): string | number 
 }
 
 /** Validate + coerce a raw JSON body value (`in: 'body'`) per the declared param type. */
-export function coerceBodyParam(param: EndpointParam, raw: unknown): string | number | boolean {
+export function coerceBodyParam(param: EndpointParam, raw: unknown): unknown {
+  if (param.type === 'json') {
+    if (typeof raw !== 'string') return raw
+    try {
+      return JSON.parse(raw)
+    } catch {
+      throw errors.badRequest('invalid_param', `Param "${param.name}" must be valid JSON`)
+    }
+  }
   if (typeof raw === 'string') return coerceParam(param, raw)
   switch (param.type) {
     case 'number':

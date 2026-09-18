@@ -75,6 +75,8 @@ const envSchema = z.object({
   VAULT_MASTER_KEY_PREVIOUS: z.string().optional(),
   VAULT_KEY_VERSION: z.coerce.number().int().min(1).default(1),
   HEALTH_CHECK_INTERVAL_MS: z.coerce.number().default(60_000),
+  /** Apache Fineract event delivery tick. One job scans installed Fineract staging apps. */
+  FINERACT_STREAM_INTERVAL_MS: z.coerce.number().default(15_000),
   /** worker's own /healthz listener (NFR 7.3 — alerting independent of api) */
   WORKER_HEALTH_PORT: z.coerce.number().default(3001),
   /** overridable so tests can point the telegram dispatcher at a mock server */

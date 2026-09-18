@@ -46,6 +46,12 @@ export interface QueuePayloads {
   'pipeline-jobs': { meta: JobMeta; runId: string; projectId: string }
   deployments: { meta: JobMeta; deploymentId: string }
   'app-installs': { meta: JobMeta; installId: string }
+  /**
+   * Apache Fineract delivery tick. The job scans installed apache-fineract
+   * staging apps, claims queued stream_events, calls the configured Fineract API,
+   * and settles each row.
+   */
+  'fineract-streams': { meta: JobMeta; installId?: string; batchSize?: number }
   notifications: {
     meta: JobMeta
     channelSourceId: string
@@ -150,6 +156,7 @@ export const QUEUE_NAMES: QueueName[] = [
   'pipeline-jobs',
   'deployments',
   'app-installs',
+  'fineract-streams',
   'notifications',
   'health-checks',
   'metric-scrapes',

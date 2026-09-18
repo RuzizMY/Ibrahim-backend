@@ -1,6 +1,6 @@
 /**
  * Server-owned application catalog (§18, plan 14) — single source of truth for
- * the 6 installable apps. The frontend `lib/applications.ts` copy becomes a
+ * installable apps. The frontend `lib/applications.ts` copy becomes a
  * fetch of `GET /apps/catalog`. DDL is generated from these `TableDef`/
  * `ColumnDef` shapes per dialect (see ddl.ts).
  *
@@ -57,7 +57,7 @@ export interface AppEndpointParam {
   name: string
   /** `body` reads a JSON field of the request body (write endpoints); `path`/`query` read the URL. */
   in: 'query' | 'path' | 'body'
-  type?: 'string' | 'number' | 'boolean'
+  type?: 'string' | 'number' | 'boolean' | 'json'
   required?: boolean
 }
 
@@ -79,11 +79,51 @@ export interface AppEndpointDef {
   params?: AppEndpointParam[]
 }
 
+export interface AppDocLink {
+  label: string
+  url: string
+}
+
+export interface AppInstallOption {
+  kind: 'docker_compose' | 'helm' | 'source' | 'managed_external'
+  label: string
+  url?: string
+  notes?: string
+}
+
+export interface AppApiProfile {
+  kind: 'rest' | 'graphql' | 'grpc'
+  basePath?: string
+  auth?: string
+  docsUrl?: string
+  openApiUrl?: string
+  connectorType?: string
+  resources?: string[]
+}
+
+export interface AppStreamingProfile {
+  role: 'source' | 'sink' | 'source_sink'
+  transports: string[]
+  fromDataSources: boolean
+  stagingTables?: string[]
+  notes?: string
+}
+
 export interface AppDef {
   id: string
   name: string
   description: string
   category: string
+  sourceKind?: 'template' | 'open_source'
+  license?: string
+  homepageUrl?: string
+  sourceUrl?: string
+  docsUrl?: string
+  tags?: string[]
+  docs?: AppDocLink[]
+  installOptions?: AppInstallOption[]
+  api?: AppApiProfile
+  streaming?: AppStreamingProfile
   version: number
   tables: TableDef[]
   endpoints: AppEndpointDef[]
@@ -106,7 +146,7 @@ const fk = (name: string, table: string, opts: Partial<ColumnDef> = {}): ColumnD
 
 interface Field {
   name: string
-  type?: 'string' | 'number' | 'boolean'
+  type?: 'string' | 'number' | 'boolean' | 'json'
   required?: boolean
 }
 
@@ -606,14 +646,186 @@ const helpdesk: AppDef = {
   ],
 }
 
+const apacheFineract: AppDef = {
+  id: 'apache-fineract',
+  name: 'Apache Fineract',
+  description:
+    'Open-source digital financial services core with REST APIs, deployment docs and an event-stream staging layer for syncing data into Fineract.',
+  category: 'finance',
+  sourceKind: 'open_source',
+  license: 'Apache-2.0',
+  homepageUrl: 'https://fineract.apache.org/',
+  sourceUrl: 'https://github.com/apache/fineract',
+  docsUrl: 'https://fineract.apache.org/docs/',
+  tags: ['open-source', 'core-banking', 'microfinance', 'event-streaming', 'rest-api'],
+  docs: [
+    { label: 'Platform docs', url: 'https://fineract.apache.org/docs/' },
+    { label: 'REST API docs', url: 'https://fineract.apache.org/docs/legacy/' },
+    { label: 'Source repository', url: 'https://github.com/apache/fineract' },
+  ],
+  installOptions: [
+    {
+      kind: 'docker_compose',
+      label: 'Docker Compose development stack',
+      url: 'https://github.com/apache/fineract/blob/develop/docker-compose.yml',
+      notes: 'Use for local evaluation and demos; production deployments need a hardened Fineract environment.',
+    },
+    {
+      kind: 'source',
+      label: 'Build from source',
+      url: 'https://github.com/apache/fineract',
+      notes: 'The upstream project provides Gradle build and container image workflows.',
+    },
+    {
+      kind: 'managed_external',
+      label: 'Connect an existing Fineract API',
+      notes: 'Create an apache_fineract connector with the API base URL, tenant and credentials.',
+    },
+  ],
+  api: {
+    kind: 'rest',
+    basePath: '/fineract-provider/api/v1',
+    auth: 'Basic/OAuth2 depending on Fineract deployment',
+    docsUrl: 'https://fineract.apache.org/docs/legacy/',
+    connectorType: 'apache_fineract',
+    resources: ['clients', 'savingsaccounts', 'loans', 'transactions', 'accounttransfers', 'jobs'],
+  },
+  streaming: {
+    role: 'sink',
+    transports: ['platform-event-ingest', 'webhook', 'kafka', 'activemq'],
+    fromDataSources: true,
+    stagingTables: ['stream_events', 'api_mappings', 'sync_runs'],
+    notes:
+      'Install this app into PostgreSQL/MySQL to stage normalized events from platform data sources, map them to Fineract REST resources and track delivery.',
+  },
+  version: 1,
+  tables: [
+    {
+      name: 'stream_events',
+      columns: [
+        pk(),
+        { name: 'source_type', type: 'varchar', length: 80 },
+        { name: 'source_ref', type: 'varchar', length: 200, nullable: true },
+        { name: 'event_type', type: 'varchar', length: 120 },
+        { name: 'aggregate_type', type: 'varchar', length: 80 },
+        { name: 'aggregate_id', type: 'varchar', length: 120, nullable: true },
+        { name: 'idempotency_key', type: 'varchar', length: 160, nullable: true, unique: true },
+        { name: 'payload', type: 'json' },
+        { name: 'target_endpoint', type: 'varchar', length: 255 },
+        { name: 'status', type: 'varchar', length: 24, default: { literal: 'queued' } },
+        { name: 'received_at', type: 'timestamp', default: 'now' },
+        { name: 'delivered_at', type: 'timestamp', nullable: true },
+        { name: 'error', type: 'text', nullable: true },
+      ],
+      indexes: [{ columns: ['status', 'received_at'] }, { columns: ['event_type'] }],
+    },
+    {
+      name: 'api_mappings',
+      columns: [
+        pk(),
+        { name: 'event_type', type: 'varchar', length: 120, unique: true },
+        { name: 'fineract_resource', type: 'varchar', length: 80 },
+        { name: 'fineract_method', type: 'varchar', length: 8 },
+        { name: 'fineract_path', type: 'varchar', length: 255 },
+        { name: 'transform', type: 'json', nullable: true },
+        { name: 'enabled', type: 'boolean', default: { literal: true } },
+        created(),
+      ],
+    },
+    {
+      name: 'sync_runs',
+      columns: [
+        pk(),
+        { name: 'source_ref', type: 'varchar', length: 200, nullable: true },
+        { name: 'status', type: 'varchar', length: 24, default: { literal: 'running' } },
+        { name: 'started_at', type: 'timestamp', default: 'now' },
+        { name: 'finished_at', type: 'timestamp', nullable: true },
+        { name: 'counts', type: 'json', nullable: true },
+        { name: 'error', type: 'text', nullable: true },
+      ],
+      indexes: [{ columns: ['status', 'started_at'] }],
+    },
+  ],
+  endpoints: [
+    listEp('stream_events', 'received_at'),
+    getEp('stream_events'),
+    {
+      method: 'POST',
+      path: 'stream_events',
+      summary: 'Queue a normalized event for delivery to Apache Fineract',
+      mode: 'write',
+      statements: [
+        `INSERT INTO {{schema}}.stream_events
+          (source_type, source_ref, event_type, aggregate_type, aggregate_id, idempotency_key, payload, target_endpoint)
+         VALUES
+          (:source_type, :source_ref, :event_type, :aggregate_type, :aggregate_id, :idempotency_key, :payload, :target_endpoint)
+         RETURNING *`,
+      ],
+      params: [
+        { name: 'source_type', in: 'body', required: true },
+        { name: 'source_ref', in: 'body', required: false },
+        { name: 'event_type', in: 'body', required: true },
+        { name: 'aggregate_type', in: 'body', required: true },
+        { name: 'aggregate_id', in: 'body', required: false },
+        { name: 'idempotency_key', in: 'body', required: false },
+        { name: 'payload', in: 'body', type: 'json', required: true },
+        { name: 'target_endpoint', in: 'body', required: true },
+      ],
+    },
+    {
+      method: 'POST',
+      path: 'stream_events/:id/mark-delivered',
+      summary: 'Mark a Fineract stream event as delivered',
+      mode: 'write',
+      statements: [
+        `UPDATE {{schema}}.stream_events
+            SET status = 'delivered', delivered_at = now(), error = null
+          WHERE id = :id
+          RETURNING *`,
+      ],
+      params: [{ name: 'id', in: 'path', required: true }],
+    },
+    listEp('api_mappings', 'created_at'),
+    createEp('api_mappings', [
+      { name: 'event_type' },
+      { name: 'fineract_resource' },
+      { name: 'fineract_method' },
+      { name: 'fineract_path' },
+      { name: 'transform', type: 'json', required: false },
+    ]),
+    listEp('sync_runs', 'started_at'),
+    {
+      method: 'POST',
+      path: 'sync_runs',
+      summary: 'Start a data-source to Fineract sync run',
+      mode: 'write',
+      statements: [`INSERT INTO {{schema}}.sync_runs (source_ref) VALUES (:source_ref) RETURNING *`],
+      params: [{ name: 'source_ref', in: 'body', required: false }],
+    },
+    {
+      method: 'POST',
+      path: 'sync_runs/:id/finish',
+      summary: 'Finish a Fineract sync run with counts and final status',
+      mode: 'write',
+      statements: [
+        `UPDATE {{schema}}.sync_runs
+            SET status = :status, counts = :counts, error = :error, finished_at = now()
+          WHERE id = :id
+          RETURNING *`,
+      ],
+      params: [
+        { name: 'id', in: 'path', required: true },
+        { name: 'status', in: 'body', required: true },
+        { name: 'counts', in: 'body', type: 'json', required: false },
+        { name: 'error', in: 'body', required: false },
+      ],
+    },
+  ],
+}
+
 /** Mutable so tests can override versions/tables to drive the upgrade diff path. */
 export const APP_CATALOG: Record<string, AppDef> = {
-  'core-banking': coreBanking,
-  crm,
-  inventory,
-  'hr-payroll': hrPayroll,
-  ecommerce,
-  helpdesk,
+  'apache-fineract': apacheFineract,
 }
 
 export function getApp(appId: string): AppDef | null {

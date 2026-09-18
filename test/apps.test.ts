@@ -1,3 +1,4 @@
+import { createServer, type Server } from 'node:http'
 import { userInfo } from 'node:os'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import type { FastifyInstance, InjectOptions } from 'fastify'
@@ -8,8 +9,10 @@ import { closeDb, db, sql as platformSql } from '../src/db/index.js'
 import { appInstalls } from '../src/db/schema/apps.js'
 import { apiCollections, deployedEndpoints } from '../src/db/schema/api-builder.js'
 import { auditLogs } from '../src/db/schema/auth.js'
+import { egressAllowlist } from '../src/db/schema/query-proxy.js'
 import { APP_CATALOG, type TableDef } from '../src/modules/apps/catalog.js'
 import { generateDDL, topoSort } from '../src/modules/apps/ddl.js'
+import { runFineractStreamTick } from '../src/modules/apps/fineract-runner.js'
 import { processAppInstall } from '../src/modules/apps/installer.js'
 import { closeAllPools } from '../src/modules/data-sources/pools.js'
 import { closeQueues } from '../src/queue/index.js'
@@ -86,17 +89,45 @@ const getInstall = async (id: string) => {
   return row
 }
 
+async function startMockFineract(): Promise<{
+  server: Server
+  baseUrl: string
+  requests: Array<{ method: string; url: string; headers: Record<string, string | string[] | undefined>; body: unknown }>
+}> {
+  const requests: Array<{ method: string; url: string; headers: Record<string, string | string[] | undefined>; body: unknown }> = []
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', (chunk: Buffer) => chunks.push(chunk))
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8')
+      requests.push({
+        method: req.method ?? 'GET',
+        url: req.url ?? '/',
+        headers: req.headers,
+        body: raw ? JSON.parse(raw) : null,
+      })
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ resourceId: 123 }))
+    })
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const address = server.address()
+  if (!address || typeof address === 'string') throw new Error('mock fineract server did not bind a TCP port')
+  return { server, baseUrl: `http://127.0.0.1:${address.port}`, requests }
+}
+
 let pgSourceId: string
 let badSourceId: string
-const CRM_SCHEMA = `app_crm_${run}`
+let fineractSourceId: string
+const FINERACT_SCHEMA = `app_fineract_${run}`
 const FAIL_SCHEMA = `app_fail_${run}`
 const REMOVE_SCHEMA = `app_rm_${run}`
 const UP_SCHEMA = `app_up_${run}`
-const CB_SCHEMA = `app_cb_${run}`
+const API_SCHEMA = `app_api_${run}`
 
-// snapshot the mutable crm catalog so upgrade tests can restore it
-const crmOriginal: TableDef[] = JSON.parse(JSON.stringify(APP_CATALOG.crm!.tables))
-const crmOriginalVersion = APP_CATALOG.crm!.version
+// snapshot the mutable Fineract catalog so upgrade tests can restore it
+const fineractOriginal: TableDef[] = JSON.parse(JSON.stringify(APP_CATALOG['apache-fineract']!.tables))
+const fineractOriginalVersion = APP_CATALOG['apache-fineract']!.version
 
 beforeAll(async () => {
   app = await buildApp()
@@ -127,14 +158,15 @@ beforeAll(async () => {
     config: { ...PG_CONFIG, username: 'ibrahim_no_such_user' },
     secrets: { password: 'definitely-wrong' },
   })
+  await db.insert(egressAllowlist).values({ workspaceId: owner.workspaceId, host: '127.0.0.1', createdBy: owner.userId })
 }, 60_000)
 
 afterAll(async () => {
-  for (const s of [CRM_SCHEMA, FAIL_SCHEMA, REMOVE_SCHEMA, UP_SCHEMA, CB_SCHEMA]) {
+  for (const s of [FINERACT_SCHEMA, FAIL_SCHEMA, REMOVE_SCHEMA, UP_SCHEMA, API_SCHEMA]) {
     await platformSql.unsafe(`DROP SCHEMA IF EXISTS "${s}" CASCADE`).catch(() => {})
   }
-  APP_CATALOG.crm!.tables = crmOriginal
-  APP_CATALOG.crm!.version = crmOriginalVersion
+  APP_CATALOG['apache-fineract']!.tables = fineractOriginal
+  APP_CATALOG['apache-fineract']!.version = fineractOriginalVersion
   await app.close()
   await closeAllPools()
   await closeQueues()
@@ -144,53 +176,66 @@ afterAll(async () => {
 // ---- catalog + DDL generation ---------------------------------------------------------
 
 describe('catalog + ddl', () => {
-  it('lists all six apps with table defs', async () => {
+  it('lists installable apps with table defs and open-source metadata', async () => {
     const res = await app.inject(asOwner({ method: 'GET', url: '/api/v1/apps/catalog' }))
     expect(res.statusCode).toBe(200)
     const ids = res.json().apps.map((a: { id: string }) => a.id).sort()
-    expect(ids).toEqual(['core-banking', 'crm', 'ecommerce', 'helpdesk', 'hr-payroll', 'inventory'])
+    expect(ids).toEqual(['apache-fineract'])
+    const fineract = res.json().apps.find((a: { id: string }) => a.id === 'apache-fineract')
+    expect(fineract.sourceKind).toBe('open_source')
+    expect(fineract.license).toBe('Apache-2.0')
+    expect(fineract.api.connectorType).toBe('apache_fineract')
+    expect(fineract.streaming.fromDataSources).toBe(true)
+    expect(fineract.installOptions.length).toBeGreaterThan(0)
   })
 
-  it('topo-sorts FK deps: parents before children', () => {
-    const ordered = topoSort(APP_CATALOG.crm!.tables).map((t) => t.name)
-    expect(ordered.indexOf('companies')).toBeLessThan(ordered.indexOf('contacts'))
-    expect(ordered.indexOf('contacts')).toBeLessThan(ordered.indexOf('deals'))
+  it('topo-sorts the Fineract staging catalog deterministically', () => {
+    const ordered = topoSort(APP_CATALOG['apache-fineract']!.tables).map((t) => t.name)
+    expect(ordered).toEqual(['stream_events', 'api_mappings', 'sync_runs'])
   })
 
-  it('postgres ddl preview is FK-ordered and schema-qualified', async () => {
+  it('postgres ddl preview is schema-qualified for Fineract staging', async () => {
     const res = await app.inject(
-      asOwner({ method: 'GET', url: `/api/v1/apps/catalog/crm/ddl?dialect=postgresql&schema=${CRM_SCHEMA}` }),
+      asOwner({ method: 'GET', url: `/api/v1/apps/catalog/apache-fineract/ddl?dialect=postgresql&schema=${FINERACT_SCHEMA}` }),
     )
     expect(res.statusCode).toBe(200)
     const { sql } = res.json()
-    expect(sql).toContain(`CREATE SCHEMA IF NOT EXISTS "${CRM_SCHEMA}"`)
-    expect(sql.indexOf(`"${CRM_SCHEMA}"."companies"`)).toBeLessThan(sql.indexOf(`"${CRM_SCHEMA}"."contacts"`))
+    expect(sql).toContain(`CREATE SCHEMA IF NOT EXISTS "${FINERACT_SCHEMA}"`)
+    expect(sql).toContain(`"${FINERACT_SCHEMA}"."stream_events"`)
+    expect(sql).toContain(`"${FINERACT_SCHEMA}"."api_mappings"`)
     expect(sql).toContain('gen_random_uuid()')
   })
 
   it('mysql dialect generates valid backtick-quoted SQL', () => {
-    const { sql } = generateDDL(APP_CATALOG.crm!.tables, 'mysql', 'crm')
-    expect(sql).toContain('`crm`.`companies`')
+    const { sql } = generateDDL(APP_CATALOG['apache-fineract']!.tables, 'mysql', 'apache_fineract')
+    expect(sql).toContain('`apache_fineract`.`stream_events`')
     expect(sql).toContain('char(36)') // uuid → char(36)
     expect(sql).toContain('datetime') // timestamp → datetime
-    expect(sql).not.toContain('"crm"') // never double-quotes idents
+    expect(sql).not.toContain('"apache_fineract"') // never double-quotes idents
   })
 
   it('rejects an unknown app', async () => {
     const res = await app.inject(asOwner({ method: 'GET', url: '/api/v1/apps/catalog/nope/ddl' }))
     expect(res.statusCode).toBe(404)
   })
+
+  it('rejects removed legacy app-store ids', async () => {
+    for (const appId of ['core-banking', 'crm', 'inventory', 'hr-payroll', 'ecommerce', 'helpdesk']) {
+      const res = await app.inject(asOwner({ method: 'GET', url: `/api/v1/apps/catalog/${appId}/ddl` }))
+      expect(res.statusCode, appId).toBe(404)
+    }
+  })
 })
 
 // ---- install --------------------------------------------------------------------------
 
 describe('install', () => {
-  it('installs crm: schema + all tables created, verify pass, status installed', async () => {
+  it('installs Apache Fineract staging: schema + all tables created, verify pass, status installed', async () => {
     const res = await app.inject(
       asOwner({
         method: 'POST',
         url: '/api/v1/apps/install',
-        payload: { appId: 'crm', dataSourceId: pgSourceId, schemaName: CRM_SCHEMA },
+        payload: { appId: 'apache-fineract', dataSourceId: pgSourceId, schemaName: FINERACT_SCHEMA },
       }),
     )
     expect(res.statusCode, res.body).toBe(202)
@@ -202,7 +247,7 @@ describe('install', () => {
     const row = await getInstall(installId)
     expect(row!.status).toBe('installed')
     expect(row!.installedAt).toBeTruthy()
-    expect(await schemaTables(CRM_SCHEMA)).toEqual(['activities', 'companies', 'contacts', 'deals'])
+    expect(await schemaTables(FINERACT_SCHEMA)).toEqual(['api_mappings', 'stream_events', 'sync_runs'])
   })
 
   it('rejects a second install into the same schema', async () => {
@@ -210,7 +255,7 @@ describe('install', () => {
       asOwner({
         method: 'POST',
         url: '/api/v1/apps/install',
-        payload: { appId: 'crm', dataSourceId: pgSourceId, schemaName: CRM_SCHEMA },
+        payload: { appId: 'apache-fineract', dataSourceId: pgSourceId, schemaName: FINERACT_SCHEMA },
       }),
     )
     expect(res.statusCode).toBe(409)
@@ -222,7 +267,7 @@ describe('install', () => {
       asOwner({
         method: 'POST',
         url: '/api/v1/apps/install',
-        payload: { appId: 'crm', dataSourceId: pgSourceId, schemaName: 'bad-schema; drop' },
+        payload: { appId: 'apache-fineract', dataSourceId: pgSourceId, schemaName: 'bad-schema; drop' },
       }),
     )
     expect(res.statusCode).toBe(400)
@@ -233,7 +278,7 @@ describe('install', () => {
       asOwner({
         method: 'POST',
         url: '/api/v1/apps/install',
-        payload: { appId: 'inventory', dataSourceId: badSourceId, schemaName: FAIL_SCHEMA },
+        payload: { appId: 'apache-fineract', dataSourceId: badSourceId, schemaName: FAIL_SCHEMA },
       }),
     )
     expect(res.statusCode).toBe(202)
@@ -251,10 +296,23 @@ describe('install', () => {
       asActor(viewer, {
         method: 'POST',
         url: '/api/v1/apps/install',
-        payload: { appId: 'crm', dataSourceId: pgSourceId, schemaName: `x_${run}` },
+        payload: { appId: 'apache-fineract', dataSourceId: pgSourceId, schemaName: `x_${run}` },
       }),
     )
     expect(res.statusCode).toBe(403)
+  })
+
+  it('cannot install removed legacy app-store ids', async () => {
+    for (const appId of ['core-banking', 'crm', 'inventory', 'hr-payroll', 'ecommerce', 'helpdesk']) {
+      const res = await app.inject(
+        asOwner({
+          method: 'POST',
+          url: '/api/v1/apps/install',
+          payload: { appId, dataSourceId: pgSourceId, schemaName: `legacy_${run}` },
+        }),
+      )
+      expect(res.statusCode, appId).toBe(404)
+    }
   })
 })
 
@@ -265,19 +323,22 @@ describe('installed app exposes a working API', () => {
   const callX = (method: string, path: string, payload?: unknown) =>
     app.inject({
       method: method as 'GET',
-      url: `/x/${CB_SCHEMA}/${path}`,
-      headers: { 'x-workspace-id': owner.workspaceId, 'content-type': 'application/json' },
+      url: `/x/${API_SCHEMA}/${path}`,
+      headers: {
+        'x-workspace-id': owner.workspaceId,
+        ...(payload !== undefined ? { 'content-type': 'application/json' } : {}),
+      },
       ...(payload !== undefined ? { payload } : {}),
     })
 
   let installId: string
 
-  it('installing core-banking seeds its CRUD + logic endpoints', async () => {
+  it('installing Apache Fineract seeds its event-streaming API endpoints', async () => {
     const res = await app.inject(
       asOwner({
         method: 'POST',
         url: '/api/v1/apps/install',
-        payload: { appId: 'core-banking', dataSourceId: pgSourceId, schemaName: CB_SCHEMA },
+        payload: { appId: 'apache-fineract', dataSourceId: pgSourceId, schemaName: API_SCHEMA },
       }),
     )
     expect(res.statusCode, res.body).toBe(202)
@@ -289,7 +350,7 @@ describe('installed app exposes a working API', () => {
       .select()
       .from(deployedEndpoints)
       .where(eq(deployedEndpoints.appInstallId, installId))
-    expect(seeded.length).toBe(APP_CATALOG['core-banking']!.endpoints.length)
+    expect(seeded.length).toBe(APP_CATALOG['apache-fineract']!.endpoints.length)
     expect(seeded.every((e) => e.status === 'deployed')).toBe(true)
 
     // a mirror API Builder collection is created with one request per endpoint
@@ -298,59 +359,108 @@ describe('installed app exposes a working API', () => {
       .from(apiCollections)
       .where(eq(apiCollections.appInstallId, installId))
     expect(collection).toBeTruthy()
-    expect(collection!.name).toBe(`Core Banking (${CB_SCHEMA})`)
+    expect(collection!.name).toBe(`Apache Fineract (${API_SCHEMA})`)
     const items = collection!.items as Array<{ type: string; method: string; url: string }>
     expect(items.length).toBe(seeded.length)
     expect(items.every((i) => i.type === 'http')).toBe(true)
-    expect(items.some((i) => i.method === 'POST' && i.url.includes(`/x/${CB_SCHEMA}/transactions`))).toBe(true)
+    expect(items.some((i) => i.method === 'POST' && i.url.includes(`/x/${API_SCHEMA}/stream_events`))).toBe(true)
   })
 
-  it('drives the full customer → account → ledger flow through the generated API', async () => {
-    // create a customer (write endpoint, body params, RETURNING row)
-    const created = await callX('POST', 'customers', { full_name: 'Ada Lovelace', email: `ada-${run}@bank.test` })
-    expect(created.statusCode, created.body).toBe(200)
-    const customer = created.json().data[0]
-    expect(customer.full_name).toBe('Ada Lovelace')
-    expect(customer.kyc_status).toBe('pending') // schema default applied
-
-    // list customers (read endpoint) sees it
-    const list = await callX('GET', 'customers')
-    expect(list.statusCode).toBe(200)
-    expect(list.json().data.some((c: { id: string }) => c.id === customer.id)).toBe(true)
-
-    // open an account — balance defaults to 0
-    const opened = await callX('POST', 'accounts', { customer_id: customer.id, account_number: `ACC-${run}` })
-    expect(opened.statusCode, opened.body).toBe(200)
-    const account = opened.json().data[0]
-    expect(Number(account.balance)).toBe(0)
-
-    // post a credit — ledger balance moves atomically with the transaction insert
-    const credit = await callX('POST', 'transactions', {
-      account_id: account.id,
-      amount: 100,
-      direction: 'credit',
-      description: 'opening deposit',
+  it('drives the data-source event → Fineract delivery flow through the generated API', async () => {
+    const queued = await callX('POST', 'stream_events', {
+      source_type: 'postgresql',
+      source_ref: pgSourceId,
+      event_type: 'client.created',
+      aggregate_type: 'client',
+      aggregate_id: `client-${run}`,
+      idempotency_key: `client-created-${run}`,
+      payload: { firstname: 'Ada', lastname: 'Lovelace', externalId: `client-${run}` },
+      target_endpoint: '/clients',
     })
-    expect(credit.statusCode, credit.body).toBe(200)
-    expect(credit.json().data[0].direction).toBe('credit')
+    expect(queued.statusCode, queued.body).toBe(200)
+    const event = queued.json().data[0]
+    expect(event.status).toBe('queued')
+    expect(event.target_endpoint).toBe('/clients')
 
-    // post a debit
-    const debit = await callX('POST', 'transactions', { account_id: account.id, amount: 30, direction: 'debit' })
-    expect(debit.statusCode, debit.body).toBe(200)
+    const list = await callX('GET', 'stream_events')
+    expect(list.statusCode).toBe(200)
+    expect(list.json().data.some((e: { id: string }) => e.id === event.id)).toBe(true)
 
-    // balance reflects both postings: 0 + 100 - 30 = 70
-    const fetched = await callX('GET', `accounts/${account.id}`)
-    expect(fetched.statusCode).toBe(200)
-    expect(Number(fetched.json().data[0].balance)).toBe(70)
+    const delivered = await callX('POST', `stream_events/${event.id}/mark-delivered`)
+    expect(delivered.statusCode, delivered.body).toBe(200)
+    expect(delivered.json().data[0].status).toBe('delivered')
+  })
 
-    // per-account transaction history
-    const txns = await callX('GET', `accounts/${account.id}/transactions`)
-    expect(txns.statusCode).toBe(200)
-    expect(txns.json().data.length).toBe(2)
+  it('worker transforms queued events, calls Fineract and marks them delivered', async () => {
+    const mock = await startMockFineract()
+    try {
+      fineractSourceId = await createSource({
+        slug: `fineract-core-${run}`,
+        name: 'mock Fineract',
+        type: 'apache_fineract',
+        config: {
+          baseUrl: mock.baseUrl,
+          tenantId: 'default',
+          apiBasePath: '/fineract-provider/api/v1',
+          authMode: 'basic',
+        },
+        secrets: { username: 'mifos', password: 'password' },
+      })
+
+      const mapping = await callX('POST', 'api_mappings', {
+        event_type: `client.worker.created.${run}`,
+        fineract_resource: 'clients',
+        fineract_method: 'POST',
+        fineract_path: '/clients',
+        transform: JSON.stringify({
+          connectorId: fineractSourceId,
+          body: {
+            firstname: '$.payload.firstName',
+            lastname: '$.payload.lastName',
+            externalId: '$.event.aggregate_id',
+          },
+        }),
+      })
+      expect(mapping.statusCode, mapping.body).toBe(200)
+
+      const queued = await callX('POST', 'stream_events', {
+        source_type: 'postgresql',
+        source_ref: pgSourceId,
+        event_type: `client.worker.created.${run}`,
+        aggregate_type: 'client',
+        aggregate_id: `worker-client-${run}`,
+        idempotency_key: `worker-client-${run}`,
+        payload: { firstName: 'Grace', lastName: 'Hopper' },
+        target_endpoint: '/clients',
+      })
+      expect(queued.statusCode, queued.body).toBe(200)
+      const event = queued.json().data[0]
+
+      const result = await runFineractStreamTick(installId, 5)
+      expect(result).toEqual({ installs: 1, delivered: 1 })
+
+      expect(mock.requests.length).toBe(1)
+      expect(mock.requests[0]!.method).toBe('POST')
+      expect(mock.requests[0]!.url).toBe('/fineract-provider/api/v1/clients')
+      expect(mock.requests[0]!.headers['fineract-platform-tenantid']).toBe('default')
+      expect(mock.requests[0]!.headers.authorization).toBe(`Basic ${Buffer.from('mifos:password').toString('base64')}`)
+      expect(mock.requests[0]!.body).toEqual({
+        firstname: 'Grace',
+        lastname: 'Hopper',
+        externalId: `worker-client-${run}`,
+      })
+
+      const fetched = await callX('GET', `stream_events/${event.id}`)
+      expect(fetched.statusCode).toBe(200)
+      expect(fetched.json().data[0].status).toBe('delivered')
+      expect(fetched.json().data[0].error).toBeNull()
+    } finally {
+      await new Promise<void>((resolve) => mock.server.close(() => resolve()))
+    }
   })
 
   it('enforces required body params on generated write endpoints', async () => {
-    const res = await callX('POST', 'customers', { full_name: 'No Email' })
+    const res = await callX('POST', 'stream_events', { source_type: 'postgresql' })
     expect(res.statusCode).toBe(400)
     expect(res.json().error.code).toBe('missing_param')
   })
@@ -368,7 +478,7 @@ describe('installed app exposes a working API', () => {
     const cols = await db.select().from(apiCollections).where(eq(apiCollections.appInstallId, installId))
     expect(cols.length).toBe(0) // mirror collection removed too
     // the API is gone
-    expect((await callX('GET', 'customers')).statusCode).toBe(404)
+    expect((await callX('GET', 'stream_events')).statusCode).toBe(404)
   })
 })
 
@@ -387,7 +497,7 @@ describe('uninstall', () => {
   }
 
   it('dropSchema true → schema gone + audit row', async () => {
-    const installId = await installInto('helpdesk', REMOVE_SCHEMA)
+    const installId = await installInto('apache-fineract', REMOVE_SCHEMA)
     expect(await schemaCount(REMOVE_SCHEMA)).toBe(1)
 
     const res = await app.inject(
@@ -407,7 +517,7 @@ describe('uninstall', () => {
 
   it('dropSchema false → row removed, schema intact', async () => {
     const schema = `app_keep_${run}`
-    const installId = await installInto('inventory', schema)
+    const installId = await installInto('apache-fineract', schema)
     const res = await app.inject(
       asOwner({ method: 'DELETE', url: `/api/v1/apps/installs/${installId}`, payload: { dropSchema: false } }),
     )
@@ -418,7 +528,7 @@ describe('uninstall', () => {
   })
 
   it('viewer cannot uninstall (needs admin+)', async () => {
-    const installId = await installInto('ecommerce', `app_adm_${run}`)
+    const installId = await installInto('apache-fineract', `app_adm_${run}`)
     const res = await app.inject(
       asActor(viewer, { method: 'DELETE', url: `/api/v1/apps/installs/${installId}`, payload: { dropSchema: false } }),
     )
@@ -435,7 +545,7 @@ describe('upgrade', () => {
       asOwner({
         method: 'POST',
         url: '/api/v1/apps/install',
-        payload: { appId: 'crm', dataSourceId: pgSourceId, schemaName: UP_SCHEMA },
+        payload: { appId: 'apache-fineract', dataSourceId: pgSourceId, schemaName: UP_SCHEMA },
       }),
     )
     expect(install.statusCode, install.body).toBe(202)
@@ -443,27 +553,27 @@ describe('upgrade', () => {
     await runInstallJob(installId)
     expect((await getInstall(installId))!.status).toBe('installed')
 
-    // v2: add a nullable column to companies
-    APP_CATALOG.crm!.version = crmOriginalVersion + 1
-    const companies = APP_CATALOG.crm!.tables.find((t) => t.name === 'companies')!
-    companies.columns.push({ name: 'website', type: 'varchar', length: 255, nullable: true })
+    // v2: add a nullable column to api_mappings
+    APP_CATALOG['apache-fineract']!.version = fineractOriginalVersion + 1
+    const mappings = APP_CATALOG['apache-fineract']!.tables.find((t) => t.name === 'api_mappings')!
+    mappings.columns.push({ name: 'description', type: 'varchar', length: 255, nullable: true })
 
     const up = await app.inject(asOwner({ method: 'POST', url: `/api/v1/apps/installs/${installId}/upgrade` }))
     expect(up.statusCode, up.body).toBe(200)
     expect(up.json().upgraded).toBe(true)
     const cols = await platformSql<Array<{ c: string }>>`
       SELECT column_name AS c FROM information_schema.columns
-      WHERE table_schema = ${UP_SCHEMA} AND table_name = 'companies' AND column_name = 'website'`
+      WHERE table_schema = ${UP_SCHEMA} AND table_name = 'api_mappings' AND column_name = 'description'`
     expect(cols.length).toBe(1)
-    expect((await getInstall(installId))!.appVersion).toBe(crmOriginalVersion + 1)
+    expect((await getInstall(installId))!.appVersion).toBe(fineractOriginalVersion + 1)
 
     // v3: remove a column → destructive → rejected
-    APP_CATALOG.crm!.version = crmOriginalVersion + 2
-    companies.columns = companies.columns.filter((c) => c.name !== 'domain')
+    APP_CATALOG['apache-fineract']!.version = fineractOriginalVersion + 2
+    mappings.columns = mappings.columns.filter((c) => c.name !== 'fineract_path')
     const bad = await app.inject(asOwner({ method: 'POST', url: `/api/v1/apps/installs/${installId}/upgrade` }))
     expect(bad.statusCode).toBe(400)
     expect(bad.json().error.code).toBe('destructive_upgrade')
-    expect(bad.json().error.details.changes.join(' ')).toContain('domain')
+    expect(bad.json().error.details.changes.join(' ')).toContain('fineract_path')
   })
 })
 
@@ -475,7 +585,7 @@ describe('installer is the only DDL door', () => {
       asOwner({
         method: 'POST',
         url: `/api/v1/query/sql/${pgSourceId}/mutate`,
-        payload: { statements: [{ type: 'create', schema: CRM_SCHEMA, table: 'companies' }] },
+        payload: { statements: [{ type: 'create', schema: FINERACT_SCHEMA, table: 'stream_events' }] },
       }),
     )
     expect(res.statusCode).toBe(400)
@@ -486,7 +596,7 @@ describe('installer is the only DDL door', () => {
       asOwner({
         method: 'POST',
         url: `/api/v1/query/sql/${pgSourceId}/execute`,
-        payload: { query: `CREATE TABLE "${CRM_SCHEMA}".hax (id int)` },
+        payload: { query: `CREATE TABLE "${FINERACT_SCHEMA}".hax (id int)` },
       }),
     )
     expect(res.statusCode).not.toBe(200)
