@@ -227,6 +227,9 @@ export async function positionForSibling(
   parentId: string | null,
   anchor: { beforeId?: string; afterId?: string },
 ): Promise<string> {
+  // archived siblings are included on purpose: they still hold their keys under
+  // the (parent_id, position) unique index, so a key minted between live pages
+  // only could collide with a trashed one — and a restore must find its slot free
   const siblings = await db
     .select({ id: pages.id, position: pages.position })
     .from(pages)
@@ -234,7 +237,6 @@ export async function positionForSibling(
       and(
         eq(pages.workspaceId, workspaceId),
         parentId === null ? isNull(pages.parentId) : eq(pages.parentId, parentId),
-        isNull(pages.archivedAt),
       ),
     )
   siblings.sort(byPosition)

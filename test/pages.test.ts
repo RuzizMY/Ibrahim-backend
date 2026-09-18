@@ -588,6 +588,21 @@ describe('pages — attachments', () => {
   })
 })
 
+describe('pages — positions', () => {
+  it('a new last child never reuses the key of an archived sibling', async () => {
+    const parent = await createPage({ title: 'Pos parent' })
+    await createPage({ title: 'one', parentId: parent.id })
+    const two = await createPage({ title: 'two', parentId: parent.id })
+    const del = await app.inject(asActor(owner, { method: 'DELETE', url: `/api/v1/pages/${two.id}` }))
+    expect(del.statusCode).toBe(204)
+    // used to 500 on the (parent_id, position) unique index
+    const three = await createPage({ title: 'three', parentId: parent.id })
+    const restore = await app.inject(asActor(owner, { method: 'POST', url: `/api/v1/pages/${two.id}/restore` }))
+    expect(restore.statusCode).toBe(200)
+    expect(three.position).not.toBe(two.position)
+  })
+})
+
 describe('pages — RBAC', () => {
   it('viewers cannot write blocks and non-members cannot read pages', async () => {
     const page = await createPage({ title: 'guarded' })

@@ -263,3 +263,97 @@ export const newTemplateVersionSchema = z.object({
   includeRows: z.boolean().default(true),
   note: z.string().max(500).optional(),
 })
+
+// ── actions & automations ───────────────────────────────────────────────────
+
+/**
+ * A value resolved at run time: `me` = the acting user, `creator` = the row's
+ * creator, `today` (± offsetDays, in `timezone`) and `now` for dates.
+ */
+export const dynamicValueSchema = z.object({
+  $: z.enum(['me', 'creator', 'today', 'now']),
+  offsetDays: z.number().int().min(-3650).max(3650).optional(),
+})
+export type DynamicValue = z.infer<typeof dynamicValueSchema>
+
+export const MUTATION_OPS = ['set', 'clear', 'add', 'remove', 'toggle', 'increment'] as const
+
+/**
+ * One property change. `propertyId` may be the pseudo-property `title`.
+ * - set: value (literal or dynamic) replaces the cell
+ * - clear: empties it
+ * - add / remove: multiSelect, person, relation — merge ids in or out
+ * - toggle: checkbox
+ * - increment: number, by `value` (default 1)
+ */
+export const mutationSchema = z.object({
+  propertyId: z.string().min(1).max(64),
+  op: z.enum(MUTATION_OPS).default('set'),
+  value: z.unknown().optional(),
+})
+export type Mutation = z.infer<typeof mutationSchema>
+
+export const MAX_ACTION_ROWS = 1000
+
+export const actionTargetSchema = z
+  .object({
+    rowIds: z.array(z.string().uuid()).max(MAX_ACTION_ROWS).optional(),
+    /** every row matching this filter (and the view's, if viewId is given) */
+    filter: filterNodeSchema.nullable().optional(),
+    viewId: z.string().uuid().optional(),
+  })
+  .refine((t) => t.rowIds !== undefined || t.filter !== undefined || t.viewId !== undefined, {
+    message: 'target needs rowIds, filter or viewId',
+  })
+
+export const databaseActionSchema = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('updateRows'), target: actionTargetSchema, set: z.array(mutationSchema).min(1).max(50) }),
+  z.object({
+    type: z.literal('createRow'),
+    title: z.string().max(2000).optional(),
+    set: z.array(mutationSchema).max(50).default([]),
+  }),
+  z.object({ type: z.literal('duplicateRows'), target: actionTargetSchema }),
+  z.object({ type: z.literal('archiveRows'), target: actionTargetSchema }),
+])
+export type DatabaseAction = z.infer<typeof databaseActionSchema>
+
+export const runActionSchema = z.object({
+  action: databaseActionSchema,
+  /** IANA zone for `today`; defaults to UTC */
+  timezone: z.string().max(64).optional(),
+})
+
+export const AUTOMATION_TRIGGERS = ['rowCreated', 'propertyChanged'] as const
+
+export const automationTriggerSchema = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('rowCreated') }),
+  z.object({
+    type: z.literal('propertyChanged'),
+    propertyId: z.string().min(1).max(64),
+    /** fire only when the new value equals (or, for lists, contains) this */
+    to: z.unknown().optional(),
+  }),
+])
+export type AutomationTrigger = z.infer<typeof automationTriggerSchema>
+
+export const automationInputSchema = z.object({
+  name: z.string().min(1).max(200),
+  enabled: z.boolean().default(true),
+  trigger: automationTriggerSchema,
+  /** optional extra condition the row must match after the change */
+  condition: filterNodeSchema.nullable().default(null),
+  actions: z.array(mutationSchema).min(1).max(20),
+  timezone: z.string().max(64).optional(),
+})
+
+export const patchAutomationSchema = z
+  .object({
+    name: z.string().min(1).max(200).optional(),
+    enabled: z.boolean().optional(),
+    trigger: automationTriggerSchema.optional(),
+    condition: filterNodeSchema.nullable().optional(),
+    actions: z.array(mutationSchema).min(1).max(20).optional(),
+    timezone: z.string().max(64).nullable().optional(),
+  })
+  .refine((b) => Object.keys(b).length > 0, { message: 'empty patch' })

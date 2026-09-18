@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto'
 import { and, eq, inArray, isNull, sql as raw } from 'drizzle-orm'
 import { db } from '../../db/index.js'
 import {
+  pageDatabaseAutomations,
   pageDatabaseCells,
   pageDatabaseProperties,
   pageDatabaseRows,
@@ -537,8 +538,21 @@ export async function writeCells(
     properties: PropertyRow[]
     values: Record<string, unknown>
   },
-): Promise<void> {
+): Promise<string[]> {
   const byId = new Map(args.properties.map((p) => [p.id, p]))
+  const keys = Object.keys(args.values)
+  // previous values, so triggers fire on real changes only
+  const before = keys.length
+    ? new Map(
+        (
+          await tx
+            .select({ propertyId: pageDatabaseCells.propertyId, value: pageDatabaseCells.value })
+            .from(pageDatabaseCells)
+            .where(and(eq(pageDatabaseCells.rowId, args.rowId), inArray(pageDatabaseCells.propertyId, keys.filter(isUuid))))
+        ).map((c) => [c.propertyId, JSON.stringify(c.value)]),
+      )
+    : new Map<string, string>()
+  const changed: string[] = []
   for (const [propertyId, raw] of Object.entries(args.values)) {
     const prop = byId.get(propertyId)
     if (!prop) {
@@ -568,8 +582,12 @@ export async function writeCells(
       }
     }
     await upsertCell(tx, { workspaceId: args.workspaceId, databaseId: args.databaseId, rowId: args.rowId, propertyId }, cell)
+    if ((cell ? JSON.stringify(cell.value) : undefined) !== before.get(propertyId)) changed.push(propertyId)
   }
+  return changed
 }
+
+const isUuid = (s: string): boolean => /^[0-9a-f-]{36}$/i.test(s)
 
 // ── rows ────────────────────────────────────────────────────────────────────
 
@@ -778,6 +796,8 @@ export async function createRow(args: {
   values: Record<string, unknown>
   beforeId?: string
   afterId?: string
+  /** runs inside the transaction after the write — the automation hook */
+  afterWrite?: (tx: Tx, event: { rowId: string; created: boolean; changed: string[] }) => Promise<unknown>
 }): Promise<PageRow> {
   const { workspaceId, actorId, databaseId, hostPageId } = args
   if ((await depthOf(workspaceId, hostPageId)) >= PAGE_MAX_DEPTH) {
@@ -801,7 +821,8 @@ export async function createRow(args: {
       .returning()
     if (!page) throw errors.internal('page insert failed')
     await tx.insert(pageDatabaseRows).values({ pageId: page.id, workspaceId, databaseId })
-    await writeCells(tx, { workspaceId, databaseId, rowId: page.id, properties, values: args.values })
+    const changed = await writeCells(tx, { workspaceId, databaseId, rowId: page.id, properties, values: args.values })
+    await args.afterWrite?.(tx, { rowId: page.id, created: true, changed })
     return page
   })
 }
@@ -814,6 +835,7 @@ export async function patchRow(args: {
   title?: string
   icon?: unknown
   values?: Record<string, unknown>
+  afterWrite?: (tx: Tx, event: { rowId: string; created: boolean; changed: string[] }) => Promise<unknown>
 }): Promise<PageRow> {
   const { workspaceId, databaseId, rowId } = args
   const [member] = await db
@@ -825,9 +847,11 @@ export async function patchRow(args: {
   const properties = await loadProperties(db, databaseId)
 
   return db.transaction(async (tx) => {
-    if (args.values) {
-      await writeCells(tx, { workspaceId, databaseId, rowId, properties, values: args.values })
-    }
+    const [prev] = await tx.select({ title: pages.title }).from(pages).where(eq(pages.id, rowId))
+    const changed = args.values
+      ? await writeCells(tx, { workspaceId, databaseId, rowId, properties, values: args.values })
+      : []
+    if (args.title !== undefined && args.title !== prev?.title) changed.push('title')
     // cell edits touch the row page too: updatedAt/lastEditedBy drive the
     // "last edited" filters and sorts
     const [page] = await tx
@@ -842,6 +866,7 @@ export async function patchRow(args: {
       .where(and(eq(pages.id, rowId), eq(pages.workspaceId, workspaceId)))
       .returning()
     if (!page) throw errors.notFound('row', rowId)
+    if (changed.length) await args.afterWrite?.(tx, { rowId, created: false, changed })
     return page
   })
 }
@@ -946,6 +971,7 @@ export async function purgeDatabaseData(tx: Tx, pageIds: string[]): Promise<void
     await tx.delete(pageDatabaseCells).where(inArray(pageDatabaseCells.databaseId, dbIds))
     await tx.delete(pageDatabaseRows).where(inArray(pageDatabaseRows.databaseId, dbIds))
     await tx.delete(pageDatabaseViews).where(inArray(pageDatabaseViews.databaseId, dbIds))
+    await tx.delete(pageDatabaseAutomations).where(inArray(pageDatabaseAutomations.databaseId, dbIds))
     await tx.delete(pageDatabaseProperties).where(inArray(pageDatabaseProperties.databaseId, dbIds))
     await tx.delete(pageDatabases).where(inArray(pageDatabases.id, dbIds))
   }

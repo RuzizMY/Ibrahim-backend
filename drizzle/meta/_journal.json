@@ -477,6 +477,13 @@
       "when": 1789221600000,
       "tag": "0067_page_databases",
       "breakpoints": true
+    },
+    {
+      "idx": 68,
+      "version": "7",
+      "when": 1789225200000,
+      "tag": "0068_page_database_automations",
+      "breakpoints": true
     }
   ]
 }

@@ -173,3 +173,30 @@ export const pageTemplateVersions = dbSchema.table(
   },
   (t) => [uniqueIndex('page_template_versions_tpl_version_idx').on(t.templateId, t.version)],
 )
+
+/**
+ * Database automations: when a row is created or a property changes (and an
+ * optional filter matches), set other properties. Runs inside the write's
+ * transaction; an automation's own writes never trigger further automations.
+ */
+export const pageDatabaseAutomations = dbSchema.table(
+  'page_database_automations',
+  {
+    id: id(),
+    workspaceId: uuid('workspace_id').notNull(),
+    databaseId: uuid('database_id').notNull(),
+    name: text('name').notNull(),
+    enabled: boolean('enabled').notNull().default(true),
+    trigger: jsonb('trigger').notNull(),
+    condition: jsonb('condition'),
+    actions: jsonb('actions').notNull().default([]),
+    timezone: text('timezone'),
+    runCount: integer('run_count').notNull().default(0),
+    lastRunAt: timestamp('last_run_at', { withTimezone: true, mode: 'string' }),
+    lastError: text('last_error'),
+    createdBy: uuid('created_by'),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (t) => [index('page_database_automations_db_idx').on(t.databaseId)],
+)

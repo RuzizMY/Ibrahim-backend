@@ -1,19 +1,24 @@
-import { eq } from 'drizzle-orm'
+import { and, eq } from 'drizzle-orm'
 import type { FastifyInstance, preHandlerHookHandler } from 'fastify'
 import { z } from 'zod'
 import { db } from '../../db/index.js'
-import { pageDatabases } from '../../db/schema.js'
+import { pageDatabaseAutomations, pageDatabases } from '../../db/schema.js'
 import { writeAudit } from '../../lib/audit.js'
+import { errors } from '../../lib/errors.js'
 import { publishRealtimeEvent } from '../../realtime/hub.js'
+import { checkAutomation, runAction, runAutomations, serializeAutomation } from './actions.js'
 import {
+  automationInputSchema,
   createDatabaseSchema,
   createRowSchema,
+  patchAutomationSchema,
   patchDatabaseSchema,
   patchPropertySchema,
   patchRowSchema,
   patchViewSchema,
   propertyInputSchema,
   queryDatabaseSchema,
+  runActionSchema,
   viewInputSchema,
 } from './schemas.js'
 import {
@@ -26,6 +31,7 @@ import {
   deleteView,
   getRow,
   loadDatabase,
+  loadProperties,
   lookupPage,
   patchProperty,
   patchRow,
@@ -43,10 +49,13 @@ import {
  * write:pages (editor+) to change schema, views or cells.
  */
 
+const MAX_AUTOMATIONS = 50
+
 const dbParam = z.object({ id: z.string().uuid() })
 const propertyParam = dbParam.extend({ propertyId: z.string().uuid() })
 const viewParam = dbParam.extend({ viewId: z.string().uuid() })
 const rowParam = dbParam.extend({ rowId: z.string().uuid() })
+const automationParam = dbParam.extend({ automationId: z.string().uuid() })
 
 export async function pageDatabaseRoutes(app: FastifyInstance): Promise<void> {
   const read: preHandlerHookHandler[] = [app.requireRole('viewer'), app.requireScope('read:pages')]
@@ -211,6 +220,8 @@ export async function pageDatabaseRoutes(app: FastifyInstance): Promise<void> {
       values: body.properties,
       beforeId: body.beforeId,
       afterId: body.afterId,
+      afterWrite: (tx, ev) =>
+        runAutomations(tx, { workspaceId: req.workspaceId!, databaseId: id, actorId: req.auth!.userId }, [ev]),
     })
     // audited as a page creation too: the row IS a page
     await writeAudit({
@@ -245,6 +256,8 @@ export async function pageDatabaseRoutes(app: FastifyInstance): Promise<void> {
       title: body.title,
       icon: body.icon,
       values: body.properties,
+      afterWrite: (tx, ev) =>
+        runAutomations(tx, { workspaceId: req.workspaceId!, databaseId: id, actorId: req.auth!.userId }, [ev]),
     })
     await writeAudit({
       workspaceId: req.workspaceId!,
@@ -271,5 +284,124 @@ export async function pageDatabaseRoutes(app: FastifyInstance): Promise<void> {
       ).catch(() => {})
     }
     return getRow(req.workspaceId!, id, rowId)
+  })
+
+  // ── actions (bulk bar, quick actions, button blocks) ───────────────────
+
+  app.post('/page-databases/:id/actions', { preHandler: write }, async (req, reply) => {
+    const { id } = dbParam.parse(req.params)
+    const { action, timezone } = runActionSchema.parse(req.body)
+    const { database } = await loadDatabase(req.workspaceId!, id)
+    const result = await runAction(
+      { workspaceId: req.workspaceId!, databaseId: id, actorId: req.auth!.userId, timezone, hostPageId: database.pageId },
+      action,
+    )
+
+    const touched =
+      result.type === 'updateRows' || result.type === 'archiveRows'
+        ? result.rowIds
+        : result.type === 'createRow'
+          ? [result.rowId]
+          : result.created
+    await audit(req, `page_database.action.${action.type}`, id, { rows: touched.length })
+    if (touched.length) await changed(database.pageId, id, 'rows', touched)
+    if (result.type !== 'updateRows') {
+      await publishRealtimeEvent(
+        app.redis,
+        `page-tree:${req.workspaceId!}`,
+        { action: result.type === 'archiveRows' ? 'deleted' : 'created', pageId: touched[0] ?? null, parentId: database.pageId, pageIds: touched },
+        'tree.changed',
+      ).catch(() => {})
+    }
+
+    if (result.type === 'createRow') {
+      return reply.status(201).send({ type: 'createRow', row: await getRow(req.workspaceId!, id, result.rowId) })
+    }
+    return reply.status(result.type === 'duplicateRows' ? 201 : 200).send(result)
+  })
+
+  // ── automations ────────────────────────────────────────────────────────
+
+  const loadAutomation = async (databaseId: string, automationId: string) => {
+    const [row] = await db
+      .select()
+      .from(pageDatabaseAutomations)
+      .where(and(eq(pageDatabaseAutomations.id, automationId), eq(pageDatabaseAutomations.databaseId, databaseId)))
+    if (!row) throw errors.notFound('automation', automationId)
+    return row
+  }
+
+  app.get('/page-databases/:id/automations', { preHandler: read }, async (req) => {
+    const { id } = dbParam.parse(req.params)
+    await loadDatabase(req.workspaceId!, id)
+    const rows = await db
+      .select()
+      .from(pageDatabaseAutomations)
+      .where(eq(pageDatabaseAutomations.databaseId, id))
+      .orderBy(pageDatabaseAutomations.createdAt)
+    return { items: rows.map(serializeAutomation) }
+  })
+
+  app.post('/page-databases/:id/automations', { preHandler: write }, async (req, reply) => {
+    const { id } = dbParam.parse(req.params)
+    const body = automationInputSchema.parse(req.body)
+    await loadDatabase(req.workspaceId!, id)
+    checkAutomation(await loadProperties(db, id), body, req.auth!.userId)
+    const existing = await db.select({ id: pageDatabaseAutomations.id }).from(pageDatabaseAutomations).where(eq(pageDatabaseAutomations.databaseId, id))
+    if (existing.length >= MAX_AUTOMATIONS) {
+      throw errors.conflict('too_many_automations', `Databases have at most ${MAX_AUTOMATIONS} automations`)
+    }
+    const [row] = await db
+      .insert(pageDatabaseAutomations)
+      .values({
+        workspaceId: req.workspaceId!,
+        databaseId: id,
+        name: body.name,
+        enabled: body.enabled,
+        trigger: body.trigger,
+        condition: body.condition,
+        actions: body.actions,
+        timezone: body.timezone ?? null,
+        createdBy: req.auth!.userId,
+      })
+      .returning()
+    await audit(req, 'page_database.automation.create', id, { automationId: row!.id, trigger: body.trigger.type })
+    return reply.status(201).send(serializeAutomation(row!))
+  })
+
+  app.patch('/page-databases/:id/automations/:automationId', { preHandler: write }, async (req) => {
+    const { id, automationId } = automationParam.parse(req.params)
+    const body = patchAutomationSchema.parse(req.body)
+    await loadDatabase(req.workspaceId!, id)
+    const current = await loadAutomation(id, automationId)
+    const next = {
+      trigger: body.trigger ?? (current.trigger as Parameters<typeof checkAutomation>[1]['trigger']),
+      condition: body.condition !== undefined ? body.condition : (current.condition as Parameters<typeof checkAutomation>[1]['condition']),
+      actions: body.actions ?? (current.actions as Parameters<typeof checkAutomation>[1]['actions']),
+      timezone: body.timezone !== undefined ? body.timezone : current.timezone,
+    }
+    checkAutomation(await loadProperties(db, id), next, req.auth!.userId)
+    const [row] = await db
+      .update(pageDatabaseAutomations)
+      .set({
+        ...(body.name !== undefined ? { name: body.name } : {}),
+        ...(body.enabled !== undefined ? { enabled: body.enabled } : {}),
+        ...next,
+        // an edited rule starts clean
+        lastError: null,
+      })
+      .where(eq(pageDatabaseAutomations.id, automationId))
+      .returning()
+    await audit(req, 'page_database.automation.update', id, { automationId, fields: Object.keys(body) })
+    return serializeAutomation(row!)
+  })
+
+  app.delete('/page-databases/:id/automations/:automationId', { preHandler: write }, async (req, reply) => {
+    const { id, automationId } = automationParam.parse(req.params)
+    await loadDatabase(req.workspaceId!, id)
+    await loadAutomation(id, automationId)
+    await db.delete(pageDatabaseAutomations).where(eq(pageDatabaseAutomations.id, automationId))
+    await audit(req, 'page_database.automation.delete', id, { automationId })
+    return reply.status(204).send()
   })
 }
