@@ -238,6 +238,7 @@ export async function captureTemplate(
   const allViews = hostedIds.size
     ? await db.select().from(pageDatabaseViews).where(inArray(pageDatabaseViews.databaseId, [...hostedIds]))
     : []
+  const viewKey = new Map(allViews.map((v, i) => [v.id, `view-${i + 1}`]))
   const rowIds = kept.filter((p) => hostedIds.has(rowOf.get(p.id) ?? '')).map((p) => p.id)
   const cells = rowIds.length
     ? await db.select().from(pageDatabaseCells).where(inArray(pageDatabaseCells.rowId, rowIds))
@@ -268,7 +269,12 @@ export async function captureTemplate(
     const views = allViews
       .filter((v) => v.databaseId === databaseId)
       .sort(byPosition)
-      .map((v) => ({ name: v.name, type: v.type, config: remapViewConfig(v.config as Record<string, unknown>, toKey(propKey)) }))
+      .map((v) => ({
+        key: viewKey.get(v.id)!,
+        name: v.name,
+        type: v.type,
+        config: remapViewConfig(v.config as Record<string, unknown>, toKey(propKey)),
+      }))
     return { inline: d.inline, properties, views }
   }
 
@@ -295,6 +301,8 @@ export async function captureTemplate(
         out[k] = v
       } else if (k === 'databaseId' && dbPageKey.has(v)) {
         out.databasePageKey = dbPageKey.get(v)
+      } else if (k === 'viewId' && viewKey.has(v) && typeof props.databaseId === 'string' && dbPageKey.has(props.databaseId)) {
+        out.viewKey = viewKey.get(v)
       } else if (k === 'pageId' && pageKey.has(v)) {
         out.pageKey = pageKey.get(v)
       } else if (k.endsWith('PageId') && pageKey.has(v)) {

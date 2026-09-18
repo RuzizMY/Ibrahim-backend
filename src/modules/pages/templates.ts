@@ -1,6 +1,14 @@
 import { errors } from '../../lib/errors.js'
 import { generateNKeysBetween } from '../../lib/fracindex.js'
 import { newId } from '../../lib/ids.js'
+import {
+  type InferredProperty,
+  inferSchema,
+  isLegacyView,
+  legacyCells,
+  legacyViewKeys,
+  legacyViewToDbView,
+} from '../page-databases/legacy.js'
 import { type BlockRow, type DocBlock, buildTree, docPlainText, extractText } from './service.js'
 
 /**
@@ -60,7 +68,8 @@ export interface TemplatePage {
 export interface TemplateDatabase {
   inline?: boolean
   properties: Array<{ key: string; name: string; type: string; config?: Record<string, unknown> }>
-  views: Array<{ name: string; type: string; config?: Record<string, unknown> }>
+  /** `key` lets a `database` block pin a view via `viewKey` */
+  views: Array<{ key?: string; name: string; type: string; config?: Record<string, unknown> }>
 }
 
 export interface PageTemplate {
@@ -862,6 +871,106 @@ const projectsAndTasks: PageTemplate = {
   },
 }
 
+
+// ── legacy view upgrade ─────────────────────────────────────────────────────
+
+/**
+ * The M1 fixtures above are written with lightweight view blocks over child
+ * pages' free-form properties. Built-ins now ship as real databases: every
+ * page those views read from becomes a database host (schema inferred from its
+ * rows, see page-databases/legacy.ts), its children become rows with typed
+ * cells, and each view block becomes a database view — on the host itself, or
+ * a `database` block pinned to that view when it lives on another page.
+ */
+export function upgradeLegacyTemplate(t: PageTemplate): PageTemplate {
+  const all: TemplatePage[] = []
+  const collect = (p: TemplatePage) => {
+    all.push(p)
+    p.children?.forEach(collect)
+  }
+  collect(t.root)
+  const byKey = new Map(all.map((p) => [p.key, p]))
+
+  // which pages host, and every legacy view block that reads each host
+  const reads = new Map<string, Array<{ page: TemplatePage; index: number; block: TemplateBlock }>>()
+  for (const page of all) {
+    for (const [index, block] of (page.blocks ?? []).entries()) {
+      if (!isLegacyView(block.type)) continue
+      const source = (block.props?.sourcePageKey as string | undefined) ?? page.key
+      if (!byKey.has(source)) continue
+      const list = reads.get(source) ?? []
+      list.push({ page, index, block })
+      reads.set(source, list)
+    }
+  }
+  if (reads.size === 0) return t
+
+  const clone = structuredClone(t)
+  const cloned = new Map<string, TemplatePage>()
+  const collectClone = (p: TemplatePage) => {
+    cloned.set(p.key, p)
+    p.children?.forEach(collectClone)
+  }
+  collectClone(clone.root)
+  // blocks to replace or drop, per page: index → replacement (null = drop)
+  const edits = new Map<string, Map<number, TemplateBlock | null>>()
+
+  for (const [hostKey, readers] of reads) {
+    const host = cloned.get(hostKey)!
+    const rows = host.children ?? []
+    const hint = (host.properties?.schema ?? {}) as Record<string, { type?: string; options?: string[] }>
+    const schema: InferredProperty[] = inferSchema(
+      rows.map((r) => r.properties ?? {}),
+      hint,
+      readers.flatMap((r) => legacyViewKeys(r.block.props ?? {})),
+    )
+    const ref = (legacy: string) => `${hostKey}.${legacy}`
+
+    const views = readers.map((r, i) => {
+      const v = legacyViewToDbView(r.block.type, r.block.props ?? {}, schema, ref)
+      const key = `${hostKey}#view-${i + 1}`
+      const pageEdits = edits.get(r.page.key) ?? new Map<number, TemplateBlock | null>()
+      pageEdits.set(
+        r.index,
+        r.page.key === hostKey ? null : { type: 'database', props: { databasePageKey: hostKey, viewKey: key }, content: [] },
+      )
+      edits.set(r.page.key, pageEdits)
+      return { key, ...v }
+    })
+
+    host.database = {
+      inline: false,
+      properties: schema.map((p) => ({
+        key: ref(p.legacy),
+        name: p.name,
+        type: p.type,
+        ...(p.options ? { config: { options: p.options } } : {}),
+      })),
+      views,
+    }
+    if (host.properties?.schema) {
+      const { schema: _drop, ...rest } = host.properties
+      host.properties = Object.keys(rest).length ? rest : undefined
+    }
+    for (const row of rows) {
+      const cells = legacyCells(row.properties ?? {}, schema, ref)
+      if (Object.keys(cells).length) row.cells = cells
+      // the typed cells are now the source of truth
+      delete row.properties
+    }
+  }
+
+  for (const [pageKey, pageEdits] of edits) {
+    const page = cloned.get(pageKey)!
+    page.blocks = (page.blocks ?? []).flatMap((b, i) => {
+      if (!pageEdits.has(i)) return [b]
+      const replacement = pageEdits.get(i)
+      return replacement ? [replacement] : []
+    })
+  }
+  return { ...clone, version: t.version + 1 }
+}
+
 export const PAGE_TEMPLATES: readonly PageTemplate[] = [
   startupOs,
   taskTracker,
@@ -870,7 +979,7 @@ export const PAGE_TEMPLATES: readonly PageTemplate[] = [
   knowledgeBase,
   meetingNotes,
   projectsAndTasks,
-]
+].map(upgradeLegacyTemplate)
 
 export function getTemplate(id: string): PageTemplate {
   const t = PAGE_TEMPLATES.find((x) => x.id === id)
@@ -1106,6 +1215,7 @@ export function renderTemplate(t: PageTemplate, opts: RenderOptions = {}): Plann
   const keyToId = new Map<string, string>()
   const dbIdByPageKey = new Map<string, string>()
   const propIdByKey = new Map<string, string>()
+  const viewIdByKey = new Map<string, string>()
   const assign = (page: TemplatePage): void => {
     if (keyToId.has(page.key)) throw errors.internal(`template ${t.id}: duplicate page key "${page.key}"`)
     keyToId.set(page.key, mintPage())
@@ -1115,6 +1225,7 @@ export function renderTemplate(t: PageTemplate, opts: RenderOptions = {}): Plann
         if (propIdByKey.has(prop.key)) throw errors.internal(`template ${t.id}: duplicate property key "${prop.key}"`)
         propIdByKey.set(prop.key, newId())
       }
+      for (const view of page.database.views) if (view.key) viewIdByKey.set(view.key, newId())
     }
     page.children?.forEach(assign)
   }
@@ -1131,6 +1242,8 @@ export function renderTemplate(t: PageTemplate, opts: RenderOptions = {}): Plann
     for (const [k, v] of Object.entries(props)) {
       if (k === 'databasePageKey' && typeof v === 'string') {
         out.databaseId = need(dbIdByPageKey, v, 'database page key')
+      } else if (k === 'viewKey' && typeof v === 'string') {
+        out.viewId = need(viewIdByKey, v, 'view key')
       } else if (k === 'pageKey' && typeof v === 'string') {
         out.pageId = need(keyToId, v, 'page key')
       } else if (k.endsWith('PageKey') && typeof v === 'string') {
@@ -1184,7 +1297,7 @@ export function renderTemplate(t: PageTemplate, opts: RenderOptions = {}): Plann
     })
     const viewDefs = def.views.length ? def.views : [{ name: 'Table', type: 'table', config: {} }]
     const views = viewDefs.map((v, i) => ({
-      id: newId(),
+      id: ('key' in v && v.key ? viewIdByKey.get(v.key) : undefined) ?? newId(),
       name: v.name,
       type: v.type,
       config: remapViewConfig(v.config ?? {}, propRef),

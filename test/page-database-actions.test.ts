@@ -341,3 +341,101 @@ describe('automations', () => {
     expect(got.runCount).toBe(0)
   })
 })
+
+describe('convert legacy view pages', () => {
+  it('turns an old Task Tracker page into a real database users can act on', async () => {
+    const host = await ok(call('POST', '/pages', { title: `Legacy tasks ${run}` }), 201)
+    await ok(
+      call('PATCH', `/pages/${host.id}`, {
+        properties: {
+          schema: {
+            status: { type: 'status', options: ['Backlog', 'Todo', 'Doing', 'Done'] },
+            priority: { type: 'select', options: ['Low', 'High'] },
+            assignee: { type: 'person' },
+            dueDate: { type: 'date' },
+          },
+        },
+      }),
+    )
+    const mk = async (title: string, properties: Record<string, unknown>) => {
+      const page = await ok(call('POST', '/pages', { title, parentId: host.id }), 201)
+      await ok(call('PATCH', `/pages/${page.id}`, { properties }))
+      return page.id as string
+    }
+    const t1 = await mk('Write docs', { status: 'Doing', priority: 'High', assignee: null, dueDate: null, sprint: 'Sprint 1' })
+    await mk('Plan', { status: 'Backlog', priority: 'Low' })
+
+    const block = (id: string, type: string, props: Record<string, unknown>) => ({
+      id,
+      parentId: null,
+      type,
+      props,
+      content: [{ type: 'text', text: 'caption', styles: {} }],
+      position: 'a0',
+    })
+    await ok(
+      call('PATCH', `/pages/${host.id}/blocks`, {
+        baseVersion: null,
+        clientId: 'x',
+        ops: { upserts: [block(`hv${run}`, 'kanbanView', { title: 'Board', source: 'children', groupBy: 'status', filters: [] })] },
+      }),
+    )
+    const other = await ok(call('POST', '/pages', { title: 'My tasks page' }), 201)
+    await ok(
+      call('PATCH', `/pages/${other.id}/blocks`, {
+        baseVersion: null,
+        clientId: 'x',
+        ops: {
+          upserts: [
+            block(`ov${run}`, 'tableView', {
+              title: 'Mine',
+              source: 'children',
+              sourcePageId: host.id,
+              filters: [{ property: 'assignee', operator: 'equals', value: '@me' }],
+            }),
+          ],
+        },
+      }),
+    )
+
+    const res = await ok(call('POST', '/page-databases/convert', { pageId: host.id }), 201)
+    expect(res.rows).toBe(2)
+    const byName = Object.fromEntries(res.database.properties.map((x: { name: string; id: string; type: string }) => [x.name, x]))
+    expect(byName.Assignee.type).toBe('person')
+    expect(byName['Due date'].type).toBe('date')
+    expect(byName.Priority.type).toBe('select')
+    expect(res.database.views.map((v: { type: string; name: string }) => `${v.type}:${v.name}`)).toEqual(['board:Board', 'table:Mine'])
+
+    // values carried over as typed cells
+    const cells = await ok(call('GET', `/page-databases/${res.databaseId}/rows/${t1}`))
+    const doingId = byName.Status.config.options.find((o: { name: string }) => o.name === 'Doing').id
+    expect(cells.properties[byName.Status.id]).toBe(doingId)
+
+    // the host lost its legacy block; the other page's block now pins the view
+    const hostDoc = await ok(call('GET', `/pages/${host.id}`))
+    expect(hostDoc.doc).toEqual([])
+    const otherDoc = await ok(call('GET', `/pages/${other.id}`))
+    expect(otherDoc.doc[0]).toMatchObject({ type: 'database', props: { databaseId: res.databaseId, viewId: res.views[1].id } })
+    expect(otherDoc.version).toBe(3)
+
+    // and now the actions work on it
+    const saved = { dbId }
+    dbId = res.databaseId
+    await ok(
+      act({
+        type: 'updateRows',
+        target: { rowIds: [t1] },
+        set: [
+          { propertyId: byName.Assignee.id, op: 'add', value: { $: 'me' } },
+          { propertyId: byName['Due date'].id, value: { $: 'today', offsetDays: 1 } },
+        ],
+      }),
+    )
+    const mine = await ok(call('POST', `/page-databases/${res.databaseId}/query`, { viewId: res.views[1].id }))
+    expect(mine.items.map((r: { id: string }) => r.id)).toEqual([t1])
+    dbId = saved.dbId
+
+    const again = await call('POST', '/page-databases/convert', { pageId: host.id })
+    expect(again.statusCode).toBe(409)
+  })
+})

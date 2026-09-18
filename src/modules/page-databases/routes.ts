@@ -6,6 +6,7 @@ import { pageDatabaseAutomations, pageDatabases } from '../../db/schema.js'
 import { writeAudit } from '../../lib/audit.js'
 import { errors } from '../../lib/errors.js'
 import { publishRealtimeEvent } from '../../realtime/hub.js'
+import { convertLegacyPage } from './convert.js'
 import { checkAutomation, runAction, runAutomations, serializeAutomation } from './actions.js'
 import {
   automationInputSchema,
@@ -111,6 +112,24 @@ export async function pageDatabaseRoutes(app: FastifyInstance): Promise<void> {
     await audit(req, 'page_database.create', out.id, { pageId: out.pageId, inline: body.inline })
     if (out.createdPage) await tree(req.workspaceId!, out.createdPage.id, out.createdPage.parentId)
     return reply.status(201).send(await databaseBundle(req.workspaceId!, out.id))
+  })
+
+  /** Upgrade a page read by legacy (M1) view blocks into a real database, in place. */
+  app.post('/page-databases/convert', { preHandler: write }, async (req, reply) => {
+    const { pageId } = z.object({ pageId: z.string().uuid() }).parse(req.body)
+    const out = await convertLegacyPage({ workspaceId: req.workspaceId!, actorId: req.auth!.userId, pageId })
+    await audit(req, 'page_database.convert', out.databaseId, {
+      pageId,
+      rows: out.rows,
+      properties: out.properties,
+      views: out.views.length,
+    })
+    // editors with a rewritten page open reload it, as after a version restore
+    for (const p of out.rewrittenPages) {
+      await publishRealtimeEvent(app.redis, `page:${p.id}`, { version: p.version }, 'page.restored').catch(() => {})
+    }
+    await changed(pageId, out.databaseId, 'schema')
+    return reply.status(201).send({ ...out, database: await databaseBundle(req.workspaceId!, out.databaseId) })
   })
 
   app.get('/page-databases/:id', { preHandler: read }, async (req) => {
