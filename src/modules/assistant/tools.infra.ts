@@ -4,9 +4,12 @@ import { config } from '../../config.js'
 import { db } from '../../db/index.js'
 import { infraNodes } from '../../db/schema.js'
 import { errors } from '../../lib/errors.js'
+import { commandsPendingCount, getNodePolicy, listNodeCommands } from '../infra/command-service.js'
+import { listNodeRollouts } from '../infra/rollouts.js'
 import { NODE_METRIC_KEYS, type NodeMetricKey } from '../infra/schemas.js'
 import { effectiveStatus, getNodeMetricSeries, latestNodeMetric, loadNode, type InfraNodeRow } from '../infra/service.js'
 import { RANGES, type RangeKey } from '../observe/schemas.js'
+import { loadCollectorRow, serializeCollector } from '../telemetry/collectors.js'
 import type { AssistantTool, ToolContext } from './tools.js'
 
 /**
@@ -98,6 +101,24 @@ interface HostCapacity {
   loadAvg?: number[]
 }
 const hostOf = (row: InfraNodeRow): HostCapacity | null => (row.host as HostCapacity | null) ?? null
+
+/**
+ * The busiest processes the agent last saw (migration `0061`), already on the row
+ * `listContainers` loads and until Wave 1 not projected off it. It is the other half of
+ * "what ate this machine": containers explain a host running containers, and nothing
+ * explained a host whose load came from a package build, a runaway cron or a database
+ * installed on the box. The agent reads `/proc` and collects `comm` only — never the argv,
+ * because a command line is where a credential passed as a flag lives.
+ */
+interface ProcessReport {
+  pid?: number
+  name?: string
+  user?: string
+  cpuPct?: number
+  memPct?: number
+  memMb?: number
+}
+const processesOf = (row: InfraNodeRow): ProcessReport[] => ((row.processes as ProcessReport[] | null) ?? [])
 
 // ---- fleet ------------------------------------------------------------------------------------
 
@@ -234,8 +255,10 @@ const listContainersInput = z.object({ node: z.string().min(1).max(200), limit: 
 const listContainers: AssistantTool<z.infer<typeof listContainersInput>> = {
   name: 'listContainers',
   description:
-    'The containers the agent last reported on one host: name, image, state, CPU, memory, memory limit, health and restart count, alongside the host capacity (cores, total memory) they are competing for. ' +
-    'A climbing restart count is a crash loop; a container the host is missing is one that is not running there at all.',
+    'What is running on one host: the containers the agent last reported (name, image, state, CPU, memory, memory limit, health, restart count) ' +
+    'AND the busiest host processes beside them, alongside the host capacity (cores, total memory) they are all competing for. ' +
+    'A climbing restart count is a crash loop; a container the host is missing is one that is not running there at all; ' +
+    'a host that is busy with no busy container is busy with something that is not a container, which the process list names.',
   risk: 'read',
   input: listContainersInput,
   parameters: objectSchema(
@@ -267,7 +290,285 @@ const listContainers: AssistantTool<z.infer<typeof listContainersInput>> = {
         health: container.health ?? null,
         restarts: container.restarts ?? null,
       })),
+      // the agent truncates to the busiest few, so this list is short by construction —
+      // returning it whole costs less than making the model ask a second question
+      processes: processesOf(row).slice(0, limit).map((proc) => ({
+        pid: proc.pid ?? null,
+        name: proc.name ?? null,
+        user: proc.user ?? null,
+        cpuPct: proc.cpuPct ?? null,
+        memPct: proc.memPct ?? null,
+        memMb: proc.memMb ?? null,
+      })),
+      ...(processesOf(row).length === 0
+        ? { processNote: 'This agent did not report processes — agents below 2.4.0 do not collect them. Absent is not "nothing is running".' }
+        : {}),
       ...(all.length > limit ? { truncated: true } : {}),
+    }
+  },
+  cite: (_input, output) => nodeCitation((output as { node: { id: string; name: string } }).node),
+}
+
+// ---- Wave 2: the rest of the host story ---------------------------------------------------------
+
+/**
+ * `docs/AI_ASSISTANT_TOOLS.md` §10.3 Wave 2 — the four serializers already written for the
+ * `/infrastructure` node drawer, now readable by the model in the `node` scope Wave 1 added.
+ *
+ * Wave 1 made a silent host explicable (`searchEvents`). These four answer the states that
+ * leave no event at all, because nothing HAPPENED — which is exactly why they are hard to
+ * diagnose from a page:
+ *
+ *   getNodeCommands    commands queued and never drained looks, from our side, identical to
+ *                      an unreachable agent — and a `run-script` that ran and failed is a
+ *                      different incident from one that was never picked up
+ *   getNodePolicy      "`agent-upgrade` is not in this node's allowlist" is a real stuck
+ *                      state that reports itself as nothing at all
+ *   getCollectorStatus desired-vs-applied config hash is how "logs stopped arriving" is told
+ *                      apart from "the host is down"
+ *   getAgentRollout    `listNodes` can return `status: upgrading`, a state the model was
+ *                      given and had no way to explain
+ *
+ * All four are reads, and the boundary §8 draws does not move because a drawer is convenient:
+ * nothing here issues, approves, cancels or retries a command. `getNodeCommands` is the one
+ * that had to be shaped rather than forwarded — see its own note.
+ */
+
+const commandStatuses = ['pending', 'dispatched', 'ok', 'failed', 'rejected', 'timeout', 'cancelled'] as const
+
+const getNodeCommandsInput = z.object({
+  node: z.string().min(1).max(200),
+  status: z.enum(commandStatuses).optional(),
+  limit: limitSchema,
+})
+
+/** the tail is where a failure says what it was; the head is usually the script echoing itself */
+const errorTail = (text: string | null | undefined, max = 600): string | null => {
+  if (!text) return null
+  const trimmed = text.trim()
+  if (!trimmed) return null
+  return trimmed.length > max ? `…${trimmed.slice(-max)}` : trimmed
+}
+
+const getNodeCommands: AssistantTool<z.infer<typeof getNodeCommandsInput>> = {
+  name: 'getNodeCommands',
+  description:
+    'The commands the platform sent to one host, newest first: what action, who asked for it, whether the agent ever drained it, ' +
+    'and how it ended (ok, failed with an exit code, rejected by the agent, or timed out). ' +
+    'Commands sitting in "pending" are the tell that an agent is not collecting its queue — from our side that looks exactly like a host that is down. ' +
+    'You can read this history; you cannot issue, approve, retry or cancel anything.',
+  risk: 'read',
+  input: getNodeCommandsInput,
+  parameters: objectSchema(
+    {
+      node: nodeRef,
+      status: { type: 'string', enum: [...commandStatuses], description: 'only commands in this state' },
+      limit: limitField('how many commands to return (default 20)'),
+    },
+    ['node'],
+  ),
+  async run(ctx, input) {
+    const row = await resolveNode(ctx, input.node)
+    const limit = clampLimit(input.limit)
+    // over-read so a status filter still fills the page it was asked for
+    const [all, pending] = await Promise.all([
+      listNodeCommands(ctx.workspaceId, row.id, Math.min(limit * 4, 200)),
+      commandsPendingCount(row.id),
+    ])
+    const filtered = input.status ? all.filter((cmd) => cmd.status === input.status) : all
+    return {
+      node: { id: row.id, name: row.name },
+      status: effectiveStatus(row),
+      // the number that matters on its own: a queue that is not being drained
+      pending,
+      total: filtered.length,
+      items: filtered.slice(0, limit).map((cmd) => ({
+        id: cmd.id,
+        action: cmd.action,
+        status: cmd.status,
+        actor: cmd.actor,
+        approvedBy: cmd.approvedBy,
+        issuedAt: cmd.issuedAt,
+        dispatchedAt: cmd.dispatchedAt,
+        settledAt: cmd.settledAt,
+        /**
+         * The parameters' KEYS, never their values. A `run-script` command's params ARE the
+         * script, and a `file-write` carries its content — handing either to a prompt would
+         * put whatever an operator passed on that host (credentials included) into a model
+         * context, for a question the key names already answer ("it was a run-script").
+         */
+        paramKeys: Object.keys((cmd.params as Record<string, unknown> | null) ?? {}),
+        exitCode: cmd.result?.exitCode ?? null,
+        durationMs: cmd.result?.durationMs ?? null,
+        /**
+         * Output only for a command that did NOT succeed, and only its tail. Standard output
+         * of a successful command is the operator's, not the model's — a `logs` or `file-read`
+         * result is arbitrary host content, and the failure is what explains the host.
+         */
+        error:
+          cmd.result && cmd.result.status !== 'ok'
+            ? errorTail(cmd.result.stderr ?? cmd.result.stdout)
+            : null,
+      })),
+      ...(filtered.length === 0
+        ? { note: 'No commands matched. An agent that has never been sent one is normal — this is not evidence of a problem by itself.' }
+        : {}),
+      ...(pending > 0 && effectiveStatus(row) !== 'online'
+        ? { hint: 'Commands are queued for a host whose agent is not reporting: they will run when it reconnects, or expire.' }
+        : {}),
+    }
+  },
+  cite: (_input, output) => nodeCitation((output as { node: { id: string; name: string } }).node),
+}
+
+const getNodePolicyInput = z.object({ node: z.string().min(1).max(200) })
+
+const getNodePolicyTool: AssistantTool<z.infer<typeof getNodePolicyInput>> = {
+  name: 'getNodePolicy',
+  description:
+    'What this host is allowed to be asked to do: the permitted command actions, the file paths and services they may touch, ' +
+    'and which actions need a second admin to approve (dual control). ' +
+    'An operation that "does nothing" is often an action this policy does not allow — an agent deploy target without run-script, ' +
+    'or an agent upgrade the node never accepts because agent-upgrade is not in its list.',
+  risk: 'read',
+  input: getNodePolicyInput,
+  parameters: objectSchema({ node: nodeRef }, ['node']),
+  async run(ctx, input) {
+    const row = await resolveNode(ctx, input.node)
+    const policy = await getNodePolicy(ctx.workspaceId, row.id)
+    return {
+      node: { id: row.id, name: row.name },
+      allowedActions: policy.allowedActions,
+      allowedPaths: policy.allowedPaths,
+      allowedServices: policy.allowedServices,
+      requiresApproval: policy.requiresApproval,
+      // `explicit: false` is the default policy, not an empty one — read-only actions are
+      // always allowed, and saying "no policy" would read as "nothing is permitted"
+      explicit: policy.explicit,
+      note: policy.explicit
+        ? 'An operator saved this policy for this node.'
+        : 'No policy has been saved for this node, so it runs on the read-only defaults: an action missing here was never granted rather than removed.',
+    }
+  },
+  cite: (_input, output) => nodeCitation((output as { node: { id: string; name: string } }).node),
+}
+
+const getCollectorStatusInput = z.object({ node: z.string().min(1).max(200) })
+
+const getCollectorStatus: AssistantTool<z.infer<typeof getCollectorStatusInput>> = {
+  name: 'getCollectorStatus',
+  description:
+    'The telemetry data plane on one host: which log sources it is configured to tail, whether OTLP receive is on, ' +
+    'and whether the agent has actually applied the configuration the platform wants (desired version and hash against applied), ' +
+    'plus each collector process with its restarts, records shipped and dropped, and its last error. ' +
+    'This is what tells "logs stopped arriving" apart from "the host is down" — a healthy host with a failed collector config sends nothing and looks fine.',
+  risk: 'read',
+  input: getCollectorStatusInput,
+  parameters: objectSchema({ node: nodeRef }, ['node']),
+  async run(ctx, input) {
+    const row = await resolveNode(ctx, input.node)
+    const collectorRow = await loadCollectorRow(ctx.workspaceId, row.id)
+    const view = serializeCollector(row.id, collectorRow) as {
+      platform: string
+      sources: Array<Record<string, unknown>>
+      otlp: Record<string, unknown> | null
+      version: number
+      appliedVersion: number | null
+      appliedAt: string | null
+      status: string
+      lastError: string | null
+      collectors: Array<Record<string, unknown>>
+      reportedAt: string | null
+    }
+    const otlp = (view.otlp ?? {}) as { enabled?: boolean; grpcPort?: number; httpPort?: number }
+    return {
+      node: { id: row.id, name: row.name },
+      nodeStatus: effectiveStatus(row),
+      platform: view.platform,
+      status: view.status,
+      desiredVersion: view.version,
+      appliedVersion: view.appliedVersion,
+      // the one comparison the whole tool exists for
+      configInSync: view.version === 0 ? null : view.appliedVersion === view.version,
+      appliedAt: view.appliedAt,
+      lastError: view.lastError,
+      reportedAt: view.reportedAt,
+      otlp: { enabled: Boolean(otlp.enabled), grpcPort: otlp.grpcPort ?? null, httpPort: otlp.httpPort ?? null },
+      // the source SHAPE, not its full definition: what is being tailed and as what
+      sources: view.sources.map((src) => ({
+        id: src.id ?? null,
+        kind: src.kind ?? null,
+        path: src.path ?? src.unit ?? null,
+        format: src.format ?? null,
+        service: src.serviceName ?? null,
+        environment: src.environment ?? null,
+      })),
+      collectors: view.collectors.map((proc) => ({
+        name: proc.name ?? null,
+        status: proc.status ?? null,
+        restarts: proc.restarts ?? null,
+        recordsShipped: proc.recordsShipped ?? null,
+        recordsDropped: proc.recordsDropped ?? null,
+        bufferBytes: proc.bufferBytes ?? null,
+        lastError: proc.lastError ?? null,
+      })),
+      ...(view.version === 0
+        ? { note: 'No telemetry data plane has ever been configured on this host, so it ships no logs by design — this is not a failure.' }
+        : {}),
+    }
+  },
+  cite: (_input, output) => nodeCitation((output as { node: { id: string; name: string } }).node),
+}
+
+const getAgentRolloutInput = z.object({ node: z.string().min(1).max(200), limit: limitSchema })
+
+const getAgentRollout: AssistantTool<z.infer<typeof getAgentRolloutInput>> = {
+  name: 'getAgentRollout',
+  description:
+    'The staged agent upgrades one host took part in: which version it was moved to, which stage it was in, whether it applied, failed, ' +
+    'was rolled back (with the reason the host recorded) or was skipped, alongside how the rollout as a whole was doing. ' +
+    'This is what explains a node reporting status "upgrading", and why a host is still on an old agent version.',
+  risk: 'read',
+  input: getAgentRolloutInput,
+  parameters: objectSchema(
+    { node: nodeRef, limit: limitField('how many past rollouts to return (default 5)') },
+    ['node'],
+  ),
+  async run(ctx, input) {
+    const row = await resolveNode(ctx, input.node)
+    const rollouts = await listNodeRollouts(ctx.workspaceId, row.id, Math.min(input.limit ?? 5, 20))
+    return {
+      node: { id: row.id, name: row.name },
+      nodeStatus: effectiveStatus(row),
+      agentVersion: row.agentVersion,
+      items: rollouts.map((rollout) => ({
+        id: rollout.id,
+        targetVersion: rollout.targetVersion,
+        rolloutStatus: rollout.status,
+        rolloutReason: rollout.statusReason,
+        createdAt: rollout.createdAt,
+        completedAt: rollout.completedAt,
+        // the fleet-wide counts, so one host failing and the rollout failing stay distinct
+        fleet: rollout.counts,
+        thisNode: {
+          status: rollout.node.status,
+          stage: rollout.node.stage,
+          fromVersion: rollout.node.fromVersion,
+          // the engine records `rolled_back: <why>` when the new binary failed its selftest
+          // and the host restored the previous one — that string is the whole answer
+          error: rollout.node.error,
+          commandId: rollout.node.commandId,
+          startedAt: rollout.node.startedAt,
+          appliedAt: rollout.node.appliedAt,
+        },
+      })),
+      ...(rollouts.length === 0
+        ? {
+            note:
+              'This host has never been part of a staged agent upgrade. A node can be left out because its platform manages the agent ' +
+              '(docker, kubernetes), because its agent predates rollouts, or because agent-upgrade is not in its command policy — getNodePolicy says which.',
+          }
+        : {}),
     }
   },
   cite: (_input, output) => nodeCitation((output as { node: { id: string; name: string } }).node),
@@ -277,4 +578,8 @@ export const ASSISTANT_INFRA_TOOLS: AssistantTool<never>[] = [
   listNodes,
   getNodeMetrics,
   listContainers,
+  getNodeCommands,
+  getNodePolicyTool,
+  getCollectorStatus,
+  getAgentRollout,
 ] as unknown as AssistantTool<never>[]

@@ -10,6 +10,7 @@ import { processAppInstall } from './modules/apps/installer.js'
 import { processFineractStreamJob, reconcileFineractSchedulers } from './modules/apps/fineract-runner.js'
 import { closeAssistantActions } from './modules/assistant/actions.js'
 import { closeAssistantIndexer, runIndex } from './modules/assistant/indexer.js'
+import { closeAssistantToolRedis } from './modules/assistant/tools.platform.js'
 import { runRetentionSweep } from './modules/assistant/retention.js'
 import { reconcileAssistantSchedulers } from './modules/assistant/scheduling.js'
 import { processAlertNotification } from './modules/alerts/notify.js'
@@ -289,6 +290,9 @@ for (const signal of ['SIGINT', 'SIGTERM'] as const) {
     closeTelemetryDiscovery()
     closeAssistantIndexer()
     closeAssistantActions()
+    // the assistant's tools run here too (a `support_ai` investigate is a real turn),
+    // so the graph cache handle may be open in this process as well
+    closeAssistantToolRedis()
     rolloutRedis?.disconnect()
     await closeAllPools()
     await closeQueues()

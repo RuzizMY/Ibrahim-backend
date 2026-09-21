@@ -126,13 +126,23 @@ object — events name the cause (ImagePullBackOff, OOMKilled, unschedulable) fa
       'listReleases',
       'searchAuditLog',
       'listAutoFixExecutions',
+      // Wave 4 — why nothing fired, and why nothing was fixed
+      'listAlertRules',
+      'listAlertTransitions',
+      'listRemediationPolicies',
       'draftAlertRule',
       'createAlertRule',
       'draftSkill',
     ],
     guidance: `This session is about one firing alert. Establish what the rule actually measures and what value tripped it,
 then look for the change that explains it: recent errors in the logs, the service's own metrics, a deploy in the
-same window. Finish with a triage recommendation — acknowledge, silence, or act — and say which.`,
+same window. Finish with a triage recommendation — acknowledge, silence, or act — and say which.
+Two questions come up constantly and neither is answered by the alerts themselves. Why did nothing fire earlier?
+listAlertRules shows every rule with its threshold, whether it is enabled and whether its last evaluation ERRORED —
+a rule that cannot evaluate never fires and still reads "ok". Did this flap or stay? listAlertTransitions is the
+recorded state history, including warning transitions, which create no alert and appear nowhere else.
+And why did the platform not fix it? listRemediationPolicies reports the kill switch and any open maintenance window
+first, because either makes every policy below it irrelevant.`,
     retrievalTopic: 'alert rule threshold incident response runbook',
     brief: { tool: 'getAlert', input: idInput('alertId') },
   },
@@ -152,6 +162,10 @@ same window. Finish with a triage recommendation — acknowledge, silence, or ac
       'listNodes',
       'getNodeMetrics',
       'listContainers',
+      // Wave 3 — the metrics drawer is where "why is our metric volume so high" is asked
+      'getMetricCardinality',
+      // Wave 4 — a probe is this service seen from outside
+      'listProbes',
     ],
     guidance: `This session is about one monitored service. Its SLO summary (getServiceMetrics) is the ground truth for health,
 uptime and error budget; traces explain latency, logs explain errors. If the numbers turned at a particular time,
@@ -162,6 +176,78 @@ are still reporting, getNodeMetrics answers "is the box out of disk or memory", 
 as a climbing restart count.`,
     retrievalTopic: 'service SLO uptime error budget probe',
     brief: { tool: 'getServiceMetrics', input: idInput('service') },
+  },
+
+  /**
+   * Wave 1 (`AI_ASSISTANT_TOOLS.md` §10.1) — the host drawer.
+   *
+   * The failing question was "why is this Fleet Agent down?", and the three host tools
+   * answered "it is offline and was last seen two hours ago", which is the symptom
+   * restated. The causes were all recorded and none of them was reachable. What closes it
+   * is `searchEvents`: a reboot, a lost agent and a failed collector config are three
+   * different incidents that `lastSeenAt` renders identically, and only the event store
+   * tells them apart.
+   */
+  node: {
+    kind: 'node',
+    label: 'Fleet Agent host',
+    mode: 'ops',
+    tools: [
+      'listNodes',
+      'getNodeMetrics',
+      'listContainers',
+      'searchEvents',
+      // Wave 2 — the states that leave no event, because nothing happened
+      'getNodeCommands',
+      'getNodePolicy',
+      'getCollectorStatus',
+      'getAgentRollout',
+      // Wave 3 — the host can be fine and the workspace still be refusing its data
+      'getIngestUsage',
+      // Waves 4/5 — the two ways the PLATFORM stops something on a host on purpose
+      'listRemediationPolicies',
+      'getServicePriorities',
+      'listApplications',
+      'listDeployments',
+      'draftSkill',
+    ],
+    guidance: `This session is about one Fleet Agent host — a machine with our agent on it.
+
+Order the investigation by what each store can answer:
+- getNodeMetrics is CONSUMPTION (CPU, memory, disk, network). Read a percentage against capacity, never alone:
+  80% of two cores and 80% of sixty-four are the same number and a different decision. A host reporting nothing in
+  the window is a host whose agent stopped, not a host at zero load — the tool says which.
+- listContainers is what is running: a climbing restart count is a crash loop, a container with no memory limit is
+  the one that can take the machine down, and the process list beside it names a load that is not a container at all.
+- searchEvents is WHY. Use resourceType "node" with this host's id. node.host_reboot followed by
+  node.agent_connected is a reboot; node.agent_disconnected with no reboot is the agent process or the network;
+  node.collector_config_failed is why logs stopped while the host stayed up. Say which of those it was, and at what
+  time — "the agent is not reporting" on its own is the question, not the answer.
+- searchLogs takes a nodeId (this host's id) or a host name, so the lines this machine shipped can be read without
+  every other host's drowning them.
+
+Some stuck states leave no event at all, because nothing happened — those are what the other four reads are for:
+- getNodeCommands: commands still "pending" mean the agent is not draining its queue, which from our side looks
+  exactly like a host that is down. A command that ran and failed is a different incident from one never picked up.
+- getNodePolicy: an operation that seems to do nothing is often an action this node was never allowed. Say which
+  action is missing rather than describing the symptom.
+- getCollectorStatus: a host can be perfectly healthy and ship nothing. Compare the desired config version against
+  the applied one — out of sync, or a collector with a lastError, is why the logs stopped while the machine is up.
+- getIngestUsage: the host and its collector can both be fine while the WORKSPACE is over its ingest limits, which
+  refuses the batch before it is stored. Read its "enforced" field first — when it is false nothing was actually rejected.
+- getAgentRollout: this explains a node whose status is "upgrading", and a host still on an old agent version.
+  A rolled-back node carries the reason the host itself recorded; quote it.
+- getServicePriorities: a service that is not running and nobody deployed may have been SHED — stopped deliberately
+  to save the host, restored in reverse priority once the pressure drops. Check before calling it a crash.
+- listRemediationPolicies: what Auto-Fix would have done here, and whether the kill switch or a maintenance window
+  stopped it from doing anything at all.
+
+You can read this host and you cannot touch it. Running a script, opening a terminal, browsing its files and
+upgrading its agent are not available to you and you must not imply they are — dual control exists for exactly those,
+so hand the operator the finding and let them act.
+Absent is never zero: a field the agent did not report means "not reported". Say so rather than reporting a 0.`,
+    retrievalTopic: 'fleet agent node host server enrollment heartbeat collector',
+    brief: { tool: 'getNodeMetrics', input: idInput('node') },
   },
 
   model: {
@@ -185,10 +271,12 @@ that produces them.`,
     kind: 'datasource',
     label: 'connector',
     mode: 'datasource',
-    tools: ['listDataSources', 'getDataSourceStatus', 'searchAuditLog'],
+    tools: ['listDataSources', 'getDataSourceStatus', 'searchAuditLog', 'getDependencyGraph'],
     guidance: `This session is about one data-source connector. Its status and last check message are the evidence;
 you never see its credentials, so never guess at them — if the failure looks like an authentication problem,
-say which field to check rather than inventing what it contains.`,
+say which field to check rather than inventing what it contains.
+When the question is what a failure COSTS, getDependencyGraph is the blast radius: the dashboards, datasets, alert
+rules, workflows and saved searches that read this connector and stop working with it.`,
     retrievalTopic: 'data source connector configuration connection',
     brief: { tool: 'getDataSourceStatus', input: idInput('dataSourceId') },
   },
@@ -208,9 +296,14 @@ went, and whether it was one slow span or many. Correlate with logs on the same 
     kind: 'log',
     label: 'log search',
     mode: 'logs',
-    tools: ['searchTraces', 'getTrace', 'listDataSources', 'searchAuditLog'],
+    tools: ['searchTraces', 'getTrace', 'listDataSources', 'searchAuditLog', 'getIngestUsage', 'getCollectorStatus', 'searchEvents'],
     guidance: `This session is about the log explorer. Start from the query the user was looking at, summarize what the matching
-lines actually say, and follow a trace id into the trace when the lines carry one.`,
+lines actually say, and follow a trace id into the trace when the lines carry one.
+When the complaint is that lines are MISSING rather than what they say, the search is the wrong place to look and there
+are three different answers: getIngestUsage says whether the workspace's own limits refused the data before it was stored
+(read its "enforced" field first — when it is false nothing was actually rejected, and the counters are a forecast),
+getCollectorStatus says whether the host that should be shipping ever applied its configuration, and searchEvents says
+whether the agent was connected at all. Never answer "no logs match" as though it settled the question.`,
     retrievalTopic: 'logs telemetry collector ingest severity',
   },
 
@@ -223,6 +316,9 @@ lines actually say, and follow a trace id into the trace when the lines carry on
       'listWorkflowRuns',
       'getWorkflowRun',
       'getTaskRunLogs',
+      // Wave 5 — the other orchestration engine; a stalled instance is a halted process
+      'listStateMachines',
+      'listMachineInstances',
       'draftWorkflow',
       'createWorkflow',
       'runWorkflow',
@@ -232,7 +328,10 @@ lines actually say, and follow a trace id into the trace when the lines carry on
 so say so when you make one. Running an existing workflow is a change and needs approval.
 When a run went wrong, work down: listWorkflowRuns finds it, getWorkflowRun says which task stopped the graph, and
 getTaskRunLogs says what that task printed. A task marked "upstream_failed" is a consequence — name the task with
-status "error" as the cause, never one that was skipped because of it.`,
+status "error" as the cause, never one that was skipped because of it.
+State machines are a different engine in the same area: they model a business process, not a DAG, and they do not
+"fail" — an instance sits in a state until an event moves it. listMachineInstances filtered by state is how
+"how many orders are stuck in payment_pending" is answered; do not describe one as a failed run.`,
     retrievalTopic: 'workflow DAG task schedule trigger',
     brief: { tool: 'listWorkflowRuns', input: (scope) => ({ workflow: scope.id }) },
   },
@@ -243,6 +342,42 @@ status "error" as the cause, never one that was skipped because of it.`,
     mode: 'ops',
     tools: [],
     guidance: 'The user opened this from a specific page and is asking about what is on it.',
+  },
+
+  /**
+   * Wave 5 — the edge drawer. Cloudflare sits in the one place where "the application is
+   * healthy and users cannot reach it" is decided, and every origin tool is blind to it.
+   */
+  cloudflare_zone: {
+    kind: 'cloudflare_zone',
+    label: 'Cloudflare zone',
+    mode: 'ops',
+    tools: [
+      'listCloudflareZones',
+      'listCloudflareDnsRecords',
+      'getCloudflareTraffic',
+      'getCloudflareThreats',
+      'listCloudflareFirewallRules',
+      'listApplications',
+    ],
+    guidance: `This session is about one Cloudflare zone — a domain served through the edge.
+
+The edge sits in front of everything else you can read, so order the investigation that way:
+- listCloudflareDnsRecords says where a hostname points and whether it is PROXIED. An unproxied record bypasses the
+  edge entirely, which makes cache, firewall and edge analytics all irrelevant for it.
+- getCloudflareTraffic is traffic as Cloudflare saw it: cached responses the origin never received are counted here
+  and are missing there, so a gap between edge and origin numbers is normally cache, not lost traffic.
+- getCloudflareThreats says what the firewall did. A managed rule blocking a country, or a rate limit catching a real
+  client, looks exactly like an outage to the person affected and like silence in the origin logs.
+- listCloudflareFirewallRules says what COULD fire and in what order; an earlier terminating action means a later
+  rule never sees the request.
+
+You can read this zone and you cannot change it. Purging cache, editing DNS, changing settings and writing firewall
+rules are not available to you and you must not imply otherwise — a wrong edge write takes the site down for
+everyone, which is why those go through the screens with their diffs and confirmations.
+Say plainly when a symptom is an edge decision rather than an application fault, and name the rule or record.`,
+    retrievalTopic: 'cloudflare zone dns proxy cache firewall waf certificate edge',
+    brief: { tool: 'listCloudflareDnsRecords', input: (scope) => ({ zone: scope.id }) },
   },
 
   // PLAN_10 Phase 4 — the case workspace's AI panel and drawer

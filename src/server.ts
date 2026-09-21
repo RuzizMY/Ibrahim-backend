@@ -3,6 +3,7 @@ import { bindHost, config } from './config.js'
 import { closeDb } from './db/index.js'
 import { closeAssistantActions } from './modules/assistant/actions.js'
 import { closeAssistantIndexer } from './modules/assistant/indexer.js'
+import { closeAssistantToolRedis } from './modules/assistant/tools.platform.js'
 import { bootstrapEventStore } from './events/index.js'
 import { closeTelemetryGuards } from './modules/telemetry/guards.js'
 import { startOtlpGrpcServer, type OtlpGrpcServer } from './modules/telemetry/otlp-grpc.js'
@@ -38,6 +39,7 @@ for (const signal of ['SIGINT', 'SIGTERM'] as const) {
     // use, so the API process may or may not hold them; closing is a no-op if not
     closeAssistantIndexer()
     closeAssistantActions()
+    closeAssistantToolRedis()
     await closeQueues()
     await closeDb()
     process.exit(0)

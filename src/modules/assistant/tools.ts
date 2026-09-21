@@ -20,10 +20,15 @@ import { ASSISTANT_ACTION_TOOLS, ASSISTANT_DRAFT_TOOLS } from './actions.js'
 import { ASSISTANT_ANALYTICS_TOOLS } from './tools.analytics.js'
 import { ASSISTANT_APP_TOOLS } from './tools.apps.js'
 import { ASSISTANT_CLOUD_TOOLS } from './tools.cloud.js'
+import { ASSISTANT_CLOUDFLARE_TOOLS } from './tools.cloudflare.js'
+import { ASSISTANT_EVENT_TOOLS } from './tools.events.js'
 import { ASSISTANT_INFRA_TOOLS } from './tools.infra.js'
 import { ASSISTANT_K8S_TOOLS } from './tools.k8s.js'
 import { ASSISTANT_PIPELINE_TOOLS } from './tools.pipelines.js'
+import { ASSISTANT_PLATFORM_TOOLS } from './tools.platform.js'
 import { ASSISTANT_SUPPORT_TOOLS } from './tools.support.js'
+import { ASSISTANT_TELEMETRY_TOOLS } from './tools.telemetry.js'
+import { ASSISTANT_TRIAGE_TOOLS } from './tools.triage.js'
 import { ASSISTANT_WORKFLOW_TOOLS } from './tools.workflows.js'
 import { loadAlert, loadRule } from '../alerts/service.js'
 import { loadSource, serializeSource } from '../data-sources/service.js'
@@ -257,6 +262,14 @@ const searchLogsInput = z.object({
   q: z.string().max(2_000).optional(),
   service: z.string().max(200).optional(),
   severity: z.enum(['TRACE', 'DEBUG', 'INFO', 'WARN', 'ERROR', 'FATAL']).optional(),
+  /**
+   * Wave 1 (`AI_ASSISTANT_TOOLS.md` §10.1): a host investigation had no way to narrow to
+   * the host. `host` is the hostname the line carries; `nodeId` is the Fleet Agent node it
+   * was collected by — the exact one, since a node's display name and its hostname are
+   * separately chosen and only usually agree.
+   */
+  host: z.string().max(200).optional(),
+  nodeId: z.string().max(200).optional(),
   from: timeSchema,
   to: timeSchema,
   limit: limitSchema,
@@ -265,12 +278,15 @@ const searchLogsInput = z.object({
 const searchLogs: AssistantTool<z.infer<typeof searchLogsInput>> = {
   name: 'searchLogs',
   description:
-    'Search the platform log store. Returns the most recent matching lines with their service, severity and message.',
+    'Search the platform log store. Returns the most recent matching lines with their service, severity, host and message. ' +
+    'Narrow to one machine with host (a hostname) or nodeId (a Fleet Agent node id) when investigating a host rather than a service.',
   risk: 'read',
   input: searchLogsInput,
   parameters: objectSchema({
     q: { type: 'string', description: 'full-text query, e.g. "timeout" or "connection refused"' },
     service: { type: 'string', description: 'restrict to one service name' },
+    host: { type: 'string', description: 'restrict to one host by its hostname, e.g. "web-01"' },
+    nodeId: { type: 'string', description: 'restrict to the lines collected by one Fleet Agent node, by node id (from listNodes)' },
     severity: {
       type: 'string',
       enum: ['TRACE', 'DEBUG', 'INFO', 'WARN', 'ERROR', 'FATAL'],
@@ -282,6 +298,8 @@ const searchLogs: AssistantTool<z.infer<typeof searchLogsInput>> = {
   async run(ctx, input) {
     const filters = [
       ...(input.service ? [{ field: 'service.name', op: 'eq' as const, value: input.service }] : []),
+      ...(input.host ? [{ field: 'host.name', op: 'eq' as const, value: input.host }] : []),
+      ...(input.nodeId ? [{ field: 'nodeId', op: 'eq' as const, value: input.nodeId }] : []),
       ...(input.severity ? [{ field: 'severity', op: 'eq' as const, value: input.severity }] : []),
     ]
     const result = await searchLogDocs(ctx.workspaceId, {
@@ -302,6 +320,7 @@ const searchLogs: AssistantTool<z.infer<typeof searchLogsInput>> = {
           timestamp: doc['@timestamp'],
           severity: doc.severity,
           service: doc['service.name'] ?? null,
+          host: doc['host.name'] ?? null,
           environment: doc.environment ?? null,
           traceId: doc.trace_id ?? null,
           message: doc.body,
@@ -312,10 +331,11 @@ const searchLogs: AssistantTool<z.infer<typeof searchLogsInput>> = {
   cite: (input, output) => {
     const items = (output as { items: Array<{ id: string; message: unknown; service: unknown }> }).items ?? []
     if (items.length === 0) return []
+    const from = input.service ?? input.host ?? input.nodeId
     return [
       {
         kind: 'log',
-        label: `${items.length} log line${items.length === 1 ? '' : 's'}${input.service ? ` from ${input.service}` : ''}`,
+        label: `${items.length} log line${items.length === 1 ? '' : 's'}${from ? ` from ${from}` : ''}`,
         href: '/logs',
         resourceId: items[0]!.id,
         excerpt: String(items[0]!.message ?? '').slice(0, 200),
@@ -1240,6 +1260,11 @@ export const ASSISTANT_TOOLS: AssistantTool<never>[] = [
   ...ASSISTANT_INFRA_TOOLS,
   ...ASSISTANT_PIPELINE_TOOLS,
   ...ASSISTANT_CLOUD_TOOLS,
+  ...ASSISTANT_EVENT_TOOLS,
+  ...ASSISTANT_TELEMETRY_TOOLS,
+  ...ASSISTANT_TRIAGE_TOOLS,
+  ...ASSISTANT_CLOUDFLARE_TOOLS,
+  ...ASSISTANT_PLATFORM_TOOLS,
 ] as unknown as AssistantTool<never>[]
 
 /**

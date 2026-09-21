@@ -285,6 +285,52 @@ export async function listRollouts(workspaceId: string, limit = 20): Promise<Ser
   return rows.map((r) => serializeRollout(r, nodes.filter((n) => n.rolloutId === r.id)))
 }
 
+/**
+ * The rollouts one node took part in, newest first, each with that node's own row folded
+ * in (`docs/AI_ASSISTANT_TOOLS.md` §10.3 Wave 2).
+ *
+ * `listNodes` can return `status: upgrading`, and until now nothing could say what that
+ * upgrade was or why it ended — including the `rolled_back:` reason the engine records when
+ * the new binary failed its selftest and the host restored `.prev`. A node-first read is its
+ * own query rather than a filter over `listRollouts`, because a fleet-wide listing
+ * deliberately carries no per-node rows and would have to load every rollout to find one host.
+ */
+export async function listNodeRollouts(
+  workspaceId: string,
+  nodeId: string,
+  limit = 5,
+): Promise<Array<SerializedRollout & { node: AgentRolloutNodeRow }>> {
+  const participations = await db
+    .select()
+    .from(agentRolloutNodes)
+    .where(and(eq(agentRolloutNodes.workspaceId, workspaceId), eq(agentRolloutNodes.nodeId, nodeId)))
+    .orderBy(desc(agentRolloutNodes.updatedAt))
+    .limit(limit)
+  if (participations.length === 0) return []
+  const rows = await db
+    .select()
+    .from(agentRollouts)
+    .where(
+      and(
+        eq(agentRollouts.workspaceId, workspaceId),
+        inArray(agentRollouts.id, participations.map((p) => p.rolloutId)),
+      ),
+    )
+  const byId = new Map(rows.map((r) => [r.id, r]))
+  const siblings = await db
+    .select()
+    .from(agentRolloutNodes)
+    .where(inArray(agentRolloutNodes.rolloutId, rows.map((r) => r.id)))
+  return participations.flatMap((p) => {
+    const row = byId.get(p.rolloutId)
+    if (!row) return []
+    // the counts come from the whole rollout, so "this node failed" can be read against
+    // "and so did nine others" — one host failing an upgrade and a rollout failing are
+    // different incidents
+    return [{ ...serializeRollout(row, siblings.filter((s) => s.rolloutId === row.id)), node: p }]
+  })
+}
+
 // ---- create ------------------------------------------------------------------------------------
 
 const isUniqueViolation = (err: unknown): boolean => {
