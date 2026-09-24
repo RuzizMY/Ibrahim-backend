@@ -5,6 +5,7 @@ import { machineHistory, machineInstances, stateMachines } from '../../db/schema
 import { workflows } from '../../db/schema/workflows.js'
 import { errors } from '../../lib/errors.js'
 import { registerDependentCheck } from '../data-sources/dependents.js'
+import { SQL_SOURCE_TYPES, sqlDialectOf } from '../data-sources/registry.js'
 import { loadSource } from '../data-sources/service.js'
 import type { MachineDefinition, TransitionAction } from './schemas.js'
 
@@ -123,8 +124,8 @@ export async function validateActionRefs(workspaceId: string, def: MachineDefini
     if (action.type === 'sql') {
       const row = await loadSource(workspaceId, action.sourceId).catch(() => null)
       if (!row) errs.push(`${where}: missing data source ${action.sourceId}`)
-      else if (row.type !== 'postgresql' && row.type !== 'mysql') {
-        errs.push(`${where}: sql action requires a postgresql or mysql source`)
+      else if (!sqlDialectOf(row.type)) {
+        errs.push(`${where}: sql action requires a ${SQL_SOURCE_TYPES.join(', ')} source`)
       }
     }
     if (action.type === 'workflow') {

@@ -3,6 +3,7 @@ import type { Redis } from 'ioredis'
 import { emitEvent, esClient } from '../../events/index.js'
 import { errors } from '../../lib/errors.js'
 import { loadSource } from '../data-sources/service.js'
+import { SQL_SOURCE_DIALECTS, SQL_SOURCE_TYPES } from '../data-sources/registry.js'
 import { datasetSourceOf, type DatasetRow } from '../datasets/service.js'
 import { queryProxy } from '../query-proxy/service.js'
 import { compileEs, flattenEs } from './es.js'
@@ -52,7 +53,7 @@ export interface ExecuteOptions {
   security?: SecurityContext | null
 }
 
-const SQL_DIALECTS: Record<string, SqlDialect> = { postgresql: 'postgresql', mysql: 'mysql' }
+const SQL_DIALECTS: Record<string, SqlDialect> = { ...SQL_SOURCE_DIALECTS }
 
 /**
  * Cache key hashes the whole model plus the dataset's current query text, so
@@ -253,7 +254,7 @@ export async function runAnalyticsQuery(
     } else {
       throw errors.badRequest(
         'wrong_source_type',
-        'Analytics queries require a postgresql, mysql or elasticsearch source',
+        `Analytics queries require a ${[...SQL_SOURCE_TYPES, 'elasticsearch'].join(', ')} source`,
       )
     }
 

@@ -5,12 +5,27 @@ import { deployedEndpoints, workspaces } from '../../db/schema.js'
 import { esClient } from '../../events/index.js'
 import { AppError, errors } from '../../lib/errors.js'
 import { loadSource } from '../data-sources/service.js'
+import { SQL_SOURCE_TYPES, sqlDialectOf, type SqlSourceDialect } from '../data-sources/registry.js'
 import { queryProxy } from '../query-proxy/service.js'
 import { cacheGet, cacheKey, cacheSet } from './cache.js'
 import { verifyEndpointAuth } from './endpoint-auth.js'
 import { bodyFields, bodyText, registerRuntimeBodyParsers } from './request-body.js'
 import type { EndpointCache, EndpointCors, EndpointSource } from './schemas.js'
 import { bindQuery, coerceBodyParam, coerceParam, matchPath, sourceStatements, type DeployedEndpointRow } from './service.js'
+
+/**
+ * `checkSource` gates this at write time, but a deployed endpoint outlives the
+ * source row — swapping it for a non-SQL connector must refuse the request, not
+ * compile Postgres placeholders for whatever is there now.
+ */
+function requireDialect(type: string): SqlSourceDialect {
+  const dialect = sqlDialectOf(type)
+  if (!dialect) {
+    throw errors.badRequest('wrong_source_type', `this endpoint's data source is a ${type} connector, not a ${SQL_SOURCE_TYPES.join('/')} source`)
+  }
+  return dialect
+}
+
 
 /**
  * §15.2 runtime router — public `ANY /x/:path`, same process as the management
@@ -221,7 +236,7 @@ async function execute(
   // write endpoints (§15.2): ordered statements in one transaction, never cached
   if (source.mode === 'write') {
     const dialectRow = await loadSource(endpoint.workspaceId, source.datasourceId)
-    const dialect = dialectRow.type as 'postgresql' | 'mysql'
+    const dialect = requireDialect(dialectRow.type)
     const statements = sourceStatements(source).map((stmt) => bindQuery(stmt, values, dialect))
     const result = await queryProxy.sql.write(endpoint.workspaceId, source.datasourceId, statements)
     const data = result.rows.map((row) =>
@@ -246,7 +261,7 @@ async function execute(
   }
 
   const dialectRow = await loadSource(endpoint.workspaceId, source.datasourceId)
-  const bound = bindQuery(source.query, values, dialectRow.type as 'postgresql' | 'mysql')
+  const bound = bindQuery(source.query, values, requireDialect(dialectRow.type))
   const result = await queryProxy.sql.execute(endpoint.workspaceId, source.datasourceId, {
     query: bound.query,
     params: bound.params,

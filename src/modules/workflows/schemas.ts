@@ -772,6 +772,27 @@ export const importSchema = z.object({
   create: z.boolean().default(false),
 })
 
+/**
+ * W9 Level 1 — a sentence in, a draft out. `create: false` (the default) returns
+ * the draft without writing, like import: the point is that a human reads it.
+ */
+export const generateSchema = z.object({
+  request: z.string().trim().min(10).max(4_000),
+  /** revise this definition instead of starting from nothing */
+  baseYaml: z.string().max(400_000).optional(),
+  modelId: z.string().uuid().nullable().optional(),
+  name: z.string().min(1).max(120).optional(),
+  /** save it PAUSED; never active */
+  create: z.boolean().default(false),
+})
+
+/** W9 — propose a fix for a failed run; applying it is `PUT /workflows/:id/source`. */
+export const repairSchema = z
+  .object({
+    modelId: z.string().uuid().nullable().optional(),
+  })
+  .default({})
+
 export const gitSyncSchema = z.object({
   /** override the stored pointer for this pull (also how the pointer is first set) */
   connectionId: z.string().uuid().optional(),

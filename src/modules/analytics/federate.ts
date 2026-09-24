@@ -1,6 +1,7 @@
 import { config } from '../../config.js'
 import { errors } from '../../lib/errors.js'
 import { loadSource } from '../data-sources/service.js'
+import { SQL_SOURCE_DIALECTS, SQL_SOURCE_TYPES } from '../data-sources/registry.js'
 import { interpolateEs, interpolateSql, normalizeVariables, type VariableValue } from '../datasets/interpolate.js'
 import { loadFileRows } from '../datasets/source.js'
 import { datasetSourceOf, loadDataset, parseEsDatasetQuery, type DatasetRow } from '../datasets/service.js'
@@ -46,7 +47,7 @@ export interface FederateOptions {
   now?: Date
 }
 
-const SQL_DIALECTS: Record<string, SqlDialect> = { postgresql: 'postgresql', mysql: 'mysql' }
+const SQL_DIALECTS: Record<string, SqlDialect> = { ...SQL_SOURCE_DIALECTS }
 
 /** Elasticsearch will not page past this without a scroll, and a scroll is not a dataset read. */
 const ES_SIDE_CAP = 10_000
@@ -135,7 +136,7 @@ async function materialize(
     return { alias, rows, origin: `elasticsearch · ${rows.length.toLocaleString()} hits`, pushed: 0 }
   }
 
-  throw errors.badRequest('wrong_source_type', 'Analytics queries require a postgresql, mysql or elasticsearch source')
+  throw errors.badRequest('wrong_source_type', `Analytics queries require a ${[...SQL_SOURCE_TYPES, 'elasticsearch'].join(', ')} source`)
 }
 
 /**

@@ -36,20 +36,135 @@ export function buildEsClient(config: Config, secrets: Secrets): EsClient {
   })
 }
 
-/** postgres-js tagged-template client; sslMode maps 1:1 onto its ssl option */
-export function buildPgClient(config: Config, secrets: Secrets, max = 3): postgres.Sql {
+interface PgParams {
+  host: string
+  port: number
+  database: string
+  username: string
+  password: string
+  /** '' and 'disable' both mean no TLS; everything else maps 1:1 onto postgres-js */
+  sslMode: string
+  /**
+   * postgres-js prepares statements by default. Supavisor's transaction mode
+   * (port 6543) multiplexes one server connection across clients, so a prepared
+   * statement outlives the client that named it and the next use of that name
+   * fails — the whole point of naming it. Session mode keeps the connection and
+   * keeps the preparing.
+   */
+  prepare: boolean
+}
+
+const SUPABASE_TRANSACTION_PORT = 6543
+
+function buildPg(p: PgParams, max: number): postgres.Sql {
   return postgres({
-    host: config.host,
-    port: Number(config.port ?? 5432),
-    database: config.database,
-    username: config.username,
-    password: secrets.password ?? '',
-    ssl: config.sslMode === 'disable' || !config.sslMode ? false : (config.sslMode as 'allow' | 'prefer' | 'require' | 'verify-full'),
+    host: p.host,
+    port: p.port,
+    database: p.database,
+    username: p.username,
+    password: p.password,
+    ssl: p.sslMode === 'disable' || !p.sslMode ? false : (p.sslMode as 'allow' | 'prefer' | 'require' | 'verify-full'),
+    prepare: p.prepare,
     max,
     idle_timeout: 60, // seconds — idle eviction
     connect_timeout: PING_TIMEOUT_MS / 1000,
     onnotice: () => {},
   })
+}
+
+/** postgres-js tagged-template client; sslMode maps 1:1 onto its ssl option */
+export function buildPgClient(config: Config, secrets: Secrets, max = 3): postgres.Sql {
+  return buildPg(
+    {
+      host: config.host ?? '',
+      port: Number(config.port ?? 5432),
+      database: config.database ?? '',
+      username: config.username ?? '',
+      password: secrets.password ?? '',
+      sslMode: config.sslMode ?? '',
+      prepare: true,
+    },
+    max,
+  )
+}
+
+/** `https://<ref>.supabase.co` → `<ref>`. A self-hosted URL has no ref, so it needs an explicit host. */
+export function supabaseProjectRef(projectUrl: string): string | null {
+  let host: string
+  try {
+    host = new URL(projectUrl).hostname.toLowerCase()
+  } catch {
+    return null
+  }
+  const suffix = '.supabase.co'
+  if (!host.endsWith(suffix)) return null
+  const ref = host.slice(0, -suffix.length)
+  return /^[a-z0-9-]+$/.test(ref) ? ref : null
+}
+
+const PG_SSL_MODES = new Set(['disable', 'allow', 'prefer', 'require', 'verify-full'])
+
+/**
+ * The connection string Supabase prints. It is parsed rather than passed
+ * through because postgres-js would take a URL as a whole and we still need the
+ * port to decide `prepare`. `sslmode=no-verify` — which Supabase's own snippets
+ * sometimes carry — becomes `require`: postgres-js's `require` encrypts without
+ * validating the chain, which is what `no-verify` asks for.
+ */
+function parsePgUrl(raw: string): PgParams {
+  let url: URL
+  try {
+    url = new URL(raw)
+  } catch {
+    throw new Error('databaseUrl is not a URL')
+  }
+  if (url.protocol !== 'postgres:' && url.protocol !== 'postgresql:') {
+    throw new Error(`databaseUrl must be a postgres:// connection string, not ${url.protocol.replace(':', '')}://`)
+  }
+  if (!url.hostname) throw new Error('databaseUrl has no host')
+  const port = Number(url.port || 5432)
+  const sslParam = url.searchParams.get('sslmode')
+  return {
+    host: url.hostname,
+    port,
+    database: decodeURIComponent(url.pathname.replace(/^\//, '')) || 'postgres',
+    username: decodeURIComponent(url.username) || 'postgres',
+    password: decodeURIComponent(url.password),
+    sslMode: sslParam && PG_SSL_MODES.has(sslParam) ? sslParam : 'require',
+    prepare: port !== SUPABASE_TRANSACTION_PORT,
+  }
+}
+
+export function supabasePgParams(config: Config, secrets: Secrets): PgParams {
+  const url = (secrets.databaseUrl ?? '').trim()
+  if (url) return parsePgUrl(url)
+
+  const ref = supabaseProjectRef(config.projectUrl ?? '')
+  const host = (config.host ?? '').trim() || (ref ? `db.${ref}.supabase.co` : '')
+  if (!host) {
+    throw new Error(
+      'a supabase source needs the databaseUrl connection string, or a database host — projectUrl is not a <ref>.supabase.co URL, so the host cannot be derived from it',
+    )
+  }
+  if (!secrets.password) {
+    throw new Error('a supabase source needs the database password, or the databaseUrl connection string')
+  }
+  // A pooler username carries the project ref; the direct host does not.
+  const pooled = host.includes('pooler.supabase.com')
+  const port = Number(config.port || 5432)
+  return {
+    host,
+    port,
+    database: (config.database ?? '').trim() || 'postgres',
+    username: (config.username ?? '').trim() || (pooled && ref ? `postgres.${ref}` : 'postgres'),
+    password: secrets.password,
+    sslMode: config.sslMode || 'require',
+    prepare: port !== SUPABASE_TRANSACTION_PORT,
+  }
+}
+
+export function buildSupabaseClient(config: Config, secrets: Secrets, max = 3): postgres.Sql {
+  return buildPg(supabasePgParams(config, secrets), max)
 }
 
 export function buildMysqlPool(config: Config, secrets: Secrets, max = 3): MysqlPool {
@@ -98,6 +213,20 @@ async function pingByType(type: string, config: Config, secrets: Secrets): Promi
       try {
         await sql`SELECT 1`
         return 'SELECT 1 ok'
+      } finally {
+        await sql.end({ timeout: 1 })
+      }
+    }
+    case 'supabase': {
+      // The SQL wire is what every query path here uses, so it is what `test`
+      // has to prove — an anon key that authenticates against PostgREST would
+      // say nothing about whether a dataset can read a row.
+      const params = supabasePgParams(config, secrets)
+      const sql = buildPg(params, 1)
+      try {
+        await sql`SELECT 1`
+        const mode = params.prepare ? 'session' : 'transaction pooler'
+        return `SELECT 1 ok — ${params.username}@${params.host}:${params.port}/${params.database} (${mode})`
       } finally {
         await sql.end({ timeout: 1 })
       }

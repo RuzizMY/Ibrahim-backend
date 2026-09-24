@@ -4,6 +4,7 @@ import { appInstalls } from '../../db/schema/apps.js'
 import { errors } from '../../lib/errors.js'
 import { getQueue } from '../../queue/index.js'
 import { registerDependentCheck } from '../data-sources/dependents.js'
+import { SQL_SOURCE_TYPES, sqlDialectOf } from '../data-sources/registry.js'
 import type { TableDef } from './catalog.js'
 import type { Dialect } from './schemas.js'
 
@@ -11,8 +12,9 @@ export type AppInstallRow = typeof appInstalls.$inferSelect
 
 /** SQL source type → DDL dialect (only postgresql|mysql can host an app). */
 export function dialectForSourceType(type: string): Dialect {
-  if (type === 'postgresql' || type === 'mysql') return type
-  throw errors.badRequest('wrong_source_type', 'Apps install only into postgresql or mysql sources')
+  const dialect = sqlDialectOf(type)
+  if (dialect) return dialect
+  throw errors.badRequest('wrong_source_type', `Apps install only into ${SQL_SOURCE_TYPES.join(', ')} sources`)
 }
 
 export async function loadInstall(workspaceId: string, id: string): Promise<AppInstallRow> {

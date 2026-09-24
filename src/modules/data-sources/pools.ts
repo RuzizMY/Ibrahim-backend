@@ -3,7 +3,7 @@ import type { Client as EsClient } from '@elastic/elasticsearch'
 import type { Pool as MysqlPool } from 'mysql2/promise'
 import type { MongoClient } from 'mongodb'
 import type postgres from 'postgres'
-import { buildEsClient, buildMongoClient, buildMysqlPool, buildPgClient, type Config, type Secrets } from './drivers.js'
+import { buildEsClient, buildMongoClient, buildMysqlPool, buildPgClient, buildSupabaseClient, type Config, type Secrets } from './drivers.js'
 
 /**
  * Per-source lazy connection pools keyed by source id, invalidated when the
@@ -53,6 +53,12 @@ export function getPool(sourceId: string, type: string, config: Config, secrets:
       break
     case 'postgresql':
       pool = { kind: 'postgresql', client: buildPgClient(config, secrets, POOL_MAX) }
+      break
+    // Supabase is Postgres: the pool reports `postgresql`, so every kind-based
+    // branch downstream (query proxy, introspection, machine actions) is reached
+    // by it without a line of its own.
+    case 'supabase':
+      pool = { kind: 'postgresql', client: buildSupabaseClient(config, secrets, POOL_MAX) }
       break
     case 'mysql':
       pool = { kind: 'mysql', client: buildMysqlPool(config, secrets, POOL_MAX) }

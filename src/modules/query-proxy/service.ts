@@ -1,6 +1,7 @@
 import { AppError, errors } from '../../lib/errors.js'
 import { listEsIndices, type EsIndexInfo } from '../data-sources/introspection.js'
 import { loadSource, loadSourceSecrets, type DataSourceRow } from '../data-sources/service.js'
+import { SQL_SOURCE_TYPES } from '../data-sources/registry.js'
 import type { Config, Secrets } from '../data-sources/drivers.js'
 import {
   consoleEs,
@@ -173,16 +174,16 @@ export const queryProxy = {
   },
   sql: {
     async execute(workspaceId: string, sourceId: string, req: SqlExecuteRequest): Promise<SqlResult> {
-      const { source, secrets } = await load(workspaceId, sourceId, ['postgresql', 'mysql'])
+      const { source, secrets } = await load(workspaceId, sourceId, SQL_SOURCE_TYPES)
       return run(() => executeSql(source, secrets, req))
     },
     async mutate(workspaceId: string, sourceId: string, statements: MutateStatement[]): Promise<MutateResult> {
-      const { source, secrets } = await load(workspaceId, sourceId, ['postgresql', 'mysql'])
+      const { source, secrets } = await load(workspaceId, sourceId, SQL_SOURCE_TYPES)
       return run(() => mutateSql(source, secrets, statements))
     },
     /** Write-endpoint execution: ordered statements in one transaction (§15.2 write mode). */
     async write(workspaceId: string, sourceId: string, statements: WriteStatement[]): Promise<WriteResult> {
-      const { source, secrets } = await load(workspaceId, sourceId, ['postgresql', 'mysql'])
+      const { source, secrets } = await load(workspaceId, sourceId, SQL_SOURCE_TYPES)
       return run(() => writeSql(source, secrets, statements))
     },
     /**
@@ -196,7 +197,7 @@ export const queryProxy = {
       sourceId: string,
       req: SqlMaterializeRequest,
     ): Promise<SqlMaterializeResult> {
-      const { source, secrets } = await load(workspaceId, sourceId, ['postgresql', 'mysql'])
+      const { source, secrets } = await load(workspaceId, sourceId, SQL_SOURCE_TYPES)
       return run(() => materializeSql(source, secrets, req))
     },
     async stream(
@@ -205,7 +206,7 @@ export const queryProxy = {
       req: SqlStreamRequest,
       sink: (rows: Record<string, unknown>[]) => Promise<void>,
     ): Promise<SqlStreamResult> {
-      const { source, secrets } = await load(workspaceId, sourceId, ['postgresql', 'mysql'])
+      const { source, secrets } = await load(workspaceId, sourceId, SQL_SOURCE_TYPES)
       return run(() => streamSql(source, secrets, req, sink))
     },
     /**
@@ -215,23 +216,23 @@ export const queryProxy = {
      */
     installer: {
       async schemaExists(workspaceId: string, sourceId: string, schemaName: string): Promise<boolean> {
-        const { source, secrets } = await load(workspaceId, sourceId, ['postgresql', 'mysql'])
+        const { source, secrets } = await load(workspaceId, sourceId, SQL_SOURCE_TYPES)
         return run(() => schemaExists(source, secrets, schemaName))
       },
       async install(workspaceId: string, sourceId: string, schemaName: string, statements: string[]): Promise<DdlResult> {
-        const { source, secrets } = await load(workspaceId, sourceId, ['postgresql', 'mysql'])
+        const { source, secrets } = await load(workspaceId, sourceId, SQL_SOURCE_TYPES)
         return run(() => installDDL(source, secrets, schemaName, statements))
       },
       async runStatements(workspaceId: string, sourceId: string, statements: string[]): Promise<DdlResult> {
-        const { source, secrets } = await load(workspaceId, sourceId, ['postgresql', 'mysql'])
+        const { source, secrets } = await load(workspaceId, sourceId, SQL_SOURCE_TYPES)
         return run(() => runDDLStatements(source, secrets, statements))
       },
       async dropSchema(workspaceId: string, sourceId: string, schemaName: string): Promise<DdlResult> {
-        const { source, secrets } = await load(workspaceId, sourceId, ['postgresql', 'mysql'])
+        const { source, secrets } = await load(workspaceId, sourceId, SQL_SOURCE_TYPES)
         return run(() => dropSchemaDDL(source, secrets, schemaName))
       },
       async listTables(workspaceId: string, sourceId: string, schemaName: string): Promise<string[]> {
-        const { source, secrets } = await load(workspaceId, sourceId, ['postgresql', 'mysql'])
+        const { source, secrets } = await load(workspaceId, sourceId, SQL_SOURCE_TYPES)
         return run(() => listSchemaTables(source, secrets, schemaName))
       },
     },

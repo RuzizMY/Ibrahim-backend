@@ -6,6 +6,7 @@ import { datasets } from '../../db/schema/dashboards.js'
 import { errors } from '../../lib/errors.js'
 import { registerDependentCheck } from '../data-sources/dependents.js'
 import { loadSource } from '../data-sources/service.js'
+import { SQL_SOURCE_TYPES, sqlDialectOf } from '../data-sources/registry.js'
 import type { EsSearchRequest } from '../query-proxy/es.js'
 import { queryProxy } from '../query-proxy/service.js'
 import { applyTimeRange, loadFileRows } from './source.js'
@@ -22,7 +23,7 @@ import type { DataTimeRange, DatasetField, DatasetSource } from './schemas.js'
 export type DatasetRow = typeof datasets.$inferSelect
 
 /** Source kinds a dataset/custom viz query can run against (§10.2). */
-export const TABULAR_SOURCE_TYPES = ['postgresql', 'mysql', 'elasticsearch']
+export const TABULAR_SOURCE_TYPES = [...SQL_SOURCE_TYPES, 'elasticsearch']
 
 export const PREVIEW_MAX_ROWS = 100
 
@@ -92,8 +93,9 @@ export async function runTabularQuery(
   const source = await loadSource(workspaceId, sourceId)
   const vars = normalizeVariables(variables as Variables)
 
-  if (source.type === 'postgresql' || source.type === 'mysql') {
-    const bound = interpolateSql(query, vars, source.type)
+  const dialect = sqlDialectOf(source.type)
+  if (dialect) {
+    const bound = interpolateSql(query, vars, dialect)
     const res = await queryProxy.sql.execute(workspaceId, sourceId, {
       query: bound.query,
       params: bound.params,
@@ -127,7 +129,7 @@ export async function runTabularQuery(
     }
   }
 
-  throw errors.badRequest('wrong_source_type', 'Datasets require a postgresql, mysql or elasticsearch source')
+  throw errors.badRequest('wrong_source_type', `Datasets require a ${TABULAR_SOURCE_TYPES.join(', ')} source`)
 }
 
 /**

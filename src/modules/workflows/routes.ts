@@ -26,6 +26,7 @@ import {
   type BackfillRow,
 } from './backfills.js'
 import { fromYaml, sourceOf, unifiedDiff } from './dsl.js'
+import { createGeneratedWorkflow, generateWorkflow, repairWorkflow, type FailedTaskEvidence } from './generate.js'
 import { previewFromGit, resolvePointer } from './git.js'
 import { importAirflow, importPrefect, importYaml, type ImportResult } from './importers.js'
 import { enumerateIntervals, workflowInterval } from './intervals.js'
@@ -60,7 +61,9 @@ import {
 import {
   backfillSchema,
   createWorkflowSchema,
+  generateSchema,
   gitSyncSchema,
+  repairSchema,
   importSchema,
   patchWorkflowSchema,
   poolPatchSchema,
@@ -623,6 +626,47 @@ export async function workflowRoutes(app: FastifyInstance): Promise<void> {
     await audit(req, 'workflow.import', created.id, { format: body.format, warnings: result.warnings.length })
     return reply.status(201).send({ ...serializeImport(result), workflow: serializeWorkflow(created) })
   })
+
+  /**
+   * W9 Level 1 — natural language → workflow. The model writes W7 YAML against a
+   * catalog of this workspace; the parser, DAG validator, generation policy and
+   * reference checks reject anything invalid and the rejection goes back to the
+   * model (≤ 3 attempts). `create: true` saves PAUSED — activation stays a human
+   * step, after a dry run.
+   */
+  app.post(
+    '/workflows/generate',
+    {
+      // a copy: @fastify/rate-limit pushes its hook onto the route's preHandler
+      // array, and `write` is shared by every write route in this module
+      preHandler: [...write],
+      config: { rateLimit: { max: 20, timeWindow: '1 minute' } },
+    },
+    async (req, reply) => {
+      const body = generateSchema.parse(req.body)
+      const result = await generateWorkflow(req.workspaceId!, body)
+      const draft = {
+        yaml: result.yaml,
+        definition: result.definition,
+        warnings: result.warnings,
+        attempts: result.attempts,
+        model: result.model,
+      }
+      if (!body.create) return draft
+
+      const created = await createGeneratedWorkflow(
+        { workspaceId: req.workspaceId!, userId: req.auth!.userId, ip: req.ip },
+        result.definition,
+      )
+      // `workflow.create` is already written; this says the definition was model-authored
+      await audit(req, 'workflow.generate', created.id, {
+        modelId: result.model.id,
+        attempts: result.attempts,
+        revision: Boolean(body.baseYaml),
+      })
+      return reply.status(201).send({ ...draft, workflow: serializeWorkflow(created) })
+    },
+  )
 
   /**
    * Preview a definition sitting in a repo without pointing any workflow at it —
@@ -1294,6 +1338,72 @@ export async function workflowRoutes(app: FastifyInstance): Promise<void> {
    * authored by dragging boxes reads here as a definition an engineer can diff,
    * and one saved here appears on the canvas without a conversion step.
    */
+  /**
+   * W9 Level 1 follow-up — AI repair. The failed tasks' errors and log tails go to
+   * the generator as evidence, with the current YAML as the base; what comes back
+   * is a DIFF, never a save. Applying it is `PUT /workflows/:id/source`, which
+   * cuts a version (so it can be rolled back) and re-runs every write check.
+   * A cause outside the definition comes back as `generation_unsatisfiable` with
+   * the model's diagnosis rather than a speculative edit.
+   */
+  app.post(
+    '/workflows/:id/runs/:runId/repair',
+    {
+      preHandler: [...write],
+      config: { rateLimit: { max: 20, timeWindow: '1 minute' } },
+    },
+    async (req) => {
+      const { id, runId } = req.params as { id: string; runId: string }
+      const body = repairSchema.parse(req.body ?? {})
+      const workflow = await loadWorkflow(req.workspaceId!, id)
+      const run = await loadRun(req.workspaceId!, id, runId)
+      const tasks = safeCompile(workflow)
+      if (!tasks) throw errors.badRequest('invalid_tasks', 'this workflow does not compile to a graph')
+
+      // `error` is a cause; `upstream_failed` is only a consequence of one. The
+      // newest attempt per task speaks for it — a mapped task's instances are
+      // one task to the definition.
+      const byTask = new Map<string, WorkflowTaskRunRow>()
+      for (const row of await loadTaskRuns(req.workspaceId!, runId)) {
+        if (row.status !== 'error') continue
+        const seen = byTask.get(row.taskId)
+        if (!seen || row.attempt >= seen.attempt) byTask.set(row.taskId, row)
+      }
+      if (byTask.size === 0 && run.status !== 'error') {
+        throw errors.conflict('nothing_to_repair', 'this run has no failed task to repair')
+      }
+
+      const evidence: FailedTaskEvidence[] = []
+      for (const row of [...byTask.values()].slice(0, 5)) {
+        const logs = await loadRunLogs(run, (channel, last) => app.realtime.replay(channel, last), {
+          taskId: row.taskId,
+          limit: 40,
+        })
+        evidence.push({ taskId: row.taskId, status: row.status, error: row.error, logs: logs.items.map((l) => l.line) })
+      }
+
+      const currentYaml = sourceOf(workflow, tasks)
+      const result = await repairWorkflow(req.workspaceId!, {
+        currentYaml,
+        evidence: { runId, runError: run.error, tasks: evidence },
+        modelId: body.modelId,
+      })
+      return {
+        yaml: result.yaml,
+        diff: result.diff,
+        unchanged: result.unchanged,
+        definition: result.definition,
+        warnings: result.warnings,
+        attempts: result.attempts,
+        model: result.model,
+        failedTasks: evidence.map((e) => e.taskId),
+        /** the version the diff is against — the editor refuses to apply over a newer one */
+        baseVersion: workflow.version,
+        readOnly: workflow.gitSource !== null,
+      }
+    },
+  )
+
   app.get('/workflows/:id/source', { preHandler: read }, async (req) => {
     const { id } = req.params as { id: string }
     const workflow = await loadWorkflow(req.workspaceId!, id)

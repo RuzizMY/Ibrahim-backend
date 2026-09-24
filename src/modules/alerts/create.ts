@@ -5,6 +5,7 @@ import { writeAudit } from '../../lib/audit.js'
 import { errors } from '../../lib/errors.js'
 import { requireMemberRole } from '../../plugins/auth.js'
 import { loadSource } from '../data-sources/service.js'
+import { SQL_SOURCE_TYPES } from '../data-sources/registry.js'
 import { loadService } from '../observe/service.js'
 import { syncAlertSchedule } from './scheduling.js'
 import type { AlertRuleRow } from './service.js'
@@ -39,7 +40,7 @@ export async function validateRefs(
   await validateComposite(workspaceId, condition, ruleId)
   const wanted: Record<string, string[]> = {
     es: ['elasticsearch'],
-    sql: ['postgresql', 'mysql'],
+    sql: SQL_SOURCE_TYPES,
     http: ['bearer'],
   }
   if (condition.query.kind === 'metric') {

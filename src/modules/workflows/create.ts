@@ -10,6 +10,7 @@ import { validateDag } from './compile.js'
 import { unknownPools } from './pools.js'
 import { syncWorkflowSchedule } from './scheduling.js'
 import { loadSource } from '../data-sources/service.js'
+import { SQL_SOURCE_TYPES } from '../data-sources/registry.js'
 import { loadWorkflow, resolveStoredTrigger, uniqueSlug, validateTrigger, type WorkflowRow } from './service.js'
 import { recordVersion } from './versions.js'
 import type {
@@ -37,7 +38,7 @@ export interface ActorContext {
 
 const QUERY_SOURCE_TYPES: Record<string, string[]> = {
   es: ['elasticsearch'],
-  sql: ['postgresql', 'mysql'],
+  sql: SQL_SOURCE_TYPES,
   mongo: ['mongodb'],
   http: ['bearer'],
 }

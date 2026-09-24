@@ -55,6 +55,40 @@ export interface OneShotResult<T> {
   retried: boolean
 }
 
+export interface AssistantChat {
+  /** one exchange; the caller owns the conversation */
+  send(messages: ChatMessage[], opts?: { temperature?: number }): Promise<string>
+  modelId: string
+  modelName: string
+}
+
+/**
+ * The workspace assistant model as a bare multi-turn chat, with the assistant's
+ * rules applied once up front (kill switch, provider-backed chat-capable model,
+ * cloud-model opt-in, vaulted key). For callers that run their own
+ * validate-and-retry loop — the workflow generator feeds parser errors back —
+ * rather than the single JSON retry `runOneShotJson` does.
+ */
+export async function openAssistantChat(workspaceId: string, modelId?: string | null): Promise<AssistantChat> {
+  const settings = await loadSettings(workspaceId)
+  if (!settings.enabled) {
+    throw errors.conflict('assistant_disabled', 'The assistant is disabled for this workspace')
+  }
+  const resolved = await resolveAssistantModel(workspaceId, modelId ?? null, settings)
+  const driver = predictionDrivers[resolved.source.provider]
+  const chatArgs = {
+    modelId: resolved.source.modelId,
+    apiKey: resolved.apiKey,
+    baseUrl: resolved.source.baseUrl ?? null,
+    timeoutMs: config.ASSISTANT_CHAT_TIMEOUT_MS,
+  }
+  return {
+    modelId: resolved.model.id,
+    modelName: resolved.model.name,
+    send: async (messages, opts = {}) => (await driver.chat!({ ...chatArgs, ...opts, messages })).content,
+  }
+}
+
 /**
  * One system+user exchange, parsed against `schema`. Retries once with a
  * corrective nudge when the reply is not valid JSON for the schema; a second
@@ -69,19 +103,7 @@ export async function runOneShotJson<T>(opts: {
   /** the *parsed* type is what matters — coerce/catch/default loosen the input type */
   schema: z.ZodType<T, z.ZodTypeDef, any>
 }): Promise<OneShotResult<T>> {
-  const settings = await loadSettings(opts.workspaceId)
-  if (!settings.enabled) {
-    throw errors.conflict('assistant_disabled', 'The assistant is disabled for this workspace')
-  }
-  const resolved = await resolveAssistantModel(opts.workspaceId, opts.modelId ?? null, settings)
-  const driver = predictionDrivers[resolved.source.provider]
-  const chatArgs = {
-    modelId: resolved.source.modelId,
-    apiKey: resolved.apiKey,
-    baseUrl: resolved.source.baseUrl ?? null,
-    timeoutMs: config.ASSISTANT_CHAT_TIMEOUT_MS,
-  }
-
+  const chat = await openAssistantChat(opts.workspaceId, opts.modelId)
   const messages: ChatMessage[] = [
     { role: 'system', content: opts.system },
     { role: 'user', content: opts.user },
@@ -89,32 +111,29 @@ export async function runOneShotJson<T>(opts: {
 
   const attempt = (raw: string): T => opts.schema.parse(extractJsonObject(raw))
 
-  const first = await driver.chat!({ ...chatArgs, messages })
+  const first = await chat.send(messages)
   try {
     return {
-      data: attempt(first.content),
-      modelId: resolved.model.id,
-      modelName: resolved.model.name,
+      data: attempt(first),
+      modelId: chat.modelId,
+      modelName: chat.modelName,
       retried: false,
     }
   } catch (firstErr) {
-    const second = await driver.chat!({
-      ...chatArgs,
-      messages: [
-        ...messages,
-        { role: 'assistant', content: first.content },
-        {
-          role: 'user',
-          content:
-            'That was not valid JSON for the required shape. Reply again with ONLY the JSON object — no prose, no code fences, every required field present.',
-        },
-      ],
-    })
+    const second = await chat.send([
+      ...messages,
+      { role: 'assistant', content: first },
+      {
+        role: 'user',
+        content:
+          'That was not valid JSON for the required shape. Reply again with ONLY the JSON object — no prose, no code fences, every required field present.',
+      },
+    ])
     try {
       return {
-        data: attempt(second.content),
-        modelId: resolved.model.id,
-        modelName: resolved.model.name,
+        data: attempt(second),
+        modelId: chat.modelId,
+        modelName: chat.modelName,
         retried: true,
       }
     } catch {

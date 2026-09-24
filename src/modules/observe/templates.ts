@@ -33,6 +33,10 @@ export type TemplateCategory =
   | 'probe'
   | 'logs'
 
+export type TemplateAuth =
+  | { type: 'basic'; username: string; secretHint: string }
+  | { type: 'bearer'; secretHint: string }
+
 export interface ObserveTemplate {
   id: string
   name: string
@@ -43,6 +47,21 @@ export interface ObserveTemplate {
   requires: string
   /** example target, shown as the URL placeholder when the template is picked */
   urlHint: string
+  /**
+   * A target URL that is fully determined except for the caller's own
+   * identifiers, which are written as `<placeholder>`. Prefilled into the form,
+   * where a leftover `<…>` blocks the save — so a hosted service whose metrics
+   * URL is always the same shape costs one substitution instead of a doc lookup.
+   * Left unset for every template whose URL is genuinely the operator's to
+   * invent (`http://service:9090/metrics` is an example, not a value).
+   */
+  urlTemplate?: string
+  /**
+   * The credential shape the endpoint requires, prefilled when the template is
+   * applied. A template never carries a secret — `secretHint` says what to
+   * paste, and the value goes to the vault like any other scrape credential.
+   */
+  auth?: TemplateAuth
   intervalSeconds: number
   slo: SloConfig
   mapping: Record<string, MetricDef>
@@ -488,6 +507,137 @@ const TEMPLATE_LIST: ObserveTemplate[] = [
         h: 6,
       },
       { id: 'size', title: 'Database size', type: 'area', series: [{ key: 'db_size', color: 'violet' }], unit: 'bytes', w: 12 },
+    ]),
+  },
+
+  /**
+   * Supabase publishes one privileged Prometheus exposition page per project,
+   * carrying postgres_exporter and node_exporter series for the instance behind
+   * it. No Prometheus server sits in between, so this is the direct scrape, and
+   * the expressions are written in the exposition grammar rather than PromQL.
+   *
+   * Two of them are shaped by what that grammar deliberately cannot do. It has
+   * no subtraction, so CPU is read as the non-idle share of total CPU seconds
+   * rather than as `100 - idle`, and memory is charted as total against
+   * available in bytes instead of as a "used %" that cannot be computed. A cache
+   * hit RATIO is missing for the same reason — `hits / (hits + reads)` needs an
+   * addition — so buffer reads are charted as two rates, where a climbing read
+   * rate is the signal somebody came for anyway.
+   *
+   * A series this project does not publish yields no point rather than an error,
+   * so the host metrics are safe to ship for every plan: where the endpoint
+   * stops at Postgres, those panels read as gaps and the rest still fills in.
+   */
+  {
+    id: 'supabase-project',
+    name: 'Supabase project',
+    description:
+      'Connections against the project limit, transaction throughput, buffer reads, deadlocks, database size, and the host CPU/memory/disk behind it. Scrapes the project metrics endpoint directly — no Prometheus server needed.',
+    category: 'database',
+    driver: 'prometheus',
+    requires: "a Supabase project with the metrics endpoint available on its plan",
+    urlHint: 'https://<project-ref>.supabase.co/customer/v1/privileged/metrics',
+    urlTemplate: 'https://<project-ref>.supabase.co/customer/v1/privileged/metrics',
+    auth: { type: 'basic', username: 'service_role', secretHint: "the project's service_role key" },
+    intervalSeconds: 60,
+    slo: { p95LatencyMs: 200, errorRatePct: 1, uptimePct: 99.9 },
+    mapping: {
+      connections: m({ expr: 'sum(pg_stat_database_numbackends)', label: 'Backends', unit: 'count' }),
+      max_connections: m({ expr: 'max(pg_settings_max_connections)', label: 'Connection limit', unit: 'count' }),
+      // the number that actually pages somebody on a hosted Postgres
+      connections_pct: m({
+        expr: 'ratio(sum(pg_stat_database_numbackends), max(pg_settings_max_connections))',
+        label: 'Connections used',
+        unit: 'percent',
+      }),
+      commits: m({ expr: 'rate(pg_stat_database_xact_commit)', label: 'Commits/s', unit: 'ops' }),
+      rollbacks: m({ expr: 'rate(pg_stat_database_xact_rollback)', label: 'Rollbacks/s', unit: 'ops' }),
+      blocks_hit: m({ expr: 'rate(pg_stat_database_blks_hit)', label: 'Buffer hits/s', unit: 'ops' }),
+      blocks_read: m({ expr: 'rate(pg_stat_database_blks_read)', label: 'Disk reads/s', unit: 'ops' }),
+      deadlocks: m({ expr: 'rate(pg_stat_database_deadlocks)', label: 'Deadlocks/s', unit: 'ops' }),
+      db_size: m({ expr: 'sum(pg_database_size_bytes)', label: 'Database size', unit: 'bytes' }),
+      cpu: m({
+        expr: 'ratio(rate(node_cpu_seconds_total{mode!="idle"}), rate(node_cpu_seconds_total))',
+        label: 'CPU busy',
+        unit: 'percent',
+      }),
+      load1: m({ expr: 'max(node_load1)', label: 'Load average (1m)', unit: 'none' }),
+      memory_total: m({ expr: 'max(node_memory_MemTotal_bytes)', label: 'Memory total', unit: 'bytes' }),
+      memory_available: m({ expr: 'min(node_memory_MemAvailable_bytes)', label: 'Memory available', unit: 'bytes' }),
+      disk_available: m({ expr: 'min(node_filesystem_avail_bytes)', label: 'Disk free', unit: 'bytes' }),
+    },
+    panels: flow([
+      {
+        id: 'connections',
+        title: 'Connections',
+        type: 'area',
+        series: [
+          { key: 'connections', label: 'backends', color: 'primary' },
+          { key: 'max_connections', label: 'limit', color: 'slate' },
+        ],
+        unit: 'count',
+      },
+      {
+        id: 'connections_pct',
+        title: 'Connections used',
+        description: 'Share of the project connection limit in use — the first thing to exhaust on a hosted Postgres.',
+        type: 'gauge',
+        series: [{ key: 'connections_pct', color: 'emerald' }],
+        unit: 'percent',
+        min: 0,
+        max: 100,
+        thresholds: PCT_THRESHOLDS,
+      },
+      {
+        id: 'throughput',
+        title: 'Transactions',
+        type: 'line',
+        series: [
+          { key: 'commits', label: 'commits', color: 'emerald' },
+          { key: 'rollbacks', label: 'rollbacks', color: 'red' },
+        ],
+        unit: 'ops',
+      },
+      {
+        id: 'buffers',
+        title: 'Buffer reads',
+        description: 'Hits are served from shared buffers; a climbing disk-read rate is the working set outgrowing them.',
+        type: 'line',
+        series: [
+          { key: 'blocks_hit', label: 'buffer hits', color: 'sky' },
+          { key: 'blocks_read', label: 'disk reads', color: 'amber' },
+        ],
+        unit: 'ops',
+      },
+      { id: 'deadlocks', title: 'Deadlocks', type: 'bar', series: [{ key: 'deadlocks', color: 'red' }], unit: 'ops', w: 4, h: 6 },
+      { id: 'size', title: 'Database size', type: 'area', series: [{ key: 'db_size', color: 'violet' }], unit: 'bytes', w: 8, h: 6 },
+      {
+        id: 'cpu',
+        title: 'CPU busy',
+        type: 'area',
+        series: [{ key: 'cpu', color: 'sky' }],
+        unit: 'percent',
+        min: 0,
+        max: 100,
+        thresholds: PCT_THRESHOLDS,
+        w: 4,
+        h: 6,
+      },
+      {
+        id: 'memory',
+        title: 'Memory',
+        description: 'Total against available — the gap is what the instance is using.',
+        type: 'line',
+        series: [
+          { key: 'memory_total', label: 'total', color: 'slate' },
+          { key: 'memory_available', label: 'available', color: 'emerald' },
+        ],
+        unit: 'bytes',
+        w: 4,
+        h: 6,
+      },
+      { id: 'load', title: 'Load average (1m)', type: 'stat', series: [{ key: 'load1', color: 'violet' }], w: 2, h: 6 },
+      { id: 'disk', title: 'Disk free', type: 'stat', series: [{ key: 'disk_available', color: 'amber' }], unit: 'bytes', w: 2, h: 6 },
     ]),
   },
 

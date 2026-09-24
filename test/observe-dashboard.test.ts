@@ -9,6 +9,8 @@ import {
   MAX_METRICS_PER_SERVICE,
   PANEL_GRID_COLUMNS,
 } from '../src/modules/observe/schemas.js'
+import { evaluateExposition, parseExpositionExpr } from '../src/modules/observe/exposition-expr.js'
+import { parseExposition } from '../src/modules/observe/prometheus.js'
 import {
   OBSERVE_TEMPLATES,
   defaultDashboardForScrape,
@@ -186,5 +188,94 @@ describe('default dashboard for a URL-only service', () => {
     const dashboard = defaultDashboardForScrape(scrape)
     expect(dashboard?.panels.length).toBeGreaterThan(0)
     expect(unmappedPanelKeys(dashboardSchema.parse(dashboard), scrape.mapping)).toEqual([])
+  })
+})
+
+describe('template prefill contract (urlTemplate + auth)', () => {
+  it('only prefills a URL that is genuinely determined, and marks the caller\'s part', () => {
+    for (const t of OBSERVE_TEMPLATES) {
+      if (!t.urlTemplate) continue
+      // A prefilled URL has to carry a placeholder, or it would be a wrong value
+      // presented as a right one — and with the placeholder still in it the string
+      // is not a URL at all, which is what makes the form's `<…>` guard load-bearing
+      // rather than cosmetic: the scrape would throw on `new URL` either way.
+      expect(t.urlTemplate).toMatch(/<[a-z-]+>/)
+      expect(() => new URL(t.urlTemplate!)).toThrow()
+      expect(() => new URL(t.urlTemplate!.replace(/<[a-z-]+>/g, 'filled'))).not.toThrow()
+    }
+    // a template whose target is the operator's to invent prefills nothing
+    expect(findTemplate('process-runtime')?.urlTemplate).toBeUndefined()
+  })
+
+  it('never ships a secret, only the shape and what to paste', () => {
+    for (const t of OBSERVE_TEMPLATES) {
+      if (!t.auth) continue
+      expect(t.auth.secretHint.length).toBeGreaterThan(0)
+      if (t.auth.type === 'basic') expect(t.auth.username.length).toBeGreaterThan(0)
+      // no field on a template can hold one
+      expect(JSON.stringify(t.auth)).not.toMatch(/password|token"\s*:/)
+    }
+  })
+})
+
+describe('supabase project template', () => {
+  const template = findTemplate('supabase-project')!
+
+  it('scrapes the exposition page directly, with the credential the endpoint wants', () => {
+    expect(template.driver).toBe('prometheus')
+    expect(template.auth).toEqual({ type: 'basic', username: 'service_role', secretHint: "the project's service_role key" })
+    expect(template.urlTemplate).toContain('<project-ref>')
+  })
+
+  it('reads CPU as the non-idle share, because the grammar has no subtraction', () => {
+    // 4 cores: 3 idle-seconds and 1 busy-second accrued between two scrapes
+    const page = (idle: number, user: number, system: number) => `
+# TYPE node_cpu_seconds_total counter
+node_cpu_seconds_total{cpu="0",mode="idle"} ${idle}
+node_cpu_seconds_total{cpu="0",mode="user"} ${user}
+node_cpu_seconds_total{cpu="0",mode="system"} ${system}
+`
+    const parsed = parseExpositionExpr(template.mapping.cpu!.expr)
+    const first = evaluateExposition(parsed, parseExposition(page(300, 60, 40)), 1_000_000, null)
+    // nothing to compare against yet: no point, never a zero
+    expect(first.values).toEqual([])
+    const second = evaluateExposition(
+      parsed,
+      parseExposition(page(330, 66, 44)),
+      1_060_000,
+      first.state,
+    )
+    // 30 idle + 6 user + 4 system = 40 total; 10 of it not idle
+    expect(second.values).toHaveLength(1)
+    expect(second.values[0]!.value).toBeCloseTo(25, 10)
+  })
+
+  it('reads connection pressure against the limit the project actually has', () => {
+    const page = `
+pg_stat_database_numbackends{datname="postgres"} 40
+pg_stat_database_numbackends{datname="template1"} 20
+pg_settings_max_connections 200
+`
+    const values = evaluateExposition(
+      parseExpositionExpr(template.mapping.connections_pct!.expr),
+      parseExposition(page),
+      1_000_000,
+      null,
+    ).values
+    expect(values).toEqual([{ value: 30, labels: {} }])
+  })
+
+  it('draws a gap, not a zero, for a series the project does not publish', () => {
+    // a plan that exposes Postgres but no host metrics
+    const page = 'pg_stat_database_numbackends{datname="postgres"} 5\n'
+    for (const key of ['cpu', 'memory_available', 'disk_available', 'load1']) {
+      const values = evaluateExposition(
+        parseExpositionExpr(template.mapping[key]!.expr),
+        parseExposition(page),
+        1_000_000,
+        null,
+      ).values
+      expect(values, key).toEqual([])
+    }
   })
 })

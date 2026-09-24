@@ -272,6 +272,8 @@ export async function observeRoutes(app: FastifyInstance): Promise<void> {
       driver: t.driver,
       requires: t.requires,
       urlHint: t.urlHint,
+      ...(t.urlTemplate ? { urlTemplate: t.urlTemplate } : {}),
+      ...(t.auth ? { auth: t.auth } : {}),
       metricCount: Object.keys(t.mapping).length,
       panelCount: t.panels.length,
     })),

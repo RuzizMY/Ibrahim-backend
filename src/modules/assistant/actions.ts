@@ -6,6 +6,7 @@ import { createAlertRuleSchema } from '../alerts/schemas.js'
 import { createDashboard } from '../dashboards/service.js'
 import { createDashboardSchema } from '../dashboards/schemas.js'
 import { createWorkflow } from '../workflows/create.js'
+import { createGeneratedWorkflow, generateWorkflow } from '../workflows/generate.js'
 import { createWorkflowSchema } from '../workflows/schemas.js'
 import { loadWorkflow } from '../workflows/service.js'
 import { enqueueWorkflowRun } from '../workflows/scheduling.js'
@@ -220,6 +221,55 @@ const draftWorkflow: AssistantTool<z.infer<typeof draftWorkflowInput>> = {
       { status: 'paused' },
     )
     return { id: row.id, slug: row.slug, name: row.name, status: row.status }
+  },
+  cite: (_input, output) => [
+    {
+      kind: 'document' as const,
+      label: (output as { name: string }).name,
+      href: `/workflows/${(output as { id: string }).id}/edit`,
+      resourceId: (output as { id: string }).id,
+    },
+  ],
+}
+
+const generateWorkflowInput = z.object({
+  request: z.string().trim().min(10).max(4_000),
+  name: z.string().min(1).max(120).optional(),
+})
+
+/**
+ * WORKFLOW_DAG W9 Level 1 from chat. Unlike `draftWorkflow` this builds the whole
+ * graph — the generator writes W7 YAML against the workspace catalog and the
+ * engine's own validators reject anything invalid — but it is still a draft: it
+ * is saved PAUSED, and running or activating it stays a human step.
+ */
+const generateWorkflowTool: AssistantTool<z.infer<typeof generateWorkflowInput>> = {
+  name: 'generateWorkflow',
+  description:
+    'Build a complete workflow (trigger + tasks) from a plain-language description, using only connectors this workspace has, and save it PAUSED for review. Prefer this over draftWorkflow when the user described what the automation should do.',
+  risk: 'draft',
+  input: generateWorkflowInput,
+  parameters: objectSchema(
+    {
+      request: {
+        type: 'string',
+        description: 'what the workflow should do, in full: when it runs, what it reads, what it decides, whom it notifies',
+      },
+      name: { type: 'string', description: 'optional workflow name' },
+    },
+    ['request'],
+  ),
+  async run(ctx, input) {
+    const generated = await generateWorkflow(ctx.workspaceId, { request: input.request, name: input.name })
+    const row = await createGeneratedWorkflow({ workspaceId: ctx.workspaceId, userId: ctx.userId }, generated.definition)
+    return {
+      id: row.id,
+      name: row.name,
+      status: row.status,
+      tasks: generated.definition.tasks.map((t) => ({ id: t.id, kind: t.run.kind, needs: t.needs })),
+      warnings: generated.warnings,
+      yaml: generated.yaml,
+    }
   },
   cite: (_input, output) => [
     {
@@ -566,6 +616,7 @@ export const ASSISTANT_DRAFT_TOOLS: AssistantTool<never>[] = [
   draftAlertRule,
   draftDashboard,
   draftWorkflow,
+  generateWorkflowTool,
   draftSkill,
 ] as unknown as AssistantTool<never>[]
 

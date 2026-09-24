@@ -1,0 +1,110 @@
+import { describe, expect, it } from 'vitest'
+import { supabasePgParams, supabaseProjectRef } from '../src/modules/data-sources/drivers.js'
+import { CONNECTOR_REGISTRY, SQL_SOURCE_TYPES, sqlDialectOf } from '../src/modules/data-sources/registry.js'
+
+/**
+ * Supabase as a SQL data source.
+ *
+ * Supabase is Postgres, so the claim under test is that nothing here is a second
+ * driver: the connector resolves to postgres connection parameters and to the
+ * `postgresql` dialect, and every SQL gate in the platform reads one map to
+ * learn that. The parameter resolution is the part with real judgement in it —
+ * which of three credential shapes wins, where the host comes from when nobody
+ * typed one, and the one case where prepared statements have to be turned off.
+ *
+ * Pure unit test: no Postgres, no Redis, no socket.
+ */
+
+const REF = 'abcdefghijklmnopqrst'
+const PROJECT_URL = `https://${REF}.supabase.co`
+
+describe('supabase is a SQL source, not a second engine', () => {
+  it('compiles as postgresql, and is in the one list every SQL gate reads', () => {
+    expect(sqlDialectOf('supabase')).toBe('postgresql')
+    expect(SQL_SOURCE_TYPES).toContain('supabase')
+    expect(sqlDialectOf('elasticsearch')).toBeNull()
+    expect(sqlDialectOf('mysql')).toBe('mysql')
+  })
+
+  it('has a driver, and keeps its keys out of config', () => {
+    const spec = CONNECTOR_REGISTRY.supabase!
+    expect(spec.hasDriver).toBe(true)
+    expect(spec.secretKeys).toEqual(expect.arrayContaining(['anonKey', 'serviceRoleKey', 'databaseUrl', 'password']))
+    // the non-secret half is what the settings form sends; `.strict()` rejects the rest
+    const parsed = spec.config.parse({ projectUrl: PROJECT_URL })
+    expect(parsed).toEqual({ projectUrl: PROJECT_URL, host: '', port: '5432', database: 'postgres', username: '', sslMode: 'require' })
+    expect(() => spec.config.parse({ projectUrl: PROJECT_URL, password: 'hunter2' })).toThrow()
+  })
+})
+
+describe('project ref', () => {
+  it('reads the ref off a Supabase-hosted URL', () => {
+    expect(supabaseProjectRef(PROJECT_URL)).toBe(REF)
+    expect(supabaseProjectRef(`${PROJECT_URL}/`)).toBe(REF)
+  })
+
+  it('has no ref for a self-hosted or malformed URL', () => {
+    expect(supabaseProjectRef('https://supabase.example.com')).toBeNull()
+    expect(supabaseProjectRef('not a url')).toBeNull()
+  })
+})
+
+describe('connection parameters', () => {
+  it('derives the direct host from the project ref when nobody typed one', () => {
+    const p = supabasePgParams({ projectUrl: PROJECT_URL, port: '5432', database: 'postgres', username: '', host: '', sslMode: 'require' }, { password: 'hunter2' })
+    expect(p).toMatchObject({ host: `db.${REF}.supabase.co`, port: 5432, database: 'postgres', username: 'postgres', password: 'hunter2', sslMode: 'require', prepare: true })
+  })
+
+  it('names the pooler user `postgres.<ref>` when the host is a pooler', () => {
+    const p = supabasePgParams(
+      { projectUrl: PROJECT_URL, host: 'aws-1-ap-southeast-1.pooler.supabase.com', port: '5432', database: 'postgres', username: '', sslMode: 'require' },
+      { password: 'hunter2' },
+    )
+    expect(p.username).toBe(`postgres.${REF}`)
+  })
+
+  it('leaves an explicitly typed username alone', () => {
+    const p = supabasePgParams(
+      { projectUrl: PROJECT_URL, host: 'aws-1-ap-southeast-1.pooler.supabase.com', port: '5432', database: 'postgres', username: 'reader', sslMode: 'require' },
+      { password: 'hunter2' },
+    )
+    expect(p.username).toBe('reader')
+  })
+
+  it('stops preparing statements on the transaction pooler, and keeps preparing in session mode', () => {
+    const base = { projectUrl: PROJECT_URL, host: 'aws-1-ap-southeast-1.pooler.supabase.com', database: 'postgres', username: '', sslMode: 'require' }
+    expect(supabasePgParams({ ...base, port: '6543' }, { password: 'hunter2' }).prepare).toBe(false)
+    expect(supabasePgParams({ ...base, port: '5432' }, { password: 'hunter2' }).prepare).toBe(true)
+  })
+
+  it('prefers the connection string, which is the only shape carrying a region', () => {
+    const p = supabasePgParams(
+      { projectUrl: PROJECT_URL, host: 'ignored.example.com', port: '5432', database: 'ignored', username: 'ignored', sslMode: 'disable' },
+      { databaseUrl: `postgresql://postgres.${REF}:p%40ss%3Aword@aws-1-eu-west-2.pooler.supabase.com:6543/postgres?sslmode=require`, password: 'unused' },
+    )
+    expect(p).toEqual({
+      host: 'aws-1-eu-west-2.pooler.supabase.com',
+      port: 6543,
+      database: 'postgres',
+      username: `postgres.${REF}`,
+      password: 'p@ss:word', // percent-encoded in the URL, decoded for the driver
+      sslMode: 'require',
+      prepare: false,
+    })
+  })
+
+  it('treats sslmode=no-verify as require — postgres-js encrypts without validating the chain either way', () => {
+    const p = supabasePgParams({ projectUrl: PROJECT_URL }, { databaseUrl: `postgresql://postgres:pw@db.${REF}.supabase.co:5432/postgres?sslmode=no-verify` })
+    expect(p.sslMode).toBe('require')
+  })
+
+  it('refuses a connection string that is not postgres', () => {
+    expect(() => supabasePgParams({ projectUrl: PROJECT_URL }, { databaseUrl: 'https://db.example.com/postgres' })).toThrow(/postgres:\/\//)
+    expect(() => supabasePgParams({ projectUrl: PROJECT_URL }, { databaseUrl: 'nonsense' })).toThrow(/not a URL/)
+  })
+
+  it('says what is missing rather than dialling an empty host', () => {
+    expect(() => supabasePgParams({ projectUrl: 'https://supabase.example.com' }, { password: 'hunter2' })).toThrow(/cannot be derived/)
+    expect(() => supabasePgParams({ projectUrl: PROJECT_URL }, {})).toThrow(/needs the database password/)
+  })
+})

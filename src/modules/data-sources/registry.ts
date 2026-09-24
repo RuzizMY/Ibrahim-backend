@@ -142,17 +142,37 @@ export const CONNECTOR_REGISTRY: Record<string, ConnectorSpec> = {
     secretKeys: ['accessKeyId', 'secretAccessKey'],
     hasDriver: false,
   },
+  /**
+   * Supabase as a SQL source. Supabase IS Postgres, so this type carries no
+   * second driver, no second dialect and no second pool kind: `pools.ts` builds
+   * a postgres-js client and reports `kind: 'postgresql'`, which is what lets
+   * the query proxy, datasets, analytics, deployed endpoints and state-machine
+   * actions work here without any of them knowing this type exists.
+   *
+   * The database credential is EITHER the `databaseUrl` connection string
+   * Supabase prints — the only shape that carries a pooler host, since the
+   * pooler's region cannot be derived from `projectUrl` — OR `password` plus
+   * whatever of host/username is filled, falling back to the direct host
+   * derived from the project ref. `anonKey`/`serviceRoleKey` are stored for the
+   * PostgREST and storage surfaces; nothing queries with them, because a second
+   * read path to the same database is a second set of rules to keep in step.
+   */
   supabase: {
     category: 'data',
     config: z
       .object({
         projectUrl: z.string().url(),
-        storageBucket: str(),
-        schema: str('public'),
+        /** blank = derived as `db.<ref>.supabase.co` (direct; IPv6-only on new projects) */
+        host: str(),
+        port: portStr('5432'),
+        database: str('postgres'),
+        /** blank = `postgres`, or `postgres.<ref>` when the host is a pooler */
+        username: str(),
+        sslMode: z.enum(['disable', 'allow', 'prefer', 'require', 'verify-full']).default('require'),
       })
       .strict(),
     secretKeys: ['anonKey', 'serviceRoleKey', 'databaseUrl', 'password'],
-    hasDriver: false,
+    hasDriver: true,
   },
   /**
    * Google Drive / Sheets as a dataset source. The credential is a
@@ -260,4 +280,27 @@ export const CONNECTOR_TYPES = Object.keys(CONNECTOR_REGISTRY) as ConnectorType[
 
 export function connectorSpec(type: string): ConnectorSpec | null {
   return CONNECTOR_REGISTRY[type] ?? null
+}
+
+/**
+ * Connector types that speak a SQL wire protocol, mapped to the dialect their
+ * SQL is written in. Every "is this queryable / which dialect" gate in the
+ * platform reads this map instead of testing for a type by name, so a
+ * Postgres-shaped connector is added here and nowhere else — and "queryable"
+ * and "which dialect" cannot drift apart, which is exactly what they did while
+ * fifteen call sites each spelled `['postgresql', 'mysql']` for themselves.
+ */
+export const SQL_SOURCE_DIALECTS: Record<string, 'postgresql' | 'mysql'> = {
+  postgresql: 'postgresql',
+  mysql: 'mysql',
+  supabase: 'postgresql',
+}
+
+export type SqlSourceDialect = 'postgresql' | 'mysql'
+
+export const SQL_SOURCE_TYPES: string[] = Object.keys(SQL_SOURCE_DIALECTS)
+
+/** The dialect to compile for, or null when the type is not a SQL source at all. */
+export function sqlDialectOf(type: string): SqlSourceDialect | null {
+  return SQL_SOURCE_DIALECTS[type] ?? null
 }

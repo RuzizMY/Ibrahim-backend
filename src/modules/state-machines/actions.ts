@@ -11,6 +11,7 @@ import { guardedFetch } from '../../lib/ssrf.js'
 import type { QueuePayloads } from '../../queue/types.js'
 import { createRedis } from '../../redis.js'
 import { getPool } from '../data-sources/pools.js'
+import { SQL_SOURCE_TYPES, sqlDialectOf } from '../data-sources/registry.js'
 import type { Config as DriverConfig } from '../data-sources/drivers.js'
 import { loadSource, loadSourceSecrets } from '../data-sources/service.js'
 import { enqueueWorkflowRun } from '../workflows/scheduling.js'
@@ -97,7 +98,9 @@ export function bindSqlParams(
  * INSERT/UPDATE, §17.1). Values are always bound, never interpolated.
  */
 async function runActionSql(
-  source: { id: string; type: 'postgresql' | 'mysql'; config: unknown },
+  // the CONNECTOR type, not the dialect — `getPool` builds the client from it,
+  // and for a supabase source those two are different words
+  source: { id: string; type: string; config: unknown },
   query: string,
   params: unknown[],
 ): Promise<number> {
@@ -118,7 +121,7 @@ async function runActionSql(
     const [res] = await pool.client.execute(trimmed, params as never[])
     return (res as { affectedRows?: number }).affectedRows ?? 0
   }
-  throw new AppError('wrong_source_type', 'sql action requires a postgresql or mysql source', 400)
+  throw new AppError('wrong_source_type', `sql action requires a ${SQL_SOURCE_TYPES.join(', ')} source`, 400)
 }
 
 /** Execute one TransitionAction. Throws on failure — the caller decides retry. */
@@ -130,12 +133,12 @@ export async function executeMachineAction(
   switch (action.type) {
     case 'sql': {
       const source = await loadSource(workspaceId, action.sourceId)
-      if (source.type !== 'postgresql' && source.type !== 'mysql') {
-        throw new AppError('wrong_source_type', 'sql action requires a postgresql or mysql source', 400)
+      const dialect = sqlDialectOf(source.type)
+      if (!dialect) {
+        throw new AppError('wrong_source_type', `sql action requires a ${SQL_SOURCE_TYPES.join(', ')} source`, 400)
       }
-      const dialect = source.type as 'postgresql' | 'mysql'
       const { query, params } = bindSqlParams(action.query, scope, dialect)
-      const rowCount = await runActionSql({ id: source.id, type: dialect, config: source.config }, query, params)
+      const rowCount = await runActionSql({ id: source.id, type: source.type, config: source.config }, query, params)
       return { rowCount }
     }
     case 'webhook': {

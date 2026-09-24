@@ -320,12 +320,16 @@ whether the agent was connected at all. Never answer "no logs match" as though i
       'listStateMachines',
       'listMachineInstances',
       'draftWorkflow',
+      'generateWorkflow',
       'createWorkflow',
       'runWorkflow',
       'draftSkill',
     ],
     guidance: `This session is about workflow orchestration. A draft is inert — it is created paused and never schedules —
-so say so when you make one. Running an existing workflow is a change and needs approval.
+so say so when you make one. When the user describes what an automation should do, use generateWorkflow — it
+builds the whole graph from the workspace's real connectors — and tell them to dry-run it before resuming it. If it
+reports something missing (no Slack connector, say), relay that instead of inventing a workaround.
+Running an existing workflow is a change and needs approval.
 When a run went wrong, work down: listWorkflowRuns finds it, getWorkflowRun says which task stopped the graph, and
 getTaskRunLogs says what that task printed. A task marked "upstream_failed" is a consequence — name the task with
 status "error" as the cause, never one that was skipped because of it.

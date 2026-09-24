@@ -11,6 +11,7 @@ import { DEFAULT_LIMIT, MAX_LIMIT, decodeCursor, toPage } from '../../lib/pagina
 import { guardedFetch } from '../../lib/ssrf.js'
 import { vault } from '../../lib/vault.js'
 import { loadSource } from '../data-sources/service.js'
+import { SQL_SOURCE_TYPES, sqlDialectOf } from '../data-sources/registry.js'
 import { queryProxy } from '../query-proxy/service.js'
 import { importPostman } from './postman.js'
 import { VAULT_AUTH_KEY } from './endpoint-auth.js'
@@ -91,8 +92,8 @@ function prepareAuth(input: EndpointAuthInput, existing?: EndpointAuth): { auth:
 async function checkSource(workspaceId: string, source: EndpointSource, path: string): Promise<void> {
   validateSource(source, path)
   const row = await loadSource(workspaceId, source.datasourceId)
-  if (row.type !== 'postgresql' && row.type !== 'mysql') {
-    throw errors.badRequest('wrong_source_type', 'Deployed endpoints require a postgresql or mysql source')
+  if (!sqlDialectOf(row.type)) {
+    throw errors.badRequest('wrong_source_type', `Deployed endpoints require a ${SQL_SOURCE_TYPES.join(', ')} source`)
   }
 }
 
@@ -454,10 +455,11 @@ export async function apiBuilderRoutes(app: FastifyInstance): Promise<void> {
     let params: unknown[] = []
     if (names.length > 0) {
       const source = await loadSource(workspaceId, request.datasourceId)
-      if (source.type !== 'postgresql' && source.type !== 'mysql') {
-        throw errors.badRequest('wrong_source_type', 'sql requests require a postgresql or mysql source')
+      const dialect = sqlDialectOf(source.type)
+      if (!dialect) {
+        throw errors.badRequest('wrong_source_type', `sql requests require a ${SQL_SOURCE_TYPES.join(', ')} source`)
       }
-      ;({ query, params } = bindQuery(request.query, values, source.type))
+      ;({ query, params } = bindQuery(request.query, values, dialect))
     }
     return queryProxy.sql.execute(workspaceId, request.datasourceId, { query, params, timeoutMs })
   }
