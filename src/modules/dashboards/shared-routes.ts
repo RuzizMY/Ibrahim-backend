@@ -10,6 +10,7 @@ import {
   panelData,
   type DashboardRow,
 } from './service.js'
+import { serializePanel } from './embed-routes.js'
 import { servedDashboard } from './versions.js'
 
 /**
@@ -38,7 +39,12 @@ const serializeSharedFilter = (filter: DashboardFilterDef) => ({
   step: filter.step,
 })
 
-const serializeShared = (row: DashboardRow) => ({
+/**
+ * `pages` carries each panel reduced to what DRAWS it (the embed serializer):
+ * the share-link viewer has no session, so it cannot fetch a saved
+ * visualization itself.
+ */
+const serializeShared = (row: DashboardRow, pages: unknown[]) => ({
   id: row.id,
   name: row.name,
   description: row.description,
@@ -50,7 +56,7 @@ const serializeShared = (row: DashboardRow) => ({
     values: v.source.type === 'static' ? v.source.values : [],
   })),
   panels: row.panels,
-  pages: compilePages(row),
+  pages,
   filters: ((row.filters as DashboardFilterDef[]) ?? []).map(serializeSharedFilter),
   refreshInterval: row.refreshInterval,
   timeRange: row.timeRange,
@@ -64,7 +70,14 @@ export async function sharedDashboardRoutes(app: FastifyInstance): Promise<void>
     // PLAN_12 D6 — a published dashboard serves its published version here.
     // Never published ⇒ the live row, so every link that works today keeps
     // working.
-    return serializeShared(await servedDashboard(await loadDashboardByToken(token)))
+    const dashboard = await servedDashboard(await loadDashboardByToken(token))
+    const pages = await Promise.all(
+      compilePages(dashboard).map(async (page) => ({
+        ...page,
+        panels: await Promise.all(page.panels.map((panel) => serializePanel(dashboard.workspaceId, panel))),
+      })),
+    )
+    return serializeShared(dashboard, pages)
   })
 
   app.post('/shared/dashboards/:token/panels/:panelId/data', rateLimited, async (req) => {

@@ -22,7 +22,9 @@ import { requireMemberRole } from '../../plugins/auth.js'
 import { runAnalyticsQuery } from '../analytics/execute.js'
 import { listPolicies, type SecurityContext } from '../analytics/policy.js'
 import { analyticsQuerySchema } from '../analytics/schemas.js'
+import { requireDashboardAccess } from './access.js'
 import { resolveDashboardFilters, toClickFilters } from './filters.js'
+import { patchDashboardSchema } from './schemas.js'
 import type {
   CreateDashboardInput,
   DashboardFilterDef,
@@ -130,6 +132,53 @@ export async function createDashboard(ctx: ActorContext, input: CreateDashboardI
     resourceType: 'dashboard',
     resourceId: row.id,
     metadata: { name: row.name },
+    ip: ctx.ip,
+  })
+  return row
+}
+
+/**
+ * Add panels to the bottom of a dashboard's first page, as one edit.
+ *
+ * Reachable outside the request lifecycle (the assistant's `addDashboardPanels`),
+ * so it gates itself the way the PATCH route does: the caller's workspace role is
+ * re-read, the dashboard's own grants must allow `edit`, and the resulting pages go
+ * back through `patchDashboardSchema` — a panel this function writes is one the
+ * HTTP API would have accepted, unique ids included.
+ */
+export async function appendDashboardPanels(
+  ctx: ActorContext,
+  dashboardId: string,
+  // validated below by `patchDashboardSchema`, so the input shape stays loose
+  panels: Array<{ id: string; layout: PanelDef['layout'] } & Record<string, unknown>>,
+): Promise<DashboardRow> {
+  const role = await requireMemberRole(ctx.workspaceId, ctx.userId, 'editor')
+  const existing = await loadDashboard(ctx.workspaceId, dashboardId)
+  await requireDashboardAccess(existing, { workspaceId: ctx.workspaceId, userId: ctx.userId, role }, 'edit')
+
+  const pages = compilePages(existing)
+  const [first, ...rest] = pages
+  const target = first ?? { id: DEFAULT_PAGE_ID, name: 'Overview', order: 0, panels: [] }
+  // stack under whatever is already there, so nobody's arrangement moves
+  const bottom = target.panels.reduce((max, panel) => Math.max(max, panel.layout.y + panel.layout.h), 0)
+  const placed = panels.map((panel) => ({ ...panel, layout: { ...panel.layout, y: panel.layout.y + bottom } }))
+
+  const body = patchDashboardSchema.parse({ pages: [{ ...target, panels: [...target.panels, ...placed] }, ...rest] })
+  const values = withDerivedPanels(body)
+  await validatePanelRefs(ctx.workspaceId, values.panels ?? [])
+  const [row] = await db
+    .update(dashboards)
+    .set(values)
+    .where(and(eq(dashboards.id, dashboardId), eq(dashboards.workspaceId, ctx.workspaceId)))
+    .returning()
+  if (!row) throw errors.notFound('dashboard', dashboardId)
+  await writeAudit({
+    workspaceId: ctx.workspaceId,
+    actorId: ctx.userId,
+    action: 'dashboard.update',
+    resourceType: 'dashboard',
+    resourceId: dashboardId,
+    metadata: { fields: ['pages'], panelsAdded: panels.length },
     ip: ctx.ip,
   })
   return row

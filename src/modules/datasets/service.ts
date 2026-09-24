@@ -9,9 +9,13 @@ import { loadSource } from '../data-sources/service.js'
 import { SQL_SOURCE_TYPES, sqlDialectOf } from '../data-sources/registry.js'
 import type { EsSearchRequest } from '../query-proxy/es.js'
 import { queryProxy } from '../query-proxy/service.js'
+import { writeAudit } from '../../lib/audit.js'
+import { requireMemberRole } from '../../plugins/auth.js'
+import { parseObjectUri } from './objects.js'
 import { applyTimeRange, loadFileRows } from './source.js'
+import { loadUpload } from './uploads.js'
 import { interpolateEs, interpolateSql, normalizeVariables, type Variables } from './interpolate.js'
-import type { DataTimeRange, DatasetField, DatasetSource } from './schemas.js'
+import type { DataTimeRange, DatasetCache, DatasetField, DatasetSource } from './schemas.js'
 
 /**
  * Datasets (§10.1–10.2) — saved queries producing tabular data. Execution goes
@@ -225,6 +229,103 @@ export async function runDataset(
     .catch(() => {})
 
   return { ...out, fromCache: false }
+}
+
+/** Referential validation: the source must exist in the workspace and be a tabular kind. */
+async function validateSourceRef(workspaceId: string, sourceId: string): Promise<void> {
+  const source = await loadSource(workspaceId, sourceId)
+  if (!TABULAR_SOURCE_TYPES.includes(source.type)) {
+    throw errors.badRequest('wrong_source_type', `Datasets require a ${TABULAR_SOURCE_TYPES.join(' or ')} source`)
+  }
+}
+
+/**
+ * Referential validation per kind. A file must name an upload IN THIS
+ * workspace — the ref is a row id, so without this check one workspace could
+ * read another's file by guessing one. An object URI is parsed now rather than
+ * at the first query, so a typo is a save-time error.
+ */
+export async function validateSource(workspaceId: string, source: DatasetSource): Promise<void> {
+  if (source.kind === 'connection') return validateSourceRef(workspaceId, source.sourceId)
+  if (source.kind === 'file') {
+    await loadUpload(workspaceId, source.uploadRef)
+    return
+  }
+  if (source.kind === 'google_drive') {
+    // Same reasoning as the upload ref: the connector is named by id, so
+    // without a workspace-scoped load one workspace could read through
+    // another's Google credential by guessing one.
+    const connector = await loadSource(workspaceId, source.connectorId)
+    if (connector.type !== 'google_drive') {
+      throw errors.badRequest('wrong_source_type', `"${connector.name}" is a ${connector.type} connector, not Google Drive`)
+    }
+    return
+  }
+  parseObjectUri(source.uri, source.provider)
+}
+
+/**
+ * What the row stores. `source_id` and `query` stay populated for a connection,
+ * so every reader written before D0.2 — the data-source delete guard, the SQL
+ * compiler's subquery — keeps working unchanged; a file dataset has no
+ * connection, so they hold null and the human-readable name of the file.
+ */
+export function sourceColumns(source: DatasetSource): { sourceId: string | null; query: string; source: DatasetSource } {
+  if (source.kind === 'connection') return { sourceId: source.sourceId, query: source.query, source }
+  return { sourceId: null, query: sourceLabel(source), source }
+}
+
+/** The human-readable name of a sourceless dataset — what `query` holds on those rows. */
+function sourceLabel(source: DatasetSource): string {
+  if (source.kind === 'file') return source.filename
+  if (source.kind === 'google_drive') return source.fileName
+  if (source.kind === 'object_storage') return source.uri
+  return source.query
+}
+
+/**
+ * Who is creating a dataset, for a caller outside the request lifecycle (the
+ * assistant's approved `createDataset`). The role is re-read, never passed in.
+ */
+export interface DatasetActor {
+  workspaceId: string
+  userId: string
+  ip?: string
+}
+
+/**
+ * The one place a dataset row is created. The HTTP route and the assistant's
+ * approved action both come through here, so the source check, the role gate and
+ * the audit row cannot hold for one caller and be skipped for the other.
+ */
+export async function createDataset(
+  actor: DatasetActor,
+  input: { label: string; source: DatasetSource; fields: DatasetField[]; cache: DatasetCache | null },
+): Promise<DatasetRow> {
+  await requireMemberRole(actor.workspaceId, actor.userId, 'editor')
+  await validateSource(actor.workspaceId, input.source)
+  const [row] = await db
+    .insert(datasets)
+    .values({
+      label: input.label,
+      fields: input.fields,
+      cache: input.cache,
+      ...sourceColumns(input.source),
+      workspaceId: actor.workspaceId,
+      createdBy: actor.userId,
+    })
+    .returning()
+  if (!row) throw errors.internal('dataset insert failed')
+  await writeAudit({
+    workspaceId: actor.workspaceId,
+    actorId: actor.userId,
+    action: 'dataset.create',
+    resourceType: 'dataset',
+    resourceId: row.id,
+    metadata: { label: row.label },
+    ip: actor.ip,
+  })
+  return row
 }
 
 // §5.2 DELETE guard: a data source cannot be deleted while a dataset references

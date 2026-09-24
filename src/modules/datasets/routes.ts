@@ -8,10 +8,8 @@ import { datasets, visualizations } from '../../db/schema/dashboards.js'
 import { writeAudit } from '../../lib/audit.js'
 import { errors } from '../../lib/errors.js'
 import { DEFAULT_LIMIT, MAX_LIMIT, decodeCursor, toPage } from '../../lib/pagination.js'
-import { loadSource } from '../data-sources/service.js'
 import { parseTabularFile } from './files/index.js'
 import { listDriveFiles, listSheetTabs } from './google-drive.js'
-import { parseObjectUri } from './objects.js'
 import {
   createDatasetSchema,
   patchDatasetSchema,
@@ -22,14 +20,16 @@ import {
 import { clearFileCache } from './source.js'
 import {
   PREVIEW_MAX_ROWS,
-  TABULAR_SOURCE_TYPES,
+  createDataset,
   datasetSourceOf,
   loadDataset,
   runDataset,
   runDatasetSource,
+  sourceColumns,
+  validateSource,
   type DatasetRow,
 } from './service.js'
-import { formatFromFilename, loadUpload, storeUpload } from './uploads.js'
+import { formatFromFilename, storeUpload } from './uploads.js'
 
 /** Datasets CRUD + run/preview (§10.2). Reads Viewer+, writes Editor+. */
 
@@ -66,14 +66,6 @@ const serializeDataset = (row: DatasetRow) => ({
   updatedAt: row.updatedAt,
 })
 
-/** Referential validation: the source must exist in the workspace and be a tabular kind. */
-async function validateSourceRef(workspaceId: string, sourceId: string): Promise<void> {
-  const source = await loadSource(workspaceId, sourceId)
-  if (!TABULAR_SOURCE_TYPES.includes(source.type)) {
-    throw errors.badRequest('wrong_source_type', `Datasets require a ${TABULAR_SOURCE_TYPES.join(' or ')} source`)
-  }
-}
-
 /**
  * PLAN_12 D0.2 — the body's two ways of naming a source, resolved into one.
  * `{ source }` wins when both are present, because it is the shape that can
@@ -88,37 +80,6 @@ function bodySource(body: { sourceId?: string; query?: string; source?: DatasetS
   return null
 }
 
-/**
- * Referential validation per kind. A file must name an upload IN THIS
- * workspace — the ref is a row id, so without this check one workspace could
- * read another's file by guessing one. An object URI is parsed now rather than
- * at the first query, so a typo is a save-time error.
- */
-async function validateSource(workspaceId: string, source: DatasetSource): Promise<void> {
-  if (source.kind === 'connection') return validateSourceRef(workspaceId, source.sourceId)
-  if (source.kind === 'file') {
-    await loadUpload(workspaceId, source.uploadRef)
-    return
-  }
-  if (source.kind === 'google_drive') {
-    // Same reasoning as the upload ref: the connector is named by id, so
-    // without a workspace-scoped load one workspace could read through
-    // another's Google credential by guessing one.
-    const connector = await loadSource(workspaceId, source.connectorId)
-    if (connector.type !== 'google_drive') {
-      throw errors.badRequest('wrong_source_type', `"${connector.name}" is a ${connector.type} connector, not Google Drive`)
-    }
-    return
-  }
-  parseObjectUri(source.uri, source.provider)
-}
-
-/**
- * What the row stores. `source_id` and `query` stay populated for a connection,
- * so every reader written before D0.2 — the data-source delete guard, the SQL
- * compiler's subquery — keeps working unchanged; a file dataset has no
- * connection, so they hold null and the human-readable name of the file.
- */
 /**
  * A PATCH's new source, if it changed one. `{ source }` replaces it outright;
  * a lone `sourceId` or `query` is the pre-D0.2 client editing a connection and
@@ -145,19 +106,6 @@ function patchedSource(
     sourceId: body.sourceId ?? current.sourceId,
     query: body.query ?? current.query,
   }
-}
-
-function sourceColumns(source: DatasetSource): { sourceId: string | null; query: string; source: DatasetSource } {
-  if (source.kind === 'connection') return { sourceId: source.sourceId, query: source.query, source }
-  return { sourceId: null, query: sourceLabel(source), source }
-}
-
-/** The human-readable name of a sourceless dataset — what `query` holds on those rows. */
-function sourceLabel(source: DatasetSource): string {
-  if (source.kind === 'file') return source.filename
-  if (source.kind === 'google_drive') return source.fileName
-  if (source.kind === 'object_storage') return source.uri
-  return source.query
 }
 
 export async function datasetRoutes(app: FastifyInstance): Promise<void> {
@@ -204,21 +152,10 @@ export async function datasetRoutes(app: FastifyInstance): Promise<void> {
 
   app.post('/datasets', { preHandler: write }, async (req, reply) => {
     const body = createDatasetSchema.parse(req.body)
-    const source = bodySource(body)!
-    await validateSource(req.workspaceId!, source)
-    const [row] = await db
-      .insert(datasets)
-      .values({
-        label: body.label,
-        fields: body.fields,
-        cache: body.cache,
-        ...sourceColumns(source),
-        workspaceId: req.workspaceId!,
-        createdBy: req.auth!.userId,
-      })
-      .returning()
-    if (!row) throw errors.internal('dataset insert failed')
-    await audit(req, 'dataset.create', row.id, { label: row.label })
+    const row = await createDataset(
+      { workspaceId: req.workspaceId!, userId: req.auth!.userId, ip: req.ip },
+      { label: body.label, source: bodySource(body)!, fields: body.fields, cache: body.cache },
+    )
     return reply.status(201).send(serializeDataset(row))
   })
 

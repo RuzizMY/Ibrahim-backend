@@ -209,3 +209,27 @@ export const deriveFieldsSchema = z.object({
   overwrite: z.boolean().default(false),
   variables: variablesSchema.default({}),
 })
+
+// ── PLAN_12 D6 §22 — a panel as a model proposes it ────────────────────────
+// Here rather than in `ai.ts` because the assistant's `addDashboardPanels`
+// needs them at module load, and `ai.ts` reaches the assistant through
+// `oneshot.ts` — an import cycle that left both undefined.
+
+/** The chart types a model may propose; anything else is drawn as a bar. */
+export const CHART_TYPES = ['line', 'area', 'bar', 'stacked-bar', 'pie', 'donut', 'kpi', 'table', 'leaderboard'] as const
+
+/** One panel as a model proposes it — also what the assistant's `addDashboardPanels` takes. */
+export const modelPanelSchema = z.object({
+  title: z.string().min(1).max(255),
+  type: z.string().max(32),
+  dimensions: z
+    .array(z.object({ field: z.string().max(128), granularity: z.string().max(16).optional() }))
+    .max(4)
+    .default([]),
+  metrics: z
+    .array(z.object({ field: z.string().max(128), agg: z.string().max(32).optional() }))
+    .max(6)
+    .default([]),
+  limit: z.coerce.number().int().min(1).max(1000).optional(),
+})
+

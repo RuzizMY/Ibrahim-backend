@@ -1,7 +1,7 @@
 import type { Job } from 'bullmq'
 import { eq } from 'drizzle-orm'
 import { pino } from 'pino'
-import { config } from '../../config.js'
+import { config, webUrl } from '../../config.js'
 import { db } from '../../db/index.js'
 import { alertNotifications, alertRules, alerts } from '../../db/schema/alerts.js'
 import { monitoredServices } from '../../db/schema/observe.js'
@@ -18,6 +18,9 @@ import type { AlertChannel } from './schemas.js'
 import { isSilenced, type AlertRow, type AlertRuleRow } from './service.js'
 
 const log = pino({ name: 'alert-notify', level: config.LOG_LEVEL })
+
+/** Links in a notification are clicked by a person, so they point at the web app, not the API. */
+const webLink = (path: string) => `${webUrl()}${path}`
 
 /**
  * Notification fan-out (plan 07 task 4): one `notifications` job per channel,
@@ -110,7 +113,7 @@ export function buildAlertScope(
     threshold: alert.threshold,
     operator: condition.operator ?? '',
     // a warning has no alert instance to link to
-    link: alert.id ? `${config.PUBLIC_URL}/alerts/${alert.id}` : `${config.PUBLIC_URL}/alerts`,
+    link: webLink(alert.id ? `/alerts?alert=${alert.id}` : '/alerts'),
     time: alert.status === 'resolved' ? (alert.resolvedAt ?? alert.triggeredAt) : alert.triggeredAt,
     rule: {
       id: rule.id,
@@ -138,7 +141,7 @@ export function buildAlertScope(
       service: query.service ?? '',
       operation: query.operation ?? '',
       window: query.window ?? '',
-      link: `${config.PUBLIC_URL}/${query.kind === 'traces' ? 'traces' : 'logs'}`,
+      link: webLink(query.kind === 'traces' ? '/traces' : '/logs'),
     },
     // empty strings on a non-metric rule rather than "{{metric.key}}" leaking through
     metric: {
@@ -147,7 +150,7 @@ export function buildAlertScope(
       window: query.window ?? '',
     },
     service: service
-      ? { ...service, link: `${config.PUBLIC_URL}/observe/${service.id}` }
+      ? { ...service, link: webLink(`/observe/${service.id}`) }
       : { id: '', slug: '', name: '', env: '', team: '', status: '', link: '' },
     alert: {
       id: alert.id,
@@ -323,7 +326,7 @@ async function deliver(
         summary: message.split('\n')[0] || `${rule.name} ${status}`,
         severity: PD_SEVERITY[alert.severity] ?? 'warning',
         source: `ibrahim · ${rule.name}`,
-        link: `${config.PUBLIC_URL}/alerts/${alert.id}`,
+        link: webLink(`/alerts?alert=${alert.id}`),
         details: { ruleId: rule.id, alertId: alert.id, value: alert.value, threshold: alert.threshold, message },
       })
       return 'sent'

@@ -1,7 +1,7 @@
 import type { FastifyInstance, preHandlerHookHandler } from 'fastify'
 import { and, desc, eq, lt, or, sql } from 'drizzle-orm'
 import { z } from 'zod'
-import { config } from '../../config.js'
+import { config, webUrl } from '../../config.js'
 import { db } from '../../db/index.js'
 import { dashboardEmbeds, dashboardGrants, dashboards } from '../../db/schema/dashboards.js'
 import { writeAudit } from '../../lib/audit.js'
@@ -530,7 +530,7 @@ export async function dashboardRoutes(app: FastifyInstance): Promise<void> {
     createdAt: row.createdAt,
     // Where the host points its iframe. The token goes in the fragment so it
     // never lands in a server log or a Referer header.
-    url: `${config.PUBLIC_URL.replace(/\/$/, '')}/embed/dashboards`,
+    url: `${webUrl()}/embed/dashboards`,
   })
 
   app.get('/dashboards/:id/embeds', { preHandler: read }, async (req) => {
@@ -636,6 +636,6 @@ export async function dashboardRoutes(app: FastifyInstance): Promise<void> {
       .set({ shareToken: token })
       .where(and(eq(dashboards.id, id), eq(dashboards.workspaceId, req.workspaceId!)))
     await audit(req, 'dashboard.share', id)
-    return { url: `${config.PUBLIC_URL}/shared/dashboards/${token}`, token }
+    return { url: `${webUrl()}/shared/dashboards/${token}`, token }
   })
 }

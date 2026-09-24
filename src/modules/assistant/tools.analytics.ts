@@ -86,7 +86,7 @@ export function closeAssistantAnalytics(): void {
 const securityOf = (ctx: ToolContext): SecurityContext => ({ userId: ctx.userId, role: ctx.role })
 
 /** Datasets are labelled, not slugged — a model will say "Orders", not a uuid. */
-async function resolveDataset(ctx: ToolContext, ref: string): Promise<DatasetRow> {
+export async function resolveDataset(ctx: ToolContext, ref: string): Promise<DatasetRow> {
   const [byLabel] = await db
     .select()
     .from(datasets)

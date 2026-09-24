@@ -14,6 +14,8 @@ export const datasetCacheSchema = z.object({
   ttlSeconds: z.number().int().min(1).max(24 * 3600),
 })
 
+export type DatasetCache = z.infer<typeof datasetCacheSchema>
+
 /**
  * PLAN_12 D0.2 — where a dataset's rows come from.
  *

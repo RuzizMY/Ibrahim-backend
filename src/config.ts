@@ -553,6 +553,13 @@ const envSchema = z.object({
    * configured CORS origin's usual dev host.
    */
   PORTAL_URL: z.string().default('http://localhost:3003'),
+  /**
+   * Where a human opens the web app. `PUBLIC_URL` is THIS API's origin (webhooks,
+   * agent sockets, OIDC callbacks); a link a person clicks in Slack or an email —
+   * an alert, a shared dashboard — must land on the frontend instead. Blank =
+   * PORTAL_URL, which is the same web app.
+   */
+  WEB_URL: z.string().default(''),
   SESSION_TTL_SECONDS: z.coerce.number().default(7 * 24 * 3600),
   REALTIME_HEARTBEAT_MS: z.coerce.number().int().min(50).default(15_000),
   REALTIME_TICKET_TTL_SECONDS: z.coerce.number().int().min(1).default(60),
@@ -639,3 +646,6 @@ export const telemetryIngestGrpcUrl = (): string | null => {
     return null
   }
 }
+
+/** The web app's origin, no trailing slash — for links a person opens (see WEB_URL). */
+export const webUrl = (): string => (config.WEB_URL || config.PORTAL_URL).replace(/\/$/, '')

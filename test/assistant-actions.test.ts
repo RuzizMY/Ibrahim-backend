@@ -1,11 +1,13 @@
 import { createServer, type Server } from 'node:http'
+import { userInfo } from 'node:os'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { and, desc, eq } from 'drizzle-orm'
 import type { FastifyInstance, InjectOptions } from 'fastify'
 import { buildApp } from '../src/app.js'
 import { config } from '../src/config.js'
 import { closeDb, db } from '../src/db/index.js'
-import { alertRules, auditLogs, models as modelsTable } from '../src/db/schema.js'
+import { alertRules, auditLogs, dashboards, datasets, models as modelsTable } from '../src/db/schema.js'
+import { egressAllowlist } from '../src/db/schema/query-proxy.js'
 import { closeAllPools } from '../src/modules/data-sources/pools.js'
 import { closeModelStore } from '../src/modules/models/storage.js'
 import { closeAssistantActions } from '../src/modules/assistant/actions.js'
@@ -441,5 +443,130 @@ describe('PLAN_9 N6 — the request queue', () => {
     // a viewer may see what is being proposed, but the decision routes are editor+
     const asViewer = await app.inject(asActor(viewer, { method: 'GET', url: '/api/v1/assistant/action-requests' }))
     expect(asViewer.statusCode).toBe(200)
+  })
+})
+
+// ---- dashboards + datasets ---------------------------------------------------------------
+
+describe('assistant — datasets from SQL (approval) and panels on a draft dashboard', () => {
+  const dbUrl = new URL(config.DATABASE_URL)
+  const sourceName = `n6 postgres ${run}`
+  const label = `n6-dataset-${run}`
+  const QUERY = "SELECT n AS amount, 'app ' || n AS application FROM generate_series(1, 5) AS n"
+  let requestId = ''
+  let datasetId = ''
+
+  beforeAll(async () => {
+    await db.insert(egressAllowlist).values({ workspaceId: owner.workspaceId, host: 'localhost' }).catch(() => {})
+    const res = await app.inject(
+      asActor(owner, {
+        method: 'POST',
+        url: '/api/v1/data-sources',
+        payload: {
+          slug: `n6-pg-${run}`,
+          name: sourceName,
+          type: 'postgresql',
+          config: {
+            host: dbUrl.hostname || 'localhost',
+            port: dbUrl.port || '5432',
+            database: dbUrl.pathname.replace(/^\//, '') || 'ibrahim',
+            username: dbUrl.username || userInfo().username,
+            sslMode: 'disable',
+          },
+          secrets: { password: dbUrl.password || 'unused-local-trust-auth' },
+        },
+      }),
+    )
+    expect(res.statusCode, res.body).toBe(201)
+  })
+
+  it('refuses SQL that is not one read-only SELECT before any human is asked', async () => {
+    const sessionId = await newSession()
+    const res = await callTool(sessionId, 'createDataset', {
+      label: `bad-${label}`,
+      source: sourceName,
+      query: 'SELECT 1; DELETE FROM datasets',
+    })
+    expect(res.statusCode).toBe(201)
+    expect(res.json().actionRequests).toEqual([])
+    const call = (await lastToolCalls(sessionId))[0]!
+    expect(call.status).toBe('failed')
+  })
+
+  it('proposes valid SQL without running it or creating anything', async () => {
+    const sessionId = await newSession()
+    const res = await callTool(sessionId, 'createDataset', { label, source: sourceName, query: QUERY })
+    const requests = res.json().actionRequests as Array<{
+      id: string
+      tool: string
+      proposedInput: { sourceId?: string; sourceName?: string; dialect?: string; query: string }
+    }>
+    expect(requests).toHaveLength(1)
+    expect(requests[0]!.tool).toBe('createDataset')
+    // resolved for the approval card, by the server — the model only named it
+    expect(requests[0]!.proposedInput.sourceName).toBe(sourceName)
+    expect(requests[0]!.proposedInput.dialect).toBe('postgresql')
+    expect(requests[0]!.proposedInput.query).toBe(QUERY)
+    requestId = requests[0]!.id
+
+    const rows = await db.select().from(datasets).where(and(eq(datasets.workspaceId, owner.workspaceId), eq(datasets.label, label)))
+    expect(rows).toHaveLength(0)
+  })
+
+  it('approving previews the query to learn its columns, then creates the dataset', async () => {
+    const res = await app.inject(
+      asActor(editor, { method: 'POST', url: `/api/v1/assistant/action-requests/${requestId}/approve` }),
+    )
+    expect(res.statusCode, res.body).toBe(200)
+    expect(res.json().status).toBe('approved')
+
+    const [row] = await db.select().from(datasets).where(and(eq(datasets.workspaceId, owner.workspaceId), eq(datasets.label, label)))
+    expect(row).toBeDefined()
+    expect(row!.createdBy).toBe(editor.userId)
+    expect((row!.fields as Array<{ key: string }>).map((f) => f.key).sort()).toEqual(['amount', 'application'])
+    datasetId = row!.id
+  })
+
+  it('adds validated panels to a dashboard the assistant drafted', async () => {
+    const sessionId = await newSession()
+    await callTool(sessionId, 'draftDashboard', { name: `n6-dash-${run}` })
+    const dashboardId = ((await lastToolCalls(sessionId))[0]!.output as { id: string }).id
+
+    const res = await callTool(sessionId, 'addDashboardPanels', {
+      dashboardId,
+      dataset: label,
+      panels: [
+        { title: 'Amount by application', type: 'bar', dimensions: [{ field: 'application' }], metrics: [{ field: 'amount', agg: 'sum' }] },
+        { title: 'Invented', type: 'table', dimensions: [{ field: 'nope' }], metrics: [{ field: 'amount' }] },
+      ],
+    })
+    expect(res.statusCode).toBe(201)
+    const call = (await lastToolCalls(sessionId))[0]!
+    expect(call.status, JSON.stringify(call)).toBe('succeeded')
+    const output = call.output as { added: string[]; warnings: string[] }
+    expect(output.added).toEqual(['Amount by application'])
+    expect(output.warnings.join(' ')).toContain('nope')
+
+    const [row] = await db.select().from(dashboards).where(eq(dashboards.id, dashboardId))
+    const panels = row!.panels as Array<{ title: string; inline: { datasetId: string } }>
+    expect(panels).toHaveLength(1)
+    expect(panels[0]!.inline.datasetId).toBe(datasetId)
+  })
+
+  it('will not edit a dashboard a human built', async () => {
+    const created = await app.inject(
+      asActor(owner, { method: 'POST', url: '/api/v1/dashboards', payload: { name: `human-${run}` } }),
+    )
+    expect(created.statusCode).toBe(201)
+    const sessionId = await newSession()
+    await callTool(sessionId, 'addDashboardPanels', {
+      dashboardId: created.json().id,
+      dataset: label,
+      panels: [{ title: 'x', type: 'kpi', metrics: [{ field: 'amount', agg: 'sum' }] }],
+    })
+    const call = (await lastToolCalls(sessionId))[0]!
+    expect(call.status).toBe('failed')
+    const [row] = await db.select().from(dashboards).where(eq(dashboards.id, created.json().id as string))
+    expect(row!.panels).toEqual([])
   })
 })

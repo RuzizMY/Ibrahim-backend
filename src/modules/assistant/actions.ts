@@ -1,10 +1,22 @@
+import { randomUUID } from 'node:crypto'
+import { and, eq } from 'drizzle-orm'
 import type { Redis } from 'ioredis'
 import { z } from 'zod'
+import { db } from '../../db/index.js'
+import { dataSources } from '../../db/schema.js'
+import { AppError, errors } from '../../lib/errors.js'
 import { createRedis } from '../../redis.js'
+import { enforceDashboardInvariants } from '../analytics/ai.js'
+import { CHART_TYPES, modelPanelSchema } from '../analytics/schemas.js'
+import { loadCatalog } from '../analytics/plan.js'
 import { createAlertRule } from '../alerts/create.js'
 import { createAlertRuleSchema } from '../alerts/schemas.js'
-import { createDashboard } from '../dashboards/service.js'
+import { appendDashboardPanels, createDashboard, loadDashboard } from '../dashboards/service.js'
 import { createDashboardSchema } from '../dashboards/schemas.js'
+import { sqlDialectOf } from '../data-sources/registry.js'
+import { loadSource } from '../data-sources/service.js'
+import { assertReadOnlySql, DATASET_SQL_MAX_LENGTH } from '../datasets/sql-guard.js'
+import { createDataset, PREVIEW_MAX_ROWS, runTabularQuery } from '../datasets/service.js'
 import { createWorkflow } from '../workflows/create.js'
 import { createGeneratedWorkflow, generateWorkflow } from '../workflows/generate.js'
 import { createWorkflowSchema } from '../workflows/schemas.js'
@@ -13,6 +25,7 @@ import { enqueueWorkflowRun } from '../workflows/scheduling.js'
 import { modelStageSchema } from '../models/schemas.js'
 import { loadModel, promoteModelStage, setModelApiEnabled } from '../models/service.js'
 import type { AssistantTool, ToolCitation, ToolContext } from './tools.js'
+import { resolveDataset } from './tools.analytics.js'
 import { createSkill } from './skills.js'
 
 /**
@@ -45,6 +58,14 @@ export interface AssistantActionTool<I = Record<string, unknown>> extends Assist
   propose(input: I): ActionProposal
   /** runs only after approval, as the approver */
   execute(ctx: ToolContext, input: I): Promise<{ summary: string; result: Record<string, unknown> }>
+  /**
+   * Optional check before a proposal is stored, as the REQUESTER. It may refuse
+   * (the model sees why and can correct it — a human is never asked to decide on
+   * something that could only fail) and may resolve names into ids for the
+   * approval card. It must not change anything, and must not run what is being
+   * proposed: that is exactly the thing waiting for a human.
+   */
+  prepare?(ctx: ToolContext, input: I): Promise<I>
 }
 
 const objectSchema = (properties: Record<string, unknown>, required: string[] = []) => ({
@@ -170,11 +191,129 @@ const draftDashboard: AssistantTool<z.infer<typeof draftDashboardInput>> = {
         name: input.name,
         description: input.description ?? '',
         // tagged so a human can find (and sweep) everything the assistant drafted
-        tags: ['assistant-draft'],
+        tags: [ASSISTANT_DRAFT_TAG],
         panels: [],
       }),
     )
     return { id: row.id, name: row.name, panels: 0, status: 'draft' }
+  },
+  cite: (_input, output) => [
+    {
+      kind: 'dashboard' as const,
+      label: (output as { name: string }).name,
+      href: `/dashboards?id=${(output as { id: string }).id}`,
+      resourceId: (output as { id: string }).id,
+    },
+  ],
+}
+
+// ---- dashboard panels ---------------------------------------------------------
+
+/** What `draftDashboard` stamps on its rows — and the only dashboards this tool edits. */
+const ASSISTANT_DRAFT_TAG = 'assistant-draft'
+
+const addDashboardPanelsInput = z.object({
+  dashboardId: z.string().uuid(),
+  dataset: z.string().min(1).max(255),
+  panels: z.array(modelPanelSchema).min(1).max(12),
+})
+
+/**
+ * Fills a draft dashboard with charts. The model sends D0 query models — field
+ * names and aggregations, never SQL — and the SHIPPED validator of the AI
+ * dashboard generator (`enforceDashboardInvariants`) re-resolves every name
+ * against the caller's own catalog, D5 masks included. It is a draft tool because
+ * it only ever edits a dashboard the assistant itself drafted: a dashboard only
+ * draws, and one nobody else built yet has nobody's arrangement to disturb.
+ */
+const addDashboardPanels: AssistantTool<z.infer<typeof addDashboardPanelsInput>> = {
+  name: 'addDashboardPanels',
+  description:
+    'Add charts to a dashboard you drafted with draftDashboard. Each panel is built from ONE dataset: call listDatasets and ' +
+    'getDatasetFields first and use the field keys exactly as listed. You never write SQL here. If the data is not in a dataset yet, ' +
+    `propose one with createDataset and wait for it to be approved. Panel types: ${CHART_TYPES.join(', ')}. ` +
+    'A kpi has metrics and no dimensions; every other type needs at least one dimension.',
+  risk: 'draft',
+  input: addDashboardPanelsInput,
+  parameters: objectSchema(
+    {
+      dashboardId: { type: 'string', description: 'id returned by draftDashboard' },
+      dataset: { type: 'string', description: 'dataset name or id (from listDatasets)' },
+      panels: {
+        type: 'array',
+        minItems: 1,
+        maxItems: 12,
+        items: {
+          type: 'object',
+          properties: {
+            title: { type: 'string' },
+            type: { type: 'string', enum: [...CHART_TYPES] },
+            dimensions: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  field: { type: 'string', description: 'a dimension field key' },
+                  granularity: { type: 'string', enum: ['hour', 'day', 'week', 'month', 'quarter', 'year'], description: 'date fields only' },
+                },
+                required: ['field'],
+              },
+            },
+            metrics: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  field: { type: 'string', description: 'a field key' },
+                  agg: { type: 'string', enum: ['sum', 'count', 'count_distinct', 'avg', 'min', 'max', 'median'] },
+                },
+                required: ['field'],
+              },
+            },
+            limit: { type: 'integer', minimum: 1, maximum: 1000, description: 'rows to show, e.g. 50 for a top-50 table' },
+          },
+          required: ['title', 'type', 'metrics'],
+        },
+      },
+    },
+    ['dashboardId', 'dataset', 'panels'],
+  ),
+  async run(ctx, input) {
+    const dashboard = await loadDashboard(ctx.workspaceId, input.dashboardId)
+    if (!((dashboard.tags as string[] | null) ?? []).includes(ASSISTANT_DRAFT_TAG)) {
+      throw errors.badRequest(
+        'not_an_assistant_draft',
+        `"${dashboard.name}" was not drafted by the assistant, so it is not yours to change. ` +
+          'Draft a new dashboard with draftDashboard, or tell the user which panels to add themselves.',
+      )
+    }
+    const dataset = await resolveDataset(ctx, input.dataset)
+    const catalog = await loadCatalog(ctx.workspaceId, dataset.id, { userId: ctx.userId, role: ctx.role })
+
+    let built: ReturnType<typeof enforceDashboardInvariants>
+    try {
+      built = enforceDashboardInvariants(
+        { name: dashboard.name, description: '', panels: input.panels },
+        { datasetId: dataset.id, catalog },
+      )
+    } catch (err) {
+      // the refusal's details carry WHY each panel was dropped — the part the model can fix
+      const warnings = err instanceof AppError ? ((err.details as { warnings?: string[] } | undefined)?.warnings ?? []) : []
+      if (warnings.length > 0) throw errors.badRequest('nothing_generated', `No panel could be built: ${warnings.join(' ')}`)
+      throw err
+    }
+
+    // `ai-1…` is unique within one generation, not across several calls on one dashboard
+    const panels = built.dashboard.panels.map((panel) => ({ ...panel, id: `ai-${randomUUID().slice(0, 8)}` }))
+    const row = await appendDashboardPanels({ workspaceId: ctx.workspaceId, userId: ctx.userId }, dashboard.id, panels)
+    return {
+      id: row.id,
+      name: row.name,
+      dataset: dataset.label,
+      added: panels.map((panel) => panel.title),
+      warnings: built.warnings,
+      status: 'draft',
+    }
   },
   cite: (_input, output) => [
     {
@@ -569,6 +708,115 @@ const createDashboardTool: AssistantActionTool<z.infer<typeof draftDashboardInpu
   },
 }
 
+// ---- datasets (SQL, approval required) ------------------------------------------
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+const createDatasetInput = z.object({
+  label: z.string().min(1).max(255),
+  /** the model names a connection; `prepare` resolves it */
+  source: z.string().min(1).max(255),
+  query: z.string().min(1).max(DATASET_SQL_MAX_LENGTH),
+  cacheTtlSeconds: z.coerce.number().int().min(1).max(24 * 3600).optional(),
+  // filled by `prepare`, never by the model — what the approver is shown and what
+  // `execute` reloads by id rather than by a name that could since point elsewhere
+  sourceId: z.string().uuid().optional(),
+  sourceName: z.string().max(255).optional(),
+  dialect: z.enum(['postgresql', 'mysql']).optional(),
+})
+type CreateDatasetInput = z.infer<typeof createDatasetInput>
+
+async function resolveSqlSource(ctx: ToolContext, ref: string) {
+  const [byName] = await db
+    .select()
+    .from(dataSources)
+    .where(and(eq(dataSources.name, ref), eq(dataSources.workspaceId, ctx.workspaceId)))
+    .limit(1)
+  const source = byName ?? (UUID_RE.test(ref) ? await loadSource(ctx.workspaceId, ref) : null)
+  if (!source) throw errors.notFound('data source', ref)
+  const dialect = sqlDialectOf(source.type)
+  if (!dialect) {
+    throw errors.badRequest(
+      'wrong_source_type',
+      `"${source.name}" is a ${source.type} connection; createDataset takes a SQL (PostgreSQL / MySQL) connection`,
+    )
+  }
+  return { source, dialect }
+}
+
+/**
+ * The model's SQL becomes a dataset — the one place in the assistant where a
+ * statement it wrote is ever stored. Three gates, in order:
+ *
+ *  1. `prepare` (requester, before any human is asked): the connection must exist
+ *     and be SQL, and `assertReadOnlySql` must pass — one SELECT, no write, lock,
+ *     session change or denied function. NOTHING runs here: executing the model's
+ *     SQL before a human has read it is what this tool exists to not do.
+ *  2. The approval card shows the full statement and the connection it targets.
+ *  3. `execute` (approver): the check runs again, the query is previewed through
+ *     `query-proxy` — read-only transaction, LIMIT wrap, statement timeout — to
+ *     learn its columns, and only then is the row created through the same
+ *     service the POST route uses.
+ */
+const createDatasetTool: AssistantActionTool<CreateDatasetInput> = {
+  name: 'createDataset',
+  description:
+    'Propose a dataset: a saved read-only SQL query on a PostgreSQL or MySQL connection, which charts and askDataset can then use. ' +
+    'Write ONE SELECT (or WITH … SELECT) — no semicolons, no writes, no locks. Name the columns clearly (use AS aliases); ' +
+    'do not add ORDER BY/LIMIT for a "top N" — dashboards sort and limit per panel. Do not use {{variables}}. ' +
+    'Use listDataSources to find the connection name. Requires human approval: nothing runs until someone approves it.',
+  risk: 'write',
+  input: createDatasetInput,
+  parameters: objectSchema(
+    {
+      label: { type: 'string', description: 'dataset name, e.g. "Applications"' },
+      source: { type: 'string', description: 'SQL connection name or id (from listDataSources)' },
+      query: { type: 'string', description: 'a single read-only SELECT statement' },
+      cacheTtlSeconds: { type: 'integer', minimum: 1, maximum: 86400, description: 'optional result cache, in seconds' },
+    },
+    ['label', 'source', 'query'],
+  ),
+  async prepare(ctx, input) {
+    const { source, dialect } = await resolveSqlSource(ctx, input.source)
+    const query = assertReadOnlySql(input.query, dialect)
+    return { ...input, query, sourceId: source.id, sourceName: source.name, dialect }
+  },
+  propose: (input) => ({
+    title: `Create dataset "${input.label}" on ${input.sourceName ?? input.source}`,
+    description:
+      `Saves the SQL below as a dataset on ${input.sourceName ?? input.source}${input.dialect ? ` (${input.dialect})` : ''}. ` +
+      'It passed the read-only check (one SELECT, no writes, locks or denied functions) and has NOT been run. ' +
+      'Approving runs it once as a 100-row preview, read-only, to learn its columns, then saves it.',
+  }),
+  async run() {
+    throw new Error('createDataset requires approval')
+  },
+  async execute(ctx, input) {
+    // by id, not name: a connection renamed or replaced since the proposal is not
+    // silently swapped in under the SQL somebody approved
+    if (!input.sourceId) throw errors.badRequest('source_unresolved', 'The proposal names no resolved connection')
+    const source = await loadSource(ctx.workspaceId, input.sourceId)
+    const dialect = sqlDialectOf(source.type)
+    if (!dialect) throw errors.badRequest('wrong_source_type', `"${source.name}" is no longer a SQL connection`)
+    const query = assertReadOnlySql(input.query, dialect)
+
+    const preview = await runTabularQuery(ctx.workspaceId, source.id, query, {}, { maxRows: PREVIEW_MAX_ROWS })
+    const row = await createDataset(
+      { workspaceId: ctx.workspaceId, userId: ctx.userId },
+      {
+        label: input.label,
+        source: { kind: 'connection', sourceId: source.id, query },
+        fields: preview.fields,
+        cache: input.cacheTtlSeconds ? { ttlSeconds: input.cacheTtlSeconds } : null,
+      },
+    )
+    return {
+      summary: `Created dataset "${row.label}" with ${preview.fields.length} columns`,
+      result: { id: row.id, label: row.label, kind: 'dataset', columns: preview.fields.map((f) => f.key) },
+    }
+  },
+}
+
 const createWorkflowTool: AssistantActionTool<z.infer<typeof draftWorkflowInput>> = {
   name: 'createWorkflow',
   description:
@@ -615,6 +863,7 @@ const createWorkflowTool: AssistantActionTool<z.infer<typeof draftWorkflowInput>
 export const ASSISTANT_DRAFT_TOOLS: AssistantTool<never>[] = [
   draftAlertRule,
   draftDashboard,
+  addDashboardPanels,
   draftWorkflow,
   generateWorkflowTool,
   draftSkill,
@@ -624,6 +873,7 @@ export const ASSISTANT_DRAFT_TOOLS: AssistantTool<never>[] = [
 export const ASSISTANT_ACTION_TOOLS: AssistantActionTool<never>[] = [
   createAlertRuleTool,
   createDashboardTool,
+  createDatasetTool,
   createWorkflowTool,
   runWorkflowTool,
   enableModelApiTool,

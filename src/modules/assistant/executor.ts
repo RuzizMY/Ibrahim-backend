@@ -1,4 +1,5 @@
 import { pino } from 'pino'
+import type { AssistantActionTool } from './actions.js'
 import { config } from '../../config.js'
 import { ZodError } from 'zod'
 import { AppError } from '../../lib/errors.js'
@@ -530,7 +531,11 @@ export async function runTool(
       return fail(`${tool.name} changes state and this session cannot request changes.`, tool.risk)
     }
     try {
-      const request = await opts.propose({ tool, input: parsed.data as Record<string, unknown> })
+      // a proposal that could only fail is refused here, to the model, rather than
+      // handed to a human to approve (createDataset's SQL check lives in `prepare`)
+      const prepare = (tool as AssistantActionTool<never>).prepare
+      const input = prepare ? await prepare(opts.ctx, parsed.data as never) : parsed.data
+      const request = await opts.propose({ tool, input: input as Record<string, unknown> })
       const run: ToolRunRecord = {
         name: tool.name,
         input: call.arguments,

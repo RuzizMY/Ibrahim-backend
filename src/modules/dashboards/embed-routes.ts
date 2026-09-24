@@ -48,7 +48,7 @@ const valuesBodySchema = z.object({
  * fetched by the frame, because fetching it would need a session the frame does
  * not have and must not be given one.
  */
-async function serializePanel(workspaceId: string, panel: PanelDef) {
+export async function serializePanel(workspaceId: string, panel: PanelDef) {
   const source = panel.vizId
     ? await loadViz(workspaceId, panel.vizId).catch(() => null)
     : (panel.inline ?? null)

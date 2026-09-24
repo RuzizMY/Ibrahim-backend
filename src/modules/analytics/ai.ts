@@ -7,7 +7,7 @@ import { runOneShotJson } from '../assistant/oneshot.js'
 import { and, desc, eq } from 'drizzle-orm'
 import { loadCatalog, type FieldCatalog } from './plan.js'
 import type { SecurityContext } from './policy.js'
-import { analyticsQuerySchema, type AnalyticsQuery } from './schemas.js'
+import { analyticsQuerySchema, CHART_TYPES, modelPanelSchema, type AnalyticsQuery } from './schemas.js'
 import { runAnalyticsQuery } from './execute.js'
 
 /**
@@ -45,7 +45,6 @@ function describeCatalog(catalog: FieldCatalog, label: string): string {
 
 // ── §22 dashboard generation ────────────────────────────────────────────────
 
-const CHART_TYPES = ['line', 'area', 'bar', 'stacked-bar', 'pie', 'donut', 'kpi', 'table', 'leaderboard'] as const
 
 /**
  * What the model may emit. Loose on purpose — a strict schema would make a
@@ -53,27 +52,10 @@ const CHART_TYPES = ['line', 'area', 'bar', 'stacked-bar', 'pie', 'donut', 'kpi'
  * decides. Note there is no place to put SQL, a dataset id or a filter on a
  * field the model invented: the shape itself is part of the constraint.
  */
-const modelDashboardSchema = z.object({
+export const modelDashboardSchema = z.object({
   name: z.string().min(1).max(255),
   description: z.string().max(2000).default(''),
-  panels: z
-    .array(
-      z.object({
-        title: z.string().min(1).max(255),
-        type: z.string().max(32),
-        dimensions: z
-          .array(z.object({ field: z.string().max(128), granularity: z.string().max(16).optional() }))
-          .max(4)
-          .default([]),
-        metrics: z
-          .array(z.object({ field: z.string().max(128), agg: z.string().max(32).optional() }))
-          .max(6)
-          .default([]),
-        limit: z.coerce.number().int().min(1).max(1000).optional(),
-      }),
-    )
-    .min(1)
-    .max(12),
+  panels: z.array(modelPanelSchema).min(1).max(12),
 })
 
 export interface GeneratedPanel {
@@ -181,6 +163,9 @@ export function enforceDashboardInvariants(
       title: panel.title,
       layout: { x, y, w, h },
       inline: {
+        // an inline viz needs a name (createVizSchema); without one every
+        // generated dashboard 400'd at POST /dashboards
+        name: panel.title,
         type,
         queryMode: 'dataset',
         datasetId: ctx.datasetId,
