@@ -6,6 +6,7 @@ import { telemetrySampling } from '../../db/schema/workspace-limits.js'
 import { esClient } from '../../events/index.js'
 import {
   configuredLogTiers,
+  ilmDeleteAfter,
   MIN_LIFECYCLE_VERSION,
   RETENTION_STREAMS,
   retentionForStream,
@@ -37,6 +38,8 @@ interface AppliedLifecycle {
   managed: boolean
   /** retention as ES reports it; null = managed but kept forever, or not managed */
   retention: string | null
+  /** the ILM policy managing it, on a cluster below 8.14 */
+  policy?: string | null
 }
 
 const MISSING: AppliedLifecycle = { exists: false, managed: false, retention: null }
@@ -52,6 +55,33 @@ async function readLifecycles(): Promise<Map<string, AppliedLifecycle>> {
       exists: true,
       managed: !!lifecycle && lifecycle.enabled !== false,
       retention: lifecycle?.data_retention !== undefined ? String(lifecycle.data_retention) : null,
+    })
+  }
+  return out
+}
+
+/**
+ * Below 8.14: which ILM policy each stream's template names, and what that policy deletes.
+ * `_data_stream` reports the policy the stream's template sets, which is the one every
+ * backing index created from here on gets.
+ */
+async function readIlmLifecycles(): Promise<Map<string, AppliedLifecycle>> {
+  const res = (await esClient.indices.getDataStream({ name: 'ibrahim-*' }, { ignore: [404] })) as
+    | estypes.IndicesGetDataStreamResponse
+    | Record<string, unknown>
+  const streams = (res as estypes.IndicesGetDataStreamResponse).data_streams ?? []
+  const names = [...new Set(streams.map((ds) => ds.ilm_policy).filter((p): p is string => !!p))]
+  const policies = names.length
+    ? ((await esClient.ilm.getLifecycle({ name: names.join(',') }, { ignore: [404] })) as estypes.IlmGetLifecycleResponse)
+    : {}
+  const out = new Map<string, AppliedLifecycle>()
+  for (const ds of streams) {
+    const policy = ds.ilm_policy ?? null
+    out.set(ds.name, {
+      exists: true,
+      managed: !!policy && !!policies[policy],
+      retention: policy ? ilmDeleteAfter(policies[policy]?.policy) : null,
+      policy,
     })
   }
   return out
@@ -74,8 +104,8 @@ export function registerTelemetryRetentionRoutes(
       const info = await esClient.info()
       version = info.version?.number ?? null
       supported = supportsLifecycle(version, info.version?.build_flavor)
-      // an old cluster has no lifecycle API to read; everything is simply unmanaged
-      if (supported) applied = await readLifecycles()
+      // an old cluster has no lifecycle API to read; retention there is ILM's
+      applied = supported ? await readLifecycles() : await readIlmLifecycles()
     } catch {
       reachable = false
     }
@@ -86,6 +116,8 @@ export function registerTelemetryRetentionRoutes(
       esVersion: version,
       supported,
       minVersion: MIN_LIFECYCLE_VERSION,
+      /** what enforces retention on this cluster: data stream lifecycle, or ILM below 8.14 */
+      mechanism: !reachable ? null : supported ? ('dsl' as const) : ('ilm' as const),
       signals: RETENTION_STREAMS.map(({ stream, signal }) => ({
         signal,
         stream,

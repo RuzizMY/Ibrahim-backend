@@ -8,7 +8,15 @@ import { config } from '../src/config.js'
 import { closeDb, db } from '../src/db/index.js'
 import { workspaceLimits } from '../src/db/schema/workspace-limits.js'
 import { bootstrapEventStore, esClient } from '../src/events/index.js'
-import { lifecycleFor, retentionForStream, supportsLifecycle } from '../src/events/retention.js'
+import {
+  ilmDeleteAfter,
+  ilmRetentionPolicy,
+  ilmRolloverMaxAge,
+  lifecycleFor,
+  retentionForStream,
+  supportsLifecycle,
+} from '../src/events/retention.js'
+import { validateRetention, withLifecycleName } from '../src/modules/query-proxy/es-retention.js'
 import { closeQueues, createWorker, getQueue } from '../src/queue/index.js'
 import { renderCollectors } from '../src/modules/telemetry/collectors.js'
 import { closeTelemetryGuards, invalidateTelemetryLimits } from '../src/modules/telemetry/guards.js'
@@ -94,6 +102,45 @@ describe('data stream lifecycle', () => {
 })
 
 // ---- pure: server-side sampling -----------------------------------------------------------
+
+describe('ILM fallback below 8.14', () => {
+  it('rolls over on an age derived from the retention, the way DSL auto does', () => {
+    expect(ilmRolloverMaxAge('12h')).toBe('1h')
+    expect(ilmRolloverMaxAge('7d')).toBe('1d')
+    expect(ilmRolloverMaxAge('30d')).toBe('7d')
+    expect(ilmRolloverMaxAge('365d')).toBe('30d')
+    expect(ilmRolloverMaxAge('')).toBe('30d')
+  })
+
+  it('deletes after the retention, and keep-forever is a policy with no delete phase', () => {
+    const p = ilmRetentionPolicy('30d')
+    expect(p.phases.delete).toEqual({ min_age: '30d', actions: { delete: {} } })
+    expect(ilmDeleteAfter(p)).toBe('30d')
+    const forever = ilmRetentionPolicy('')
+    expect(forever.phases.delete).toBeUndefined()
+    expect(forever.phases.hot?.actions).toHaveProperty('rollover')
+    expect(ilmDeleteAfter(forever)).toBeNull()
+  })
+
+  it('reads a delete phase without a delete action as keeping everything', () => {
+    expect(ilmDeleteAfter({ phases: { delete: { min_age: '5d', actions: {} } } })).toBeNull()
+  })
+
+  it('accepts a positive duration or null, nothing else', () => {
+    expect(validateRetention('30d')).toBe('30d')
+    expect(validateRetention(null)).toBe('')
+    expect(() => validateRetention('30 days')).toThrow()
+    expect(() => validateRetention('10s')).toThrow()
+    expect(() => validateRetention('-1')).toThrow()
+  })
+
+  it('writes index.lifecycle.name into template settings once, whichever spelling was there', () => {
+    expect(withLifecycleName(undefined, 'p')).toEqual({ index: { lifecycle: { name: 'p' } } })
+    expect(
+      withLifecycleName({ 'index.lifecycle.name': 'old', index: { number_of_shards: '1', lifecycle: { name: 'x' } } }, 'p'),
+    ).toEqual({ index: { number_of_shards: '1', lifecycle: { name: 'p' } } })
+  })
+})
 
 describe('direct OTLP sampling', () => {
   it('decides per trace, deterministically, at roughly the configured rate', () => {

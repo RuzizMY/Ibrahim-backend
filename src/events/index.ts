@@ -3,6 +3,8 @@ import { pino } from 'pino'
 import { config } from '../config.js'
 import {
   configuredLogTiers,
+  ilmPolicyNameFor,
+  ilmRetentionPolicy,
   lifecycleFor,
   MIN_LIFECYCLE_VERSION,
   retentionForStream,
@@ -138,20 +140,59 @@ const DATASTREAMS: Array<{ name: string; props: Record<string, estypes.MappingPr
  * higher-priority template per log retention tier (the base `ibrahim-logs*` pattern matches
  * `ibrahim-logs-7d` too, and ES refuses two overlapping templates at one priority), and the
  * same lifecycle pushed onto streams that already exist.
+ *
+ * Below 8.14 there is no data stream lifecycle, so retention falls back to ILM: one policy
+ * per managed stream (`<stream>-retention`, rollover + delete), named in the template's
+ * `index.lifecycle.name` for backing indices created later and written onto the existing
+ * stream's backing indices for the ones already there.
  */
 export async function bootstrapEventStore(): Promise<boolean> {
   try {
     const info = await esClient.info()
     const lifecycle = supportsLifecycle(info.version?.number, info.version?.build_flavor)
     if (!lifecycle) {
-      log.error(
+      log.warn(
         { version: info.version?.number, required: MIN_LIFECYCLE_VERSION },
-        'Elasticsearch is too old for data stream lifecycle — telemetry retention is NOT applied; documents are kept until deleted by hand',
+        'Elasticsearch has no data stream lifecycle — telemetry retention is applied through ILM policies instead',
       )
     }
 
+    const tiers = configuredLogTiers()
+    // stream → retention, for every stream this plan manages ('' = keep forever)
+    const managed: Array<[string, string]> = [
+      ...DATASTREAMS.flatMap(({ name }): Array<[string, string]> => {
+        const retention = retentionForStream(name)
+        return retention === undefined ? [] : [[name, retention]]
+      }),
+      ...tiers.map((tier): [string, string] => [`ibrahim-logs-${tier}`, tier]),
+    ]
+
+    // ILM: the policy must exist before a template names it, or the first backing index
+    // created from that template is an ILM error from birth
+    let ilm = false
+    if (!lifecycle) {
+      try {
+        for (const [name, retention] of managed) {
+          await esClient.ilm.putLifecycle({ name: ilmPolicyNameFor(name), policy: ilmRetentionPolicy(retention) })
+        }
+        ilm = true
+      } catch (err) {
+        log.error(
+          { err: (err as Error).message },
+          'could not write ILM retention policies — telemetry retention is NOT applied; documents are kept until deleted by hand',
+        )
+      }
+    }
+
+    /** What a template carries for retention: a DSL lifecycle, an ILM policy name, or nothing. */
+    const retentionTemplate = (name: string, retention: string | undefined) => {
+      if (retention === undefined) return {}
+      if (lifecycle) return { lifecycle: lifecycleFor(retention) }
+      if (ilm) return { settings: { 'index.lifecycle.name': ilmPolicyNameFor(name) } }
+      return {}
+    }
+
     for (const { name, props } of DATASTREAMS) {
-      const retention = retentionForStream(name)
       await esClient.indices.putIndexTemplate({
         name: `${name}-template`,
         index_patterns: [`${name}*`],
@@ -160,41 +201,41 @@ export async function bootstrapEventStore(): Promise<boolean> {
           mappings: {
             properties: props,
           },
-          ...(lifecycle && retention !== undefined ? { lifecycle: lifecycleFor(retention) } : {}),
+          ...retentionTemplate(name, retentionForStream(name)),
         },
       })
     }
 
-    const tiers = configuredLogTiers()
     for (const tier of tiers) {
+      const name = `ibrahim-logs-${tier}`
       await esClient.indices.putIndexTemplate({
-        name: `ibrahim-logs-${tier}-template`,
-        index_patterns: [`ibrahim-logs-${tier}`],
+        name: `${name}-template`,
+        index_patterns: [name],
         data_stream: {},
         priority: 100,
         template: {
           mappings: { properties: LOG_PROPS },
-          ...(lifecycle ? { lifecycle: lifecycleFor(tier) } : {}),
+          ...retentionTemplate(name, tier),
         },
       })
     }
 
+    // one call per stream: a stream that does not exist yet is a 404 we expect, and it
+    // will inherit the template's retention the moment its first document lands
     if (lifecycle) {
-      const existing: Array<[string, string]> = [
-        ...DATASTREAMS.flatMap(({ name }): Array<[string, string]> => {
-          const retention = retentionForStream(name)
-          return retention === undefined ? [] : [[name, retention]]
-        }),
-        ...tiers.map((tier): [string, string] => [`ibrahim-logs-${tier}`, tier]),
-      ]
-      // one call per stream: a stream that does not exist yet is a 404 we expect, and it
-      // will inherit the template's lifecycle the moment its first document lands
-      for (const [name, retention] of existing) {
+      for (const [name, retention] of managed) {
         await esClient.indices.putDataLifecycle({ name, ...lifecycleFor(retention) }, { ignore: [404] })
+      }
+    } else if (ilm) {
+      for (const [name] of managed) {
+        await esClient.indices.putSettings(
+          { index: name, settings: { 'index.lifecycle.name': ilmPolicyNameFor(name) } as never },
+          { ignore: [404] },
+        )
       }
     }
 
-    log.info({ retention: lifecycle, tiers }, 'event store templates ready')
+    log.info({ retention: lifecycle ? 'dsl' : ilm ? 'ilm' : 'none', tiers }, 'event store templates ready')
     return true
   } catch (err) {
     log.warn({ err: (err as Error).message }, 'event store unavailable — events will be dropped')

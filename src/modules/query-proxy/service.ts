@@ -27,6 +27,12 @@ import {
   type EsSearchStats,
   type HistogramRequest,
 } from './es.js'
+import {
+  dataStreamRetentionEs,
+  updateDataStreamRetentionEs,
+  type EsDataStreamRetention,
+  type EsDataStreamRetentionResult,
+} from './es-retention.js'
 import { requestHttp, type HttpProxyRequest, type HttpProxyResponse } from './http.js'
 import {
   aggregateMongo,
@@ -162,6 +168,19 @@ export const queryProxy = {
     async ilmPolicies(workspaceId: string, sourceId: string): Promise<EsIlmPolicy[]> {
       const { source, secrets } = await load(workspaceId, sourceId, ['elasticsearch'])
       return run(() => ilmPoliciesEs(source, secrets))
+    },
+    async dataStreamRetention(workspaceId: string, sourceId: string, name: string): Promise<EsDataStreamRetention> {
+      const { source, secrets } = await load(workspaceId, sourceId, ['elasticsearch'])
+      return run(() => dataStreamRetentionEs(source, secrets, name))
+    },
+    async updateDataStreamRetention(
+      workspaceId: string,
+      sourceId: string,
+      name: string,
+      retention: string | null,
+    ): Promise<EsDataStreamRetentionResult> {
+      const { source, secrets } = await load(workspaceId, sourceId, ['elasticsearch'])
+      return run(() => updateDataStreamRetentionEs(source, secrets, name, retention))
     },
     async indexAction(
       workspaceId: string,

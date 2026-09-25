@@ -44,6 +44,12 @@ const esHistogramSchema = z.object({
   timeRange: timeRangeSchema,
 })
 
+const esDataStreamRetentionSchema = z.object({
+  name: z.string().min(1),
+  /** an ES duration; null = keep forever */
+  retention: z.string().min(1).nullable(),
+})
+
 // §6.1 index administration — only dynamic settings are representable here.
 const esIndexSettingsSchema = z.object({
   index: z.string().min(1),
@@ -295,6 +301,32 @@ export async function queryProxyRoutes(app: FastifyInstance): Promise<void> {
 
   app.get('/query/es/:sourceId/ilm-policies', { preHandler: read }, async (req) => {
     return { items: await queryProxy.es.ilmPolicies(req.workspaceId!, sourceId(req)) }
+  })
+
+  // Retention lives on the data stream, not the backing index — a per-index edit dies at
+  // rollover. `name` may be the stream or one of its `.ds-` backing indices.
+  app.get('/query/es/:sourceId/data-stream-retention', { preHandler: read }, async (req) => {
+    const name = (req.query as { name?: string }).name?.trim() ?? ''
+    return queryProxy.es.dataStreamRetention(req.workspaceId!, sourceId(req), name)
+  })
+
+  app.put('/query/es/:sourceId/data-stream-retention', { preHandler: write }, async (req) => {
+    const body = esDataStreamRetentionSchema.parse(req.body)
+    // shortening retention deletes backing indices — the same gate as the destructive verbs
+    if (req.memberRole !== 'admin' && req.memberRole !== 'owner') {
+      throw errors.forbidden('Changing data stream retention requires the admin role')
+    }
+    const result = await queryProxy.es.updateDataStreamRetention(req.workspaceId!, sourceId(req), body.name, body.retention)
+    await writeAudit({
+      workspaceId: req.workspaceId!,
+      actorId: req.auth!.userId,
+      action: 'query.es_data_stream_retention',
+      resourceType: 'data_source',
+      resourceId: sourceId(req),
+      metadata: { dataStream: result.dataStream, retention: body.retention, ...result.applied },
+      ip: req.ip,
+    })
+    return result
   })
 
   app.post('/query/es/:sourceId/index-action', { preHandler: write }, async (req) => {

@@ -79,3 +79,80 @@ export function retentionForStream(stream: string): string | undefined {
  */
 export const lifecycleFor = (retention: string): estypes.IndicesDataStreamLifecycle =>
   retention ? { enabled: true, data_retention: retention } : { enabled: true }
+
+// ---- ILM fallback (Elasticsearch below 8.14) ----------------------------------------------
+
+/**
+ * A cluster without data stream lifecycle still has ILM (7.9+ manages data streams), so
+ * "too old" is not "nothing expires" — it is a different mechanism. The policy mirrors what
+ * DSL would do: roll the write index over on an age derived from the retention, then delete
+ * a backing index `retention` after it rolled over. Like DSL, age counts from rollover, so a
+ * document can outlive the retention by at most one rollover period.
+ *
+ * Shared by the platform's own event store and the data-source index editor, so both ask
+ * the same question the same way.
+ */
+
+/** The marker in `_meta` that says Ibrahim wrote this policy and may overwrite it. */
+export const ILM_MANAGED_BY = 'ibrahim'
+
+export const ilmPolicyNameFor = (stream: string): string => `${stream}-retention`
+
+const UNIT_MS: Record<string, number> = {
+  nanos: 1e-6,
+  micros: 1e-3,
+  ms: 1,
+  s: 1000,
+  m: 60_000,
+  h: 3_600_000,
+  d: 86_400_000,
+}
+
+/** An ES duration (`30d`, `12h`) in milliseconds; null for anything that is not one. */
+export function durationMs(value: string | null | undefined): number | null {
+  const m = /^(\d+)(nanos|micros|ms|s|m|h|d)$/.exec((value ?? '').trim())
+  return m ? Number(m[1]) * UNIT_MS[m[2]!]! : null
+}
+
+/**
+ * Rollover age, the way DSL's `auto` picks it: a short retention rolls often so a backing
+ * index can actually become old enough to delete; keep-forever rolls monthly.
+ */
+export function ilmRolloverMaxAge(retention: string): string {
+  const ms = durationMs(retention)
+  if (ms === null) return '30d'
+  if (ms <= UNIT_MS.d!) return '1h'
+  if (ms <= 14 * UNIT_MS.d!) return '1d'
+  if (ms <= 90 * UNIT_MS.d!) return '7d'
+  return '30d'
+}
+
+/**
+ * The policy body. Blank retention is a policy with rollover and no delete phase — written
+ * rather than skipped for the same reason `lifecycleFor('')` is: clearing a retention must
+ * remove the delete an earlier write added.
+ */
+export function ilmRetentionPolicy(
+  retention: string,
+  meta: Record<string, unknown> = {},
+): estypes.IlmPolicy {
+  return {
+    _meta: { managed_by: ILM_MANAGED_BY, retention: retention || null, ...meta },
+    phases: {
+      hot: {
+        min_age: '0ms',
+        actions: {
+          rollover: { max_age: ilmRolloverMaxAge(retention), max_primary_shard_size: '50gb' },
+        },
+      },
+      ...(retention ? { delete: { min_age: retention, actions: { delete: {} } } } : {}),
+    },
+  }
+}
+
+/** The retention an ILM policy enforces: its delete phase's age, or null when it deletes nothing. */
+export function ilmDeleteAfter(policy: estypes.IlmPolicy | undefined | null): string | null {
+  const del = policy?.phases?.delete as { min_age?: unknown; actions?: Record<string, unknown> } | undefined
+  if (!del || !del.actions || !('delete' in del.actions)) return null
+  return del.min_age != null ? String(del.min_age) : '0ms'
+}
