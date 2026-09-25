@@ -93,9 +93,40 @@ describe('connection parameters', () => {
     })
   })
 
+  it("lets the form's SSL Mode decide when the connection string does not say — a self-hosted stack has no TLS", () => {
+    const url = `postgresql://postgres:pw@10.0.0.7:5432/postgres`
+    // the dropdown is the only control a self-hosted operator has, and a pasted
+    // URI must not silently overrule it
+    expect(supabasePgParams({ projectUrl: 'http://10.0.0.7:8000', sslMode: 'disable' }, { databaseUrl: url }).sslMode).toBe('disable')
+    expect(supabasePgParams({ projectUrl: 'http://10.0.0.7:8000', sslMode: 'require' }, { databaseUrl: url }).sslMode).toBe('require')
+    // an explicit param in the URI still wins over the form
+    expect(
+      supabasePgParams({ projectUrl: 'http://10.0.0.7:8000', sslMode: 'require' }, { databaseUrl: `${url}?sslmode=disable` }).sslMode,
+    ).toBe('disable')
+    // nothing said anywhere: encrypt
+    expect(supabasePgParams({ projectUrl: 'http://10.0.0.7:8000' }, { databaseUrl: url }).sslMode).toBe('require')
+  })
+
+  it('connects a self-hosted stack by host, with no project ref to derive from', () => {
+    const p = supabasePgParams(
+      { projectUrl: 'http://10.0.0.7:8000', host: '10.0.0.7', port: '5432', database: 'postgres', username: 'postgres', sslMode: 'disable' },
+      { password: 'hunter2' },
+    )
+    expect(p).toMatchObject({ host: '10.0.0.7', port: 5432, username: 'postgres', sslMode: 'disable', prepare: true })
+  })
+
   it('treats sslmode=no-verify as require — postgres-js encrypts without validating the chain either way', () => {
     const p = supabasePgParams({ projectUrl: PROJECT_URL }, { databaseUrl: `postgresql://postgres:pw@db.${REF}.supabase.co:5432/postgres?sslmode=no-verify` })
     expect(p.sslMode).toBe('require')
+  })
+
+  it('refuses the placeholder Supabase prints, instead of authenticating as it', () => {
+    expect(() =>
+      supabasePgParams({ projectUrl: PROJECT_URL }, { databaseUrl: `postgresql://postgres.${REF}:[YOUR-PASSWORD]@aws-1-eu-west-2.pooler.supabase.com:6543/postgres` }),
+    ).toThrow(/\[YOUR-PASSWORD\] placeholder/)
+    expect(() =>
+      supabasePgParams({ projectUrl: PROJECT_URL }, { databaseUrl: `postgresql://postgres@db.${REF}.supabase.co:5432/postgres` }),
+    ).toThrow(/no password/)
   })
 
   it('refuses a connection string that is not postgres', () => {

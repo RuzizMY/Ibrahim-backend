@@ -110,8 +110,14 @@ const PG_SSL_MODES = new Set(['disable', 'allow', 'prefer', 'require', 'verify-f
  * port to decide `prepare`. `sslmode=no-verify` — which Supabase's own snippets
  * sometimes carry — becomes `require`: postgres-js's `require` encrypts without
  * validating the chain, which is what `no-verify` asks for.
+ *
+ * `fallbackSslMode` is the form's own SSL Mode, used when the URI says nothing.
+ * Hosted Supabase always terminates TLS so the stored default is `require`, but a
+ * SELF-HOSTED stack does not — its Postgres container speaks plaintext — and a
+ * hard-coded `require` here would override the dropdown the operator just set,
+ * leaving them with a TLS error and no control that changes it.
  */
-function parsePgUrl(raw: string): PgParams {
+function parsePgUrl(raw: string, fallbackSslMode?: string): PgParams {
   let url: URL
   try {
     url = new URL(raw)
@@ -124,20 +130,37 @@ function parsePgUrl(raw: string): PgParams {
   if (!url.hostname) throw new Error('databaseUrl has no host')
   const port = Number(url.port || 5432)
   const sslParam = url.searchParams.get('sslmode')
+  // explicit in the URI wins; then the form; then encrypt
+  const sslMode = sslParam && PG_SSL_MODES.has(sslParam)
+    ? sslParam
+    : sslParam // a mode we do not model (no-verify, verify-ca) still means "encrypt"
+      ? 'require'
+      : fallbackSslMode && PG_SSL_MODES.has(fallbackSslMode)
+        ? fallbackSslMode
+        : 'require'
+  // Supabase prints the URI with the password left as `[YOUR-PASSWORD]`. Passed
+  // through it authenticates as that literal and comes back as "password
+  // authentication failed", which sends somebody to rotate a password that was
+  // never wrong — so it is refused by name here instead.
+  const password = decodeURIComponent(url.password)
+  if (/^\[.*\]$/.test(password)) {
+    throw new Error(`databaseUrl still contains the ${password} placeholder — replace it with the database password`)
+  }
+  if (!password) throw new Error('databaseUrl carries no password')
   return {
     host: url.hostname,
     port,
     database: decodeURIComponent(url.pathname.replace(/^\//, '')) || 'postgres',
     username: decodeURIComponent(url.username) || 'postgres',
-    password: decodeURIComponent(url.password),
-    sslMode: sslParam && PG_SSL_MODES.has(sslParam) ? sslParam : 'require',
+    password,
+    sslMode,
     prepare: port !== SUPABASE_TRANSACTION_PORT,
   }
 }
 
 export function supabasePgParams(config: Config, secrets: Secrets): PgParams {
   const url = (secrets.databaseUrl ?? '').trim()
-  if (url) return parsePgUrl(url)
+  if (url) return parsePgUrl(url, config.sslMode)
 
   const ref = supabaseProjectRef(config.projectUrl ?? '')
   const host = (config.host ?? '').trim() || (ref ? `db.${ref}.supabase.co` : '')
@@ -165,6 +188,28 @@ export function supabasePgParams(config: Config, secrets: Secrets): PgParams {
 
 export function buildSupabaseClient(config: Config, secrets: Secrets, max = 3): postgres.Sql {
   return buildPg(supabasePgParams(config, secrets), max)
+}
+
+/**
+ * Node reports a Postgres server that has no TLS as "Client network socket
+ * disconnected before secure TLS connection was established" — a socket-level
+ * message that names neither Postgres nor TLS termination, and reads like a
+ * network fault. A self-hosted Supabase stack is exactly this case: its Postgres
+ * container speaks plaintext while our stored default is `require`, so the
+ * likeliest cause is knowable and worth saying instead of leaving somebody to
+ * debug their firewall.
+ */
+const TLS_HANDSHAKE_FAILURES =
+  /socket disconnected before secure TLS|ECONNRESET|EPROTO|wrong version number|sslv3 alert|packet length too long/i
+
+function explainTlsFailure(err: unknown, params: PgParams): never {
+  const message = err instanceof Error ? err.message : String(err)
+  if (params.sslMode !== 'disable' && TLS_HANDSHAKE_FAILURES.test(message)) {
+    throw new Error(
+      `${message} — ${params.host}:${params.port} closed the connection during the TLS handshake. A self-hosted Supabase does not terminate TLS on Postgres: set SSL Mode to "disable", or add ?sslmode=disable to the connection string.`,
+    )
+  }
+  throw err
 }
 
 export function buildMysqlPool(config: Config, secrets: Secrets, max = 3): MysqlPool {
@@ -225,8 +270,11 @@ async function pingByType(type: string, config: Config, secrets: Secrets): Promi
       const sql = buildPg(params, 1)
       try {
         await sql`SELECT 1`
+        const tls = params.sslMode === 'disable' ? 'no TLS' : params.sslMode
         const mode = params.prepare ? 'session' : 'transaction pooler'
-        return `SELECT 1 ok — ${params.username}@${params.host}:${params.port}/${params.database} (${mode})`
+        return `SELECT 1 ok — ${params.username}@${params.host}:${params.port}/${params.database} (${mode}, ${tls})`
+      } catch (err) {
+        explainTlsFailure(err, params)
       } finally {
         await sql.end({ timeout: 1 })
       }
