@@ -49,6 +49,42 @@ describe('project ref', () => {
   })
 })
 
+describe('connectionMode decides which credential is read', () => {
+  const both = { databaseUrl: `postgresql://postgres.${REF}:urlpw@aws-1-eu-west-2.pooler.supabase.com:5432/postgres`, password: 'fieldpw' }
+
+  it('reads the connection string when the toggle says url, whatever else is stored', () => {
+    const p = supabasePgParams({ projectUrl: PROJECT_URL, connectionMode: 'url', host: 'typed.example.com', sslMode: 'require' }, both)
+    expect(p.host).toBe('aws-1-eu-west-2.pooler.supabase.com')
+    expect(p.password).toBe('urlpw')
+  })
+
+  it('ignores a stored connection string entirely when the toggle says fields', () => {
+    // the hazard the toggle exists for: a URL left in the vault from an earlier
+    // attempt must not outrank the host being edited now
+    const p = supabasePgParams(
+      { projectUrl: PROJECT_URL, connectionMode: 'fields', host: '10.0.0.7', port: '5432', database: 'postgres', username: 'postgres', sslMode: 'disable' },
+      both,
+    )
+    expect(p.host).toBe('10.0.0.7')
+    expect(p.password).toBe('fieldpw')
+    expect(p.sslMode).toBe('disable')
+  })
+
+  it('says so rather than falling back when the named credential is not there', () => {
+    expect(() => supabasePgParams({ projectUrl: PROJECT_URL, connectionMode: 'url' }, { password: 'fieldpw' })).toThrow(
+      /set to connect with a connection string/,
+    )
+    expect(() => supabasePgParams({ projectUrl: PROJECT_URL, connectionMode: 'fields' }, { databaseUrl: both.databaseUrl })).toThrow(
+      /needs the database password/,
+    )
+  })
+
+  it('absent, reads whichever is stored — no source configured before the toggle moves', () => {
+    expect(supabasePgParams({ projectUrl: PROJECT_URL }, { databaseUrl: both.databaseUrl }).password).toBe('urlpw')
+    expect(supabasePgParams({ projectUrl: PROJECT_URL }, { password: 'fieldpw' }).password).toBe('fieldpw')
+  })
+})
+
 describe('connection parameters', () => {
   it('derives the direct host from the project ref when nobody typed one', () => {
     const p = supabasePgParams({ projectUrl: PROJECT_URL, port: '5432', database: 'postgres', username: '', host: '', sslMode: 'require' }, { password: 'hunter2' })

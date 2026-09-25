@@ -158,9 +158,28 @@ function parsePgUrl(raw: string, fallbackSslMode?: string): PgParams {
   }
 }
 
+/**
+ * Which credential to read. The stored `connectionMode` is the form's own answer
+ * and is authoritative — reading whichever secret happens to be present would
+ * mean a connection string abandoned in the vault outranks the host somebody is
+ * editing now, with nothing on screen saying so. Absent (every row stored before
+ * the toggle) falls back to that older inference, so no stored source moves.
+ */
+function supabaseConnectionMode(config: Config, secrets: Secrets): 'url' | 'fields' {
+  if (config.connectionMode === 'url' || config.connectionMode === 'fields') return config.connectionMode
+  return (secrets.databaseUrl ?? '').trim() ? 'url' : 'fields'
+}
+
 export function supabasePgParams(config: Config, secrets: Secrets): PgParams {
   const url = (secrets.databaseUrl ?? '').trim()
-  if (url) return parsePgUrl(url, config.sslMode)
+  if (supabaseConnectionMode(config, secrets) === 'url') {
+    if (!url) {
+      throw new Error(
+        'this source is set to connect with a connection string, but none is stored — paste one, or switch it to host and password',
+      )
+    }
+    return parsePgUrl(url, config.sslMode)
+  }
 
   const ref = supabaseProjectRef(config.projectUrl ?? '')
   const host = (config.host ?? '').trim() || (ref ? `db.${ref}.supabase.co` : '')

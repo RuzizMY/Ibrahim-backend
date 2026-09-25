@@ -149,19 +149,27 @@ export const CONNECTOR_REGISTRY: Record<string, ConnectorSpec> = {
    * the query proxy, datasets, analytics, deployed endpoints and state-machine
    * actions work here without any of them knowing this type exists.
    *
-   * The database credential is EITHER the `databaseUrl` connection string
-   * Supabase prints — the only shape that carries a pooler host, since the
-   * pooler's region cannot be derived from `projectUrl` — OR `password` plus
-   * whatever of host/username is filled, falling back to the direct host
-   * derived from the project ref. `anonKey`/`serviceRoleKey` are stored for the
-   * PostgREST and storage surfaces; nothing queries with them, because a second
-   * read path to the same database is a second set of rules to keep in step.
+   * `connectionMode` decides which credential is read, and it is the FORM's
+   * answer rather than an inference: `url` is the connection string Supabase
+   * prints — the only shape carrying a pooler host, since the pooler's region
+   * cannot be derived from `projectUrl` — and `fields` is host/username plus a
+   * password, defaulting to the direct host derived from the project ref. An
+   * inferred precedence ("a stored URL wins") is what made this confusing and is
+   * also a live hazard: a connection string left in the vault from an earlier
+   * attempt would silently outrank the host somebody is editing now. Absent, it
+   * still reads that way, so nothing stored before this changes meaning.
+   *
+   * `anonKey`/`serviceRoleKey` are stored for the PostgREST, auth and storage
+   * surfaces; nothing queries with them, because a second read path to the same
+   * database is a second set of rules to keep in step.
    */
   supabase: {
     category: 'data',
     config: z
       .object({
         projectUrl: z.string().url(),
+        /** which credential to read; absent = whichever is stored, URL first */
+        connectionMode: z.enum(['url', 'fields']).optional(),
         /** blank = derived as `db.<ref>.supabase.co` (direct; IPv6-only on new projects) */
         host: str(),
         port: portStr('5432'),
