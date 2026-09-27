@@ -9,6 +9,7 @@ import { errors } from '../../lib/errors.js'
 import { getMemberRole } from '../../plugins/auth.js'
 import { K8S_ALERT_CHECKS } from '../alerts/schemas.js'
 import { openStream } from '../realtime/routes.js'
+import { editableManifest, runApply } from './apply.js'
 import { execWsUrl, storeExecSession } from './exec.js'
 import { compareClusters, fleetSummary, runBulk, searchResources, UNHEALTHY_STATUSES } from './fleet.js'
 import { listOperations, rolloutStatus, runOperation, serializeOperation } from './ops.js'
@@ -35,6 +36,9 @@ import {
 } from './reader.js'
 import {
   adoptableQuerySchema,
+  applyManifestSchema,
+  editableQuerySchema,
+  APPLY_MODES,
   bindingListQuerySchema,
   bulkActionSchema,
   clusterListQuerySchema,
@@ -48,6 +52,7 @@ import {
   healthQuerySchema,
   K8S_CACHED_KINDS,
   K8S_DISTRIBUTIONS,
+  K8S_BINDING_VERBS,
   K8S_KINDS,
   K8S_PROVIDERS,
   K8S_VERBS,
@@ -140,6 +145,9 @@ export async function k8sRoutes(app: FastifyInstance): Promise<void> {
     cachedKinds: K8S_CACHED_KINDS,
     verbs: K8S_VERBS,
     verbKinds: VERB_KINDS,
+    /** what a role binding can grant — the verbs plus the manifest route's `apply` */
+    bindingVerbs: K8S_BINDING_VERBS,
+    applyModes: APPLY_MODES,
     // K3: the alert-rule picker is data-driven off this, so a new check appears
     // in the UI without a frontend release
     alertChecks: K8S_ALERT_CHECKS,
@@ -367,6 +375,28 @@ export async function k8sRoutes(app: FastifyInstance): Promise<void> {
       { bindingId: binding?.id ?? null },
     )
     return reply.status(201).send({ operation: serializeOperation(operation), result })
+  })
+
+  /**
+   * Manifest apply · YAML edit · delete -f (KUBERNETES.md §4–§6). Editor+ is the
+   * outer gate; a real write then needs a K2 binding for `apply` (or `delete`)
+   * in every namespace the manifest touches, and an admin for kinds that change
+   * cluster permissions. A dry run needs neither — it touches nothing — and is
+   * not recorded; a real one is, whether it applied, failed or was refused.
+   */
+  app.post('/k8s/clusters/:id/apply', { preHandler: write }, async (req) => {
+    const body = applyManifestSchema.parse(req.body)
+    const cluster = await clusterOf(req)
+    return runApply(cluster, { type: 'user', id: req.auth!.userId, ip: req.ip }, body, {
+      userId: req.auth!.userId,
+      role: (req.memberRole ?? 'viewer') as WorkspaceRole,
+    })
+  })
+
+  /** The object as editable YAML — `kubectl edit`'s buffer. Secret values arrive masked. */
+  app.get('/k8s/clusters/:id/editable', { preHandler: read }, async (req) => {
+    const q = editableQuerySchema.parse(req.query)
+    return editableManifest(await clusterOf(req), q.kind, q.namespace, q.name)
   })
 
   /** `kubectl rollout status` — read-only, so viewer, and deliberately not logged. */

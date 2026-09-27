@@ -2,7 +2,7 @@ import { and, eq, isNull, or } from 'drizzle-orm'
 import { db } from '../../db/index.js'
 import { k8sRoleBindings } from '../../db/schema/k8s.js'
 import { errors } from '../../lib/errors.js'
-import type { CreateBindingInput, K8sVerb } from './schemas.js'
+import type { CreateBindingInput, K8sBindingVerb } from './schemas.js'
 
 /**
  * PLAN_5 K2 — additive RBAC.
@@ -48,7 +48,7 @@ export function namespaceMatches(pattern: string, namespace: string): boolean {
 
 export function bindingCovers(
   binding: BindingRow,
-  target: { clusterId: string; namespace: string; verb: K8sVerb },
+  target: { clusterId: string; namespace: string; verb: K8sBindingVerb },
 ): boolean {
   if (binding.clusterId && binding.clusterId !== target.clusterId) return false
   const verbs = binding.verbs as string[]
@@ -68,7 +68,7 @@ export async function listBindingsForSubject(workspaceId: string, subjectId: str
 export interface OperationTarget {
   clusterId: string
   namespace: string
-  verb: K8sVerb
+  verb: K8sBindingVerb
 }
 
 /**

@@ -104,6 +104,24 @@ export function supabaseProjectRef(projectUrl: string): string | null {
 
 const PG_SSL_MODES = new Set(['disable', 'allow', 'prefer', 'require', 'verify-full'])
 
+const isPoolerHost = (host: string): boolean => host.includes('pooler.supabase.com')
+
+/**
+ * Supavisor reads the TENANT out of the username, so on a pooler host the user is
+ * `postgres.<ref>` and a bare `postgres` is answered with "Tenant or user not
+ * found" — a message that names neither the username nor the pooler.
+ *
+ * A bare `postgres` against a pooler cannot work as written, so completing it is
+ * repairing an impossible value rather than overriding a choice; anything else,
+ * including a custom user that already carries a dot, is left exactly as typed.
+ */
+function poolerUsername(host: string, username: string, ref: string | null): string {
+  const typed = username.trim()
+  if (!isPoolerHost(host) || !ref) return typed || 'postgres'
+  if (!typed || typed === 'postgres') return `postgres.${ref}`
+  return typed
+}
+
 /**
  * The connection string Supabase prints. It is parsed rather than passed
  * through because postgres-js would take a URL as a whole and we still need the
@@ -117,7 +135,7 @@ const PG_SSL_MODES = new Set(['disable', 'allow', 'prefer', 'require', 'verify-f
  * hard-coded `require` here would override the dropdown the operator just set,
  * leaving them with a TLS error and no control that changes it.
  */
-function parsePgUrl(raw: string, fallbackSslMode?: string): PgParams {
+function parsePgUrl(raw: string, fallbackSslMode?: string, ref: string | null = null): PgParams {
   let url: URL
   try {
     url = new URL(raw)
@@ -151,7 +169,7 @@ function parsePgUrl(raw: string, fallbackSslMode?: string): PgParams {
     host: url.hostname,
     port,
     database: decodeURIComponent(url.pathname.replace(/^\//, '')) || 'postgres',
-    username: decodeURIComponent(url.username) || 'postgres',
+    username: poolerUsername(url.hostname, decodeURIComponent(url.username), ref),
     password,
     sslMode,
     prepare: port !== SUPABASE_TRANSACTION_PORT,
@@ -172,16 +190,17 @@ function supabaseConnectionMode(config: Config, secrets: Secrets): 'url' | 'fiel
 
 export function supabasePgParams(config: Config, secrets: Secrets): PgParams {
   const url = (secrets.databaseUrl ?? '').trim()
+  const projectRef = supabaseProjectRef(config.projectUrl ?? '')
   if (supabaseConnectionMode(config, secrets) === 'url') {
     if (!url) {
       throw new Error(
         'this source is set to connect with a connection string, but none is stored — paste one, or switch it to host and password',
       )
     }
-    return parsePgUrl(url, config.sslMode)
+    return parsePgUrl(url, config.sslMode, projectRef)
   }
 
-  const ref = supabaseProjectRef(config.projectUrl ?? '')
+  const ref = projectRef
   const host = (config.host ?? '').trim() || (ref ? `db.${ref}.supabase.co` : '')
   if (!host) {
     throw new Error(
@@ -191,14 +210,12 @@ export function supabasePgParams(config: Config, secrets: Secrets): PgParams {
   if (!secrets.password) {
     throw new Error('a supabase source needs the database password, or the databaseUrl connection string')
   }
-  // A pooler username carries the project ref; the direct host does not.
-  const pooled = host.includes('pooler.supabase.com')
   const port = Number(config.port || 5432)
   return {
     host,
     port,
     database: (config.database ?? '').trim() || 'postgres',
-    username: (config.username ?? '').trim() || (pooled && ref ? `postgres.${ref}` : 'postgres'),
+    username: poolerUsername(host, config.username ?? '', ref),
     password: secrets.password,
     sslMode: config.sslMode || 'require',
     prepare: port !== SUPABASE_TRANSACTION_PORT,
@@ -221,13 +238,35 @@ export function buildSupabaseClient(config: Config, secrets: Secrets, max = 3): 
 const TLS_HANDSHAKE_FAILURES =
   /socket disconnected before secure TLS|ECONNRESET|EPROTO|wrong version number|sslv3 alert|packet length too long/i
 
-function explainTlsFailure(err: unknown, params: PgParams): never {
+/**
+ * Supavisor answers an unknown tenant with "Tenant or user not found" and says
+ * nothing about where a tenant comes from. It comes from the username, and the
+ * two ways to get it wrong need different answers: on a hosted pooler the ref is
+ * knowable and the message names it, while a SELF-HOSTED pooler's tenant is the
+ * operator's `POOLER_TENANT_ID` — which we cannot know, so the message says where
+ * to look and offers the simpler route of bypassing the pooler entirely.
+ */
+const TENANT_FAILURE = /tenant or user not found/i
+
+function explainConnectFailure(err: unknown, params: PgParams, ref: string | null): never {
   const message = err instanceof Error ? err.message : String(err)
+
   if (params.sslMode !== 'disable' && TLS_HANDSHAKE_FAILURES.test(message)) {
     throw new Error(
       `${message} — ${params.host}:${params.port} closed the connection during the TLS handshake. A self-hosted Supabase does not terminate TLS on Postgres: set SSL Mode to "disable", or add ?sslmode=disable to the connection string.`,
     )
   }
+
+  if (TENANT_FAILURE.test(message)) {
+    const hosted = isPoolerHost(params.host)
+    const fix = hosted
+      ? ref
+        ? `the username must be "postgres.${ref}", not "${params.username}"`
+        : `the username must be "postgres.<project-ref>", not "${params.username}" — the ref is the subdomain of your project URL`
+      : `a self-hosted pooler's tenant is POOLER_TENANT_ID from your stack's .env, so the username is "postgres.<POOLER_TENANT_ID>" — or connect to the db container on port 5432 and skip the pooler`
+    throw new Error(`${message} — the pooler reads its tenant from the username: ${fix}.`)
+  }
+
   throw err
 }
 
@@ -293,7 +332,7 @@ async function pingByType(type: string, config: Config, secrets: Secrets): Promi
         const mode = params.prepare ? 'session' : 'transaction pooler'
         return `SELECT 1 ok — ${params.username}@${params.host}:${params.port}/${params.database} (${mode}, ${tls})`
       } catch (err) {
-        explainTlsFailure(err, params)
+        explainConnectFailure(err, params, supabaseProjectRef(config.projectUrl ?? ''))
       } finally {
         await sql.end({ timeout: 1 })
       }

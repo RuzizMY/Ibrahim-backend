@@ -107,6 +107,31 @@ describe('connection parameters', () => {
     expect(p.username).toBe('reader')
   })
 
+  it('completes a bare `postgres` on a pooler host — as written it cannot work', () => {
+    // Supavisor reads the tenant from the username and answers a bare name with
+    // "Tenant or user not found", so this is repairing an impossible value
+    const pooled = { projectUrl: PROJECT_URL, host: 'aws-1-ap-southeast-1.pooler.supabase.com', port: '5432', sslMode: 'require' }
+    expect(supabasePgParams({ ...pooled, username: 'postgres' }, { password: 'pw' }).username).toBe(`postgres.${REF}`)
+    // …and the same repair on a hand-edited connection string
+    expect(
+      supabasePgParams({ projectUrl: PROJECT_URL }, { databaseUrl: 'postgresql://postgres:pw@aws-1-eu-west-2.pooler.supabase.com:5432/postgres' }).username,
+    ).toBe(`postgres.${REF}`)
+  })
+
+  it('leaves `postgres` alone on a direct host, where it is correct', () => {
+    const p = supabasePgParams({ projectUrl: PROJECT_URL, username: 'postgres' }, { password: 'pw' })
+    expect(p.host).toBe(`db.${REF}.supabase.co`)
+    expect(p.username).toBe('postgres')
+  })
+
+  it('cannot invent a tenant for a self-hosted pooler, and does not try', () => {
+    const p = supabasePgParams(
+      { projectUrl: 'http://10.0.0.7:8000', host: '10.0.0.7', port: '6543', username: 'postgres', sslMode: 'disable' },
+      { password: 'pw' },
+    )
+    expect(p.username).toBe('postgres')
+  })
+
   it('stops preparing statements on the transaction pooler, and keeps preparing in session mode', () => {
     const base = { projectUrl: PROJECT_URL, host: 'aws-1-ap-southeast-1.pooler.supabase.com', database: 'postgres', username: '', sslMode: 'require' }
     expect(supabasePgParams({ ...base, port: '6543' }, { password: 'hunter2' }).prepare).toBe(false)

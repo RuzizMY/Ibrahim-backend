@@ -250,6 +250,17 @@ export const K8S_VERBS = [
 ] as const
 export type K8sVerb = (typeof K8S_VERBS)[number]
 
+/**
+ * What a role binding can name. `apply` is not an `/ops/:verb` verb — it is the
+ * manifest route (apply.ts), which covers create, update and edit through one
+ * door — but a binding has to be able to grant it, so the binding vocabulary is
+ * the verb list plus it. A manifest DELETE is checked against `delete`, so a
+ * binding that could delete one object from the detail panel can delete the same
+ * object from a manifest, and no more.
+ */
+export const K8S_BINDING_VERBS = [...K8S_VERBS, 'apply'] as const
+export type K8sBindingVerb = (typeof K8S_BINDING_VERBS)[number]
+
 /** Which kinds each verb accepts. Rejecting early beats a confusing API-server error. */
 export const VERB_KINDS: Record<K8sVerb, readonly string[]> = {
   restart: ['deployments', 'statefulsets', 'daemonsets'],
@@ -356,7 +367,7 @@ export const OPERATION_SCHEMAS: Record<K8sVerb, z.ZodTypeAny> = {
 
 export const operationListQuerySchema = z.object({
   clusterId: z.string().uuid().optional(),
-  verb: z.enum(K8S_VERBS).optional(),
+  verb: z.enum(K8S_BINDING_VERBS).optional(),
   namespace: z.string().max(253).optional(),
   status: z.enum(['ok', 'failed']).optional(),
   limit: z.coerce.number().int().min(1).max(200).default(50),
@@ -365,6 +376,47 @@ export const operationListQuerySchema = z.object({
 export const rolloutStatusQuerySchema = z.object({
   kind: z.enum(['deployments', 'statefulsets', 'daemonsets']).default('deployments'),
   namespace: z.string().min(1).max(253),
+  name: z.string().min(1).max(253),
+})
+
+// ---- manifest apply (KUBERNETES.md §4–§6) ------------------------------------------------
+
+/**
+ * One route for every write that starts from a manifest: `kubectl apply -f`,
+ * `kubectl replace` (the detail panel's YAML edit), and `kubectl delete -f`.
+ *
+ * `dryRun` defaults to TRUE. The cheap mistake is previewing when you meant to
+ * apply; the expensive one is the reverse, so the default is the cheap one.
+ */
+export const APPLY_MODES = ['apply', 'replace', 'delete'] as const
+export type ApplyMode = (typeof APPLY_MODES)[number]
+
+export const applyManifestSchema = z.object({
+  /** YAML (multi-document) or JSON — a single object or a `List` */
+  manifest: z.string().min(1).max(2 * 1024 * 1024),
+  mode: z.enum(APPLY_MODES).default('apply'),
+  dryRun: z.boolean().default(true),
+  /** where a namespaced object without `metadata.namespace` lands */
+  defaultNamespace: z
+    .string()
+    .max(63)
+    .regex(/^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/, 'invalid namespace')
+    .optional(),
+  /** server-side apply only: take ownership of fields another manager holds */
+  force: z.boolean().default(false),
+  /**
+   * The live resourceVersion of each object as the preview saw it (`''` = it did
+   * not exist), keyed like `ApplyObjectResult.key`. When present, an object that
+   * moved since the preview refuses the whole batch — the diff somebody approved
+   * is the diff that gets applied, or nothing is.
+   */
+  expected: z.record(z.string().max(64)).optional(),
+})
+export type ApplyManifestInput = z.infer<typeof applyManifestSchema>
+
+export const editableQuerySchema = z.object({
+  kind: z.string().min(1).max(63),
+  namespace: z.string().max(253).default(''),
   name: z.string().min(1).max(253),
 })
 
@@ -382,7 +434,7 @@ export const createBindingSchema = z.object({
   /** omit for every cluster in the workspace */
   clusterId: z.string().uuid().nullable().default(null),
   namespacePattern: namespacePattern.default('*'),
-  verbs: z.array(z.union([z.enum(K8S_VERBS), z.literal('*')])).min(1).max(32),
+  verbs: z.array(z.union([z.enum(K8S_BINDING_VERBS), z.literal('*')])).min(1).max(32),
   description: z.string().max(500).default(''),
 })
 export type CreateBindingInput = z.infer<typeof createBindingSchema>
