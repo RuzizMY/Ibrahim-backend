@@ -643,11 +643,12 @@ const TEMPLATE_LIST: ObserveTemplate[] = [
 
   {
     id: 'mysql-exporter',
-    name: 'MySQL (mysqld_exporter)',
-    description: 'Query throughput, slow queries, connection usage, InnoDB buffer efficiency and replica lag.',
+    name: 'MySQL (mysqld_exporter, via Prometheus)',
+    description:
+      'Query throughput, slow queries, connection usage, InnoDB buffer efficiency and replica lag. The URL is the Prometheus SERVER that scrapes mysqld_exporter, not the exporter itself — point this at an exporter and every query 404s. To scrape the exporter directly, pick the direct-scrape template.',
     category: 'database',
     driver: 'promql',
-    requires: 'prometheus/mysqld_exporter',
+    requires: 'a Prometheus server scraping mysqld_exporter',
     urlHint: 'https://prometheus.internal',
     intervalSeconds: 60,
     slo: { p95LatencyMs: 200, errorRatePct: 1, uptimePct: 99.9 },
@@ -706,6 +707,207 @@ const TEMPLATE_LIST: ObserveTemplate[] = [
         w: 4,
         h: 6,
       },
+    ]),
+  },
+
+  {
+    id: 'mysql-exporter-direct',
+    name: 'MySQL (mysqld_exporter, direct scrape)',
+    description:
+      "Scrapes mysqld_exporter's own /metrics — no Prometheus server needed. Connection pressure, read/write mix, work falling to disk, lock waits and replica lag, computed between scrapes.",
+    category: 'database',
+    driver: 'prometheus',
+    requires: 'mysqld_exporter with collect.global_status + collect.global_variables (collect.slave_status for the lag panel)',
+    urlHint: 'http://mysqld-exporter:9104/metrics',
+    intervalSeconds: 30,
+    slo: { p95LatencyMs: 200, errorRatePct: 1, uptimePct: 99.9 },
+    mapping: {
+      up: m({ expr: 'mysql_up', label: 'MySQL reachable', agg: 'last' }),
+      uptime: m({ expr: 'mysql_global_status_uptime', label: 'Uptime', unit: 's', agg: 'last' }),
+      // the exporter answers 200 with every collector failing, so its own verdict is a metric:
+      // min() across collectors is 0 the moment one of them stops returning rows
+      collectors_ok: m({ expr: 'min(mysql_exporter_collector_success)', label: 'All collectors healthy', agg: 'last' }),
+
+      connections: m({ expr: 'sum(mysql_global_status_threads_connected)', label: 'Threads connected', unit: 'count' }),
+      threads_running: m({ expr: 'sum(mysql_global_status_threads_running)', label: 'Threads running', unit: 'count' }),
+      max_connections: m({ expr: 'max(mysql_global_variables_max_connections)', label: 'Max connections', unit: 'count', agg: 'last' }),
+      connections_pct: m({
+        expr: 'ratio(sum(mysql_global_status_threads_connected), max(mysql_global_variables_max_connections))',
+        label: 'Connection pool used',
+        unit: 'percent',
+      }),
+      conn_refused: m({
+        expr: 'rate(mysql_global_status_connection_errors_total{error="max_connections"})',
+        label: 'Refused at the limit/s',
+        unit: 'ops',
+        description: 'Connections MySQL turned away because max_connections was reached — not the same as an aborted connect',
+      }),
+      aborted_connects: m({ expr: 'rate(mysql_global_status_aborted_connects)', label: 'Aborted connects/s', unit: 'ops' }),
+      aborted_clients: m({ expr: 'rate(mysql_global_status_aborted_clients)', label: 'Aborted clients/s', unit: 'ops' }),
+
+      queries: m({ expr: 'rate(mysql_global_status_queries)', label: 'Queries/s', unit: 'ops' }),
+      slow_queries: m({ expr: 'rate(mysql_global_status_slow_queries)', label: 'Slow queries/s', unit: 'ops' }),
+      reads: m({ expr: 'rate(mysql_global_status_commands_total{command="select"})', label: 'SELECT/s', unit: 'ops' }),
+      writes: m({
+        expr: 'rate(mysql_global_status_commands_total{command=~"insert|insert_select|update|update_multi|delete|delete_multi|replace|replace_select"})',
+        label: 'Writes/s',
+        unit: 'ops',
+      }),
+      rollbacks: m({ expr: 'rate(mysql_global_status_commands_total{command="rollback"})', label: 'Rollbacks/s', unit: 'ops' }),
+
+      // The exposition grammar has no subtraction, so there is no `1 - misses` to write:
+      // what is chartable here is the SHARE of logical reads that went to disk. Same signal,
+      // inverted — it rises when the buffer pool is too small, and never pretends to be a hit rate.
+      disk_read_ratio: m({
+        expr: 'ratio(rate(mysql_global_status_innodb_buffer_pool_reads), rate(mysql_global_status_innodb_buffer_pool_read_requests))',
+        label: 'InnoDB reads served from disk',
+        unit: 'percent',
+        description: 'Share of logical reads that missed the buffer pool. Lower is better; this is the inverse of the usual hit rate',
+      }),
+      tmp_disk_ratio: m({
+        expr: 'ratio(rate(mysql_global_status_created_tmp_disk_tables), rate(mysql_global_status_created_tmp_tables))',
+        label: 'Temp tables on disk',
+        unit: 'percent',
+      }),
+      buffer_pool_data: m({ expr: 'sum(mysql_global_status_buffer_pool_pages{state="data"})', label: 'Pages holding data', unit: 'count' }),
+      buffer_pool_free: m({ expr: 'sum(mysql_global_status_buffer_pool_pages{state="free"})', label: 'Free pages', unit: 'count' }),
+      log_waits: m({ expr: 'rate(mysql_global_status_innodb_log_waits)', label: 'Redo log waits/s', unit: 'ops' }),
+
+      // innodb_row_lock_time_avg is an average since server start and cannot move for a
+      // long-running server, so contention is read as the rate of new waits plus how many
+      // transactions are blocked right now.
+      row_lock_waits: m({ expr: 'rate(mysql_global_status_innodb_row_lock_waits)', label: 'New lock waits/s', unit: 'ops' }),
+      row_lock_waiting: m({ expr: 'sum(mysql_global_status_innodb_row_lock_current_waits)', label: 'Waiting on a row lock', unit: 'count' }),
+
+      full_scans: m({
+        expr: 'rate(mysql_global_status_handlers_total{handler="read_rnd_next"})',
+        label: 'Sequential row reads/s',
+        unit: 'ops',
+        description: 'read_rnd_next — the handler a full table scan walks with',
+      }),
+      rows_read: m({ expr: 'rate(mysql_global_status_innodb_row_ops_total{operation="read"})', label: 'InnoDB rows read/s', unit: 'ops' }),
+
+      network_in: m({ expr: 'rate(mysql_global_status_bytes_received)', label: 'Bytes in/s', unit: 'bytes' }),
+      network_out: m({ expr: 'rate(mysql_global_status_bytes_sent)', label: 'Bytes out/s', unit: 'bytes' }),
+
+      // Absent on a server that is not a replica: the panel reads as a gap, never as 0 lag.
+      replication_lag: m({ expr: 'max(mysql_slave_status_seconds_behind_master)', label: 'Seconds behind source', unit: 's', agg: 'last' }),
+    },
+    panels: flow([
+      {
+        id: 'connections',
+        title: 'Connections',
+        type: 'area',
+        series: [
+          { key: 'connections', label: 'connected', color: 'primary' },
+          { key: 'threads_running', label: 'running', color: 'emerald' },
+          { key: 'max_connections', label: 'limit', color: 'slate' },
+        ],
+        unit: 'count',
+      },
+      {
+        id: 'queries',
+        title: 'Query throughput',
+        type: 'line',
+        series: [
+          { key: 'queries', label: 'queries', color: 'emerald' },
+          { key: 'slow_queries', label: 'slow', color: 'red' },
+        ],
+        unit: 'ops',
+      },
+      {
+        id: 'mix',
+        title: 'Read / write mix',
+        type: 'area',
+        stacked: true,
+        series: [
+          { key: 'reads', label: 'select', color: 'primary' },
+          { key: 'writes', label: 'writes', color: 'violet' },
+          { key: 'rollbacks', label: 'rollback', color: 'red' },
+        ],
+        unit: 'ops',
+      },
+      {
+        id: 'to_disk',
+        title: 'Work falling to disk',
+        description: 'Both rise when memory is the constraint: the buffer pool for reads, tmp_table_size for sorts and joins',
+        type: 'line',
+        series: [
+          { key: 'disk_read_ratio', label: 'InnoDB reads from disk', color: 'amber' },
+          { key: 'tmp_disk_ratio', label: 'temp tables on disk', color: 'violet' },
+        ],
+        unit: 'percent',
+        min: 0,
+        max: 100,
+        thresholds: PCT_THRESHOLDS,
+      },
+      {
+        id: 'pool_pressure',
+        title: 'Connection pool used',
+        type: 'gauge',
+        series: [{ key: 'connections_pct', color: 'primary' }],
+        unit: 'percent',
+        min: 0,
+        max: 100,
+        thresholds: PCT_THRESHOLDS,
+        w: 4,
+        h: 6,
+      },
+      { id: 'lag', title: 'Replica lag', type: 'stat', series: [{ key: 'replication_lag', color: 'amber' }], unit: 's', w: 4, h: 6 },
+      { id: 'collectors', title: 'Exporter collectors', type: 'stat', series: [{ key: 'collectors_ok', color: 'emerald' }], w: 4, h: 6 },
+      {
+        id: 'locks',
+        title: 'Row lock contention',
+        type: 'line',
+        series: [
+          { key: 'row_lock_waits', label: 'new waits/s', color: 'amber' },
+          { key: 'row_lock_waiting', label: 'blocked now', color: 'red' },
+        ],
+      },
+      {
+        id: 'rejected',
+        title: 'Connections not served',
+        type: 'bar',
+        series: [
+          { key: 'conn_refused', label: 'at the limit', color: 'red' },
+          { key: 'aborted_connects', label: 'aborted connect', color: 'amber' },
+          { key: 'aborted_clients', label: 'aborted client', color: 'slate' },
+        ],
+        unit: 'ops',
+      },
+      {
+        id: 'scans',
+        title: 'Rows touched',
+        description: 'Sequential reads climbing while queries stay flat is a plan that stopped using an index',
+        type: 'line',
+        series: [
+          { key: 'full_scans', label: 'sequential', color: 'amber' },
+          { key: 'rows_read', label: 'InnoDB rows', color: 'primary' },
+        ],
+        unit: 'ops',
+      },
+      {
+        id: 'buffer_pool',
+        title: 'Buffer pool pages',
+        type: 'area',
+        stacked: true,
+        series: [
+          { key: 'buffer_pool_data', label: 'data', color: 'primary' },
+          { key: 'buffer_pool_free', label: 'free', color: 'slate' },
+        ],
+        unit: 'count',
+      },
+      {
+        id: 'network',
+        title: 'Network',
+        type: 'area',
+        series: [
+          { key: 'network_in', label: 'in', color: 'sky' },
+          { key: 'network_out', label: 'out', color: 'violet' },
+        ],
+        unit: 'bytes',
+      },
+      { id: 'log_waits', title: 'Redo log waits', type: 'stat', series: [{ key: 'log_waits', color: 'red' }], unit: 'ops', w: 6, h: 6 },
     ]),
   },
 

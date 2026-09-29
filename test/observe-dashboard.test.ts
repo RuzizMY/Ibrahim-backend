@@ -402,3 +402,79 @@ wildfly_datasources_pool_wait_count{data_source="KeycloakDS",microprofile_scope=
     expect(twoScrapes('gc_time')[0]!.value).toBeCloseTo(6, 10)
   })
 })
+
+describe('mysql direct-scrape template', () => {
+  const template = findTemplate('mysql-exporter-direct')!
+  const evalAt = (expr: string, page: string, prev: Parameters<typeof evaluateExposition>[3] = null, now = 1_000_000) =>
+    evaluateExposition(parseExpositionExpr(expr), parseExposition(page), now, prev)
+
+  /** Names and label sets taken verbatim from a real mysqld_exporter page (MySQL 8.4). */
+  const page = (t: number) => `
+# TYPE mysql_up gauge
+mysql_up 1
+# TYPE mysql_exporter_collector_success gauge
+mysql_exporter_collector_success{collector="collect.global_status"} 1
+mysql_exporter_collector_success{collector="collect.global_variables"} 1
+mysql_exporter_collector_success{collector="collect.slave_status"} 1
+# TYPE mysql_global_status_threads_connected untyped
+mysql_global_status_threads_connected 30
+# TYPE mysql_global_variables_max_connections gauge
+mysql_global_variables_max_connections 150
+# TYPE mysql_global_status_queries untyped
+mysql_global_status_queries ${1000 + 200 * t}
+# TYPE mysql_global_status_commands_total counter
+mysql_global_status_commands_total{command="select"} ${500 + 100 * t}
+mysql_global_status_commands_total{command="insert"} ${100 + 10 * t}
+mysql_global_status_commands_total{command="update"} ${50 + 5 * t}
+mysql_global_status_commands_total{command="delete"} ${20 + 1 * t}
+mysql_global_status_commands_total{command="delete_multi"} ${10 + 4 * t}
+mysql_global_status_commands_total{command="rollback"} ${7 + 0 * t}
+# TYPE mysql_global_status_innodb_buffer_pool_read_requests untyped
+mysql_global_status_innodb_buffer_pool_read_requests ${10_000 + 1000 * t}
+# TYPE mysql_global_status_innodb_buffer_pool_reads untyped
+mysql_global_status_innodb_buffer_pool_reads ${4000 + 250 * t}
+`
+
+  it('scrapes the exporter itself, and leaves the promql template pointing at Prometheus', () => {
+    expect(template.driver).toBe('prometheus')
+    expect(template.urlHint).toContain(':9104/metrics')
+    // the sibling is the one that speaks to a Prometheus server — the pair is the point
+    expect(findTemplate('mysql-exporter')!.driver).toBe('promql')
+  })
+
+  it('rates counters between two scrapes, and answers nothing on the first', () => {
+    const first = evalAt(template.mapping.queries!.expr, page(0))
+    expect(first.values).toEqual([])
+    const second = evalAt(template.mapping.queries!.expr, page(1), first.state, 1_020_000)
+    // 200 queries over 20s
+    expect(second.values).toEqual([{ value: 10, labels: {} }])
+  })
+
+  it('charts the share of reads that went to disk, since the grammar cannot write 1 - x', () => {
+    const first = evalAt(template.mapping.disk_read_ratio!.expr, page(0))
+    const second = evalAt(template.mapping.disk_read_ratio!.expr, page(1), first.state, 1_020_000)
+    // 250 of 1000 logical reads missed the pool
+    expect(second.values).toEqual([{ value: 25, labels: {} }])
+  })
+
+  it('counts every write command spelling and no read', () => {
+    const first = evalAt(template.mapping.writes!.expr, page(0))
+    const second = evalAt(template.mapping.writes!.expr, page(1), first.state, 1_020_000)
+    // 10 + 5 + 1 + 4 = 20 writes over 20s; the 100 selects are not among them
+    expect(second.values).toEqual([{ value: 1, labels: {} }])
+  })
+
+  it('reads connection pressure against the server own limit', () => {
+    expect(evalAt(template.mapping.connections_pct!.expr, page(0)).values).toEqual([{ value: 20, labels: {} }])
+  })
+
+  it('draws a gap, not zero lag, on a server that is not a replica', () => {
+    expect(evalAt(template.mapping.replication_lag!.expr, page(0)).values).toEqual([])
+  })
+
+  it('fails the collector verdict the moment one collector stops answering', () => {
+    expect(evalAt(template.mapping.collectors_ok!.expr, page(0)).values).toEqual([{ value: 1, labels: {} }])
+    const degraded = page(0).replace('mysql_exporter_collector_success{collector="collect.slave_status"} 1', 'mysql_exporter_collector_success{collector="collect.slave_status"} 0')
+    expect(evalAt(template.mapping.collectors_ok!.expr, degraded).values).toEqual([{ value: 0, labels: {} }])
+  })
+})
