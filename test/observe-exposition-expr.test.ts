@@ -119,3 +119,42 @@ describe('direct-scrape mapping validation', () => {
     for (const panel of t.panels) for (const s of panel.series) expect(keys.has(s.key)).toBe(true)
   })
 })
+
+describe('__name__ matchers', () => {
+  // an exporter whose counters gained `_total` in a later release
+  const oldJar = parseExposition(`
+keycloak_logins{realm="a"} 10
+keycloak_login_attempts{realm="a"} 50
+`)
+  const newJar = parseExposition(`
+keycloak_logins_total{realm="a"} 10
+keycloak_logins_created{realm="a"} 1700000000
+`)
+
+  it('reads a counter under either spelling with one expression', () => {
+    for (const samples of [oldJar, newJar]) {
+      const first = run('rate({__name__=~"keycloak_logins(_total)?"})', samples, null, 1_000)
+      expect(first.values).toEqual([])
+      const next = parseExposition(
+        samples === oldJar ? 'keycloak_logins{realm="a"} 40' : 'keycloak_logins_total{realm="a"} 40',
+      )
+      const second = run('rate({__name__=~"keycloak_logins(_total)?"})', next, first.state, 11_000)
+      // anchored: neither login_attempts nor the _created timestamp is read
+      expect(second.values[0]!.value).toBeCloseTo(3, 10)
+    }
+  })
+
+  it('combines with label matchers and collapses', () => {
+    expect(run('sum({__name__=~"keycloak_logins(_total)?",realm="a"})', newJar).values[0]!.value).toBe(10)
+    expect(run('count({__name__="keycloak_logins_total"})', newJar).values[0]!.value).toBe(1)
+  })
+
+  it('refuses a selector that could match every series', () => {
+    expect(() => parseExpositionExpr('{realm="a"}')).toThrow(/series name or a __name__/)
+    expect(() => parseExpositionExpr('rate({__name__!="x"})')).toThrow(/series name or a __name__/)
+  })
+
+  it('refuses mean() without a literal timer name', () => {
+    expect(() => parseExpositionExpr('mean({__name__=~"t(_x)?"})')).toThrow(/literal timer name/)
+  })
+})

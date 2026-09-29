@@ -1090,6 +1090,354 @@ const TEMPLATE_LIST: ObserveTemplate[] = [
     ]),
   },
 
+  // Keycloak splits at the Quarkus rewrite (17): the WildFly releases (11–16) publish
+  // no HTTP or login series of their own, so they are read through the community
+  // keycloak-metrics-spi instead — two templates, because one URL cannot be both pages.
+  {
+    id: 'keycloak',
+    name: 'Keycloak 17–26 (Quarkus)',
+    description:
+      'Keycloak\'s built-in /metrics page: request rate, 5xx ratio, token endpoint failures, logins and bad passwords, database pool pressure, cache hit ratios, heap and CPU. Scrapes Keycloak directly — no Prometheus server needed.',
+    category: 'application',
+    driver: 'prometheus',
+    requires:
+      'metrics-enabled=true (KC_METRICS_ENABLED); login counters also need event-metrics-user-enabled=true (26.1+). Served on the management port 9000 from 25, on the main port 8080 before it',
+    urlHint: 'http://<keycloak-host>:9000/metrics',
+    urlTemplate: 'http://<keycloak-host>:9000/metrics',
+    intervalSeconds: 30,
+    slo: { p95LatencyMs: 500, errorRatePct: 1, uptimePct: 99.9 },
+    mapping: {
+      // `uri="NOT_FOUND"` is every request no route matched — on a public Keycloak that is
+      // scanners asking for /.env, and it would drown both the rate and the error ratio
+      requests: m({ expr: 'rate(http_server_requests_seconds_count{uri!="NOT_FOUND"})', label: 'Requests/s', unit: 'ops' }),
+      errors: m({ expr: 'rate(http_server_requests_seconds_count{outcome="SERVER_ERROR"})', label: '5xx/s', unit: 'ops' }),
+      client_errors: m({
+        expr: 'rate(http_server_requests_seconds_count{outcome="CLIENT_ERROR",uri!="NOT_FOUND"})',
+        label: '4xx/s',
+        unit: 'ops',
+      }),
+      unrouted: m({ expr: 'rate(http_server_requests_seconds_count{uri="NOT_FOUND"})', label: 'Unrouted 404s/s', unit: 'ops' }),
+      error_ratio: m({
+        expr: 'ratio(rate(http_server_requests_seconds_count{outcome="SERVER_ERROR"}), rate(http_server_requests_seconds_count{uri!="NOT_FOUND"}))',
+        label: 'Error ratio',
+        unit: 'percent',
+      }),
+      latency: m({
+        expr: 'mean(http_server_requests_seconds{uri!="NOT_FOUND"}) * 1000',
+        label: 'Mean response time',
+        unit: 'ms',
+        description: 'Δ sum / Δ count between two scrapes — a mean, not a percentile',
+      }),
+      latency_max: m({ expr: 'max(http_server_requests_seconds_max) * 1000', label: 'Slowest request (recent)', unit: 'ms', agg: 'max' }),
+      // the management port serves this scrape, so it is not traffic
+      inflight: m({ expr: 'sum(http_server_active_requests{server_port!="9000"})', label: 'In-flight', unit: 'count' }),
+      token_requests: m({
+        expr: 'rate(http_server_requests_seconds_count{uri="/realms/{realm}/protocol/{protocol}/token"})',
+        label: 'Token requests/s',
+        unit: 'ops',
+      }),
+      token_errors: m({
+        expr: 'rate(http_server_requests_seconds_count{uri="/realms/{realm}/protocol/{protocol}/token",outcome!="SUCCESS"})',
+        label: 'Token failures/s',
+        unit: 'ops',
+      }),
+      password_valid: m({
+        expr: 'rate(keycloak_credentials_password_hashing_validations_total{outcome="valid"})',
+        label: 'Correct passwords/s',
+        unit: 'ops',
+      }),
+      password_invalid: m({
+        expr: 'rate(keycloak_credentials_password_hashing_validations_total{outcome="invalid"})',
+        label: 'Wrong passwords/s',
+        unit: 'ops',
+      }),
+      logins: m({ expr: 'rate(keycloak_user_events_total{event="login",error=""})', label: 'Logins/s', unit: 'ops' }),
+      login_failures: m({ expr: 'rate(keycloak_user_events_total{event="login",error!=""})', label: 'Failed logins/s', unit: 'ops' }),
+      // the MicroProfile-shaped base_* series exist under SmallRye (17–21) and Micrometer
+      // alike, where jvm_* only arrived with Micrometer; the CPU gauge gained a unit suffix
+      heap: m({ expr: 'base_memory_usedHeap_bytes', label: 'Heap used', unit: 'bytes' }),
+      heap_max: m({ expr: 'base_memory_maxHeap_bytes', label: 'Heap max', unit: 'bytes', agg: 'last' }),
+      memory: m({ expr: 'ratio(base_memory_usedHeap_bytes, base_memory_maxHeap_bytes)', label: 'Heap used %', unit: 'percent' }),
+      cpu: m({ expr: 'max({__name__=~"base_cpu_processCpuLoad(_percent)?"}) * 100', label: 'Process CPU', unit: 'percent' }),
+      threads: m({ expr: 'base_thread_count', label: 'Live threads', unit: 'count' }),
+      gc_rate: m({ expr: 'rate(base_gc_total)', label: 'GC runs/s', unit: 'ops' }),
+      db_active: m({ expr: 'sum({__name__=~"(vendor_)?agroal_active_count"})', label: 'DB connections in use', unit: 'count' }),
+      db_available: m({ expr: 'sum({__name__=~"(vendor_)?agroal_available_count"})', label: 'DB connections idle', unit: 'count' }),
+      db_awaiting: m({ expr: 'sum({__name__=~"(vendor_)?agroal_awaiting_count"})', label: 'Threads waiting for a connection', unit: 'count' }),
+      cache_users: m({ expr: 'avg(vendor_statistics_hit_ratio{cache="users"}) * 100', label: 'Users cache hit', unit: 'percent' }),
+      cache_realms: m({ expr: 'avg(vendor_statistics_hit_ratio{cache="realms"}) * 100', label: 'Realms cache hit', unit: 'percent' }),
+      cluster_size: m({ expr: 'max(vendor_cluster_size)', label: 'Cluster members', unit: 'count', agg: 'last' }),
+      worker_queue: m({ expr: 'sum(worker_pool_queue_size)', label: 'Queued tasks', unit: 'count' }),
+      uptime: m({ expr: 'process_uptime_seconds', label: 'Uptime', unit: 's', agg: 'last' }),
+    },
+    panels: flow([
+      {
+        id: 'traffic',
+        title: 'Requests',
+        description: 'Routed requests only. Unrouted 404s — scanners probing for files — are charted on their own.',
+        type: 'area',
+        series: [
+          { key: 'requests', label: 'all', color: 'primary' },
+          { key: 'client_errors', label: '4xx', color: 'amber' },
+          { key: 'errors', label: '5xx', color: 'red' },
+        ],
+        unit: 'ops',
+      },
+      {
+        id: 'error_ratio',
+        title: '5xx ratio',
+        type: 'line',
+        series: [{ key: 'error_ratio', color: 'red' }],
+        unit: 'percent',
+        min: 0,
+        thresholds: [
+          { value: 1, color: 'amber' },
+          { value: 5, color: 'red' },
+        ],
+      },
+      {
+        id: 'latency',
+        title: 'Response time',
+        type: 'line',
+        series: [
+          { key: 'latency', label: 'mean', color: 'violet' },
+          { key: 'latency_max', label: 'slowest', color: 'slate' },
+        ],
+        unit: 'ms',
+      },
+      {
+        id: 'token',
+        title: 'Token endpoint',
+        description: 'Every grant — password, code exchange, refresh, client credentials — lands here. Failures are mostly bad credentials or expired refresh tokens.',
+        type: 'line',
+        series: [
+          { key: 'token_requests', label: 'requests', color: 'primary' },
+          { key: 'token_errors', label: 'failed', color: 'red' },
+        ],
+        unit: 'ops',
+      },
+      {
+        id: 'logins',
+        title: 'Logins',
+        description: 'From user event metrics (26.1+, event-metrics-user-enabled). Empty on a release or config without them.',
+        type: 'area',
+        series: [
+          { key: 'logins', label: 'succeeded', color: 'emerald' },
+          { key: 'login_failures', label: 'failed', color: 'red' },
+        ],
+        unit: 'ops',
+      },
+      {
+        id: 'passwords',
+        title: 'Password checks',
+        description: 'Every password Keycloak hashed to compare. A climbing wrong-password rate is a brute-force attempt before it is anything else.',
+        type: 'line',
+        series: [
+          { key: 'password_valid', label: 'correct', color: 'emerald' },
+          { key: 'password_invalid', label: 'wrong', color: 'amber' },
+        ],
+        unit: 'ops',
+      },
+      {
+        id: 'db_pool',
+        title: 'Database pool',
+        description: 'Anything waiting for a connection means the pool (db-pool-max-size) is the bottleneck, not the database.',
+        type: 'area',
+        series: [
+          { key: 'db_active', label: 'in use', color: 'primary' },
+          { key: 'db_available', label: 'idle', color: 'slate' },
+          { key: 'db_awaiting', label: 'waiting', color: 'red' },
+        ],
+        unit: 'count',
+      },
+      {
+        id: 'cache',
+        title: 'Cache hit ratio',
+        description: 'Users and realms are read from the local cache; a low ratio sends every lookup to the database.',
+        type: 'line',
+        series: [
+          { key: 'cache_users', label: 'users', color: 'sky' },
+          { key: 'cache_realms', label: 'realms', color: 'violet' },
+        ],
+        unit: 'percent',
+        min: 0,
+        max: 100,
+      },
+      {
+        id: 'heap',
+        title: 'Heap',
+        type: 'area',
+        series: [
+          { key: 'heap', label: 'used', color: 'emerald' },
+          { key: 'heap_max', label: 'max', color: 'slate' },
+        ],
+        unit: 'bytes',
+      },
+      {
+        id: 'heap_pct',
+        title: 'Heap used',
+        type: 'gauge',
+        series: [{ key: 'memory', color: 'emerald' }],
+        unit: 'percent',
+        min: 0,
+        max: 100,
+        thresholds: PCT_THRESHOLDS,
+        w: 3,
+      },
+      {
+        id: 'cpu',
+        title: 'Process CPU',
+        type: 'gauge',
+        series: [{ key: 'cpu', color: 'emerald' }],
+        unit: 'percent',
+        min: 0,
+        max: 100,
+        thresholds: PCT_THRESHOLDS,
+        w: 3,
+      },
+      { id: 'unrouted', title: 'Unrouted 404s', type: 'bar', series: [{ key: 'unrouted', color: 'amber' }], unit: 'ops', w: 4, h: 6 },
+      { id: 'inflight', title: 'In-flight requests', type: 'line', series: [{ key: 'inflight', color: 'sky' }], unit: 'count', w: 4, h: 6 },
+      { id: 'worker_queue', title: 'Queued work', type: 'line', series: [{ key: 'worker_queue', color: 'amber' }], unit: 'count', w: 4, h: 6 },
+      { id: 'threads', title: 'Live threads', type: 'line', series: [{ key: 'threads', color: 'violet' }], unit: 'count', w: 4, h: 6 },
+      { id: 'gc', title: 'GC runs', type: 'bar', series: [{ key: 'gc_rate', color: 'amber' }], unit: 'ops', w: 4, h: 6 },
+      { id: 'cluster', title: 'Cluster members', type: 'stat', series: [{ key: 'cluster_size', color: 'primary' }], unit: 'count', w: 4, h: 6 },
+    ]),
+  },
+
+  {
+    id: 'keycloak-metrics-spi',
+    name: 'Keycloak 11–21 (metrics SPI)',
+    description:
+      'For Keycloak releases without useful built-in metrics, including every WildFly-based one: logins, failed logins, registrations, token refreshes, request rate, 5xx ratio and response time from the community keycloak-metrics-spi, plus JVM heap, CPU and GC.',
+    category: 'application',
+    driver: 'prometheus',
+    requires:
+      'the keycloak-metrics-spi jar in providers/ (deployments/ on WildFly), and the metrics-listener event listener on each realm for the login counters',
+    // WildFly (11–16) mounts everything under /auth; the Quarkus distribution does not.
+    // The page reports every realm whichever one is in the path.
+    urlHint: 'http://<keycloak-host>:8080/auth/realms/master/metrics',
+    urlTemplate: 'http://<keycloak-host>:8080/auth/realms/master/metrics',
+    intervalSeconds: 30,
+    slo: { p95LatencyMs: 500, errorRatePct: 1, uptimePct: 99.9 },
+    mapping: {
+      // the SPI's counters gained `_total` when it moved to simpleclient 0.10, so every
+      // counter is matched by name pattern: one mapping reads an old jar and a new one
+      requests: m({ expr: 'rate(keycloak_request_duration_count)', label: 'Requests/s', unit: 'ops' }),
+      errors: m({ expr: 'rate({__name__=~"keycloak_response_errors(_total)?",code=~"5.."})', label: '5xx/s', unit: 'ops' }),
+      client_errors: m({ expr: 'rate({__name__=~"keycloak_response_errors(_total)?",code=~"4.."})', label: '4xx/s', unit: 'ops' }),
+      error_ratio: m({
+        expr: 'ratio(rate({__name__=~"keycloak_response_errors(_total)?",code=~"5.."}), rate(keycloak_request_duration_count))',
+        label: 'Error ratio',
+        unit: 'percent',
+      }),
+      // the SPI's histogram is already in milliseconds
+      latency: m({
+        expr: 'mean(keycloak_request_duration)',
+        label: 'Mean response time',
+        unit: 'ms',
+        description: 'Δ sum / Δ count between two scrapes — a mean, not a percentile',
+      }),
+      logins: m({ expr: 'rate({__name__=~"keycloak_logins(_total)?"})', label: 'Logins/s', unit: 'ops' }),
+      login_failures: m({ expr: 'rate({__name__=~"keycloak_failed_login_attempts(_total)?"})', label: 'Failed logins/s', unit: 'ops' }),
+      client_logins: m({ expr: 'rate({__name__=~"keycloak_client_logins(_total)?"})', label: 'Client logins/s', unit: 'ops' }),
+      registrations: m({ expr: 'rate({__name__=~"keycloak_registrations(_total)?"})', label: 'Registrations/s', unit: 'ops' }),
+      refresh_tokens: m({ expr: 'rate({__name__=~"keycloak_refresh_tokens(_total)?"})', label: 'Token refreshes/s', unit: 'ops' }),
+      refresh_errors: m({ expr: 'rate({__name__=~"keycloak_refresh_tokens_errors(_total)?"})', label: 'Refresh failures/s', unit: 'ops' }),
+      code_to_token: m({ expr: 'rate({__name__=~"keycloak_code_to_tokens(_total)?"})', label: 'Code exchanges/s', unit: 'ops' }),
+      // simpleclient_hotspot, which the SPI registers
+      heap: m({ expr: 'sum(jvm_memory_bytes_used{area="heap"})', label: 'Heap used', unit: 'bytes' }),
+      heap_max: m({ expr: 'max(jvm_memory_bytes_max{area="heap"})', label: 'Heap max', unit: 'bytes', agg: 'last' }),
+      memory: m({
+        expr: 'ratio(sum(jvm_memory_bytes_used{area="heap"}), max(jvm_memory_bytes_max{area="heap"}))',
+        label: 'Heap used %',
+        unit: 'percent',
+      }),
+      cpu: m({
+        expr: 'rate(process_cpu_seconds_total) * 100',
+        label: 'Process CPU',
+        unit: 'percent',
+        description: 'CPU seconds per second — 100% is one full core, so a busy multi-core host reads above 100',
+      }),
+      threads: m({ expr: 'jvm_threads_current', label: 'Live threads', unit: 'count' }),
+      gc_pause: m({ expr: 'mean(jvm_gc_collection_seconds) * 1000', label: 'Mean GC pause', unit: 'ms' }),
+    },
+    panels: flow([
+      {
+        id: 'logins',
+        title: 'Logins',
+        description: 'Needs the metrics-listener event listener on the realm — empty until it is enabled.',
+        type: 'area',
+        series: [
+          { key: 'logins', label: 'succeeded', color: 'emerald' },
+          { key: 'login_failures', label: 'failed', color: 'red' },
+          { key: 'client_logins', label: 'client', color: 'sky' },
+        ],
+        unit: 'ops',
+      },
+      {
+        id: 'tokens',
+        title: 'Tokens',
+        type: 'line',
+        series: [
+          { key: 'code_to_token', label: 'code exchanges', color: 'primary' },
+          { key: 'refresh_tokens', label: 'refreshes', color: 'violet' },
+          { key: 'refresh_errors', label: 'refresh failures', color: 'red' },
+        ],
+        unit: 'ops',
+      },
+      {
+        id: 'traffic',
+        title: 'Requests',
+        type: 'area',
+        series: [
+          { key: 'requests', label: 'all', color: 'primary' },
+          { key: 'client_errors', label: '4xx', color: 'amber' },
+          { key: 'errors', label: '5xx', color: 'red' },
+        ],
+        unit: 'ops',
+      },
+      {
+        id: 'error_ratio',
+        title: '5xx ratio',
+        type: 'line',
+        series: [{ key: 'error_ratio', color: 'red' }],
+        unit: 'percent',
+        min: 0,
+        thresholds: [
+          { value: 1, color: 'amber' },
+          { value: 5, color: 'red' },
+        ],
+      },
+      { id: 'latency', title: 'Response time', type: 'line', series: [{ key: 'latency', label: 'mean', color: 'violet' }], unit: 'ms' },
+      {
+        id: 'heap',
+        title: 'Heap',
+        type: 'area',
+        series: [
+          { key: 'heap', label: 'used', color: 'emerald' },
+          { key: 'heap_max', label: 'max', color: 'slate' },
+        ],
+        unit: 'bytes',
+      },
+      {
+        id: 'heap_pct',
+        title: 'Heap used',
+        type: 'gauge',
+        series: [{ key: 'memory', color: 'emerald' }],
+        unit: 'percent',
+        min: 0,
+        max: 100,
+        thresholds: PCT_THRESHOLDS,
+        w: 4,
+        h: 6,
+      },
+      { id: 'cpu', title: 'Process CPU', type: 'line', series: [{ key: 'cpu', color: 'sky' }], unit: 'percent', min: 0, w: 4, h: 6 },
+      { id: 'registrations', title: 'Registrations', type: 'bar', series: [{ key: 'registrations', color: 'emerald' }], unit: 'ops', w: 4, h: 6 },
+      { id: 'threads', title: 'Live threads', type: 'line', series: [{ key: 'threads', color: 'violet' }], unit: 'count', w: 6, h: 6 },
+      { id: 'gc', title: 'GC pauses', type: 'bar', series: [{ key: 'gc_pause', label: 'mean pause', color: 'amber' }], unit: 'ms', w: 6, h: 6 },
+    ]),
+  },
+
   {
     id: 'kubernetes-workload',
     name: 'Kubernetes workload (cAdvisor + kube-state)',

@@ -14,6 +14,9 @@ import type { PromSample } from './prometheus.js'
  * stops there:
  *
  *   name{label="v",l2=~"re"}      filter label sets (one point each)
+ *   {__name__=~"a(_total)?"}      match the series NAME, the PromQL way — for an
+ *                                 exporter whose counters gained `_total` in a
+ *                                 later release, so one mapping reads both
  *   sum|avg|min|max|count(sel)    collapse the matched label sets into one point
  *   rate(sel)                     per-second increase since the previous scrape
  *   mean(base{sel})               Δ base_sum / Δ base_count — mean of a timer
@@ -130,8 +133,9 @@ function parseString(c: Cursor): string {
 }
 
 function parseSelector(c: Cursor): Selector {
-  const name = c.match(NAME_RE)
-  if (!name) c.fail('expected a series name')
+  // `{__name__=~"…"}` stands in for the name, so a selector may open on the brace
+  const name = c.peek() === '{' ? '' : c.match(NAME_RE)
+  if (name == null) c.fail('expected a series name')
   const matchers: Matcher[] = []
   if (c.eat('{')) {
     while (!c.eat('}')) {
@@ -156,12 +160,17 @@ function parseSelector(c: Cursor): Selector {
       }
     }
   }
+  // a nameless selector with no positive name matcher would match every series on the page
+  if (!name && !matchers.some((m) => m.label === '__name__' && (m.op === '=' || m.op === '=~'))) {
+    c.fail('a selector needs a series name or a __name__="…" / __name__=~"…" matcher')
+  }
   return { name, matchers }
 }
 
 function parseNode(c: Cursor, depth: number): ExpositionNode {
   if (depth > MAX_DEPTH) c.fail('expression nested too deeply')
   const start = c.pos
+  if (c.peek() === '{') return { kind: 'select', sel: parseSelector(c) }
   const word = c.match(NAME_RE)
   if (!word) c.fail('expected a series name or a function')
   if (c.peek() !== '(') {
@@ -178,7 +187,12 @@ function parseNode(c: Cursor, depth: number): ExpositionNode {
   } else if (word === 'rate') {
     node = { kind: 'rate', sel: parseSelector(c) }
   } else if (word === 'mean') {
-    node = { kind: 'mean', sel: parseSelector(c) }
+    const sel = parseSelector(c)
+    // mean() reads `<name>_sum` and `<name>_count`, so it needs the literal base name
+    if (!sel.name || sel.matchers.some((m) => m.label === '__name__')) {
+      c.fail('mean() needs a literal timer name, not a __name__ matcher')
+    }
+    node = { kind: 'mean', sel }
   } else if ((EXPOSITION_AGGS as readonly string[]).includes(word)) {
     node = { kind: 'collapse', fn: word as CollapseFn, sel: parseSelector(c) }
   } else {
@@ -217,9 +231,9 @@ export function needsCounterState(parsed: ParsedExposition): boolean {
 // ---- evaluation -------------------------------------------------------------------------
 
 function matches(sample: PromSample, sel: Selector, name = sel.name): boolean {
-  if (sample.name !== name) return false
+  if (name && sample.name !== name) return false
   for (const m of sel.matchers) {
-    const v = sample.labels[m.label] ?? ''
+    const v = m.label === '__name__' ? sample.name : (sample.labels[m.label] ?? '')
     switch (m.op) {
       case '=':
         if (v !== m.value) return false

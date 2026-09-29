@@ -279,3 +279,73 @@ pg_settings_max_connections 200
     }
   })
 })
+
+describe('keycloak templates', () => {
+  const evalAt = (expr: string, page: string, prev: Parameters<typeof evaluateExposition>[3] = null, now = 1_000_000) =>
+    evaluateExposition(parseExpositionExpr(expr), parseExposition(page), now, prev)
+
+  // shaped like a real Keycloak 26 page: simpleclient-style trailing commas, scanner 404s
+  const kc26 = (ok: number, fail: number, notFound: number, wrongPw: number) => `
+http_server_requests_seconds_count{method="GET",outcome="SUCCESS",status="200",uri="/realms/{realm}/protocol/{protocol}/auth",} ${ok}
+http_server_requests_seconds_count{method="POST",outcome="SERVER_ERROR",status="500",uri="/admin/realms/{realm}/users",} ${fail}
+http_server_requests_seconds_count{method="GET",outcome="CLIENT_ERROR",status="404",uri="NOT_FOUND",} ${notFound}
+keycloak_credentials_password_hashing_validations_total{algorithm="argon2",outcome="invalid",realm="master",} ${wrongPw}
+base_memory_usedHeap_bytes 2.0E8
+base_memory_maxHeap_bytes 8.0E8
+base_cpu_processCpuLoad 0.45
+agroal_awaiting_count{datasource="default",} 2.0
+vendor_statistics_hit_ratio{cache="users",cache_manager="keycloak",node="n1",} 0.98
+http_server_active_requests{server_port="9000",url_scheme="http",} 1.0
+http_server_active_requests{server_port="8080",url_scheme="http",} 3.0
+`
+
+  it('keeps scanner 404s out of the request rate and the error ratio', () => {
+    const t = findTemplate('keycloak')!
+    const expr = t.mapping.error_ratio!.expr
+    const first = evalAt(expr, kc26(100, 0, 1000, 0))
+    // 90 routed requests and 10 failures later, plus 5000 probes for /.env
+    const second = evalAt(expr, kc26(190, 10, 6000, 0), first.state, 1_060_000)
+    expect(second.values[0]!.value).toBeCloseTo(10, 10)
+  })
+
+  it('reads the MicroProfile-shaped JVM gauges and the pool', () => {
+    const t = findTemplate('keycloak')!
+    const page = kc26(1, 0, 0, 0)
+    expect(evalAt(t.mapping.memory!.expr, page).values[0]!.value).toBeCloseTo(25, 10)
+    expect(evalAt(t.mapping.cpu!.expr, page).values[0]!.value).toBeCloseTo(45, 10)
+    expect(evalAt(t.mapping.cpu!.expr, 'base_cpu_processCpuLoad_percent 0.2').values[0]!.value).toBeCloseTo(20, 10)
+    expect(evalAt(t.mapping.db_awaiting!.expr, page).values[0]!.value).toBe(2)
+    expect(evalAt(t.mapping.cache_users!.expr, page).values[0]!.value).toBeCloseTo(98, 10)
+    // the management port serving this scrape is not traffic
+    expect(evalAt(t.mapping.inflight!.expr, page).values[0]!.value).toBe(3)
+  })
+
+  it('reads the metrics SPI under both counter spellings', () => {
+    const t = findTemplate('keycloak-metrics-spi')!
+    expect(t.urlTemplate).toContain('/auth/realms/')
+    const page = (suffix: string, logins: number, e500: number, reqs: number) => `
+keycloak_logins${suffix}{realm="master",provider="keycloak",client_id="account",} ${logins}
+keycloak_login_attempts${suffix}{realm="master",provider="keycloak",client_id="account",} 999
+keycloak_response_errors${suffix}{code="500",method="GET",resource="realms",} ${e500}
+keycloak_response_errors${suffix}{code="401",method="POST",resource="realms",} 7
+keycloak_request_duration_count{method="GET",} ${reqs}
+keycloak_request_duration_sum{method="GET",} ${reqs * 40}
+`
+    for (const suffix of ['', '_total']) {
+      const logins = parseExpositionExpr(t.mapping.logins!.expr)
+      const a = evaluateExposition(logins, parseExposition(page(suffix, 10, 0, 100)), 1_000_000, null)
+      const b = evaluateExposition(logins, parseExposition(page(suffix, 70, 0, 100)), 1_060_000, a.state)
+      expect(b.values[0]!.value).toBeCloseTo(1, 10)
+
+      const ratio = parseExpositionExpr(t.mapping.error_ratio!.expr)
+      const c = evaluateExposition(ratio, parseExposition(page(suffix, 0, 0, 100)), 1_000_000, null)
+      const d = evaluateExposition(ratio, parseExposition(page(suffix, 0, 5, 200)), 1_060_000, c.state)
+      expect(d.values[0]!.value).toBeCloseTo(5, 10)
+    }
+    // already milliseconds: no scaling
+    const lat = parseExpositionExpr(t.mapping.latency!.expr)
+    const e = evaluateExposition(lat, parseExposition(page('', 0, 0, 100)), 1_000_000, null)
+    const f = evaluateExposition(lat, parseExposition(page('', 0, 0, 200)), 1_060_000, e.state)
+    expect(f.values[0]!.value).toBeCloseTo(40, 10)
+  })
+})
