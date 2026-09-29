@@ -349,3 +349,56 @@ keycloak_request_duration_sum{method="GET",} ${reqs * 40}
     expect(f.values[0]!.value).toBeCloseTo(40, 10)
   })
 })
+
+describe('keycloak wildfly template', () => {
+  // lifted from a real Keycloak 11 management /metrics page; `n` scales the counters
+  const page = (n: number) => `
+base_cpu_processCpuLoad 0.0033894944009871327
+base_memory_maxHeap_bytes 5.35298048E8
+base_memory_usedHeap_bytes 2.0856092E8
+base_gc_total{name="PS MarkSweep1"} 6.0
+base_gc_total{name="PS Scavenge1"} ${15873 + n}
+base_gc_time_total_seconds{name="PS Scavenge1"} ${126.201 + n * 0.006}
+base_thread_count 78.0
+wildfly_undertow_request_count_total{deployment="keycloak-server.war",servlet="Keycloak REST Interface",subdeployment="keycloak-server.war",microprofile_scope="vendor"} ${1892989 + n}
+wildfly_undertow_request_count_total{http_listener="default",server="default-server",microprofile_scope="vendor"} ${2695551 + n}
+wildfly_undertow_request_count_total{https_listener="https",server="default-server",microprofile_scope="vendor"} 0.0
+wildfly_undertow_error_count_total{http_listener="default",server="default-server",microprofile_scope="vendor"} ${321 + n / 100}
+wildfly_undertow_processing_time_total_seconds{http_listener="default",server="default-server",microprofile_scope="vendor"} ${48608.4 + n * 0.02}
+wildfly_datasources_pool_in_use_count{data_source="KeycloakDS",microprofile_scope="vendor"} 3.0
+wildfly_datasources_pool_in_use_count{data_source="ExampleDS",microprofile_scope="vendor"} 9.0
+wildfly_datasources_pool_wait_count{data_source="KeycloakDS",microprofile_scope="vendor"} ${121 + n / 1000}
+`
+  const t = findTemplate('keycloak-wildfly')!
+  const twoScrapes = (key: string, dn = 600) => {
+    const p = parseExpositionExpr(t.mapping[key]!.expr)
+    const a = evaluateExposition(p, parseExposition(page(0)), 1_000_000, null)
+    return evaluateExposition(p, parseExposition(page(dn)), 1_060_000, a.state).values
+  }
+
+  it('points at the management port', () => {
+    expect(t.urlTemplate).toBe('http://<keycloak-host>:9990/metrics')
+  })
+
+  it('counts each request once, not once per listener and again per servlet', () => {
+    // 600 requests in 60s
+    expect(twoScrapes('requests')[0]!.value).toBeCloseTo(10, 10)
+    expect(twoScrapes('error_ratio')[0]!.value).toBeCloseTo(1, 10)
+  })
+
+  it('reads processing time as a mean in milliseconds', () => {
+    // 12 seconds of processing over 600 requests = 20ms each
+    expect(twoScrapes('latency')[0]!.value).toBeCloseTo(20, 10)
+  })
+
+  it('reads the KeycloakDS pool and not the demo datasource', () => {
+    const values = evaluateExposition(parseExpositionExpr(t.mapping.db_in_use!.expr), parseExposition(page(0)), 1_000_000, null).values
+    expect(values[0]!.value).toBe(3)
+    expect(twoScrapes('db_waits', 6000)[0]!.value).toBeCloseTo(0.1, 10)
+  })
+
+  it('reads GC as the share of wall-clock time spent collecting', () => {
+    // 3.6s of GC in 60s = 6%
+    expect(twoScrapes('gc_time')[0]!.value).toBeCloseTo(6, 10)
+  })
+})

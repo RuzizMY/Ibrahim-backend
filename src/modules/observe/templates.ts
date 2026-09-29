@@ -1090,9 +1090,10 @@ const TEMPLATE_LIST: ObserveTemplate[] = [
     ]),
   },
 
-  // Keycloak splits at the Quarkus rewrite (17): the WildFly releases (11–16) publish
-  // no HTTP or login series of their own, so they are read through the community
-  // keycloak-metrics-spi instead — two templates, because one URL cannot be both pages.
+  // Keycloak splits at the Quarkus rewrite (17). The WildFly releases (11–16) publish
+  // server-level series on the management port (`keycloak-wildfly`) but nothing about
+  // logins; those need the community keycloak-metrics-spi, a different URL again — so
+  // three templates, because one monitored service scrapes one page.
   {
     id: 'keycloak',
     name: 'Keycloak 17–26 (Quarkus)',
@@ -1305,8 +1306,205 @@ const TEMPLATE_LIST: ObserveTemplate[] = [
   },
 
   {
+    id: 'keycloak-wildfly',
+    name: 'Keycloak 11–16 (WildFly)',
+    description:
+      'WildFly\'s own /metrics page on the management port — nothing to install. Request rate, 5xx ratio, mean processing time, the KeycloakDS connection pool (waits, timeouts, failures), transactions, I/O workers, heap, CPU and GC.',
+    category: 'application',
+    driver: 'prometheus',
+    requires:
+      'the management interface reachable from the platform (-Djboss.bind.address.management=0.0.0.0); a 401 means the metrics subsystem has security-enabled=true',
+    urlHint: 'http://<keycloak-host>:9990/metrics',
+    urlTemplate: 'http://<keycloak-host>:9990/metrics',
+    intervalSeconds: 30,
+    slo: { p95LatencyMs: 500, errorRatePct: 1, uptimePct: 99.9 },
+    mapping: {
+      // listener-level series carry `server`; the per-servlet ones carry `deployment`
+      // instead and would count the same request twice
+      requests: m({ expr: 'rate(wildfly_undertow_request_count_total{server="default-server"})', label: 'Requests/s', unit: 'ops' }),
+      errors: m({ expr: 'rate(wildfly_undertow_error_count_total)', label: '5xx/s', unit: 'ops' }),
+      error_ratio: m({
+        expr: 'ratio(rate(wildfly_undertow_error_count_total), rate(wildfly_undertow_request_count_total{server="default-server"}))',
+        label: 'Error ratio',
+        unit: 'percent',
+      }),
+      // WildFly publishes a processing-time total, not a timer, so the mean is
+      // Δ seconds / Δ requests: ratio() yields 100× that, and × 10 lands on ms
+      latency: m({
+        expr: 'ratio(rate(wildfly_undertow_processing_time_total_seconds), rate(wildfly_undertow_request_count_total{server="default-server"})) * 10',
+        label: 'Mean processing time',
+        unit: 'ms',
+        description: 'Δ processing seconds / Δ requests between two scrapes — a mean, not a percentile',
+      }),
+      inflight: m({ expr: 'sum(wildfly_request_controller_active_requests)', label: 'In-flight', unit: 'count' }),
+      bytes_sent: m({ expr: 'rate(wildfly_undertow_bytes_sent_total_bytes)', label: 'Sent/s', unit: 'bytes' }),
+      bytes_received: m({ expr: 'rate(wildfly_undertow_bytes_received_total_bytes)', label: 'Received/s', unit: 'bytes' }),
+      // KeycloakDS is the datasource name every Keycloak standalone*.xml ships; ExampleDS is WildFly's demo H2
+      db_in_use: m({ expr: 'sum(wildfly_datasources_pool_in_use_count{data_source="KeycloakDS"})', label: 'DB connections in use', unit: 'count' }),
+      db_idle: m({ expr: 'sum(wildfly_datasources_pool_idle_count{data_source="KeycloakDS"})', label: 'DB connections idle', unit: 'count' }),
+      db_available: m({
+        expr: 'sum(wildfly_datasources_pool_available_count{data_source="KeycloakDS"})',
+        label: 'DB connections available',
+        unit: 'count',
+      }),
+      // these are declared gauges but only ever grow, so they read as counters
+      db_waits: m({ expr: 'rate(wildfly_datasources_pool_wait_count{data_source="KeycloakDS"})', label: 'Waited for a connection/s', unit: 'ops' }),
+      db_timeouts: m({ expr: 'rate(wildfly_datasources_pool_timed_out{data_source="KeycloakDS"})', label: 'Connection timeouts/s', unit: 'ops' }),
+      db_failures: m({
+        expr: 'rate(wildfly_datasources_pool_blocking_failure_count{data_source="KeycloakDS"})',
+        label: 'Connection failures/s',
+        unit: 'ops',
+      }),
+      tx_committed: m({ expr: 'rate(wildfly_transactions_number_of_committed_transactions_total)', label: 'Commits/s', unit: 'ops' }),
+      tx_rolled_back: m({ expr: 'rate(wildfly_transactions_number_of_aborted_transactions_total)', label: 'Rollbacks/s', unit: 'ops' }),
+      tx_timed_out: m({ expr: 'rate(wildfly_transactions_number_of_timed_out_transactions_total)', label: 'Timed-out transactions/s', unit: 'ops' }),
+      io_busy: m({ expr: 'sum(wildfly_io_busy_task_thread_count)', label: 'Busy worker threads', unit: 'count' }),
+      io_max: m({ expr: 'sum(wildfly_io_max_pool_size)', label: 'Worker thread limit', unit: 'count', agg: 'last' }),
+      io_queue: m({ expr: 'sum(wildfly_io_queue_size)', label: 'Queued tasks', unit: 'count' }),
+      heap: m({ expr: 'base_memory_usedHeap_bytes', label: 'Heap used', unit: 'bytes' }),
+      heap_max: m({ expr: 'base_memory_maxHeap_bytes', label: 'Heap max', unit: 'bytes', agg: 'last' }),
+      memory: m({ expr: 'ratio(base_memory_usedHeap_bytes, base_memory_maxHeap_bytes)', label: 'Heap used %', unit: 'percent' }),
+      cpu: m({ expr: 'max({__name__=~"base_cpu_processCpuLoad(_percent)?"}) * 100', label: 'Process CPU', unit: 'percent' }),
+      threads: m({ expr: 'base_thread_count', label: 'Live threads', unit: 'count' }),
+      gc_rate: m({ expr: 'rate(base_gc_total)', label: 'GC runs/s', unit: 'ops' }),
+      // seconds of GC per second of wall clock — the share of time the JVM was collecting
+      gc_time: m({ expr: 'rate(base_gc_time_total_seconds) * 100', label: 'Time in GC', unit: 'percent' }),
+      uptime: m({ expr: 'base_jvm_uptime_seconds', label: 'Uptime', unit: 's', agg: 'last' }),
+    },
+    panels: flow([
+      {
+        id: 'traffic',
+        title: 'Requests',
+        type: 'area',
+        series: [
+          { key: 'requests', label: 'all', color: 'primary' },
+          { key: 'errors', label: '5xx', color: 'red' },
+        ],
+        unit: 'ops',
+      },
+      {
+        id: 'error_ratio',
+        title: '5xx ratio',
+        type: 'line',
+        series: [{ key: 'error_ratio', color: 'red' }],
+        unit: 'percent',
+        min: 0,
+        thresholds: [
+          { value: 1, color: 'amber' },
+          { value: 5, color: 'red' },
+        ],
+      },
+      { id: 'latency', title: 'Processing time', type: 'line', series: [{ key: 'latency', label: 'mean', color: 'violet' }], unit: 'ms' },
+      {
+        id: 'db_pool',
+        title: 'KeycloakDS pool',
+        description: 'Connections in use against those still available. When available reaches zero, requests queue for a connection.',
+        type: 'area',
+        series: [
+          { key: 'db_in_use', label: 'in use', color: 'primary' },
+          { key: 'db_idle', label: 'idle', color: 'slate' },
+          { key: 'db_available', label: 'available', color: 'emerald' },
+        ],
+        unit: 'count',
+      },
+      {
+        id: 'db_pressure',
+        title: 'Pool pressure',
+        description: 'Any timeout or failure here is a login that waited on the database and gave up.',
+        type: 'bar',
+        series: [
+          { key: 'db_waits', label: 'waited', color: 'amber' },
+          { key: 'db_timeouts', label: 'timed out', color: 'red' },
+          { key: 'db_failures', label: 'failed', color: 'pink' },
+        ],
+        unit: 'ops',
+      },
+      {
+        id: 'transactions',
+        title: 'Transactions',
+        type: 'line',
+        series: [
+          { key: 'tx_committed', label: 'committed', color: 'emerald' },
+          { key: 'tx_rolled_back', label: 'rolled back', color: 'amber' },
+          { key: 'tx_timed_out', label: 'timed out', color: 'red' },
+        ],
+        unit: 'ops',
+      },
+      {
+        id: 'heap',
+        title: 'Heap',
+        type: 'area',
+        series: [
+          { key: 'heap', label: 'used', color: 'emerald' },
+          { key: 'heap_max', label: 'max', color: 'slate' },
+        ],
+        unit: 'bytes',
+      },
+      {
+        id: 'heap_pct',
+        title: 'Heap used',
+        type: 'gauge',
+        series: [{ key: 'memory', color: 'emerald' }],
+        unit: 'percent',
+        min: 0,
+        max: 100,
+        thresholds: PCT_THRESHOLDS,
+        w: 3,
+      },
+      {
+        id: 'cpu',
+        title: 'Process CPU',
+        type: 'gauge',
+        series: [{ key: 'cpu', color: 'emerald' }],
+        unit: 'percent',
+        min: 0,
+        max: 100,
+        thresholds: PCT_THRESHOLDS,
+        w: 3,
+      },
+      {
+        id: 'workers',
+        title: 'I/O workers',
+        type: 'line',
+        series: [
+          { key: 'io_busy', label: 'busy', color: 'primary' },
+          { key: 'io_max', label: 'limit', color: 'slate' },
+          { key: 'io_queue', label: 'queued', color: 'red' },
+        ],
+        unit: 'count',
+        w: 4,
+        h: 6,
+      },
+      {
+        id: 'gc',
+        title: 'GC',
+        type: 'line',
+        series: [{ key: 'gc_time', label: 'time in GC', color: 'amber' }],
+        unit: 'percent',
+        min: 0,
+        w: 4,
+        h: 6,
+      },
+      { id: 'inflight', title: 'In-flight requests', type: 'line', series: [{ key: 'inflight', color: 'sky' }], unit: 'count', w: 4, h: 6 },
+      {
+        id: 'bandwidth',
+        title: 'Bandwidth',
+        type: 'area',
+        series: [
+          { key: 'bytes_sent', label: 'sent', color: 'primary' },
+          { key: 'bytes_received', label: 'received', color: 'violet' },
+        ],
+        unit: 'bytes',
+        w: 8,
+        h: 6,
+      },
+      { id: 'threads', title: 'Live threads', type: 'line', series: [{ key: 'threads', color: 'violet' }], unit: 'count', w: 4, h: 6 },
+    ]),
+  },
+
+  {
     id: 'keycloak-metrics-spi',
-    name: 'Keycloak 11–21 (metrics SPI)',
+    name: 'Keycloak 11–21 (metrics SPI plugin)',
     description:
       'For Keycloak releases without useful built-in metrics, including every WildFly-based one: logins, failed logins, registrations, token refreshes, request rate, 5xx ratio and response time from the community keycloak-metrics-spi, plus JVM heap, CPU and GC.',
     category: 'application',
