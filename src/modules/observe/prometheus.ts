@@ -120,3 +120,63 @@ export function parseInstantQuery(body: unknown): PromSample[] {
   }
   return out
 }
+
+// ---- metadata (`# HELP` / `# TYPE`) --------------------------------------------------
+
+export type PromMetricType = 'counter' | 'gauge' | 'histogram' | 'summary' | 'untyped'
+
+export interface PromMeta {
+  help: string | null
+  type: PromMetricType
+}
+
+const META_RE = /^#\s+(HELP|TYPE)\s+([a-zA-Z_:][a-zA-Z0-9_:]*)\s*(.*)$/
+const PROM_TYPES: readonly string[] = ['counter', 'gauge', 'histogram', 'summary', 'untyped']
+
+/**
+ * The `# HELP` / `# TYPE` lines `parseExposition` skips. Kept as a SECOND pass over
+ * the same text rather than folded into the parser, because the scheduled scrape runs
+ * this text every interval and needs none of it — only the metric browser does.
+ *
+ * A histogram and a summary declare their type once, on the BASE name, while the
+ * series on the page are `<base>_bucket` / `_sum` / `_count`; `metaFor` resolves that
+ * rather than reporting every one of them as untyped.
+ */
+export function parseExpositionMeta(text: string): Map<string, PromMeta> {
+  const out = new Map<string, PromMeta>()
+  const entry = (name: string): PromMeta => {
+    const existing = out.get(name)
+    if (existing) return existing
+    const fresh: PromMeta = { help: null, type: 'untyped' }
+    out.set(name, fresh)
+    return fresh
+  }
+  for (const line of text.split('\n')) {
+    const trimmed = line.trim()
+    if (!trimmed.startsWith('#')) continue
+    const m = META_RE.exec(trimmed)
+    if (!m) continue
+    const [, kind, name, rest] = m
+    if (kind === 'HELP') {
+      // an exporter may emit `# HELP name` with nothing after it (Keycloak does)
+      const help = rest!.trim()
+      entry(name!).help = help.length ? help.replace(/\\(["\\n])/g, (_s, c) => (c === 'n' ? '\n' : c)) : null
+    } else {
+      const type = rest!.trim().toLowerCase()
+      entry(name!).type = (PROM_TYPES.includes(type) ? type : 'untyped') as PromMetricType
+    }
+  }
+  return out
+}
+
+/** Metadata for a series name, falling back to the base name of a histogram/summary part. */
+export function metaFor(meta: Map<string, PromMeta>, name: string): PromMeta | null {
+  const direct = meta.get(name)
+  if (direct) return direct
+  for (const suffix of ['_bucket', '_sum', '_count', '_total']) {
+    if (!name.endsWith(suffix)) continue
+    const base = meta.get(name.slice(0, -suffix.length))
+    if (base) return base
+  }
+  return null
+}

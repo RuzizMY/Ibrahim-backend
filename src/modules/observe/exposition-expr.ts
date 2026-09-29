@@ -350,3 +350,25 @@ export function evaluateExposition(
   }
   return { values, state: stateful ? { t: now, v: ctx.next } : null }
 }
+
+/**
+ * Does the page carry the series this expression reads, whether or not it can be
+ * evaluated yet? A connection test sees one scrape, so a `rate()` has no value to
+ * show — this tells "the counter is there, the rate comes on the next scrape" apart
+ * from "this expression names nothing on the page". A ratio is judged by its
+ * denominator: a numerator like 5xx responses is legitimately absent until the
+ * first one happens.
+ */
+export function expositionSeriesPresent(parsed: ParsedExposition, samples: PromSample[]): boolean {
+  const walk = (n: ExpositionNode): boolean => {
+    switch (n.kind) {
+      case 'ratio':
+        return walk(n.den)
+      case 'mean':
+        return samples.some((s) => matches(s, n.sel, `${n.sel.name}_count`))
+      default:
+        return samples.some((s) => matches(s, n.sel))
+    }
+  }
+  return walk(parsed.node)
+}

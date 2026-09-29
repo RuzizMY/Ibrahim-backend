@@ -16,6 +16,7 @@ import {
   normalizeDashboard,
   normalizeMapping,
   patchServiceSchema,
+  scrapeSchema,
   summaryQuerySchema,
   unmappedPanelKeys,
   EMPTY_DASHBOARD,
@@ -37,6 +38,8 @@ import {
   uniqueServiceSlug,
   type MonitoredServiceRow,
 } from './service.js'
+import { BROWSABLE_DRIVERS, browseTarget, evaluateExpr } from './browse.js'
+import { TESTABLE_DRIVERS, testScrape } from './test-scrape.js'
 import {
   OBSERVE_TEMPLATES,
   defaultDashboardForScrape,
@@ -49,6 +52,12 @@ import {
 const listQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(MAX_LIMIT).default(DEFAULT_LIMIT),
   cursor: z.string().optional(),
+})
+
+/** The browser's target, without a mapping — there is nothing mapped yet. */
+const browseBodySchema = z.object({
+  scrape: z.record(z.string(), z.unknown()),
+  serviceId: z.string().uuid().optional(),
 })
 
 const serialize = (row: MonitoredServiceRow) => ({
@@ -126,6 +135,68 @@ export async function observeRoutes(app: FastifyInstance): Promise<void> {
       .limit(query.limit + 1)
     const page = toPage(rows, query.limit)
     return { items: page.items.map(serialize), nextCursor: page.nextCursor }
+  })
+
+  /**
+   * Test connection: one scrape of the form's target with nothing stored. Editor-gated
+   * like create, since it makes the SERVER fetch a URL. `serviceId` lets an edit test
+   * against the credential already vaulted when the form leaves the secret blank.
+   */
+  app.post('/services/test', { preHandler: write }, async (req) => {
+    const body = z
+      .object({ scrape: scrapeSchema, serviceId: z.string().uuid().optional() })
+      .parse(req.body)
+    if (!(TESTABLE_DRIVERS as readonly string[]).includes(body.scrape.type)) {
+      throw errors.badRequest('test_unsupported', `A ${body.scrape.type} service reads the platform's own store — there is no target to test`)
+    }
+    // ownership check before a vaulted credential is read on the caller's behalf
+    if (body.serviceId) await loadService(req.workspaceId!, body.serviceId)
+    if (body.scrape.type === 'elasticsearch') await assertScrapeSource(req.workspaceId!, body.scrape.sourceId)
+    const split = splitScrapeSecrets(body.scrape)
+    return testScrape(
+      { workspaceId: req.workspaceId!, serviceId: body.serviceId ?? '', secrets: split.secrets },
+      split.scrape,
+    )
+  })
+
+  /**
+   * The metric browser: read the target's catalog so a mapping can be assembled from
+   * what is on the page rather than typed from memory. Editor-gated and SSRF-guarded
+   * like `/test` — same reason, it makes the SERVER fetch a URL — and stores nothing.
+   *
+   * `scrape.mapping` is required by the schema and irrelevant here (there is nothing
+   * to map yet), so the body takes the target fields and a placeholder mapping is
+   * filled in before validation.
+   */
+  app.post('/services/browse', { preHandler: write }, async (req) => {
+    const body = browseBodySchema.parse(req.body)
+    const scrape = scrapeSchema.parse({ ...body.scrape, mapping: { placeholder: 'placeholder' } })
+    if (!(BROWSABLE_DRIVERS as readonly string[]).includes(scrape.type)) {
+      throw errors.badRequest('browse_unsupported', `A ${scrape.type} service has no metrics page to browse`)
+    }
+    if (body.serviceId) await loadService(req.workspaceId!, body.serviceId)
+    const split = splitScrapeSecrets(scrape)
+    return browseTarget(
+      { workspaceId: req.workspaceId!, serviceId: body.serviceId ?? '', secrets: split.secrets },
+      split.scrape,
+    )
+  })
+
+  /** Evaluate ONE expression against the target right now — the metric browser's
+   * "does this read anything" button, per row, with nothing stored. */
+  app.post('/services/evaluate', { preHandler: write }, async (req) => {
+    const body = browseBodySchema.extend({ expr: z.string().min(1).max(4000) }).parse(req.body)
+    const scrape = scrapeSchema.parse({ ...body.scrape, mapping: { placeholder: 'placeholder' } })
+    if (!(BROWSABLE_DRIVERS as readonly string[]).includes(scrape.type)) {
+      throw errors.badRequest('browse_unsupported', `A ${scrape.type} service has no expression to evaluate here`)
+    }
+    if (body.serviceId) await loadService(req.workspaceId!, body.serviceId)
+    const split = splitScrapeSecrets(scrape)
+    return evaluateExpr(
+      { workspaceId: req.workspaceId!, serviceId: body.serviceId ?? '', secrets: split.secrets },
+      split.scrape,
+      body.expr,
+    )
   })
 
   app.post('/services', { preHandler: write }, async (req, reply) => {

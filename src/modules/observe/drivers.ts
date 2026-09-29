@@ -32,7 +32,11 @@ export interface MetricPoint {
  * drivers stay testable without a DB round-trip. */
 export interface ScrapeContext {
   workspaceId: string
+  /** empty for a connection test of a service that does not exist yet */
   serviceId: string
+  /** auth material typed into the form and not vaulted yet (connection test only);
+   * wins over the vault, so editing a password can be tested before it is saved */
+  secrets?: Record<string, string>
 }
 
 const SCRAPE_TIMEOUT_MS = 10_000
@@ -42,9 +46,9 @@ const SCRAPE_TIMEOUT_MS = 10_000
  * live under (`monitored_service`, serviceId) — the config jsonb only records
  * which scheme is in use.
  */
-async function authHeaders(ctx: ScrapeContext, auth: ScrapeAuth | undefined): Promise<Record<string, string>> {
+export async function authHeaders(ctx: ScrapeContext, auth: ScrapeAuth | undefined): Promise<Record<string, string>> {
   if (!auth || auth.type === 'none') return {}
-  const secrets = await loadScrapeSecrets(ctx.serviceId)
+  const secrets = { ...(ctx.serviceId ? await loadScrapeSecrets(ctx.serviceId) : {}), ...ctx.secrets }
 
   if (auth.type === 'bearer') {
     const token = secrets[SCRAPE_SECRET_KEYS.token]
@@ -76,10 +80,13 @@ export function closeObserveCounterState(): void {
   counterRedis = null
 }
 
-async function readCounterState(serviceId: string, metrics: MetricKey[]): Promise<Record<string, CounterSnapshot>> {
+/** Counter baselines under an arbitrary Redis key — the scheduled scrape keys by
+ * service id, the metric browser's "evaluate" by target, so the hash key is the
+ * caller's to choose. */
+export async function readCounterSnapshots(key: string, metrics: string[]): Promise<Record<string, CounterSnapshot>> {
   if (metrics.length === 0) return {}
   try {
-    const raw = await redisForCounters().hmget(counterKey(serviceId), ...metrics)
+    const raw = await redisForCounters().hmget(key, ...metrics)
     const out: Record<string, CounterSnapshot> = {}
     metrics.forEach((m, i) => {
       const v = raw[i]
@@ -97,20 +104,29 @@ async function readCounterState(serviceId: string, metrics: MetricKey[]): Promis
   }
 }
 
-async function writeCounterState(serviceId: string, next: Record<string, CounterSnapshot>): Promise<void> {
+export async function writeCounterSnapshots(
+  key: string,
+  next: Record<string, CounterSnapshot>,
+  ttlSeconds = COUNTER_STATE_TTL_SECONDS,
+): Promise<void> {
   const entries = Object.entries(next)
   if (entries.length === 0) return
   try {
-    const key = counterKey(serviceId)
     await redisForCounters()
       .multi()
       .hset(key, Object.fromEntries(entries.map(([m, s]) => [m, JSON.stringify(s)])))
-      .expire(key, COUNTER_STATE_TTL_SECONDS)
+      .expire(key, ttlSeconds)
       .exec()
   } catch {
     // best-effort, as above
   }
 }
+
+const readCounterState = (serviceId: string, metrics: MetricKey[]) =>
+  readCounterSnapshots(counterKey(serviceId), metrics)
+
+const writeCounterState = (serviceId: string, next: Record<string, CounterSnapshot>) =>
+  writeCounterSnapshots(counterKey(serviceId), next)
 
 /** Stored mapping → `[key, def]` pairs, normalizing the legacy bare-string shape. */
 function mappedMetrics(mapping: unknown): Array<[MetricKey, MetricDef]> {
