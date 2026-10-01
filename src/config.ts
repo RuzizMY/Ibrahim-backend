@@ -149,6 +149,14 @@ const envSchema = z.object({
    * publish on a build's behalf.
    */
   PIPELINE_COSIGN_TLOG_UPLOAD: envFlag(false),
+  /**
+   * Private key for a `DOCKER_HOST=ssh://…` build host. docker-modem only ever
+   * offers what an ssh-agent holds, and a server process (pm2, systemd, a
+   * container) has no agent — so without this the first pull fails with ssh2's
+   * "All configured authentication methods failed". Ignored for any other scheme.
+   */
+  DOCKER_SSH_KEY_PATH: z.string().optional(),
+  DOCKER_SSH_KEY_PASSPHRASE: z.string().optional(),
   /** docker image used when a job's runsOn has no alias mapping and no "/" */
   PIPELINE_DEFAULT_IMAGE: z.string().default('node:20-bookworm'),
   /** §23 per-panel data timeout — one slow source 504s its own panel only */

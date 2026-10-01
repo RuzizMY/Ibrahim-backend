@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import type { Readable } from 'node:stream'
 import Docker from 'dockerode'
 import * as tarStream from 'tar-stream'
@@ -12,8 +13,26 @@ import { config } from '../../config.js'
 let dockerClient: Docker | null = null
 
 export function docker(): Docker {
-  if (!dockerClient) dockerClient = new Docker() // socket autodetect (DOCKER_HOST honored)
+  if (!dockerClient) dockerClient = new Docker(sshKeyOptions()) // socket autodetect (DOCKER_HOST honored)
   return dockerClient
+}
+
+/**
+ * An ssh:// DOCKER_HOST authenticates with an ssh-agent and nothing else, which
+ * a server process does not have. `DOCKER_SSH_KEY_PATH` hands the key over
+ * directly; host, port and username still come from DOCKER_HOST, and an agent
+ * that IS present is still offered alongside it.
+ */
+function sshKeyOptions(): Docker.DockerOptions | undefined {
+  const keyPath = config.DOCKER_SSH_KEY_PATH
+  if (!keyPath || !process.env.DOCKER_HOST?.startsWith('ssh://')) return undefined
+  let privateKey: Buffer
+  try {
+    privateKey = readFileSync(keyPath)
+  } catch (err) {
+    throw new Error(`DOCKER_SSH_KEY_PATH: cannot read ${keyPath}: ${(err as Error).message}`)
+  }
+  return { sshOptions: { privateKey, passphrase: config.DOCKER_SSH_KEY_PASSPHRASE } }
 }
 
 /** runsOn → docker image. Known aliases; anything image-like passes through. */
