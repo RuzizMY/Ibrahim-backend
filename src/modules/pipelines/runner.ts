@@ -18,7 +18,7 @@ import { createRedis } from '../../redis.js'
 import { notifyUser, publishRealtimeEvent } from '../../realtime/hub.js'
 import { vault } from '../../lib/vault.js'
 import { recordArtifact, uploadArtifact } from './artifacts.js'
-import { docker, ensureImage, resolveImage, stripTarPrefix } from './dockerhost.js'
+import { docker, ensureImage, followDockerStream, resolveImage, stripTarPrefix } from './dockerhost.js'
 import { parseHttpTestConfig, runHttpChecks, waitForHealthy } from './httptest.js'
 import { describeSummary } from './junit.js'
 import { noServices, startJobServices, type RunningServices } from './jobservices.js'
@@ -1058,15 +1058,8 @@ async function runStep(
         t: tag,
         dockerfile: typeof w.dockerfile === 'string' ? w.dockerfile : 'Dockerfile',
       })
-      await new Promise<void>((resolve, reject) => {
-        docker().modem.followProgress(
-          stream,
-          (err: Error | null) => (err ? reject(err) : resolve()),
-          (event: { stream?: string; error?: string }) => {
-            if (event.stream?.trim()) logger.write(jobDef.id, stepId, 'stdout', event.stream.trim())
-            if (event.error) logger.write(jobDef.id, stepId, 'stderr', event.error)
-          },
-        )
+      await followDockerStream(stream, (event) => {
+        if (event.stream?.trim()) logger.write(jobDef.id, stepId, 'stdout', event.stream.trim())
       })
       // a built-but-unpushed tag is still the best reference we have; a push
       // below will overwrite it with one another machine can actually pull
@@ -1091,9 +1084,7 @@ async function runStep(
           }
         : undefined
       const stream = await docker().getImage(tag).push(authconfig ? { authconfig } : {})
-      await new Promise<void>((resolve, reject) => {
-        docker().modem.followProgress(stream, (err: Error | null) => (err ? reject(err) : resolve()))
-      })
+      await followDockerStream(stream)
       // PLAN_11 §21: prefer a content address. After a push the local image
       // carries a RepoDigest — that is the immutable identity of the artifact,
       // and the tag is only the name someone happened to give it.

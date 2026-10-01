@@ -61,11 +61,41 @@ export async function ensureImage(image: string): Promise<void> {
   try {
     await docker().getImage(image).inspect()
   } catch {
-    const stream = await docker().pull(image)
-    await new Promise<void>((resolve, reject) => {
-      docker().modem.followProgress(stream, (err: Error | null) => (err ? reject(err) : resolve()))
-    })
+    await followDockerStream(await docker().pull(image))
   }
+}
+
+export interface DockerStreamEvent {
+  stream?: string
+  status?: string
+  error?: string
+}
+
+/**
+ * Wait for a pull / build / push stream, and FAIL when the daemon says it failed.
+ *
+ * The daemon answers 200 as soon as the operation starts and reports a failure
+ * afterwards as an `{ "error": … }` line in the body; `followProgress` hands
+ * those lines to the progress callback and still finishes without an error. A
+ * push the registry refused therefore looked exactly like a push that worked —
+ * a green Publish step, and a deploy that asks the cluster for an image nobody
+ * has.
+ */
+export function followDockerStream(
+  stream: NodeJS.ReadableStream,
+  onEvent?: (event: DockerStreamEvent) => void,
+): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    let failure: string | null = null
+    docker().modem.followProgress(
+      stream,
+      (err: Error | null) => (err ? reject(err) : failure ? reject(new Error(failure)) : resolve()),
+      (event: DockerStreamEvent) => {
+        if (event.error && !failure) failure = event.error
+        onEvent?.(event)
+      },
+    )
+  })
 }
 
 /**

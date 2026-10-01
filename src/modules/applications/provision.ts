@@ -331,6 +331,10 @@ export async function provisionApplication(
   // one we generated: the moment an operator has edited it, their script is the
   // answer and a "reconcile" that discarded it would be data loss.
   await reconcileRuntimeConfig(app, serviceId!, imageBase, cfg)
+  // The registry is a workspace setting somebody can change, but the image name
+  // was written into the service and the pipeline once. Left alone, the build
+  // keeps pushing to the old path and the cluster keeps pulling from it.
+  if (needsRegistry && hasRegistry) await reconcileImageBase(app, serviceId!, imageBase)
 
   // ---- pipeline definition + webhook
   if (app.projectId) {
@@ -369,6 +373,58 @@ export async function provisionApplication(
   }
 
   return { app, serviceId: serviceId!, imageBase, created }
+}
+
+/**
+ * Follow a changed registry: point the deploy config's `image` and the
+ * pipeline's build/publish tags at the current image base.
+ *
+ * Only a reference that still has the shape we generate — `<anything>/<slug>:{version}`,
+ * or the registry-less `<slug>:{version}` — is rewritten. A name somebody typed
+ * is theirs. Both sides move together on purpose: one without the other is a
+ * build that publishes an image the deploy never asks for.
+ */
+async function reconcileImageBase(app: ApplicationRow, serviceId: string, imageBase: string): Promise<void> {
+  const want = `${imageBase}:{version}`
+  const ours = (ref: unknown): ref is string =>
+    typeof ref === 'string' &&
+    ref !== want &&
+    (ref === `${app.slug}:{version}` || ref.endsWith(`/${app.slug}:{version}`))
+
+  const [service] = await db
+    .select()
+    .from(servicesDeploy)
+    .where(and(eq(servicesDeploy.id, serviceId), eq(servicesDeploy.workspaceId, app.workspaceId)))
+    .limit(1)
+  const deployConfig = (service?.deployConfig as Record<string, unknown> | null) ?? {}
+  if (service && ours(deployConfig.image)) {
+    await db
+      .update(servicesDeploy)
+      .set({ deployConfig: { ...deployConfig, image: want } })
+      .where(eq(servicesDeploy.id, serviceId))
+  }
+
+  if (!app.projectId) return
+  const project = await loadProject(app.workspaceId, app.projectId)
+  const source = project.pipelineSource as {
+    type: string
+    definition?: { jobs?: { steps?: { uses?: string; with?: Record<string, unknown> }[] }[] }
+  }
+  if (source.type !== 'visual' || !Array.isArray(source.definition?.jobs)) return
+  let changed = false
+  const jobs = source.definition.jobs.map((job) => ({
+    ...job,
+    steps: (job.steps ?? []).map((step) => {
+      if ((step.uses !== 'docker-build' && step.uses !== 'docker-push') || !ours(step.with?.tags)) return step
+      changed = true
+      return { ...step, with: { ...step.with, tags: want } }
+    }),
+  }))
+  if (!changed) return
+  await db
+    .update(projects)
+    .set({ pipelineSource: { ...source, definition: { ...source.definition, jobs } } })
+    .where(eq(projects.id, project.id))
 }
 
 async function reconcileRuntimeConfig(
