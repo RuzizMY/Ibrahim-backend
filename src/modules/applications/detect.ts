@@ -131,6 +131,20 @@ function exposedPort(dockerfile: string | null | undefined): number | null {
   return Number.isFinite(port) && port > 0 && port < 65536 ? port : null
 }
 
+/**
+ * A port the start script pins — `next start -p 3004`, `--port=8080`, `PORT=5000 node …`.
+ * A hard-coded flag beats `$PORT`, so the framework default would describe a
+ * door the process never opens: the readiness probe then waits on it until the
+ * rollout times out, with the app healthy the whole time.
+ */
+export function scriptPort(script: string | null | undefined): number | null {
+  if (!script) return null
+  const match =
+    /(?:^|\s)(?:-p|--port)(?:\s+|=)(\d{2,5})(?=\s|$)/.exec(script) ?? /(?:^|\s)PORT=(\d{2,5})(?=\s|$)/.exec(script)
+  const port = match ? Number(match[1]) : NaN
+  return Number.isFinite(port) && port > 0 && port < 65536 ? port : null
+}
+
 function workspaceGlobs(pkg: PackageJson | null, pnpmWorkspace: string | null | undefined): string[] {
   const globs: string[] = []
   if (Array.isArray(pkg?.workspaces)) globs.push(...pkg.workspaces)
@@ -232,6 +246,13 @@ export async function detectRepo(
 
   const evidence = [...(primary?.evidence ?? [])]
   if (dockerfilePath) evidence.push('Dockerfile')
+  // only when the detected start command RUNS that script — a rule that starts
+  // the app some other way never reads the flag
+  const pinnedPort =
+    primary?.rule.language === 'node' && startCommand
+      ? scriptPort(/\brun serve\b/.test(startCommand) ? scripts.serve : scripts.start)
+      : null
+  if (pinnedPort) evidence.push(`package.json → start script listens on ${pinnedPort}`)
   if (monorepo) evidence.push(...MONOREPO_MARKERS.filter((m) => has(files, m)))
 
   // confidence: the rule's own score, then honest penalties
@@ -252,7 +273,7 @@ export async function detectRepo(
     buildCommand,
     startCommand,
     testCommand,
-    port: exposedPort(files.get('Dockerfile')) ?? primary?.rule.port ?? null,
+    port: exposedPort(files.get('Dockerfile')) ?? pinnedPort ?? primary?.rule.port ?? null,
     rootDir,
     dockerfilePath,
     nodeVersion,

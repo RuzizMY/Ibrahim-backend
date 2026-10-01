@@ -335,6 +335,7 @@ export async function provisionApplication(
   // was written into the service and the pipeline once. Left alone, the build
   // keeps pushing to the old path and the cluster keeps pulling from it.
   if (needsRegistry && hasRegistry) await reconcileImageBase(app, serviceId!, imageBase)
+  await reconcilePort(app, serviceId!, cfg)
 
   // ---- pipeline definition + webhook
   if (app.projectId) {
@@ -425,6 +426,37 @@ async function reconcileImageBase(app: ApplicationRow, serviceId: string, imageB
     .update(projects)
     .set({ pipelineSource: { ...source, definition: { ...source.definition, jobs } } })
     .where(eq(projects.id, project.id))
+}
+
+/**
+ * The port is a setting somebody can correct after the first deploy — usually
+ * because the app turned out to listen somewhere else. The service keeps its own
+ * copy (`deployConfig.port`, and the TCP health check made from it), which the
+ * kubernetes driver reads to move the probe and the Service.
+ */
+async function reconcilePort(app: ApplicationRow, serviceId: string, cfg: AppConfig): Promise<void> {
+  if (!cfg.port) return
+  const [service] = await db
+    .select()
+    .from(servicesDeploy)
+    .where(and(eq(servicesDeploy.id, serviceId), eq(servicesDeploy.workspaceId, app.workspaceId)))
+    .limit(1)
+  if (!service?.targetId) return
+  const deployConfig = (service.deployConfig as Record<string, unknown> | null) ?? {}
+  const had = deployConfig.port
+  // a config with no numeric port (a script, a manifest, a hosted provider) has
+  // nothing of ours to move
+  if (typeof had !== 'number' || had === cfg.port) return
+  const target = await loadTarget(app.workspaceId, service.targetId).catch(() => null)
+  if (target?.type !== 'kubernetes') return
+  const health = service.healthCheck as { type?: string; port?: number } | null
+  await db
+    .update(servicesDeploy)
+    .set({
+      deployConfig: { ...deployConfig, port: cfg.port },
+      ...(health?.type === 'tcp' && health.port === had ? { healthCheck: { ...health, port: cfg.port } } : {}),
+    })
+    .where(eq(servicesDeploy.id, serviceId))
 }
 
 async function reconcileRuntimeConfig(

@@ -196,7 +196,19 @@ export function deploymentPatchBody(
   image: string,
   identity?: DeployContext['identity'],
   drain?: DrainConfig,
+  portMove?: PortMove | null,
 ): V1Deployment {
+  // `ports` strategic-merges on containerPort, so the old entry has to be
+  // deleted by name — otherwise two ports would both be called `http`
+  const port = portMove
+    ? {
+        ports: [
+          ...(portMove.from !== null ? [{ containerPort: portMove.from, $patch: 'delete' }] : []),
+          { containerPort: portMove.to, name: 'http' },
+        ],
+        readinessProbe: { tcpSocket: { port: portMove.to } },
+      }
+    : {}
   const env = Object.entries(identity?.env ?? {}).map(([name, value]) => ({ name, value }))
   // PLAN_11 R3 §29: endpoint removal and SIGTERM are dispatched together and
   // arrive at different speeds. The preStop sleep is the pod doing nothing while
@@ -212,11 +224,54 @@ export function deploymentPatchBody(
         ...(identity ? { metadata: { labels: identity.labels } } : {}),
         spec: {
           ...(drain ? { terminationGracePeriodSeconds: drain.gracePeriodSeconds } : {}),
-          containers: [{ name: containerName, image, ...(env.length ? { env } : {}), ...lifecycle }],
+          containers: [{ name: containerName, image, ...(env.length ? { env } : {}), ...lifecycle, ...port }],
         },
       },
     },
   } as V1Deployment
+}
+
+export interface PortMove {
+  /** the containerPort currently named `http`, when there is one */
+  from: number | null
+  to: number
+}
+
+const MANAGED_BY = 'app.kubernetes.io/managed-by'
+
+/**
+ * Does the workload still wait on a port the service no longer names?
+ *
+ * Only for a Deployment WE created (the managed-by label) whose readiness probe
+ * is still the TCP check `newDeploymentBody` wrote: one somebody else authored,
+ * or a probe somebody replaced with their own, is not ours to rewrite.
+ */
+export function portMoveFor(dep: V1Deployment, containerName: string, port: number | undefined): PortMove | null {
+  if (!port || dep.metadata?.labels?.[MANAGED_BY] !== 'ibrahim') return null
+  const container = dep.spec?.template.spec?.containers.find((c) => c.name === containerName)
+  const probed = container?.readinessProbe?.tcpSocket?.port
+  if (typeof probed !== 'number' || probed === port) return null
+  const http = container?.ports?.find((p) => p.name === 'http')
+  return { from: http && http.containerPort !== port ? http.containerPort : null, to: port }
+}
+
+/**
+ * The Service half of a port move. The old port number stays as a second entry
+ * pointing at the new target, so an Ingress written against it keeps routing.
+ */
+async function moveServicePort(kc: KubeConfig, namespace: string, name: string, move: PortMove, ctx: DeployContext): Promise<void> {
+  const core = kc.makeApiClient(CoreV1Api)
+  const service = await core.readNamespacedService({ name, namespace }).catch(() => null)
+  if (!service || service.metadata?.labels?.[MANAGED_BY] !== 'ibrahim') return
+  const ports = service.spec?.ports ?? []
+  const http = ports.find((p) => p.name === 'http')
+  if (!http || http.targetPort === move.to) return
+  service.spec!.ports = [
+    { name: 'http', port: move.to, targetPort: move.to, protocol: 'TCP' },
+    ...(http.port !== move.to ? [{ name: `http-${http.port}`, port: http.port, targetPort: move.to, protocol: 'TCP' }] : []),
+  ]
+  await core.replaceNamespacedService({ name, namespace, body: service })
+  ctx.log('system', `service ${namespace}/${name} now forwards to :${move.to}`)
 }
 
 /**
@@ -353,12 +408,18 @@ async function setDeploymentImage(
   container: string | undefined,
   image: string,
   ctx: DeployContext,
+  port?: number,
 ): Promise<void> {
   const apps = kc.makeApiClient(AppsV1Api)
   const dep = await apps.readNamespacedDeployment({ name, namespace })
   const containerName = container ?? dep.spec?.template.spec?.containers[0]?.name
   if (!containerName) throw new Error(`deployment ${name} has no containers`)
   const drain = (ctx.service.drain as DrainConfig) ?? null
+  const portMove = portMoveFor(dep, containerName, port)
+  if (portMove) {
+    ctx.log('system', `port changed: readiness now checks :${portMove.to}${portMove.from !== null ? ` (was :${portMove.from})` : ''}`)
+    await moveServicePort(kc, namespace, name, portMove, ctx)
+  }
   ctx.log(
     'system',
     `set image ${namespace}/${name} container=${containerName} → ${image}${
@@ -366,7 +427,7 @@ async function setDeploymentImage(
     }`,
   )
   await apps.patchNamespacedDeployment(
-    { name, namespace, body: deploymentPatchBody(containerName, image, ctx.identity, drain) },
+    { name, namespace, body: deploymentPatchBody(containerName, image, ctx.identity, drain, portMove) },
     setHeaderOptions('Content-Type', PatchStrategy.StrategicMergePatch),
   )
   await watchRollout(apps, namespace, name, ctx)
@@ -536,7 +597,15 @@ const kubernetesDriver: DeployDriver = {
     // first deploy into an empty namespace: make the workload the patch below
     // needs, instead of 404ing on something nobody was told to create by hand
     await ensureWorkload(kc, namespace, cfg.deployment, container ?? cfg.deployment, image, cfg, ctx)
-    await setDeploymentImage(kc, namespace, cfg.deployment, container, image, ctx)
+    await setDeploymentImage(
+      kc,
+      namespace,
+      cfg.deployment,
+      container,
+      image,
+      ctx,
+      typeof cfg.port === 'number' ? cfg.port : undefined,
+    )
   },
 
   async probeTrafficRouting(target, secrets) {
