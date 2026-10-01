@@ -1,5 +1,6 @@
 import type { FastifyInstance, preHandlerHookHandler } from 'fastify'
 import { and, desc, eq, ilike, isNull, lt, or, sql } from 'drizzle-orm'
+import { z } from 'zod'
 import { db } from '../../db/index.js'
 import { appEnvironments, applications } from '../../db/schema/applications.js'
 import { writeAudit } from '../../lib/audit.js'
@@ -17,6 +18,15 @@ import {
 import { loadTarget, resolveDefaultTargetId } from '../deployments/service.js'
 import { loadAccount } from '../cloud-accounts/service.js'
 import { applyAutofix } from './autofix.js'
+import {
+  credentialsFor,
+  normalizeRegistryServer,
+  refreshPullSecrets,
+  registryView,
+  removeWorkspaceRegistry,
+  saveWorkspaceRegistry,
+  testRegistry,
+} from './registry.js'
 import { detectRepo } from './detect.js'
 import { proposePipeline, recommendTemplate } from './generate.js'
 import { addDomain, listDomains, loadDomain, removeDomain, verifyDomain } from './domains.js'
@@ -213,6 +223,65 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
       metadata,
       ip: req.ip,
     })
+
+  // ---- workspace container registry (KUBERNETES.md §28 CS4) ---------------------------
+
+  // Admin: it changes what every deploy in the workspace pushes to and pulls from
+  const registryAdmin: preHandlerHookHandler[] = [app.requireRole('admin'), app.requireScope('write:deployments')]
+  const registryBody = z.object({
+    server: z.string().min(1).max(253),
+    pathPrefix: z.string().max(200).default(''),
+    username: z.string().max(256).default(''),
+    /** blank on an edit keeps the stored one */
+    password: z.string().max(8192).default(''),
+  })
+
+  app.get('/registry', { preHandler: read }, async (req) => registryView(req.workspaceId!))
+
+  /** Test what was typed, or — with no password — what is stored for that server. */
+  app.post('/registry/test', { preHandler: registryAdmin }, async (req) => {
+    const body = registryBody.parse(req.body)
+    const server = normalizeRegistryServer(body.server)
+    let password = body.password
+    if (!password) {
+      const stored = await credentialsFor(req.workspaceId!)
+      if (stored && stored.server === server) password = stored.password
+    }
+    return testRegistry(req.workspaceId!, { server, username: body.username.trim(), password })
+  })
+
+  app.put('/registry', { preHandler: registryAdmin }, async (req) => {
+    const body = registryBody.parse(req.body)
+    const stored = await saveWorkspaceRegistry(req.workspaceId!, body)
+    // a pull secret made with the old credential fails the NEXT deploy at image
+    // pull, so they are rewritten now rather than discovered then
+    const pullSecrets = await refreshPullSecrets(req.workspaceId!)
+    await writeAudit({
+      workspaceId: req.workspaceId!,
+      actorId: req.auth!.userId,
+      action: 'registry.update',
+      resourceType: 'workspace',
+      resourceId: req.workspaceId!,
+      metadata: { server: stored.server, pathPrefix: stored.pathPrefix, username: stored.username },
+      ip: req.ip,
+    })
+    return { registry: await registryView(req.workspaceId!), pullSecrets }
+  })
+
+  /** Back to the deployment-wide default (or to none). Images already pushed stay where they are. */
+  app.delete('/registry', { preHandler: registryAdmin }, async (req) => {
+    await removeWorkspaceRegistry(req.workspaceId!)
+    const pullSecrets = await refreshPullSecrets(req.workspaceId!)
+    await writeAudit({
+      workspaceId: req.workspaceId!,
+      actorId: req.auth!.userId,
+      action: 'registry.remove',
+      resourceType: 'workspace',
+      resourceId: req.workspaceId!,
+      ip: req.ip,
+    })
+    return { registry: await registryView(req.workspaceId!), pullSecrets }
+  })
 
   /**
    * PLAN_13 S0 — the catalog behind the "how it runs" half of the placement
@@ -449,7 +518,7 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
       environment = await resolveEnvironment(req.workspaceId!, row.id, body.environmentId)
       const stagingSlot = body.stagingSlot ?? null
       const stagingUrl = await environmentUrl(row, stagingSlot).catch(() => null)
-      input = templateInputFor(row, environment, stagingSlot, stagingUrl)
+      input = await templateInputFor(row, environment, stagingSlot, stagingUrl)
     } else {
       // pre-create: the wizard has a detection and nothing else. The image
       // reference is a placeholder because the app has no slug yet — which is

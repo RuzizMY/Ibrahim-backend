@@ -1,0 +1,113 @@
+import { afterEach, describe, expect, it } from 'vitest'
+import { config } from '../src/config.js'
+import { ingressManifest } from '../src/modules/applications/domains.js'
+import type { AppDeployContext } from '../src/modules/applications/service.js'
+import { routingFor, validateRoutingConfig } from '../src/modules/deployments/routing-config.js'
+import { validateTargetInput } from '../src/modules/deployments/schemas.js'
+
+/**
+ * KUBERNETES.md §28 CS1 — per-target routing.
+ *
+ * The env values became DEFAULTS. What must hold: the target wins, the env is
+ * the fallback, and a target carrying neither key renders the Ingress exactly as
+ * it did before this existed — that last one is every stored target.
+ */
+
+const env = { cls: config.APP_INGRESS_CLASS, issuer: config.APP_ACME_CLUSTER_ISSUER }
+const setEnv = (cls: string, issuer: string) => {
+  ;(config as { APP_INGRESS_CLASS: string }).APP_INGRESS_CLASS = cls
+  ;(config as { APP_ACME_CLUSTER_ISSUER: string }).APP_ACME_CLUSTER_ISSUER = issuer
+}
+afterEach(() => setEnv(env.cls, env.issuer))
+
+const ctxFor = (targetConfig: Record<string, unknown>): AppDeployContext =>
+  ({
+    target: { id: 't', type: 'kubernetes', config: targetConfig },
+    namespace: 'production',
+    deploymentName: 'shop',
+    port: 3000,
+  }) as unknown as AppDeployContext
+
+describe('routingFor — resolution order', () => {
+  it('target config beats env', () => {
+    setEnv('nginx', 'env-issuer')
+    const r = routingFor({ ingressClass: 'traefik', tls: { mode: 'acme', clusterIssuer: 'mine' } })
+    expect(r).toMatchObject({ ingressClass: 'traefik', tlsMode: 'acme', clusterIssuer: 'mine' })
+    expect(r.source).toEqual({ ingressClass: 'target', tls: 'target' })
+  })
+
+  it('env is the fallback, and says so', () => {
+    setEnv('nginx', 'env-issuer')
+    const r = routingFor({ namespace: 'production' })
+    expect(r).toMatchObject({ ingressClass: 'nginx', tlsMode: 'acme', clusterIssuer: 'env-issuer' })
+    expect(r.source).toEqual({ ingressClass: 'env', tls: 'env' })
+  })
+
+  it('neither answers: blank class, no TLS', () => {
+    setEnv('', '')
+    expect(routingFor(null)).toMatchObject({ ingressClass: '', tlsMode: 'none', clusterIssuer: '' })
+  })
+
+  it('an acme target naming no issuer borrows the env one — and with neither is plain HTTP, not a promise', () => {
+    setEnv('', 'env-issuer')
+    expect(routingFor({ tls: { mode: 'acme' } })).toMatchObject({ tlsMode: 'acme', clusterIssuer: 'env-issuer' })
+    setEnv('', '')
+    expect(routingFor({ tls: { mode: 'acme' } })).toMatchObject({ tlsMode: 'none', clusterIssuer: '' })
+  })
+
+  it('a target can turn the env issuer OFF', () => {
+    setEnv('', 'env-issuer')
+    expect(routingFor({ tls: { mode: 'external' } })).toMatchObject({ tlsMode: 'external', clusterIssuer: '' })
+  })
+})
+
+describe('ingressManifest — each tls.mode', () => {
+  it('acme: tls block + cluster-issuer annotation', () => {
+    setEnv('', '')
+    const ing = ingressManifest(ctxFor({ ingressClass: 'traefik', tls: { mode: 'acme', clusterIssuer: 'le' } }), ['a.example.com'], 'shop')
+    expect(ing.spec?.ingressClassName).toBe('traefik')
+    expect(ing.metadata?.annotations).toEqual({ 'cert-manager.io/cluster-issuer': 'le' })
+    expect(ing.spec?.tls).toEqual([{ hosts: ['a.example.com'], secretName: 'shop-tls' }])
+  })
+
+  it.each(['external', 'certificate', 'none'] as const)('%s: no tls block, no annotation', (mode) => {
+    setEnv('', 'env-issuer')
+    const ing = ingressManifest(ctxFor({ tls: { mode } }), ['a.example.com'], 'shop')
+    expect(ing.spec?.tls).toBeUndefined()
+    expect(ing.metadata?.annotations).toEqual({})
+    expect(ing.spec?.rules?.[0]?.host).toBe('a.example.com')
+  })
+
+  it('a stored target with neither key renders exactly as before', () => {
+    setEnv('nginx', 'letsencrypt-prod')
+    const withEnv = ingressManifest(ctxFor({ namespace: 'production' }), ['a.example.com'], 'shop')
+    expect(withEnv.spec?.ingressClassName).toBe('nginx')
+    expect(withEnv.metadata?.annotations).toEqual({ 'cert-manager.io/cluster-issuer': 'letsencrypt-prod' })
+    expect(withEnv.spec?.tls).toEqual([{ hosts: ['a.example.com'], secretName: 'shop-tls' }])
+
+    setEnv('', '')
+    const bare = ingressManifest(ctxFor({ namespace: 'production' }), ['a.example.com'], 'shop')
+    expect(bare.spec).not.toHaveProperty('ingressClassName')
+    expect(bare.spec).not.toHaveProperty('tls')
+    expect(bare.metadata?.annotations).toEqual({})
+  })
+})
+
+describe('validation', () => {
+  it('accepts the documented shapes and absent keys', () => {
+    expect(() => validateRoutingConfig({})).not.toThrow()
+    expect(() => validateRoutingConfig({ ingressClass: 'traefik', tls: { mode: 'acme', clusterIssuer: 'le-prod' } })).not.toThrow()
+    expect(() => validateRoutingConfig({ tls: { mode: 'external' } })).not.toThrow()
+  })
+
+  it('refuses an unknown mode, a bad name, and an issuer on a mode that cannot use one', () => {
+    expect(() => validateRoutingConfig({ tls: { mode: 'magic' } })).toThrow(/tls\.mode/)
+    expect(() => validateRoutingConfig({ ingressClass: 'Not A Class' })).toThrow(/ingressClass/)
+    expect(() => validateRoutingConfig({ tls: { mode: 'external', clusterIssuer: 'le' } })).toThrow(/only applies/)
+  })
+
+  it('runs for kubernetes targets on patch too, and not for other types', () => {
+    expect(() => validateTargetInput('kubernetes', { tls: { mode: 'magic' } }, {}, false)).toThrow()
+    expect(() => validateTargetInput('vercel', { tls: { mode: 'magic' } }, {}, false)).not.toThrow()
+  })
+})

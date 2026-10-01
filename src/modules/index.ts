@@ -42,6 +42,7 @@ import { stateMachineRoutes } from './state-machines/routes.js'
 import { supportRoutes } from './support/routes.js'
 import { telemetryRoutes } from './telemetry/routes.js'
 import { topologyRoutes } from './topology/routes.js'
+import { trackerRoutes } from './trackers/routes.js'
 import { visualizationRoutes } from './visualizations/routes.js'
 import { workflowRoutes } from './workflows/routes.js'
 import { workspaceRoutes } from './workspaces/routes.js'
@@ -94,6 +95,8 @@ export const apiModules: RoutePlugin[] = [
   supportRoutes,
   pageTemplateRoutes,
   pageDatabaseRoutes,
+  // TRACKER_SYNC.md step 1 — external issue trackers (Jira) linked from cases
+  trackerRoutes,
 ]
 
 export const rootModules: RoutePlugin[] = [

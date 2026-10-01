@@ -7,7 +7,7 @@ import { pipelineDefSchema, validateDag } from '../pipelines/schemas.js'
 import { driverForProject, loadProject } from '../pipelines/service.js'
 import { staticAssetBaseUrl } from '../pipelines/staticassets.js'
 import { listDomains } from './domains.js'
-import { imageBaseFor, registryConfigured } from './registry.js'
+import { imageBaseForWorkspace, registryConfiguredFor } from './registry.js'
 import type { AppConfig, AppDetected } from './schemas.js'
 import type { ApplicationRow, AppEnvironmentRow } from './service.js'
 import {
@@ -239,14 +239,17 @@ export async function pipelineView(
 }
 
 /** The input every generator needs, derived from the app the user already reviewed. */
-export function templateInputFor(
+export async function templateInputFor(
   app: ApplicationRow,
   environment: AppEnvironmentRow,
   stagingSlot?: string | null,
   stagingUrl?: string | null,
-): TemplateInput {
+): Promise<TemplateInput> {
   const cfg = (app.config ?? {}) as AppConfig
-  const imageRef = registryConfigured() ? `${imageBaseFor(app.workspaceId, app.slug)}:{version}` : `${app.slug}:{version}`
+  // §28 CS4: the workspace's own registry first, the deployment's as the default
+  const imageRef = (await registryConfiguredFor(app.workspaceId))
+    ? `${await imageBaseForWorkspace(app.workspaceId, app.slug)}:{version}`
+    : `${app.slug}:{version}`
   return {
     imageRef,
     config: cfg,
@@ -303,7 +306,7 @@ export async function switchTemplate(
   opts: { apply: boolean; stagingSlot?: string | null },
 ): Promise<TemplateSwitch> {
   const stagingUrl = await environmentUrl(app, opts.stagingSlot).catch(() => null)
-  const generated = generatePipeline(template, templateInputFor(app, environment, opts.stagingSlot, stagingUrl))
+  const generated = generatePipeline(template, await templateInputFor(app, environment, opts.stagingSlot, stagingUrl))
   const current = await pipelineView(app, environment)
   const diff = diffPipelines(current.definition, generated.definition)
 

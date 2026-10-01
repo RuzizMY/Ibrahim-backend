@@ -10,6 +10,7 @@ import type {
   V1Ingress,
   V1Job,
   V1Namespace,
+  V1NetworkPolicy,
   V1Node,
   V1ObjectMeta,
   V1PersistentVolume,
@@ -73,7 +74,7 @@ const terminating = (obj: KubernetesObject): boolean => Boolean(meta(obj).deleti
 
 // ---- per-kind summarizers -------------------------------------------------------------
 
-function podStatus(pod: V1Pod): string {
+export function podStatus(pod: V1Pod): string {
   if (pod.metadata?.deletionTimestamp) return 'Terminating'
   const waiting = (pod.status?.containerStatuses ?? [])
     .map((c) => c.state?.waiting?.reason)
@@ -464,6 +465,33 @@ export const KIND_REGISTRY: Record<K8sKind, KindSpec> = {
             port: p.backend.service?.port?.number ?? p.backend.service?.port?.name ?? null,
           })),
         ),
+      }
+    },
+  },
+
+  networkpolicies: {
+    k8sKind: 'NetworkPolicy',
+    apiVersion: 'networking.k8s.io/v1',
+    namespaced: true,
+    list: (a, q) =>
+      q.namespace
+        ? a.networking.listNamespacedNetworkPolicy({ namespace: q.namespace, ...listArgs(q) })
+        : a.networking.listNetworkPolicyForAllNamespaces(listArgs(q)),
+    read: (a, name, namespace) => a.networking.readNamespacedNetworkPolicy({ name, namespace }),
+    status: () => 'Present',
+    detail: (o) => {
+      const np = o as V1NetworkPolicy
+      // an absent policyTypes means Ingress, plus Egress when egress rules are written
+      const types = np.spec?.policyTypes ?? ['Ingress', ...(np.spec?.egress ? ['Egress'] : [])]
+      return {
+        podSelector: np.spec?.podSelector?.matchLabels ?? {},
+        // an empty selector selects every pod in the namespace — worth saying outright
+        selectsAll:
+          Object.keys(np.spec?.podSelector?.matchLabels ?? {}).length === 0 &&
+          (np.spec?.podSelector?.matchExpressions ?? []).length === 0,
+        policyTypes: types,
+        ingressRules: (np.spec?.ingress ?? []).length,
+        egressRules: (np.spec?.egress ?? []).length,
       }
     },
   },

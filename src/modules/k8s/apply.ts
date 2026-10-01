@@ -382,13 +382,14 @@ export async function editableManifest(
   kind: string,
   namespace: string,
   name: string,
-): Promise<{ manifest: string; resourceVersion: string }> {
+): Promise<{ manifest: string; resourceVersion: string; object: Record<string, unknown> }> {
   const { object } = await getResource(cluster, kind, name, namespace)
   const raw = object as unknown as Record<string, unknown>
   const resourceVersion = (raw.metadata as { resourceVersion?: string } | undefined)?.resourceVersion ?? ''
   const out = normalizeForDiff(JSON.parse(JSON.stringify(raw)) as Record<string, unknown>)!
   ;(out.metadata as Record<string, unknown>).resourceVersion = resourceVersion
-  return { manifest: stringify(out, { lineWidth: 0 }), resourceVersion }
+  // `object` is the same buffer as data: a form editor changes fields on it and sends the whole thing back
+  return { manifest: stringify(out, { lineWidth: 0 }), resourceVersion, object: out }
 }
 
 const toYaml = (obj: Record<string, unknown> | null): string | null => (obj ? stringify(obj, { lineWidth: 0 }) : null)
@@ -428,7 +429,7 @@ export function explainFailure(code: number, body: unknown): { error: string; hi
 
 // ---- raw API access -------------------------------------------------------------------
 
-interface KubeResponse {
+export interface KubeResponse {
   status: number
   body: unknown
   warnings: string[]
@@ -445,7 +446,7 @@ export function parseWarnings(header: string | string[] | undefined): string[] {
   return out
 }
 
-async function kubeRequest(
+export async function kubeRequest(
   kc: KubeConfig,
   method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
   path: string,
@@ -556,6 +557,7 @@ const READER_KINDS: Record<string, string> = {
   Service: 'services',
   Endpoints: 'endpoints',
   Ingress: 'ingresses',
+  NetworkPolicy: 'networkpolicies',
   ConfigMap: 'configmaps',
   Secret: 'secrets',
   ServiceAccount: 'serviceaccounts',

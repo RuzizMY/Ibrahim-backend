@@ -1,6 +1,10 @@
 import { CoreV1Api } from '@kubernetes/client-node'
+import { and, eq } from 'drizzle-orm'
 import { config } from '../../config.js'
+import { db } from '../../db/index.js'
+import { deployTargets } from '../../db/schema/deployments.js'
 import { errors } from '../../lib/errors.js'
+import { guardedFetch } from '../../lib/ssrf.js'
 import { vault } from '../../lib/vault.js'
 import { kubeClientFor } from '../deployments/drivers.js'
 import type { DeployTargetRow } from '../deployments/service.js'
@@ -122,6 +126,213 @@ async function ensureHarborRobot(workspaceId: string): Promise<RegistryCredentia
   return { server: config.REGISTRY_SERVER, username: body.name, password: body.secret }
 }
 
+// ---- the workspace's own registry (KUBERNETES.md §28 CS4) ---------------------------------
+
+/**
+ * `REGISTRY_*` was one registry for every workspace, set by whoever can restart
+ * the API. A workspace can now name its own from `/settings`; the env values stay
+ * as the deployment-wide default. Resolution everywhere: workspace → env → none.
+ *
+ * One vault entry holds the whole thing as JSON. It sits under the `workspace`
+ * owner beside the Harbor robot keys — no new owner type and no table.
+ */
+const OWN_REGISTRY_KEY = 'container_registry'
+
+export interface WorkspaceRegistry {
+  server: string
+  /** repository path under the server — an org, a user, a project. May be blank. */
+  pathPrefix: string
+  username: string
+}
+
+interface StoredRegistry extends WorkspaceRegistry {
+  password: string
+}
+
+const SERVER_RE = /^[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:\d{1,5})?$/
+const PATH_RE = /^[a-z0-9]+([._-][a-z0-9]+)*(\/[a-z0-9]+([._-][a-z0-9]+)*)*$/
+
+/**
+ * Host[:port], lowercased, scheme and path stripped. ECR is refused BY NAME: its
+ * password is a 12-hour token, so storing one works until tomorrow and then
+ * fails every deploy at the push. It needs a refresher driven by the AWS cloud
+ * account, which does not exist yet — a registry that quietly expires is worse
+ * than one we say we cannot hold.
+ */
+export function normalizeRegistryServer(raw: string): string {
+  const server = raw.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '')
+  if (!server || !SERVER_RE.test(server)) {
+    throw errors.badRequest('registry_server_invalid', 'Registry server must be a host name, e.g. ghcr.io or registry.example.com:5000')
+  }
+  if (/\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com(\.cn)?$/.test(server) || server === 'public.ecr.aws') {
+    throw errors.badRequest(
+      'registry_ecr_unsupported',
+      'Amazon ECR is not supported yet: its password is a token that expires after 12 hours, so deploys would start failing tomorrow. Use GHCR, Docker Hub, GitLab, Harbor or a self-hosted registry.',
+    )
+  }
+  return server
+}
+
+export function normalizeRegistryPath(raw: string): string {
+  const path = raw.trim().toLowerCase().replace(/^\/+|\/+$/g, '')
+  if (path && !PATH_RE.test(path)) {
+    throw errors.badRequest('registry_path_invalid', 'Image path prefix must be lowercase repository path segments, e.g. my-org or team/apps')
+  }
+  return path
+}
+
+async function loadStoredRegistry(workspaceId: string): Promise<StoredRegistry | null> {
+  const raw = await vault.get('workspace', workspaceId, OWN_REGISTRY_KEY).catch(() => null)
+  if (!raw) return null
+  try {
+    const parsed = JSON.parse(raw) as Partial<StoredRegistry>
+    if (typeof parsed.server !== 'string' || !parsed.server) return null
+    return {
+      server: parsed.server,
+      pathPrefix: typeof parsed.pathPrefix === 'string' ? parsed.pathPrefix : '',
+      username: typeof parsed.username === 'string' ? parsed.username : '',
+      password: typeof parsed.password === 'string' ? parsed.password : '',
+    }
+  } catch {
+    return null
+  }
+}
+
+/** What `/settings` shows. The password is never part of it. */
+export interface RegistryView {
+  source: 'workspace' | 'env' | 'none'
+  server: string
+  pathPrefix: string
+  username: string
+  hasPassword: boolean
+  /** what an app called `my-app` would be pushed as */
+  imageExample: string
+}
+
+export async function registryView(workspaceId: string): Promise<RegistryView> {
+  const own = await loadStoredRegistry(workspaceId)
+  if (own) {
+    return {
+      source: 'workspace',
+      server: own.server,
+      pathPrefix: own.pathPrefix,
+      username: own.username,
+      hasPassword: own.password.length > 0,
+      imageExample: `${ownImageBase(own, 'my-app')}:<commit>`,
+    }
+  }
+  if (registryConfigured()) {
+    return {
+      source: 'env',
+      server: config.REGISTRY_SERVER,
+      pathPrefix: namespaceFor(workspaceId),
+      username: config.REGISTRY_DRIVER === 'harbor' ? '' : config.REGISTRY_USERNAME,
+      hasPassword: config.REGISTRY_PASSWORD.length > 0,
+      imageExample: `${imageBaseFor(workspaceId, 'my-app')}:<commit>`,
+    }
+  }
+  return { source: 'none', server: '', pathPrefix: '', username: '', hasPassword: false, imageExample: '' }
+}
+
+/**
+ * No `ws-<id>` namespace here: that prefix is a tenant boundary inside a SHARED
+ * registry and means nothing in one the workspace owns.
+ */
+const ownImageBase = (reg: WorkspaceRegistry, slug: string): string =>
+  [reg.server, reg.pathPrefix, slug].filter(Boolean).join('/')
+
+export interface SaveRegistryInput {
+  server: string
+  pathPrefix?: string
+  username?: string
+  /** omitted or blank on an edit = keep the stored one */
+  password?: string
+}
+
+export async function saveWorkspaceRegistry(workspaceId: string, input: SaveRegistryInput): Promise<StoredRegistry> {
+  const server = normalizeRegistryServer(input.server)
+  const pathPrefix = normalizeRegistryPath(input.pathPrefix ?? '')
+  const existing = await loadStoredRegistry(workspaceId)
+  // a kept password only makes sense against the server it was typed for
+  const password = input.password || (existing && existing.server === server ? existing.password : '')
+  const stored: StoredRegistry = { server, pathPrefix, username: (input.username ?? '').trim(), password }
+  await vault.put(workspaceId, 'workspace', workspaceId, OWN_REGISTRY_KEY, JSON.stringify(stored))
+  return stored
+}
+
+export async function removeWorkspaceRegistry(workspaceId: string): Promise<void> {
+  await vault.remove('workspace', workspaceId, OWN_REGISTRY_KEY)
+}
+
+/** workspace → env → none. The answer to "can this workspace ship an image". */
+export async function registryConfiguredFor(workspaceId: string): Promise<boolean> {
+  return (await loadStoredRegistry(workspaceId)) !== null || registryConfigured()
+}
+
+/** `imageBaseFor`, per workspace. Throws `registry_unconfigured` when neither source answers. */
+export async function imageBaseForWorkspace(workspaceId: string, slug: string): Promise<string> {
+  const own = await loadStoredRegistry(workspaceId)
+  return own ? ownImageBase(own, slug) : imageBaseFor(workspaceId, slug)
+}
+
+// ---- registry auth ping -------------------------------------------------------------------
+
+/** Docker Hub's API host is not the name images are pulled by. */
+const apiHostFor = (server: string): string =>
+  server === 'docker.io' || server === 'index.docker.io' ? 'registry-1.docker.io' : server
+
+const basic = (creds: RegistryCredentials): string =>
+  'Basic ' + Buffer.from(`${creds.username}:${creds.password}`).toString('base64')
+
+function parseChallenge(header: string): { realm: string; service: string } | null {
+  if (!/^bearer /i.test(header)) return null
+  const param = (name: string) => new RegExp(`${name}="([^"]*)"`, 'i').exec(header)?.[1] ?? ''
+  const realm = param('realm')
+  return realm ? { realm, service: param('service') } : null
+}
+
+export interface RegistryTestResult {
+  ok: boolean
+  message: string
+}
+
+/**
+ * `GET /v2/` — the registry API's own "are you allowed in". Most hosted
+ * registries answer 401 with a Bearer challenge and expect the credentials at
+ * the token realm instead, so a 401 alone proves nothing about the password.
+ * Goes through `guardedFetch`: a private registry host needs a Server Egress entry.
+ */
+export async function testRegistry(workspaceId: string, creds: RegistryCredentials): Promise<RegistryTestResult> {
+  const host = apiHostFor(creds.server)
+  const headers: Record<string, string> = creds.username || creds.password ? { authorization: basic(creds) } : {}
+  let res: Response
+  try {
+    res = await guardedFetch(workspaceId, new URL(`https://${host}/v2/`), { headers, timeoutMs: 10_000 })
+  } catch (err) {
+    return { ok: false, message: `Could not reach ${host}: ${(err as Error).message}` }
+  }
+  await res.body?.cancel().catch(() => undefined)
+  if (res.ok) return { ok: true, message: `${creds.server} accepted the credentials` }
+  if (res.status !== 401) return { ok: false, message: `${creds.server} answered ${res.status} to /v2/ — is this a container registry?` }
+
+  const challenge = parseChallenge(res.headers.get('www-authenticate') ?? '')
+  if (!challenge) return { ok: false, message: `${creds.server} rejected the username or password` }
+  if (!creds.username && !creds.password) {
+    return { ok: false, message: `${creds.server} needs a username and password` }
+  }
+  try {
+    const realm = new URL(challenge.realm)
+    if (challenge.service) realm.searchParams.set('service', challenge.service)
+    const token = await guardedFetch(workspaceId, realm, { headers: { authorization: basic(creds) }, timeoutMs: 10_000 })
+    await token.body?.cancel().catch(() => undefined)
+    return token.ok
+      ? { ok: true, message: `${creds.server} accepted the credentials` }
+      : { ok: false, message: `${creds.server} rejected the username or password (${token.status})` }
+  } catch (err) {
+    return { ok: false, message: `Could not reach the registry's token service: ${(err as Error).message}` }
+  }
+}
+
 // ---- credentials ------------------------------------------------------------------------
 
 /**
@@ -129,6 +340,8 @@ async function ensureHarborRobot(workspaceId: string): Promise<RegistryCredentia
  * degrade to BYO rather than pushing with an empty password.
  */
 export async function credentialsFor(workspaceId: string): Promise<RegistryCredentials | null> {
+  const own = await loadStoredRegistry(workspaceId)
+  if (own) return { server: own.server, username: own.username, password: own.password }
   if (!registryConfigured()) return null
   if (config.REGISTRY_DRIVER === 'harbor') {
     return ensureHarborRobot(workspaceId).catch(() => null)
@@ -158,6 +371,17 @@ export async function runSecretsFor(workspaceId: string): Promise<Record<string,
 
 export const PULL_SECRET_NAME = 'ibrahim-registry'
 
+/** `.dockerconfigjson`. Docker Hub is looked up under its legacy index URL as well as its name. */
+export function dockerConfigJson(creds: RegistryCredentials): string {
+  const auth = Buffer.from(`${creds.username}:${creds.password}`).toString('base64')
+  const entry = { username: creds.username, password: creds.password, auth }
+  const keys =
+    creds.server === 'docker.io' || creds.server === 'index.docker.io'
+      ? ['https://index.docker.io/v1/', 'docker.io']
+      : [creds.server]
+  return JSON.stringify({ auths: Object.fromEntries(keys.map((k) => [k, entry])) })
+}
+
 /**
  * Without this every deploy needs a hand-made k8s secret. Created (or updated) in
  * the target namespace at provision time and named the same everywhere, so the
@@ -170,10 +394,7 @@ export async function ensurePullSecret(
 ): Promise<void> {
   const secrets = (await vault.getAll('deployment', target.id)) as TargetSecrets
   const core = kubeClientFor(target, secrets).makeApiClient(CoreV1Api)
-  const auth = Buffer.from(`${creds.username}:${creds.password}`).toString('base64')
-  const dockerconfig = Buffer.from(
-    JSON.stringify({ auths: { [creds.server]: { username: creds.username, password: creds.password, auth } } }),
-  ).toString('base64')
+  const dockerconfig = Buffer.from(dockerConfigJson(creds)).toString('base64')
   const body = {
     metadata: { name: PULL_SECRET_NAME, namespace },
     type: 'kubernetes.io/dockerconfigjson',
@@ -185,4 +406,50 @@ export async function ensurePullSecret(
     // already there — replace so a rotated robot account takes effect
     await core.replaceNamespacedSecret({ name: PULL_SECRET_NAME, namespace, body })
   }
+}
+
+export interface PullSecretRefresh {
+  targetId: string
+  target: string
+  namespaces: string[]
+  error: string | null
+}
+
+/**
+ * After the registry changes, every pull secret made with the old credential is
+ * a deploy that fails at image pull. Rewrite them: each Kubernetes target's own
+ * namespace, plus any namespace that already holds one. Best-effort per target —
+ * one unreachable cluster must not stop the others from being fixed.
+ */
+export async function refreshPullSecrets(workspaceId: string): Promise<PullSecretRefresh[]> {
+  const creds = await credentialsFor(workspaceId)
+  if (!creds) return []
+  const targets = await db
+    .select()
+    .from(deployTargets)
+    .where(and(eq(deployTargets.workspaceId, workspaceId), eq(deployTargets.type, 'kubernetes')))
+  const out: PullSecretRefresh[] = []
+  for (const target of targets) {
+    const cfg = (target.config as Record<string, unknown> | null) ?? {}
+    const own = typeof cfg.namespace === 'string' && cfg.namespace ? cfg.namespace : 'default'
+    const namespaces = new Set<string>()
+    let error: string | null = null
+    try {
+      const secrets = (await vault.getAll('deployment', target.id)) as TargetSecrets
+      const core = kubeClientFor(target, secrets).makeApiClient(CoreV1Api)
+      const existing = await core
+        .listSecretForAllNamespaces({ fieldSelector: `metadata.name=${PULL_SECRET_NAME}` })
+        .catch(() => null)
+      for (const item of existing?.items ?? []) if (item.metadata?.namespace) namespaces.add(item.metadata.namespace)
+      // the target's own namespace only when it exists: creating a secret in a
+      // namespace nobody made yet is the setup checklist's job, with a preview
+      const hasOwn = await core.readNamespace({ name: own }).then(() => true).catch(() => false)
+      if (hasOwn) namespaces.add(own)
+      for (const namespace of namespaces) await ensurePullSecret(target, namespace, creds)
+    } catch (err) {
+      error = (err as { body?: { message?: string } }).body?.message ?? (err as Error).message
+    }
+    out.push({ targetId: target.id, target: target.name, namespaces: [...namespaces].sort(), error })
+  }
+  return out
 }

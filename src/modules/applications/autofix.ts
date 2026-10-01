@@ -11,7 +11,7 @@ import { assertEnvironmentConfirmed, serviceIdOrThrow } from './environments.js'
 import { deployApplication, resolveEnvironment } from './provision.js'
 import type { AppFailureRow } from './explain.js'
 import type { FixAction } from './explain.rules.js'
-import { credentialsFor, ensurePullSecret, registryConfigured } from './registry.js'
+import { credentialsFor, ensurePullSecret, registryConfiguredFor } from './registry.js'
 import type { ApplicationRow, AppEnvironmentRow } from './service.js'
 
 /**
@@ -178,7 +178,7 @@ async function raiseMemory(input: AutofixInput, _environment: AppEnvironmentRow,
 }
 
 async function setRegistryCredentials(input: AutofixInput, environment: AppEnvironmentRow) {
-  if (!registryConfigured()) {
+  if (!(await registryConfiguredFor(input.app.workspaceId))) {
     throw errors.badRequest(
       'registry_unconfigured',
       'No container registry is configured for this platform. Set it in Settings before retrying.',

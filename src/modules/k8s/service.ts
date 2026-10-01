@@ -3,7 +3,7 @@ import { and, desc, eq, inArray, isNotNull, lt, sql } from 'drizzle-orm'
 import { config } from '../../config.js'
 import { db } from '../../db/index.js'
 import { deployTargets } from '../../db/schema/deployments.js'
-import { k8sClusterHealth, k8sClusters } from '../../db/schema/k8s.js'
+import { k8sBlueprintClusters, k8sClusterHealth, k8sClusters } from '../../db/schema/k8s.js'
 import { errors } from '../../lib/errors.js'
 import { vault } from '../../lib/vault.js'
 import { resolveAwsCreds } from '../cloud-accounts/aws-deep.js'
@@ -480,6 +480,7 @@ export async function deleteCluster(workspaceId: string, id: string): Promise<vo
   await loadCluster(workspaceId, id)
   await db.delete(k8sClusterHealth).where(eq(k8sClusterHealth.clusterId, id))
   await dropClusterCache(id)
+  await db.delete(k8sBlueprintClusters).where(eq(k8sBlueprintClusters.clusterId, id))
   await db.delete(k8sClusters).where(and(eq(k8sClusters.id, id), eq(k8sClusters.workspaceId, workspaceId)))
   // only the cluster's OWN secrets — an adopted target's kubeconfig belongs to
   // the target and deleting the cluster must not break its deployments

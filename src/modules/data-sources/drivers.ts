@@ -300,7 +300,16 @@ export function buildMongoClient(config: Config, secrets: Secrets, max = 3): Mon
 
 // --- ping ---------------------------------------------------------------
 
-async function pingByType(type: string, config: Config, secrets: Secrets): Promise<string> {
+/**
+ * What a ping may need beyond the connector itself. `workspaceId` scopes the egress
+ * guard: a ping that fetches a user-typed host (a Jira Data Center site) must be
+ * checked against THIS workspace's allow-list, never run unguarded.
+ */
+export interface PingContext {
+  workspaceId?: string
+}
+
+async function pingByType(type: string, config: Config, secrets: Secrets, ctx: PingContext): Promise<string> {
   switch (type) {
     case 'elasticsearch': {
       const client = buildEsClient(config, secrets)
@@ -430,16 +439,28 @@ async function pingByType(type: string, config: Config, secrets: Secrets): Promi
         ? `service account ${sa.clientEmail} ok`
         : `service account ${sa.clientEmail} authenticated, but no file is shared with it yet`
     }
+    case 'jira': {
+      // lazy: the tracker module reaches the vault and the support tables
+      if (!ctx.workspaceId) throw new Error('a Jira test needs a workspace (egress is checked per workspace)')
+      const { jiraProvider } = await import('../trackers/jira/provider.js')
+      const result = await jiraProvider.test({ workspaceId: ctx.workspaceId, config, secrets })
+      return result.summary
+    }
     default:
       throw new Error(`No driver for connector type "${type}" yet`)
   }
 }
 
 /** Never throws — test/health surfaces { ok:false } instead (NFR 7.3). */
-export async function pingConnector(type: string, config: Config, secrets: Secrets): Promise<PingResult> {
+export async function pingConnector(
+  type: string,
+  config: Config,
+  secrets: Secrets,
+  ctx: PingContext = {},
+): Promise<PingResult> {
   const started = Date.now()
   try {
-    const message = await pingByType(type, config, secrets)
+    const message = await pingByType(type, config, secrets, ctx)
     return { ok: true, latencyMs: Date.now() - started, message }
   } catch (err) {
     return { ok: false, latencyMs: Date.now() - started, message: errorMessage(err) }

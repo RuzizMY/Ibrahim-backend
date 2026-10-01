@@ -17,6 +17,7 @@ import { vault } from '../../lib/vault.js'
 import { cfFetch, invalidateAccountCache } from '../cloudflare/client.js'
 import { resolveCloudflareAccount, zoneForHostname, type CloudflareAccountRef } from '../cloudflare/service.js'
 import { kubeClientFor } from '../deployments/drivers.js'
+import { routingFor } from '../deployments/routing-config.js'
 import type { TargetSecrets } from '../deployments/schemas.js'
 import { resolveAppTarget, type AppDeployContext, type ApplicationRow, type AppEnvironmentRow } from './service.js'
 
@@ -194,9 +195,18 @@ async function ensureService(kc: Awaited<ReturnType<typeof kubeFor>>, ctx: AppDe
   return name
 }
 
-function ingressManifest(ctx: AppDeployContext, hosts: string[], serviceName: string): V1Ingress {
+/**
+ * KUBERNETES.md §28 CS1 — class and TLS come from the TARGET (env as the
+ * default), so two clusters with different controllers can both be expressed.
+ * Only `acme` writes a `tls` block: with `external` something in front of the
+ * cluster terminates HTTPS, and with `certificate` the controller's default
+ * certificate answers — a `tls` entry naming a Secret nobody fills would make
+ * the controller serve its self-signed fallback instead.
+ */
+export function ingressManifest(ctx: AppDeployContext, hosts: string[], serviceName: string): V1Ingress {
   const secretName = tlsSecretFor(ctx.deploymentName)
-  const issuer = config.APP_ACME_CLUSTER_ISSUER.trim()
+  const routing = routingFor(ctx.target.config)
+  const issuer = routing.tlsMode === 'acme' ? routing.clusterIssuer : ''
   return {
     apiVersion: 'networking.k8s.io/v1',
     kind: 'Ingress',
@@ -209,7 +219,7 @@ function ingressManifest(ctx: AppDeployContext, hosts: string[], serviceName: st
       annotations: issuer ? { 'cert-manager.io/cluster-issuer': issuer } : {},
     },
     spec: {
-      ...(config.APP_INGRESS_CLASS.trim() ? { ingressClassName: config.APP_INGRESS_CLASS.trim() } : {}),
+      ...(routing.ingressClass ? { ingressClassName: routing.ingressClass } : {}),
       ...(issuer ? { tls: [{ hosts, secretName }] } : {}),
       rules: hosts.map((host) => ({
         host,
@@ -416,8 +426,18 @@ interface CertificateStatus {
  * state with an honest label, not an error.
  */
 export async function readCertificate(ctx: AppDeployContext): Promise<CertificateStatus> {
-  if (ctx.target.type !== 'kubernetes' || !config.APP_ACME_CLUSTER_ISSUER.trim()) {
+  if (ctx.target.type !== 'kubernetes') {
     return { state: 'unsupported', expiresAt: null, message: 'No ACME issuer is configured for this platform' }
+  }
+  const routing = routingFor(ctx.target.config)
+  if (routing.tlsMode !== 'acme') {
+    const message =
+      routing.tlsMode === 'external'
+        ? 'HTTPS is handled in front of the cluster (Cloudflare or a load balancer)'
+        : routing.tlsMode === 'certificate'
+          ? "HTTPS uses the ingress controller's default certificate"
+          : 'No ACME issuer is configured for this target'
+    return { state: 'unsupported', expiresAt: null, message }
   }
   try {
     const kc = await kubeFor(ctx)

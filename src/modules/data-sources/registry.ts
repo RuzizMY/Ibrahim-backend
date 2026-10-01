@@ -7,7 +7,7 @@ import { z } from 'zod'
  * (spec: `config: Record<string, string>`).
  */
 
-export type ConnectorCategory = 'data' | 'notification' | 'git' | 'integration'
+export type ConnectorCategory = 'data' | 'notification' | 'git' | 'integration' | 'tracker'
 
 const str = (dflt = '') => z.string().default(dflt)
 /** boolean-ish field normalized to 'true' | 'false' */
@@ -247,6 +247,42 @@ export const CONNECTOR_REGISTRY: Record<string, ConnectorSpec> = {
       })
       .strict(),
     secretKeys: ['apiKey'],
+    hasDriver: true,
+  },
+  // TRACKER_SYNC.md — external issue trackers a case can be mirrored into. One
+  // connector per Jira site; Cloud and Data Center differ in auth, REST version and
+  // rich-text format, so `deployment` is the form's answer rather than a guess from
+  // the hostname (a Data Center site can live on any host). `priorityP1..P4` are
+  // Jira priority ids — config is flat strings, so the map is four fields.
+  jira: {
+    category: 'tracker',
+    config: z
+      .object({
+        deployment: z.enum(['cloud', 'datacenter']).default('cloud'),
+        siteUrl: z
+          .string()
+          .url()
+          .transform((u) => u.replace(/\/+$/, '')),
+        /** Cloud only: the account the API token belongs to (basic auth user) */
+        email: str(),
+        defaultProjectKey: str(),
+        defaultIssueTypeId: str(),
+        priorityP1: str(),
+        priorityP2: str(),
+        priorityP3: str(),
+        priorityP4: str(),
+      })
+      .strict()
+      .superRefine((c, ctx) => {
+        if (c.deployment === 'cloud' && !c.siteUrl.startsWith('https://')) {
+          ctx.addIssue({ code: 'custom', path: ['siteUrl'], message: 'a Jira Cloud site URL must be https' })
+        }
+        if (c.deployment === 'cloud' && !c.email) {
+          ctx.addIssue({ code: 'custom', path: ['email'], message: 'Jira Cloud authenticates as email + API token' })
+        }
+      }),
+    // `apiToken` for Cloud (basic auth), `personalAccessToken` for Data Center (bearer)
+    secretKeys: ['apiToken', 'personalAccessToken'],
     hasDriver: true,
   },
   // extensible types (§5.1) — accepted by CRUD now, drivers in later plans

@@ -395,6 +395,11 @@ const envSchema = z.object({
   API_CATALOG_FETCH_TIMEOUT_MS: z.coerce.number().int().min(100).default(15_000),
   /** PLAN_5 K0: how long a resolved KubeConfig is reused before it is rebuilt from source */
   K8S_CLIENT_CACHE_SECONDS: z.coerce.number().int().min(0).max(3600).default(300),
+  /** KUBERNETES.md §9: the helm binary — used ONLY to render (`template`/`show`), never to reach a cluster or a repository */
+  HELM_BIN: z.string().default('helm'),
+  /** ceiling on a downloaded chart archive — a repository cannot make the server buffer an arbitrary file */
+  HELM_CHART_MAX_BYTES: z.coerce.number().int().min(1024).default(20 * 1024 * 1024),
+  HELM_RENDER_TIMEOUT_MS: z.coerce.number().int().min(1000).max(300_000).default(30_000),
   /** cluster health probe cadence — the fleet dashboard reads the newest snapshot, not the API server */
   K8S_HEALTH_INTERVAL_SECONDS: z.coerce.number().int().min(15).max(3600).default(60),
   /** K1 poll-sync cadence for the resource cache. Watch/informers stay off until a dedicated worker exists (§8). */

@@ -15,7 +15,7 @@ import { driverForProject, loadConnection, loadProject } from '../pipelines/serv
 import { enqueuePipelineRun } from '../pipelines/scheduling.js'
 import { staticAssetBaseUrl } from '../pipelines/staticassets.js'
 import type { CommitRef } from '../pipelines/service.js'
-import { credentialsFor, ensurePullSecret, imageBaseFor, registryConfigured } from './registry.js'
+import { credentialsFor, ensurePullSecret, imageBaseForWorkspace, registryConfiguredFor } from './registry.js'
 import { generatePipeline, PIPELINE_TEMPLATES, type PipelineTemplate } from './templates.js'
 import type { AppConfig, AppDetected } from './schemas.js'
 import type { ApplicationRow, AppEnvironmentRow } from './service.js'
@@ -216,15 +216,16 @@ export async function provisionApplication(
   // demanding REGISTRY_SERVER here would refuse the one shape that needs no
   // container infrastructure at all.
   const needsRegistry = runtime === 'container' || runtime === 'managed'
-  if (needsRegistry && !registryConfigured()) {
+  const hasRegistry = await registryConfiguredFor(app.workspaceId)
+  if (needsRegistry && !hasRegistry) {
     throw errors.badRequest(
       'registry_unconfigured',
-      'No container registry is configured. Set REGISTRY_SERVER (and credentials) so built images can be pushed and pulled.',
+      'No container registry is configured. Add one under Settings → Container registry so built images can be pushed and pulled.',
     )
   }
   // a placeholder, never used by a non-container pipeline or deploy config —
   // `buildSteps` emits no docker step and `deployConfigFor` writes no image
-  const imageBase = registryConfigured() ? imageBaseFor(app.workspaceId, app.slug) : `local/${app.slug}`
+  const imageBase = hasRegistry ? await imageBaseForWorkspace(app.workspaceId, app.slug) : `local/${app.slug}`
   const detected = (app.detected ?? {}) as AppDetected
 
   // ---- deploy service

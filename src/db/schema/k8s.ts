@@ -212,3 +212,72 @@ export const k8sRoleBindings = dbSchema.table(
   },
   (t) => [index('k8s_role_bindings_ws_subject_idx').on(t.workspaceId, t.subjectId)],
 )
+
+/**
+ * KUBERNETES.md §9 — Helm chart repositories. A workspace-level catalog, not a
+ * per-cluster one: the same `bitnami` entry installs onto any cluster. No
+ * credential column — a private repository would need one, and until the vault
+ * owner for it exists the honest answer is "public repositories only", said at
+ * the route rather than stored half-wired here.
+ */
+export const helmRepositories = dbSchema.table(
+  'helm_repositories',
+  {
+    id: id(),
+    workspaceId: uuid('workspace_id').notNull(),
+    name: text('name').notNull(),
+    /** the repository root — `index.yaml` is read from beneath it */
+    url: text('url').notNull(),
+    lastSyncedAt: timestamp('last_synced_at', { withTimezone: true, mode: 'string' }),
+    lastError: text('last_error'),
+    createdBy: uuid('created_by'),
+    createdAt: createdAt(),
+  },
+  (t) => [uniqueIndex('helm_repositories_ws_name_idx').on(t.workspaceId, t.name)],
+)
+
+/**
+ * KUBERNETES.md §11 — cluster blueprints: what every assigned cluster should run.
+ *
+ * A blueprint is a DECLARATION and nothing else. It holds no state about a
+ * cluster: whether an add-on is installed, on which version and with which
+ * values is read off the cluster's own Helm release records every time, so
+ * there is no "last applied" column to drift from what `helm list` says.
+ * `items` is jsonb validated by zod (`blueprintItemSchema`) — a pinned chart
+ * version, a release name, a namespace and the values that must hold.
+ */
+export const k8sBlueprints = dbSchema.table(
+  'k8s_blueprints',
+  {
+    id: id(),
+    workspaceId: uuid('workspace_id').notNull(),
+    name: text('name').notNull(),
+    description: text('description').notNull().default(''),
+    items: jsonb('items').notNull().default([]),
+    createdBy: uuid('created_by'),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (t) => [uniqueIndex('k8s_blueprints_ws_name_idx').on(t.workspaceId, t.name)],
+)
+
+/**
+ * Which clusters a blueprint applies to, and what differs there. `overrides` is
+ * keyed by item id: `{ values?: yaml, skip?: boolean }` — values are merged OVER
+ * the blueprint's, so a cluster states only its difference.
+ */
+export const k8sBlueprintClusters = dbSchema.table(
+  'k8s_blueprint_clusters',
+  {
+    id: id(),
+    workspaceId: uuid('workspace_id').notNull(),
+    blueprintId: uuid('blueprint_id').notNull(),
+    clusterId: uuid('cluster_id').notNull(),
+    overrides: jsonb('overrides').notNull().default({}),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    uniqueIndex('k8s_blueprint_clusters_identity_idx').on(t.blueprintId, t.clusterId),
+    index('k8s_blueprint_clusters_cluster_idx').on(t.clusterId),
+  ],
+)

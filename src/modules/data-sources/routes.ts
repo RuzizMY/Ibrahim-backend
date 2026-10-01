@@ -193,7 +193,7 @@ export async function dataSourceRoutes(app: FastifyInstance): Promise<void> {
     const { id } = req.params as { id: string }
     const row = await loadSource(req.workspaceId!, id)
     const secrets = await loadSourceSecrets(id)
-    const result = await pingConnector(row.type, row.config as DriverConfig, secrets)
+    const result = await pingConnector(row.type, row.config as DriverConfig, secrets, { workspaceId: req.workspaceId! })
     // a manual test is fresh health info — reflect it (§5.2 live indicator)
     await db
       .update(dataSources)
@@ -216,7 +216,7 @@ export async function dataSourceRoutes(app: FastifyInstance): Promise<void> {
       })
       .parse(req.body)
     validateSecretKeys(body.type, body.secrets)
-    return pingConnector(body.type, parseConfig(body.type, body.config), body.secrets)
+    return pingConnector(body.type, parseConfig(body.type, body.config), body.secrets, { workspaceId: req.workspaceId! })
   })
 
   // --- notification channels (§9.3): send a real test message ---------------

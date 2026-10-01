@@ -156,6 +156,7 @@ export const K8S_KINDS = [
   'services',
   'endpoints',
   'ingresses',
+  'networkpolicies',
   'configmaps',
   'secrets',
   'serviceaccounts',
@@ -221,6 +222,20 @@ export const eventQuerySchema = z.object({
 export const metricsQuerySchema = z.object({
   namespace: z.string().max(253).optional(),
 })
+
+/** KUBERNETES.md §7/§8/§20 — the traffic-path view. */
+export const trafficQuerySchema = z.object({
+  /** omit for every namespace; route conflicts are always computed cluster-wide */
+  namespace: z.string().max(253).optional(),
+})
+
+export const trafficTimelineQuerySchema = z.object({
+  namespace: z.string().min(1).max(253),
+  /** the Service whose path is being debugged */
+  service: z.string().min(1).max(253),
+  hours: z.coerce.number().int().min(1).max(168).default(24),
+})
+export type TrafficTimelineQuery = z.infer<typeof trafficTimelineQuerySchema>
 
 export const customResourceQuerySchema = z.object({
   group: z.string().min(1).max(253),
@@ -569,3 +584,54 @@ export interface ResourceSummary {
   /** kind-specific columns (replicas, phase, node, restarts, …) */
   detail: Record<string, unknown>
 }
+
+// ---- §9 Helm -----------------------------------------------------------------------
+
+const helmName = z
+  .string()
+  .min(1)
+  .max(53)
+  .regex(/^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/, 'must be lowercase letters, digits and dashes (Helm release names are capped at 53 characters)')
+const helmNamespace = z
+  .string()
+  .min(1)
+  .max(63)
+  .regex(/^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/, 'invalid namespace')
+
+export const createHelmRepoSchema = z.object({
+  name: z
+    .string()
+    .min(1)
+    .max(63)
+    .regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/, 'letters, digits, dot, dash and underscore only'),
+  url: z.string().min(1).max(2048),
+})
+
+export const helmChartQuerySchema = z.object({ q: z.string().max(200).default('') })
+export const helmChartDetailQuerySchema = z.object({ version: z.string().max(128).optional() })
+export const helmReleaseListQuerySchema = z.object({ namespace: helmNamespace.optional() })
+export const helmReleaseGetQuerySchema = z.object({ revision: z.coerce.number().int().min(1).optional() })
+
+const helmWriteBase = {
+  releaseName: helmName,
+  namespace: helmNamespace,
+  /** preview first, always — a real write is `dryRun: false` and carries the preview's `expected` */
+  dryRun: z.boolean().default(true),
+  force: z.boolean().default(false),
+  expected: z.record(z.string().max(64)).optional(),
+}
+const helmChartFields = {
+  repoId: z.string().uuid(),
+  chart: z.string().min(1).max(253),
+  version: z.string().max(128).optional(),
+  /** YAML mapping — the whole configuration for this revision, not a diff from the chart's defaults */
+  values: z.string().max(256 * 1024).default(''),
+}
+
+export const helmReleaseSchema = z.discriminatedUnion('op', [
+  z.object({ op: z.literal('install'), ...helmWriteBase, ...helmChartFields, createNamespace: z.boolean().default(false) }),
+  z.object({ op: z.literal('upgrade'), ...helmWriteBase, ...helmChartFields }),
+  z.object({ op: z.literal('rollback'), ...helmWriteBase, revision: z.number().int().min(1) }),
+  z.object({ op: z.literal('uninstall'), ...helmWriteBase }),
+])
+export type HelmReleaseInput = z.infer<typeof helmReleaseSchema>

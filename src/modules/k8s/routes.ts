@@ -11,6 +11,20 @@ import { K8S_ALERT_CHECKS } from '../alerts/schemas.js'
 import { openStream } from '../realtime/routes.js'
 import { editableManifest, runApply } from './apply.js'
 import { execWsUrl, storeExecSession } from './exec.js'
+import {
+  createRepo,
+  deleteRepo,
+  downloadChart,
+  getRelease,
+  listReleases,
+  listRepos,
+  loadRepo,
+  parseValues,
+  repoIndex,
+  runRelease,
+  searchCharts,
+  showChart,
+} from './helm.js'
 import { compareClusters, fleetSummary, runBulk, searchResources, UNHEALTHY_STATUSES } from './fleet.js'
 import { listOperations, rolloutStatus, runOperation, serializeOperation } from './ops.js'
 import {
@@ -37,6 +51,12 @@ import {
 import {
   adoptableQuerySchema,
   applyManifestSchema,
+  createHelmRepoSchema,
+  helmChartDetailQuerySchema,
+  helmChartQuerySchema,
+  helmReleaseGetQuerySchema,
+  helmReleaseListQuerySchema,
+  helmReleaseSchema,
   editableQuerySchema,
   APPLY_MODES,
   bindingListQuerySchema,
@@ -64,6 +84,8 @@ import {
   patchClusterSchema,
   resourceListQuerySchema,
   rolloutStatusQuerySchema,
+  trafficQuerySchema,
+  trafficTimelineQuerySchema,
   VERB_KINDS,
   type K8sVerb,
   type OperationInput,
@@ -83,6 +105,26 @@ import {
   testCluster,
   updateCluster,
 } from './service.js'
+import { ADDONS, DEFAULT_CLUSTER_ISSUER, TRAEFIK_INGRESS_CLASS } from './addons.js'
+import {
+  addonCatalog,
+  blueprintInputSchema,
+  blueprintPlanSchema,
+  blueprintStatus,
+  blueprintStatusQuerySchema,
+  clusterBaseline,
+  createBlueprint,
+  deleteBlueprint,
+  listBlueprints,
+  loadBlueprint,
+  planItem,
+  serializeBlueprint,
+  updateBlueprint,
+} from './blueprints.js'
+import { clusterNodePools } from './nodepools.js'
+import { clusterSetup } from './setup.js'
+import { planFix, saveRouting, setupFixSchema, setupRoutingSchema } from './setup-fix.js'
+import { clusterTraffic, trafficTimeline } from './traffic.js'
 import { cachedResources, clusterChannel, syncClusterCache } from './watch.js'
 
 /**
@@ -338,6 +380,23 @@ export async function k8sRoutes(app: FastifyInstance): Promise<void> {
     return listCustomResources(await clusterOf(req), query)
   })
 
+  /**
+   * The traffic path (KUBERNETES.md §7 · §8 · §20): Ingress → Service →
+   * EndpointSlice → Pod → Node joined into one answer, with the break named.
+   * Read-only, live from the API server. The only Secret content read is the
+   * public half of a TLS certificate an Ingress names — expiry and DNS names.
+   */
+  app.get('/k8s/clusters/:id/traffic', { preHandler: read }, async (req) => {
+    const { namespace } = trafficQuerySchema.parse(req.query)
+    return clusterTraffic(await clusterOf(req), namespace ?? null)
+  })
+
+  /** Events · operations · deployments · alerts around one Service's path, newest first. */
+  app.get('/k8s/clusters/:id/traffic/timeline', { preHandler: read }, async (req) => {
+    const query = trafficTimelineQuerySchema.parse(req.query)
+    return trafficTimeline(await clusterOf(req), query)
+  })
+
   /** Last known shape from `k8s_resource_cache` — what renders while a cluster is unreachable. */
   app.get('/k8s/clusters/:id/cached/:kind', { preHandler: read }, async (req) => {
     const { kind } = req.params as { kind: string }
@@ -398,6 +457,270 @@ export async function k8sRoutes(app: FastifyInstance): Promise<void> {
     const q = editableQuerySchema.parse(req.query)
     return editableManifest(await clusterOf(req), q.kind, q.namespace, q.name)
   })
+
+  // ---- Helm (KUBERNETES.md §9) ----------------------------------------------------------
+
+  const serializeRepo = (r: Awaited<ReturnType<typeof loadRepo>>) => ({
+    id: r.id,
+    name: r.name,
+    url: r.url,
+    lastSyncedAt: r.lastSyncedAt,
+    lastError: r.lastError,
+    createdAt: r.createdAt,
+  })
+
+  app.get('/k8s/helm/repositories', { preHandler: read }, async (req) => ({
+    items: (await listRepos(req.workspaceId!)).map(serializeRepo),
+  }))
+
+  // adding a repository makes the SERVER fetch a URL, so it is Admin+ like the egress list
+  app.post('/k8s/helm/repositories', { preHandler: admin }, async (req, reply) => {
+    const body = createHelmRepoSchema.parse(req.body)
+    const row = await createRepo(req.workspaceId!, req.auth!.userId, body)
+    await writeAudit({
+      workspaceId: req.workspaceId!,
+      actorId: req.auth!.userId,
+      action: 'k8s.helm_repo_add',
+      resourceType: 'helm_repository',
+      resourceId: row.id,
+      metadata: { name: row.name, url: row.url },
+      ip: req.ip,
+    })
+    return reply.status(201).send(serializeRepo(row))
+  })
+
+  app.delete('/k8s/helm/repositories/:repoId', { preHandler: admin }, async (req, reply) => {
+    const { repoId } = req.params as { repoId: string }
+    await deleteRepo(req.workspaceId!, repoId)
+    await writeAudit({
+      workspaceId: req.workspaceId!,
+      actorId: req.auth!.userId,
+      action: 'k8s.helm_repo_remove',
+      resourceType: 'helm_repository',
+      resourceId: repoId,
+      ip: req.ip,
+    })
+    return reply.status(204).send()
+  })
+
+  app.get('/k8s/helm/repositories/:repoId/charts', { preHandler: read }, async (req) => {
+    const { repoId } = req.params as { repoId: string }
+    const q = helmChartQuerySchema.parse(req.query)
+    const repo = await loadRepo(req.workspaceId!, repoId)
+    return { items: searchCharts(await repoIndex(req.workspaceId!, repo), q.q) }
+  })
+
+  /** A chart's versions, default values and README — what the install dialog is seeded from. */
+  app.get('/k8s/helm/repositories/:repoId/charts/:chart', { preHandler: read }, async (req) => {
+    const { repoId, chart } = req.params as { repoId: string; chart: string }
+    const q = helmChartDetailQuerySchema.parse(req.query)
+    const repo = await loadRepo(req.workspaceId!, repoId)
+    const index = await repoIndex(req.workspaceId!, repo)
+    const versions = index.get(chart)
+    if (!versions) throw errors.notFound(`chart "${chart}"`)
+    const { tgz, source } = await downloadChart(req.workspaceId!, repo, chart, q.version ?? null)
+    const shown = await showChart(tgz)
+    return {
+      chart,
+      version: source.version,
+      appVersion: source.appVersion,
+      description: source.description,
+      icon: source.icon,
+      versions: versions.map((v) => ({ version: v.version, appVersion: v.appVersion, created: v.created, deprecated: v.deprecated })),
+      values: shown.values,
+      readme: shown.readme,
+    }
+  })
+
+  app.get('/k8s/clusters/:id/helm/releases', { preHandler: read }, async (req) => {
+    const q = helmReleaseListQuerySchema.parse(req.query)
+    return { items: await listReleases(await clusterOf(req), q.namespace ?? null) }
+  })
+
+  app.get('/k8s/clusters/:id/helm/releases/:namespace/:name', { preHandler: read }, async (req) => {
+    const { namespace, name } = req.params as { namespace: string; name: string }
+    const q = helmReleaseGetQuerySchema.parse(req.query)
+    // values routinely hold credentials: a viewer sees the release, not what it was configured with
+    const canSeeValues = ['owner', 'admin', 'editor'].includes(req.memberRole ?? 'viewer')
+    return getRelease(await clusterOf(req), namespace, name, canSeeValues, q.revision)
+  })
+
+  /**
+   * install · upgrade · rollback · uninstall — one route, one body, because all
+   * four are the §4 apply engine with a release record around it. Preview is the
+   * default (`dryRun: true`) and needs only Editor; a real write needs the same K2
+   * `apply`/`delete` binding in every namespace the chart touches, and an admin
+   * for kinds that change who can do what.
+   */
+  app.post('/k8s/clusters/:id/helm/releases', { preHandler: write }, async (req) => {
+    const body = helmReleaseSchema.parse(req.body)
+    if (body.op === 'install' || body.op === 'upgrade') parseValues(body.values)
+    return runRelease(
+      await clusterOf(req),
+      { type: 'user', id: req.auth!.userId, ip: req.ip },
+      { userId: req.auth!.userId, role: (req.memberRole ?? 'viewer') as WorkspaceRole },
+      body,
+      req.workspaceId!,
+    )
+  })
+
+  // ---- cluster setup (KUBERNETES.md §28) ------------------------------------------------
+
+  /**
+   * The readiness checklist. Every line is a read the SERVER ran; one that could
+   * not be read is `unknown`, never `ok`. Editor+: it names what this kubeconfig
+   * may do, which is not a viewer's business.
+   */
+  app.get('/k8s/clusters/:id/setup', { preHandler: write }, async (req) => ({
+    ...(await clusterSetup(await clusterOf(req))),
+    addons: {
+      traefik: { chart: ADDONS.traefik.chart, version: ADDONS.traefik.version, ingressClass: TRAEFIK_INGRESS_CLASS },
+      certManager: { chart: ADDONS['cert-manager'].chart, version: ADDONS['cert-manager'].version, clusterIssuer: DEFAULT_CLUSTER_ISSUER },
+    },
+  }))
+
+  /**
+   * A named fix. It answers with a PLAN — a manifest for the §4 dialog or a
+   * prefilled §9 install — and the screen runs that through the shipped preview.
+   * Nothing is written from here except the pull secret (what a first deploy
+   * already does) and an uploaded certificate, whose key must not travel back
+   * through the browser's manifest editor; that one is dry-run by default.
+   */
+  app.post('/k8s/clusters/:id/setup/fix', { preHandler: write }, async (req) => {
+    const body = setupFixSchema.parse(req.body)
+    const cluster = await clusterOf(req)
+    const plan = await planFix(
+      cluster,
+      {
+        workspaceId: req.workspaceId!,
+        userId: req.auth!.userId,
+        role: (req.memberRole ?? 'viewer') as WorkspaceRole,
+        actor: { type: 'user', id: req.auth!.userId, ip: req.ip },
+      },
+      body,
+    )
+    if (plan.kind === 'done' || (plan.kind === 'applied' && !('dryRun' in body && body.dryRun))) {
+      // never the body: a certificate fix carries a private key
+      await audit(req, `k8s.setup_fix_${body.fix}`, cluster.id, {
+        fix: body.fix,
+        ...(plan.kind === 'applied' ? { outcome: plan.result.outcome, names: plan.certificate.names } : {}),
+      })
+    }
+    return plan
+  })
+
+  /** Per-target ingress class + HTTPS mode, merged onto the adopted target's config. */
+  app.post('/k8s/clusters/:id/setup/routing', { preHandler: write }, async (req) => {
+    const body = setupRoutingSchema.parse(req.body ?? {})
+    const cluster = await clusterOf(req)
+    const saved = await saveRouting(cluster, body)
+    await audit(req, 'k8s.setup_routing', cluster.id, {
+      targetId: saved.targetId,
+      ingressClass: saved.routing.ingressClass,
+      tlsMode: saved.routing.tlsMode,
+    })
+    return saved
+  })
+
+  // ---- add-on catalog + cluster blueprints (KUBERNETES.md §11) ----------------------------
+
+  const seesValues = (req: FastifyRequest): boolean => ['owner', 'admin', 'editor'].includes(req.memberRole ?? 'viewer')
+
+  const auditBlueprint = (req: FastifyRequest, action: string, id: string, metadata?: Record<string, unknown>) =>
+    writeAudit({
+      workspaceId: req.workspaceId!,
+      actorId: req.auth!.userId,
+      action,
+      resourceType: 'k8s_blueprint',
+      resourceId: id,
+      metadata,
+      ip: req.ip,
+    })
+
+  /** The curated entries a blueprint item can start from. Code, not rows. */
+  app.get('/k8s/addons', { preHandler: read }, async () => ({ items: addonCatalog() }))
+
+  app.get('/k8s/blueprints', { preHandler: read }, async (req) => ({
+    items: (await listBlueprints(req.workspaceId!)).map((bp) => serializeBlueprint(bp, seesValues(req))),
+  }))
+
+  /**
+   * Admin+: a blueprint is what every assigned cluster is measured against, and
+   * its plans install controllers with cluster-wide reach. Saving one installs
+   * NOTHING — each install is still a reviewed §9 operation.
+   */
+  app.post('/k8s/blueprints', { preHandler: admin }, async (req, reply) => {
+    const body = blueprintInputSchema.parse(req.body)
+    const bp = await createBlueprint(req.workspaceId!, req.auth!.userId, body)
+    // names and pins only — values are where credentials live
+    await auditBlueprint(req, 'k8s.blueprint_create', bp.row.id, {
+      name: bp.row.name,
+      items: bp.items.map((i) => `${i.chart}@${i.version}`),
+      clusters: bp.clusters.length,
+    })
+    return reply.status(201).send(serializeBlueprint(bp, true))
+  })
+
+  app.get('/k8s/blueprints/:blueprintId', { preHandler: read }, async (req) => {
+    const { blueprintId } = req.params as { blueprintId: string }
+    return serializeBlueprint(await loadBlueprint(req.workspaceId!, blueprintId), seesValues(req))
+  })
+
+  app.put('/k8s/blueprints/:blueprintId', { preHandler: admin }, async (req) => {
+    const { blueprintId } = req.params as { blueprintId: string }
+    const body = blueprintInputSchema.parse(req.body)
+    const bp = await updateBlueprint(req.workspaceId!, blueprintId, body)
+    await auditBlueprint(req, 'k8s.blueprint_update', bp.row.id, {
+      name: bp.row.name,
+      items: bp.items.map((i) => `${i.chart}@${i.version}`),
+      clusters: bp.clusters.length,
+    })
+    return serializeBlueprint(bp, true)
+  })
+
+  /** Deletes the declaration. Releases it installed stay on their clusters. */
+  app.delete('/k8s/blueprints/:blueprintId', { preHandler: admin }, async (req, reply) => {
+    const { blueprintId } = req.params as { blueprintId: string }
+    await deleteBlueprint(req.workspaceId!, blueprintId)
+    await auditBlueprint(req, 'k8s.blueprint_delete', blueprintId)
+    return reply.status(204).send()
+  })
+
+  /**
+   * Each assigned cluster measured against the blueprint — live, from the
+   * cluster's own Helm records. Viewer+: it carries versions, states and the
+   * PATHS of differing values, never a value.
+   */
+  app.get('/k8s/blueprints/:blueprintId/status', { preHandler: read }, async (req) => {
+    const { blueprintId } = req.params as { blueprintId: string }
+    const q = blueprintStatusQuerySchema.parse(req.query)
+    return blueprintStatus(req.workspaceId!, blueprintId, q.clusterId)
+  })
+
+  /**
+   * A prefilled §9 install or upgrade for one item on one cluster. It writes
+   * nothing to the cluster; the Helm dialog previews and applies it. Editor+,
+   * because the plan carries values.
+   */
+  app.post('/k8s/blueprints/:blueprintId/plan', { preHandler: write }, async (req) => {
+    const { blueprintId } = req.params as { blueprintId: string }
+    const body = blueprintPlanSchema.parse(req.body)
+    return planItem(req.workspaceId!, { userId: req.auth!.userId, role: req.memberRole ?? 'viewer' }, blueprintId, body)
+  })
+
+  /** The blueprints this cluster is assigned to, judged against one read of it. */
+  app.get('/k8s/clusters/:id/baseline', { preHandler: read }, async (req) => ({
+    items: await clusterBaseline(await clusterOf(req)),
+    checkedAt: new Date().toISOString(),
+  }))
+
+  /**
+   * KUBERNETES.md §13 + §12's preflight: nodes grouped into the pools their own
+   * labels name, requests against allocatable, and whether the cluster could
+   * take a rolling upgrade right now. Read-only, live, nothing stored — and no
+   * cloud account is asked anything.
+   */
+  app.get('/k8s/clusters/:id/node-pools', { preHandler: read }, async (req) => clusterNodePools(await clusterOf(req)))
 
   /** `kubectl rollout status` — read-only, so viewer, and deliberately not logged. */
   app.get('/k8s/clusters/:id/rollout', { preHandler: read }, async (req) => {

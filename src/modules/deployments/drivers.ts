@@ -488,7 +488,20 @@ const kubernetesDriver: DeployDriver = {
       const version = await kc.makeApiClient(VersionApi).getCode()
       const cfg = (target.config as Record<string, unknown> | null) ?? {}
       const namespace = typeof cfg.namespace === 'string' ? cfg.namespace : 'default'
-      await kc.makeApiClient(CoreV1Api).readNamespace({ name: namespace })
+      try {
+        await kc.makeApiClient(CoreV1Api).readNamespace({ name: namespace })
+      } catch (err) {
+        const e = err as { code?: number; statusCode?: number; body?: { code?: number } }
+        // §28 CS1: the raw answer is `namespaces "production" not found`, which
+        // names the object and not what to do about it
+        if ((e.body?.code ?? e.statusCode ?? e.code) === 404) {
+          return {
+            ok: false,
+            message: `connected: ${version.gitVersion}, but namespace ${namespace} does not exist — create it from Cluster setup`,
+          }
+        }
+        throw err
+      }
       return { ok: true, message: `connected: ${version.gitVersion}, namespace ${namespace} reachable` }
     } catch (err) {
       return { ok: false, message: (err as Error).message }
