@@ -10,6 +10,8 @@ import { vault } from '../../lib/vault.js'
 import { getGitDriver } from './providers.js'
 import { createGitConnectionSchema } from './schemas.js'
 import { driverForConnection, loadConnection, type GitConnectionRow } from './service.js'
+import { canManageHooks, publicUrlCheck, readWebhookStatus } from './webhook-setup.js'
+import { config } from '../../config.js'
 
 /** Git connections (§12.1–12.2, plan 09 task 1). Token write-only → vault. */
 
@@ -17,6 +19,9 @@ const listQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(MAX_LIMIT).default(DEFAULT_LIMIT),
   cursor: z.string().optional(),
 })
+
+/** one provider call per project, so the check stays bounded */
+const WEBHOOK_CHECK_MAX_PROJECTS = 25
 
 const serialize = (row: GitConnectionRow) => ({
   id: row.id,
@@ -116,6 +121,45 @@ export async function gitConnectionRoutes(app: FastifyInstance): Promise<void> {
       ip: req.ip,
     })
     return reply.status(204).send()
+  })
+
+  /**
+   * "Will a push reach us" for everything on one connection: is the token still
+   * good, can a provider reach PUBLIC_URL, and does each project's repo carry
+   * its hook. Reads only — installing is `POST /projects/:id/webhook`, one
+   * project at a time, so a refusal names the repository it belongs to.
+   */
+  app.get('/git-connections/:id/webhooks', { preHandler: read }, async (req) => {
+    const { id } = req.params as { id: string }
+    const conn = await loadConnection(req.workspaceId!, id)
+    const driver = await driverForConnection(conn)
+    const publicUrl = publicUrlCheck(config.PUBLIC_URL, Boolean(conn.baseUrl))
+    let token: { ok: boolean; login: string | null; scopes: string[]; canManageHooks: boolean | null; reason: string | null }
+    try {
+      const who = await driver.whoami()
+      token = { ok: true, login: who.login, scopes: who.scopes, canManageHooks: canManageHooks(conn.provider, who.scopes), reason: null }
+    } catch (err) {
+      token = { ok: false, login: null, scopes: [], canManageHooks: null, reason: `The provider rejected the stored token: ${(err as Error).message}` }
+    }
+    const rows = await db
+      .select()
+      .from(projects)
+      .where(and(eq(projects.workspaceId, req.workspaceId!), eq(projects.gitConnectionId, id)))
+      .orderBy(projects.name)
+      .limit(WEBHOOK_CHECK_MAX_PROJECTS + 1)
+    const checked = rows.slice(0, WEBHOOK_CHECK_MAX_PROJECTS)
+    // a dead token would only produce the same refusal once per project
+    const items = token.ok
+      ? await Promise.all(
+          checked.map(async (project) => ({
+            projectId: project.id,
+            name: project.name,
+            repo: project.repo,
+            ...(await readWebhookStatus(project, conn, driver)),
+          })),
+        )
+      : []
+    return { provider: conn.provider, publicUrl, token, projects: items, truncated: rows.length > checked.length }
   })
 
   // §12.2 repo browser for project creation

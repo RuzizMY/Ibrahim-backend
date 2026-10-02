@@ -47,6 +47,19 @@ export interface WebhookInfo {
   id: string
 }
 
+/** A hook that already exists on the repo, as the provider reports it. */
+export interface ExistingWebhook {
+  id: string
+  /** null where the provider does not say */
+  active: boolean | null
+  /**
+   * What happened the last time the provider tried to deliver. GitHub is the
+   * only one that reports it on the listing; null everywhere else, which means
+   * "not reported" and never "it worked".
+   */
+  lastDelivery: { ok: boolean; code: number | null; message: string | null } | null
+}
+
 export interface GitProviderDriver {
   /** validate the token; returns the account login it belongs to */
   whoami(): Promise<{ login: string; scopes: string[] }>
@@ -65,6 +78,8 @@ export interface GitProviderDriver {
   /** repo tarball (gzip) at ref — the runner untars it into the job container */
   downloadArchive(repo: string, ref: string): Promise<Readable>
   createWebhook(repo: string, url: string, secret: string): Promise<WebhookInfo>
+  /** the hook on `repo` delivering to exactly `url`, or null when there is none */
+  findWebhook(repo: string, url: string): Promise<ExistingWebhook | null>
   deleteWebhook(repo: string, webhookId: string): Promise<void>
 }
 
@@ -185,6 +200,21 @@ function github(token: string, baseUrl?: string | null): GitProviderDriver {
       if (!res.ok) throw providerError('github', res, text)
       return { id: String((JSON.parse(text) as { id: number }).id) }
     },
+    async findWebhook(repo, url) {
+      const rows = (await get(`/repos/${repo}/hooks?per_page=100`)) as Array<Record<string, any>>
+      const hook = rows.find((h) => h.config?.url === url)
+      if (!hook) return null
+      // `unused` is a hook GitHub has never had a reason to call — not a failure
+      const last = hook.last_response as { code?: number | null; status?: string; message?: string | null } | undefined
+      const delivered = last && last.status !== 'unused'
+      return {
+        id: String(hook.id),
+        active: typeof hook.active === 'boolean' ? hook.active : null,
+        lastDelivery: delivered
+          ? { ok: last.status === 'active', code: last.code ?? null, message: last.message ?? null }
+          : null,
+      }
+    },
     async deleteWebhook(repo, webhookId) {
       const res = await fetch(`${base}/repos/${repo}/hooks/${webhookId}`, { method: 'DELETE', headers })
       if (!res.ok && res.status !== 404) throw providerError('github', res, await res.text().catch(() => ''))
@@ -280,6 +310,12 @@ function gitlab(token: string, baseUrl?: string | null): GitProviderDriver {
       if (!res.ok) throw providerError('gitlab', res, text)
       return { id: String((JSON.parse(text) as { id: number }).id) }
     },
+    async findWebhook(repo, url) {
+      const rows = (await get(`/projects/${pid(repo)}/hooks?per_page=100`)) as Array<Record<string, any>>
+      const hook = rows.find((h) => h.url === url)
+      if (!hook) return null
+      return { id: String(hook.id), active: typeof hook.disabled_until === 'string' ? false : null, lastDelivery: null }
+    },
     async deleteWebhook(repo, webhookId) {
       const res = await fetch(`${base}/projects/${pid(repo)}/hooks/${webhookId}`, { method: 'DELETE', headers })
       if (!res.ok && res.status !== 404) throw providerError('gitlab', res, await res.text().catch(() => ''))
@@ -373,6 +409,12 @@ function bitbucket(token: string, baseUrl?: string | null): GitProviderDriver {
       const text = await res.text()
       if (!res.ok) throw providerError('bitbucket', res, text)
       return { id: String((JSON.parse(text) as { uuid: string }).uuid) }
+    },
+    async findWebhook(repo, url) {
+      const page = (await get(`/repositories/${repo}/hooks?pagelen=100`)) as { values?: Array<Record<string, any>> }
+      const hook = (page.values ?? []).find((h) => h.url === url)
+      if (!hook) return null
+      return { id: String(hook.uuid), active: typeof hook.active === 'boolean' ? hook.active : null, lastDelivery: null }
     },
     async deleteWebhook(repo, webhookId) {
       const res = await fetch(`${base}/repositories/${repo}/hooks/${encodeURIComponent(webhookId)}`, {

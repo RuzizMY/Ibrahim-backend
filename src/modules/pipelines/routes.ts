@@ -34,6 +34,7 @@ import {
   type ProjectRow,
 } from './service.js'
 import { gitWebhookRoutes } from './webhooks.js'
+import { webhookStatusFor } from './webhook-setup.js'
 
 /** Projects + runs API + badge (§12.2, plan 09 tasks 2 & 5). */
 
@@ -232,6 +233,27 @@ export async function pipelineRoutes(app: FastifyInstance): Promise<void> {
     const project = await loadProject(req.workspaceId!, id)
     const conn = await loadConnection(req.workspaceId!, project.gitConnectionId).catch(() => null)
     return serializeProject(project, conn?.provider)
+  })
+
+  /**
+   * The repo webhook, as the provider reports it. Create installs it best-effort
+   * and says nothing when the provider refuses, so this is where a missing hook
+   * — and the reason — becomes visible. Reads only.
+   */
+  app.get('/projects/:id/webhook', { preHandler: read }, async (req) => {
+    const { id } = req.params as { id: string }
+    return webhookStatusFor(await loadProject(req.workspaceId!, id), false)
+  })
+
+  /**
+   * Try to install it now. A provider refusal is the ANSWER, not an error: the
+   * response is 200 with `installed: false` and the reason to act on.
+   */
+  app.post('/projects/:id/webhook', { preHandler: write }, async (req) => {
+    const { id } = req.params as { id: string }
+    const status = await webhookStatusFor(await loadProject(req.workspaceId!, id), true)
+    await audit(req, 'project.webhook_install', id, { installed: status.installed, hookId: status.hookId })
+    return status
   })
 
   app.patch('/projects/:id', { preHandler: write }, async (req) => {
