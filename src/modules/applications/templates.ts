@@ -149,34 +149,39 @@ export const TEMPLATE_COPY: Record<PipelineTemplate, { title: string; summary: s
  * needs no change. Users who outgrow it commit a real Dockerfile: detection finds
  * it, and this generator stops being used.
  */
-export function generateDockerfile(language: string | null, cfg: AppConfig, nodeVersion?: string | null): string {
+export function generateDockerfile(
+  language: string | null,
+  cfg: AppConfig,
+  nodeVersion?: string | null,
+  rootDir = '',
+): string {
   const port = cfg.port ?? 3000
   const start = cfg.startCommand?.trim() || 'npm start'
+  // The build context is the whole checkout, so an application in a subfolder
+  // copies everything and then steps into its own folder. Copying the folder
+  // alone would drop what a workspace package links to: pnpm's node_modules are
+  // symlinks into the repository root.
+  const sub = rootDir.replace(/^\/+|\/+$/g, '')
+  const copy = sub ? ['COPY . .', `WORKDIR /app/${sub}`] : ['COPY . .']
   switch (language) {
     case 'python':
       return [
         'FROM python:3.12-slim',
         'WORKDIR /app',
-        'COPY . .',
+        ...copy,
         'RUN pip install --no-cache-dir -r requirements.txt || true',
         `EXPOSE ${port}`,
         `CMD ${start}`,
       ].join('\n')
     case 'go':
-      return ['FROM debian:bookworm-slim', 'WORKDIR /app', 'COPY . .', `EXPOSE ${port}`, `CMD ${start}`].join('\n')
+      return ['FROM debian:bookworm-slim', 'WORKDIR /app', ...copy, `EXPOSE ${port}`, `CMD ${start}`].join('\n')
     case 'java':
-      return ['FROM eclipse-temurin:21-jre', 'WORKDIR /app', 'COPY . .', `EXPOSE ${port}`, `CMD ${start}`].join('\n')
+      return ['FROM eclipse-temurin:21-jre', 'WORKDIR /app', ...copy, `EXPOSE ${port}`, `CMD ${start}`].join('\n')
     case 'static':
-      return ['FROM nginx:alpine', 'COPY . /usr/share/nginx/html', 'EXPOSE 80'].join('\n')
+      return ['FROM nginx:alpine', `COPY ${sub || '.'} /usr/share/nginx/html`, 'EXPOSE 80'].join('\n')
     default: {
       const major = (nodeVersion ?? '20').split('.')[0]
-      return [
-        `FROM node:${major}-slim`,
-        'WORKDIR /app',
-        'COPY . .',
-        `EXPOSE ${port}`,
-        `CMD ${start}`,
-      ].join('\n')
+      return [`FROM node:${major}-slim`, 'WORKDIR /app', ...copy, `EXPOSE ${port}`, `CMD ${start}`].join('\n')
     }
   }
 }
@@ -287,10 +292,13 @@ function buildSteps(input: TemplateInput, opts: { withTests: boolean; scanImage?
     if (usesImage) {
       steps.push({
         name: 'Prepare container image',
-        run: `${cd}cat > Dockerfile <<'IBRAHIM_EOF'\n${generateDockerfile(
+        // written at the checkout root whatever the root directory: that is
+        // where `docker-build` reads it, and the context it builds from
+        run: `cat > Dockerfile <<'IBRAHIM_EOF'\n${generateDockerfile(
           detected.language ?? null,
           cfg,
           cfg.nodeVersion ?? detected.nodeVersion,
+          input.rootDir,
         )}\nIBRAHIM_EOF`,
       })
     }

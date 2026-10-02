@@ -61,6 +61,25 @@ const REPOS: Record<string, Record<string, string>> = {
     'requirements.txt': 'fastapi==0.115.0\nuvicorn[standard]==0.32.0\n',
     'Dockerfile': 'FROM python:3.12-slim\nEXPOSE 9100\nCMD ["uvicorn", "main:app"]\n',
   },
+  'acme/turbo': {
+    'package.json': JSON.stringify({ name: 'root', private: true, packageManager: 'pnpm@9.0.0' }),
+    'pnpm-workspace.yaml': "packages:\n  - 'apps/*'\n  - 'packages/*'\n",
+    'pnpm-lock.yaml': 'lockfileVersion: 9\n',
+    'turbo.json': '{}',
+    'apps/web/package.json': JSON.stringify({
+      name: '@acme/web',
+      scripts: { build: 'next build', start: 'next start' },
+      dependencies: { next: '15.0.0', '@acme/ui': 'workspace:*' },
+    }),
+    'apps/api/package.json': MONO_API_PKG,
+    'packages/ui/package.json': JSON.stringify({ name: '@acme/ui', scripts: { build: 'tsc' } }),
+  },
+  'acme/split': {
+    'README.md': '# split',
+    'backend/requirements.txt': 'fastapi==0.115.0\n',
+    'frontend/package.json': NEXT_PKG,
+    'docs/index.md': 'docs',
+  },
   'acme/mystery': {},
 }
 
@@ -84,11 +103,23 @@ async function startGitMock(): Promise<void> {
         })),
       )
     }
-    const contents = /^\/repos\/([^/]+\/[^/]+)\/contents\/(.+)$/.exec(url.pathname)
+    const contents = /^\/repos\/([^/]+\/[^/]+)\/contents\/(.*)$/.exec(url.pathname)
     if (contents) {
       const repo = REPOS[decodeURIComponent(contents[1]!)]
-      const file = repo?.[decodeURIComponent(contents[2]!)]
-      return file === undefined ? send(404, { message: 'Not Found' }) : send(200, file)
+      const path = decodeURIComponent(contents[2]!)
+      const file = repo?.[path]
+      if (file !== undefined) return send(200, file)
+      // a directory answers with its direct children, the way the contents API does
+      const prefix = path ? `${path}/` : ''
+      const children = new Map<string, 'dir' | 'file'>()
+      for (const key of Object.keys(repo ?? {})) {
+        if (!key.startsWith(prefix)) continue
+        const [head, ...rest] = key.slice(prefix.length).split('/')
+        children.set(head!, rest.length > 0 ? 'dir' : 'file')
+      }
+      return children.size === 0
+        ? send(404, { message: 'Not Found' })
+        : send(200, [...children].map(([name, type]) => ({ name, type })))
     }
     const branches = /^\/repos\/([^/]+\/[^/]+)\/branches$/.exec(url.pathname)
     if (branches) return send(200, [{ name: 'main', commit: { sha: 'a'.repeat(40) } }])
@@ -175,6 +206,42 @@ describe('detection', () => {
     expect(d.monorepoPackages).toContain('packages/*')
     expect(d.needsReview).toBe(true)
     expect(d.confidence).toBeLessThanOrEqual(0.45)
+  })
+
+  it('lists the folders of a turbo + pnpm workspace instead of its globs', async () => {
+    const res = await detect({ repo: 'acme/turbo' })
+    expect(res.statusCode, res.body).toBe(200)
+    const d = res.json()
+    expect(d.monorepo).toBe(true)
+    const byPath = Object.fromEntries(d.packages.map((p: { path: string }) => [p.path, p]))
+    expect(Object.keys(byPath).sort()).toEqual(['apps/api', 'apps/web', 'packages/ui'])
+    expect(byPath['apps/web']).toMatchObject({ name: '@acme/web', framework: 'nextjs', deployable: true })
+    // a package with nothing to start is a library, listed last
+    expect(byPath['packages/ui'].deployable).toBe(false)
+    expect(d.packages.at(-1).path).toBe('packages/ui')
+  })
+
+  it('reads the lockfile and the task runner from the repository root for a workspace package', async () => {
+    const res = await detect({ repo: 'acme/turbo', rootDir: 'apps/web' })
+    expect(res.statusCode, res.body).toBe(200)
+    const d = res.json()
+    expect(d.framework).toBe('nextjs')
+    // no lockfile beside the package — npm here would fail on `workspace:*`
+    expect(d.packageManager).toBe('pnpm')
+    expect(d.installCommand).toBe('pnpm install')
+    expect(d.buildCommand).toBe('pnpm -w exec turbo run build --filter=@acme/web')
+    expect(d.workspace).toEqual({ tool: 'turbo', packageManager: 'pnpm' })
+    expect(d.needsReview).toBe(false)
+  })
+
+  it('offers the folders of a repo that holds a backend beside a frontend', async () => {
+    const res = await detect({ repo: 'acme/split' })
+    expect(res.statusCode, res.body).toBe(200)
+    const d = res.json()
+    expect(d.monorepo).toBe(true)
+    expect(d.packages.map((p: { path: string }) => p.path)).toEqual(['backend', 'frontend'])
+    expect(d.packages[0]).toMatchObject({ framework: 'fastapi', language: 'python' })
+    expect(d.needsReview).toBe(true)
   })
 
   it('detects the package once a root directory is chosen', async () => {

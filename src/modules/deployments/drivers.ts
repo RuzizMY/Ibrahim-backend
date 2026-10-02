@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { setTimeout as sleep } from 'node:timers/promises'
 import {
   AppsV1Api,
@@ -197,6 +198,7 @@ export function deploymentPatchBody(
   identity?: DeployContext['identity'],
   drain?: DrainConfig,
   portMove?: PortMove | null,
+  envSecret?: EnvSecretPatch | null,
 ): V1Deployment {
   // `ports` strategic-merges on containerPort, so the old entry has to be
   // deleted by name — otherwise two ports would both be called `http`
@@ -209,7 +211,16 @@ export function deploymentPatchBody(
         readinessProbe: { tcpSocket: { port: portMove.to } },
       }
     : {}
-  const env = Object.entries(identity?.env ?? {}).map(([name, value]) => ({ name, value }))
+  // an inline `env` entry beats `envFrom`, so an identity variable the user
+  // overrode has to LEAVE the inline list or their value would never be read
+  const overridden = new Set(envSecret?.overrides ?? [])
+  const env: Array<Record<string, string>> = [
+    ...Object.entries(identity?.env ?? {})
+      .filter(([name]) => !overridden.has(name))
+      .map(([name, value]) => ({ name, value })),
+    ...[...overridden].map((name) => ({ name, $patch: 'delete' })),
+  ]
+  const annotations = envSecret ? { annotations: { [ENV_HASH_ANNOTATION]: envSecret.hash } } : {}
   // PLAN_11 R3 §29: endpoint removal and SIGTERM are dispatched together and
   // arrive at different speeds. The preStop sleep is the pod doing nothing while
   // the kube-proxy rules on every node catch up, which is what stops a rolling
@@ -221,14 +232,122 @@ export function deploymentPatchBody(
   return {
     spec: {
       template: {
-        ...(identity ? { metadata: { labels: identity.labels } } : {}),
+        ...(identity || envSecret
+          ? { metadata: { ...(identity ? { labels: identity.labels } : {}), ...annotations } }
+          : {}),
         spec: {
           ...(drain ? { terminationGracePeriodSeconds: drain.gracePeriodSeconds } : {}),
-          containers: [{ name: containerName, image, ...(env.length ? { env } : {}), ...lifecycle, ...port }],
+          containers: [
+            {
+              name: containerName,
+              image,
+              ...(env.length ? { env } : {}),
+              ...(envSecret ? { envFrom: envSecret.envFrom } : {}),
+              ...lifecycle,
+              ...port,
+            },
+          ],
         },
       },
     },
   } as V1Deployment
+}
+
+/**
+ * The application's own variables (the Environment tab + secret groups), which
+ * the kubernetes driver resolved and then never delivered: only the identity
+ * block was written, so a pod started without a single variable its owner set.
+ *
+ * They travel as a Secret referenced by `envFrom`, never as inline `env` — the
+ * Deployment spec is readable by anyone who can read workloads, and half of
+ * these are secrets.
+ */
+export interface EnvSecretPatch {
+  /**
+   * The container's WHOLE envFrom list. It has no strategic-merge key, so a patch
+   * replaces it: sending only our entry would delete the ones an adopted
+   * Deployment already had.
+   */
+  envFrom: Array<Record<string, unknown>>
+  /** changes when a value does — a Secret edit alone never restarts a pod */
+  hash: string
+  /** identity variables the user set themselves; removed from inline `env` */
+  overrides: string[]
+}
+
+const ENV_HASH_ANNOTATION = 'ibrahim.env-hash'
+
+export const envSecretName = (deployment: string): string => `${deployment}-env`
+
+/** What goes in the Secret: everything except identity values still at their default (those are inline). */
+export function envSecretData(env: Record<string, string>, identity?: DeployContext['identity']): Record<string, string> {
+  const out: Record<string, string> = {}
+  for (const [key, value] of Object.entries(env)) {
+    if (identity?.env[key] === value) continue
+    out[key] = value
+  }
+  return out
+}
+
+export function envSecretPatch(
+  secretName: string,
+  data: Record<string, string>,
+  existingEnvFrom: Array<Record<string, unknown>>,
+  identity?: DeployContext['identity'],
+): EnvSecretPatch {
+  const isOurs = (entry: Record<string, unknown>) => (entry.secretRef as { name?: string } | undefined)?.name === secretName
+  const hash = createHash('sha256')
+    .update(JSON.stringify(Object.entries(data).sort(([a], [b]) => a.localeCompare(b))))
+    .digest('hex')
+  return {
+    envFrom: [...existingEnvFrom.filter((entry) => !isOurs(entry)), { secretRef: { name: secretName } }],
+    hash,
+    overrides: Object.keys(identity?.env ?? {}).filter((key) => key in data),
+  }
+}
+
+/**
+ * Write the Secret and say how the Deployment should reference it. Returns null
+ * when there is nothing to deliver and nothing was delivered before, so a
+ * workload with no variables is patched exactly as it always was.
+ */
+async function syncEnvSecret(
+  kc: KubeConfig,
+  namespace: string,
+  deployment: string,
+  existingEnvFrom: Array<Record<string, unknown>>,
+  ctx: DeployContext,
+): Promise<EnvSecretPatch | null> {
+  const name = envSecretName(deployment)
+  const data = envSecretData(ctx.env, ctx.identity)
+  const referenced = existingEnvFrom.some((entry) => (entry.secretRef as { name?: string } | undefined)?.name === name)
+  if (!Object.keys(data).length && !referenced) return null
+
+  const core = kc.makeApiClient(CoreV1Api)
+  const existing = await core.readNamespacedSecret({ name, namespace }).catch((err: unknown) => {
+    const code = (err as { code?: number; statusCode?: number })?.code ?? (err as { statusCode?: number })?.statusCode
+    if (code === 404) return null
+    throw err
+  })
+  // a Secret of that name somebody else wrote is theirs — overwriting it would
+  // destroy values we cannot give back
+  if (existing && existing.metadata?.labels?.[MANAGED_BY] !== 'ibrahim') {
+    throw new Error(
+      `secret ${namespace}/${name} exists and was not created by Ibrahim — rename or delete it so the application's variables can be written`,
+    )
+  }
+  const body = {
+    apiVersion: 'v1',
+    kind: 'Secret',
+    metadata: { name, namespace, labels: { [MANAGED_BY]: 'ibrahim', 'app.kubernetes.io/name': deployment } },
+    type: 'Opaque',
+    stringData: data,
+  }
+  if (existing) await core.replaceNamespacedSecret({ name, namespace, body })
+  else await core.createNamespacedSecret({ namespace, body })
+  // names only: the values are what the Secret exists to keep out of a log
+  ctx.log('system', `environment: ${Object.keys(data).length} variable(s) → secret ${namespace}/${name}`)
+  return envSecretPatch(name, data, existingEnvFrom, ctx.identity)
 }
 
 export interface PortMove {
@@ -426,8 +545,16 @@ async function setDeploymentImage(
       drain ? ` (drain: ${drain.preStopSleepSeconds}s preStop, ${drain.gracePeriodSeconds}s grace)` : ''
     }`,
   )
+  const current = dep.spec?.template.spec?.containers.find((c) => c.name === containerName)
+  const envSecret = await syncEnvSecret(
+    kc,
+    namespace,
+    name,
+    (current?.envFrom ?? []) as unknown as Array<Record<string, unknown>>,
+    ctx,
+  )
   await apps.patchNamespacedDeployment(
-    { name, namespace, body: deploymentPatchBody(containerName, image, ctx.identity, drain, portMove) },
+    { name, namespace, body: deploymentPatchBody(containerName, image, ctx.identity, drain, portMove, envSecret) },
     setHeaderOptions('Content-Type', PatchStrategy.StrategicMergePatch),
   )
   await watchRollout(apps, namespace, name, ctx)

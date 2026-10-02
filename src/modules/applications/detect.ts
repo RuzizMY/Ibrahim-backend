@@ -45,12 +45,38 @@ export interface Detection {
   /** workspace globs as written in the repo — not expanded, see `monorepoNote` */
   monorepoPackages: string[]
   monorepoNote: string | null
+  /**
+   * Folders in this repository that look like something deployable — the
+   * workspace globs expanded, or the top-level folders of a repo with no
+   * workspace file at all (`backend/` beside `frontend/`). Only filled for a
+   * detect at the repository root; empty where the provider cannot list.
+   */
+  packages: RepoPackage[]
+  /**
+   * Set when `rootDir` is a package INSIDE a workspace: the lockfile and the
+   * task runner live at the repository root, not beside the package.
+   */
+  workspace: { tool: WorkspaceTool | null; packageManager: string | null } | null
   confidence: number
   /** below the threshold the wizard must ask rather than prefill */
   needsReview: boolean
   /** files (and deps) that made this decision */
   evidence: string[]
   probedAt: string
+}
+
+export type WorkspaceTool = 'turbo' | 'nx' | 'lerna'
+
+export interface RepoPackage {
+  /** relative to the repository root — what `rootDir` should be set to */
+  path: string
+  /** package.json `name`, when there is one */
+  name: string | null
+  framework: string | null
+  language: string | null
+  kind: AppKind | null
+  /** false for what reads as a shared library: nothing to start, no Dockerfile */
+  deployable: boolean
 }
 
 type FileMap = Map<string, string | null>
@@ -160,6 +186,116 @@ function workspaceGlobs(pkg: PackageJson | null, pnpmWorkspace: string | null | 
   return [...new Set(globs)]
 }
 
+/** How many folders one detect will look inside — a bound on provider calls. */
+const MAX_PACKAGES = 30
+
+/** Top-level folders that are never an application. */
+const IGNORED_DIRS = new Set(['node_modules', 'docs', 'doc', 'dist', 'build', 'scripts', 'test', 'tests', 'vendor'])
+
+/** Files whose CONTENT a rule reads; everything else only has to exist. */
+const CONTENT_FILES = new Set([
+  'package.json',
+  ...STACK_RULES.flatMap((r) => (r.manifestContains ? [r.manifestContains.file] : [])),
+])
+
+/** npm's own grammar — a name outside it never reaches a generated shell command. */
+const PACKAGE_NAME = /^(@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/
+
+async function pool<T>(items: readonly T[], fn: (item: T) => Promise<void>, concurrency = 6): Promise<void> {
+  let cursor = 0
+  const worker = async (): Promise<void> => {
+    while (cursor < items.length) await fn(items[cursor++]!)
+  }
+  await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, worker))
+}
+
+/**
+ * Workspace globs → real folders, or the top-level folders when there are none.
+ *
+ * Only the two shapes that occur in practice are expanded — a literal path and a
+ * trailing wildcard (`apps/*`, `packages/**`). A wildcard in the middle is left
+ * to the typed Root directory field rather than walked: that is a tree crawl
+ * through somebody else's API.
+ */
+async function candidateDirs(
+  driver: GitProviderDriver,
+  repo: string,
+  ref: string,
+  globs: string[],
+): Promise<string[]> {
+  const listDirs = async (path: string): Promise<string[]> =>
+    ((await driver.listDir!(repo, ref, path).catch(() => null)) ?? [])
+      .filter((e) => e.type === 'dir' && !e.name.startsWith('.') && !IGNORED_DIRS.has(e.name))
+      .map((e) => (path ? `${path}/${e.name}` : e.name))
+
+  if (globs.length === 0) return listDirs('')
+
+  const out: string[] = []
+  for (const raw of globs) {
+    if (raw.startsWith('!')) continue
+    const glob = raw.replace(/^\.\//, '').replace(/\/+$/, '')
+    const trailing = /^(.*?)\/?\*{1,2}$/.exec(glob)
+    const parent = trailing ? trailing[1]! : glob
+    if (parent.includes('*')) continue
+    if (trailing) out.push(...(await listDirs(parent)))
+    else if (parent) out.push(parent)
+  }
+  return [...new Set(out)]
+}
+
+async function discoverPackages(
+  driver: GitProviderDriver,
+  repo: string,
+  ref: string,
+  globs: string[],
+): Promise<RepoPackage[]> {
+  if (!driver.listDir) return []
+  const dirs = (await candidateDirs(driver, repo, ref, globs)).slice(0, MAX_PACKAGES)
+  const found: RepoPackage[] = []
+
+  await pool(dirs, async (dir) => {
+    const entries = await driver.listDir!(repo, ref, dir).catch(() => null)
+    if (!entries) return
+    const files: FileMap = new Map()
+    for (const e of entries) if (e.type === 'file') files.set(e.name, '')
+    // presence is enough for most rules; only the manifests a rule reads are fetched
+    for (const name of [...files.keys()].filter((f) => CONTENT_FILES.has(f))) {
+      files.set(name, await driver.fetchFile(repo, ref, joinPath(dir, name)).catch(() => null))
+    }
+    const pkg = parsePackageJson(files.get('package.json'))
+    const deps = new Set([...Object.keys(pkg?.dependencies ?? {}), ...Object.keys(pkg?.devDependencies ?? {})])
+    const rule = STACK_RULES.filter((r) => matchRule(r, files, deps) !== null).sort((a, b) => b.weight - a.weight)[0]
+    const dockerfile = has(files, 'Dockerfile')
+    if (!rule && !dockerfile) return
+    found.push({
+      path: dir,
+      name: pkg?.name ?? null,
+      framework: rule?.id ?? null,
+      language: rule?.language ?? (dockerfile ? 'docker' : null),
+      kind: rule?.kind ?? null,
+      // a fallback match with nothing to start is a library other packages import
+      deployable: dockerfile || (rule ? rule.weight > 20 || Boolean(pkg?.scripts?.start ?? pkg?.scripts?.serve) : false),
+    })
+  })
+
+  return found.sort((a, b) => Number(b.deployable) - Number(a.deployable) || a.path.localeCompare(b.path))
+}
+
+/**
+ * The build command for a package inside a workspace. `{pm} run build` in the
+ * package folder builds that package alone, and fails on the first import of a
+ * sibling nobody built — so the task runner (or pnpm's own graph) is asked to
+ * build the package AND what it depends on.
+ */
+function workspaceBuildCommand(pm: string, tool: WorkspaceTool | null, name: string): string | null {
+  if (tool === 'turbo') {
+    const runner = pm === 'pnpm' ? 'pnpm -w exec turbo' : pm === 'bun' ? 'bunx turbo' : 'npx turbo'
+    return `${runner} run build --filter=${name}`
+  }
+  if (pm === 'pnpm') return `pnpm --filter "${name}..." run build`
+  return null
+}
+
 export interface DetectOptions {
   /** subdirectory to treat as the application root (monorepo package) */
   rootDir?: string
@@ -214,22 +350,61 @@ export async function detectRepo(
   const monorepo =
     globs.length > 0 || MONOREPO_MARKERS.some((m) => has(files, m))
 
+  // a package inside a workspace keeps neither a lockfile nor a turbo.json of
+  // its own: both live at the repository root, so that is where they are read
+  const rootFiles: FileMap = new Map()
+  if (rootDir && primary?.rule.language === 'node') {
+    await fetchAll(
+      driver,
+      repo,
+      ref,
+      '',
+      ['package.json', ...MONOREPO_MARKERS, ...LOCKFILES.map((l) => l.file), ...NODE_VERSION_FILES],
+      rootFiles,
+    )
+  }
+  const rootPkg = parsePackageJson(rootFiles.get('package.json'))
+  const inWorkspace =
+    workspaceGlobs(rootPkg, rootFiles.get('pnpm-workspace.yaml')).length > 0 ||
+    MONOREPO_MARKERS.some((m) => has(rootFiles, m))
+  const workspaceTool: WorkspaceTool | null = !inWorkspace
+    ? null
+    : has(rootFiles, 'turbo.json')
+      ? 'turbo'
+      : has(rootFiles, 'nx.json')
+        ? 'nx'
+        : has(rootFiles, 'lerna.json')
+          ? 'lerna'
+          : null
+
   const packageManager =
     primary?.rule.language === 'node'
       ? (LOCKFILES.find((l) => has(files, l.file))?.packageManager ??
+        (inWorkspace ? LOCKFILES.find((l) => has(rootFiles, l.file))?.packageManager : undefined) ??
         pkg?.packageManager?.split('@')[0] ??
+        (inWorkspace ? rootPkg?.packageManager?.split('@')[0] : undefined) ??
         'npm')
       : null
+
+  // rootDir empty: say WHICH folders could be the application, instead of
+  // leaving a glob for the reader to expand in their head
+  const packages = !rootDir && (monorepo || !primary) ? await discoverPackages(driver, repo, ref, globs) : []
+  // a Dockerfile at the root is already an answer; folders beside it are not a question
+  const manyApps = monorepo || (!has(files, 'Dockerfile') && packages.some((p) => p.deployable))
 
   const render = (cmd: string | null | undefined): string | null =>
     cmd == null ? null : cmd.replace('{pm}', packageManager ?? 'npm')
 
   const scripts = pkg?.scripts ?? {}
   // a node rule's generic "{pm} run build" is only right if that script exists
-  const buildCommand =
+  const plainBuild =
     primary?.rule.language === 'node' && primary.rule.buildCommand?.includes('run build') && !scripts.build
       ? null
       : render(primary?.rule.buildCommand)
+  const buildCommand =
+    inWorkspace && plainBuild === `${packageManager} run build` && pkg?.name && PACKAGE_NAME.test(pkg.name)
+      ? (workspaceBuildCommand(packageManager ?? 'npm', workspaceTool, pkg.name) ?? plainBuild)
+      : plainBuild
   const startCommand =
     primary?.rule.language === 'node' && primary.rule.startCommand?.includes('run start') && !scripts.start
       ? scripts.serve
@@ -242,6 +417,8 @@ export async function detectRepo(
   const nodeVersion =
     (files.get('.nvmrc') ?? files.get('.node-version'))?.trim().replace(/^v/, '') ??
     pkg?.engines?.node ??
+    (rootFiles.get('.nvmrc') ?? rootFiles.get('.node-version'))?.trim().replace(/^v/, '') ??
+    rootPkg?.engines?.node ??
     null
 
   const evidence = [...(primary?.evidence ?? [])]
@@ -254,12 +431,20 @@ export async function detectRepo(
       : null
   if (pinnedPort) evidence.push(`package.json → start script listens on ${pinnedPort}`)
   if (monorepo) evidence.push(...MONOREPO_MARKERS.filter((m) => has(files, m)))
+  if (inWorkspace) {
+    const lock = LOCKFILES.find((l) => has(rootFiles, l.file))
+    evidence.push(
+      ...[...MONOREPO_MARKERS.filter((m) => has(rootFiles, m)), ...(lock ? [lock.file] : [])].map(
+        (f) => `${f} (repository root)`,
+      ),
+    )
+  }
 
   // confidence: the rule's own score, then honest penalties
   let confidence = primary?.rule.confidence ?? 0
   if (!primary && dockerfilePath) confidence = 0.8 // a Dockerfile alone is a real answer
   // an unexpanded workspace list means we do not know WHICH app this is
-  if (monorepo && !rootDir) confidence = Math.min(confidence, 0.45)
+  if (manyApps && !rootDir) confidence = Math.min(confidence, 0.45)
 
   const kind: AppKind = opts.kind ?? primary?.rule.kind ?? (dockerfilePath ? 'docker' : 'web')
 
@@ -277,11 +462,15 @@ export async function detectRepo(
     rootDir,
     dockerfilePath,
     nodeVersion,
-    monorepo,
+    monorepo: manyApps,
     monorepoPackages: globs,
-    monorepoNote: monorepo
-      ? 'This repository holds several packages. Set the root directory to the one you want to deploy, then detect again.'
+    monorepoNote: manyApps
+      ? packages.length > 0
+        ? 'This repository holds several packages. Pick the folder you want to deploy.'
+        : 'This repository holds several packages. Set the root directory to the one you want to deploy, then detect again.'
       : null,
+    packages,
+    workspace: inWorkspace ? { tool: workspaceTool, packageManager } : null,
     confidence: Number(confidence.toFixed(2)),
     needsReview: confidence < REVIEW_THRESHOLD,
     evidence: [...new Set(evidence)],

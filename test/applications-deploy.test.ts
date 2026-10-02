@@ -199,6 +199,10 @@ describe('the Simple template', () => {
     expect(generateDockerfile('node', { startCommand: 'node server.js', port: 4000 }, '22')).toContain('FROM node:22-slim')
     expect(generateDockerfile('python', { startCommand: 'uvicorn main:app' }, null)).toContain('pip install')
     expect(generateDockerfile('static', {}, null)).toContain('nginx')
+    // the context is the whole checkout, so a subfolder app steps into its folder
+    expect(generateDockerfile('node', { startCommand: 'pnpm run start' }, '20', 'apps/web')).toContain(
+      'COPY . .\nWORKDIR /app/apps/web',
+    )
   })
 })
 

@@ -38,6 +38,11 @@ export interface CommitInfo {
   url: string
 }
 
+export interface DirEntry {
+  name: string
+  type: 'dir' | 'file'
+}
+
 export interface WebhookInfo {
   id: string
 }
@@ -51,6 +56,12 @@ export interface GitProviderDriver {
   getCommit(repo: string, sha: string): Promise<CommitInfo>
   /** raw file contents at ref, or null when the path does not exist */
   fetchFile(repo: string, ref: string, path: string): Promise<string | null>
+  /**
+   * One level of a directory at ref ('' is the repository root), or null when the
+   * path is not a directory. Optional: detection uses it to offer folders to pick
+   * from and degrades to a typed path where a driver cannot list.
+   */
+  listDir?(repo: string, ref: string, path: string): Promise<DirEntry[] | null>
   /** repo tarball (gzip) at ref — the runner untars it into the job container */
   downloadArchive(repo: string, ref: string): Promise<Readable>
   createWebhook(repo: string, url: string, secret: string): Promise<WebhookInfo>
@@ -146,6 +157,17 @@ function github(token: string, baseUrl?: string | null): GitProviderDriver {
       if (!res.ok) throw providerError('github', res, await res.text().catch(() => ''))
       return res.text()
     },
+    async listDir(repo, ref, path) {
+      const res = await fetch(`${base}/repos/${repo}/contents/${path}?ref=${encodeURIComponent(ref)}`, {
+        headers: { ...headers, accept: 'application/vnd.github+json' },
+      })
+      if (res.status === 404) return null
+      if (!res.ok) throw providerError('github', res, await res.text().catch(() => ''))
+      const rows = (await res.json().catch(() => null)) as unknown
+      // a file path answers with an object, not a listing
+      if (!Array.isArray(rows)) return null
+      return rows.map((r: Record<string, any>) => ({ name: String(r.name), type: r.type === 'dir' ? 'dir' : 'file' }))
+    },
     downloadArchive(repo, ref) {
       return requestStream('github', `${base}/repos/${repo}/tarball/${encodeURIComponent(ref)}`, headers)
     },
@@ -230,6 +252,17 @@ function gitlab(token: string, baseUrl?: string | null): GitProviderDriver {
       if (!res.ok) throw providerError('gitlab', res, await res.text().catch(() => ''))
       return res.text()
     },
+    async listDir(repo, ref, path) {
+      const res = await fetch(
+        `${base}/projects/${pid(repo)}/repository/tree?per_page=100&ref=${encodeURIComponent(ref)}&path=${encodeURIComponent(path)}`,
+        { headers },
+      )
+      if (res.status === 404) return null
+      if (!res.ok) throw providerError('gitlab', res, await res.text().catch(() => ''))
+      const rows = (await res.json().catch(() => null)) as unknown
+      if (!Array.isArray(rows)) return null
+      return rows.map((r: Record<string, any>) => ({ name: String(r.name), type: r.type === 'tree' ? 'dir' : 'file' }))
+    },
     downloadArchive(repo, ref) {
       return requestStream(
         'gitlab',
@@ -307,6 +340,18 @@ function bitbucket(token: string, baseUrl?: string | null): GitProviderDriver {
       if (res.status === 404) return null
       if (!res.ok) throw providerError('bitbucket', res, await res.text().catch(() => ''))
       return res.text()
+    },
+    async listDir(repo, ref, path) {
+      const dir = path ? `${path.replace(/\/+$/, '')}/` : ''
+      const res = await fetch(`${base}/repositories/${repo}/src/${encodeURIComponent(ref)}/${dir}?pagelen=100`, { headers })
+      if (res.status === 404) return null
+      if (!res.ok) throw providerError('bitbucket', res, await res.text().catch(() => ''))
+      const page = (await res.json().catch(() => null)) as { values?: Array<Record<string, any>> } | null
+      if (!page || !Array.isArray(page.values)) return null
+      return page.values.map((r) => ({
+        name: String(r.path ?? '').split('/').pop() ?? '',
+        type: r.type === 'commit_directory' ? 'dir' : 'file',
+      }))
     },
     downloadArchive(repo, ref) {
       // bitbucket serves archives from the web host, not the API host
