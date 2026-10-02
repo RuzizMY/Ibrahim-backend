@@ -52,15 +52,125 @@ export function assertEnvironmentConfirmed(
   )
 }
 
-/** Variables live on the deploy service, which only exists once something deployed. */
+/** For the paths that genuinely act on a deployed service — auto-fix patches one that failed. */
 export function serviceIdOrThrow(app: ApplicationRow): string {
   if (!app.serviceId) {
-    throw errors.conflict(
-      'not_provisioned',
-      'This application has not been deployed yet, so it has nowhere to store configuration. Deploy it first.',
-    )
+    throw errors.conflict('not_provisioned', 'This application has not been deployed yet, so there is nothing to fix.')
   }
   return app.serviceId
+}
+
+// ---- before the first deploy ---------------------------------------------------------------
+//
+// `env_vars` is keyed on the deploy service, and that row is written by the first
+// deploy. Answering "deploy first" to somebody adding DATABASE_URL was a deadlock
+// in practice: the deploy they were told to run fails for want of the variable.
+//
+// So an application with no service keeps its variables in the vault instead —
+// one JSON entry per environment slot under ('application', appId) — and
+// `flushPendingVars` moves them into `env_vars` the moment provisioning creates
+// the service. Plain and secret values both sit in the vault while pending: there
+// is no row for a plain one to live in yet, and encrypted is never the wrong
+// place. No table, no migration; once flushed the entry is gone and everything
+// below reads `env_vars` exactly as it always has.
+
+interface PendingVar {
+  key: string
+  value: string
+  isSecret: boolean
+  updatedAt: string
+}
+
+const pendingKey = (slot: string) => `pending_env:${slot}`
+
+async function readPending(app: ApplicationRow, slot: string): Promise<PendingVar[]> {
+  const raw = await vault.get('application', app.id, pendingKey(slot)).catch(() => null)
+  if (!raw) return []
+  try {
+    const parsed = JSON.parse(raw) as unknown
+    return Array.isArray(parsed) ? (parsed as PendingVar[]) : []
+  } catch {
+    return []
+  }
+}
+
+async function writePending(app: ApplicationRow, slot: string, vars: PendingVar[]): Promise<void> {
+  if (vars.length === 0) return vault.remove('application', app.id, pendingKey(slot))
+  const sorted = [...vars].sort((a, b) => a.key.localeCompare(b.key))
+  await vault.put(app.workspaceId, 'application', app.id, pendingKey(slot), JSON.stringify(sorted))
+}
+
+const serializePending = (v: PendingVar) => ({
+  key: v.key,
+  isSecret: v.isSecret,
+  ...(v.isSecret ? { set: true, value: null } : { set: true, value: v.value }),
+  updatedAt: v.updatedAt,
+})
+
+/** What the variables route returns — the stored rows, or the pending ones before a service exists. */
+export async function listVarsView(app: ApplicationRow, slot: AppEnvSlot) {
+  if (!app.serviceId) return (await readPending(app, slot)).map(serializePending)
+  return (await listVarRows(app, slot)).map(serializeVar)
+}
+
+async function putPendingVars(app: ApplicationRow, slot: AppEnvSlot, vars: VarInput[]): Promise<{ updated: number }> {
+  const stored = await readPending(app, slot)
+  const byKey = new Map(stored.map((v) => [v.key, v]))
+  const now = new Date().toISOString()
+  for (const v of vars) {
+    if (!ENV_KEY_RE.test(v.key)) {
+      throw errors.badRequest('invalid_key', `"${v.key}" is not a valid variable name`)
+    }
+    const isSecret = v.isSecret ?? false
+    if (v.value === undefined) {
+      // the same rules as the stored path: a flag-only write needs an existing
+      // key, and a secret is never un-hidden without its value being retyped
+      const existing = byKey.get(v.key)
+      if (!existing) throw errors.badRequest('value_required', `Provide a value for ${v.key}`)
+      if (existing.isSecret && !isSecret) {
+        throw errors.badRequest(
+          'value_required',
+          `${v.key} is currently a secret. Provide its value to store it in plain text.`,
+        )
+      }
+      if (existing.isSecret !== isSecret) byKey.set(v.key, { ...existing, isSecret, updatedAt: now })
+      continue
+    }
+    byKey.set(v.key, { key: v.key, value: v.value, isSecret, updatedAt: now })
+  }
+  await writePending(app, slot, [...byKey.values()])
+  return { updated: vars.length }
+}
+
+/**
+ * Move every pending variable into `env_vars`. Called by provisioning right
+ * after the deploy service is created, so the first deployment already runs with
+ * them. The pending entry is removed only after its slot was written.
+ */
+export async function flushPendingVars(app: ApplicationRow): Promise<number> {
+  if (!app.serviceId) return 0
+  const all = await vault.getAll('application', app.id).catch(() => ({}) as Record<string, string>)
+  let moved = 0
+  for (const name of Object.keys(all)) {
+    if (!name.startsWith('pending_env:')) continue
+    const slot = name.slice('pending_env:'.length) as AppEnvSlot
+    const vars = await readPending(app, slot)
+    if (vars.length > 0) {
+      await putVars(
+        app,
+        slot,
+        vars.map((v) => ({ key: v.key, value: v.value, isSecret: v.isSecret })),
+      )
+      moved += vars.length
+    }
+    await vault.remove('application', app.id, name)
+  }
+  return moved
+}
+
+/** Drop whatever an application still had pending — it is being deleted. */
+export async function discardPendingVars(appId: string): Promise<void> {
+  await vault.removeAll('application', appId)
 }
 
 // ---- reading -------------------------------------------------------------------------------
@@ -145,7 +255,8 @@ export async function putVars(
   slot: AppEnvSlot,
   vars: VarInput[],
 ): Promise<{ updated: number }> {
-  const serviceId = serviceIdOrThrow(app)
+  const serviceId = app.serviceId
+  if (!serviceId) return putPendingVars(app, slot, vars)
   for (const v of vars) {
     if (!ENV_KEY_RE.test(v.key)) {
       throw errors.badRequest('invalid_key', `"${v.key}" is not a valid variable name`)
@@ -205,7 +316,14 @@ async function loadVar(app: ApplicationRow, slot: AppEnvSlot, key: string): Prom
 }
 
 export async function deleteVar(app: ApplicationRow, slot: AppEnvSlot, key: string): Promise<boolean> {
-  const serviceId = serviceIdOrThrow(app)
+  const serviceId = app.serviceId
+  if (!serviceId) {
+    const stored = await readPending(app, slot)
+    const kept = stored.filter((v) => v.key !== key)
+    if (kept.length === stored.length) return false
+    await writePending(app, slot, kept)
+    return true
+  }
   const [row] = await db
     .delete(envVars)
     .where(and(eq(envVars.serviceId, serviceId), eq(envVars.environment, slot), eq(envVars.key, key)))
@@ -245,6 +363,7 @@ export async function diffEnvironments(
   from: AppEnvironmentRow,
   to: AppEnvironmentRow,
 ): Promise<VarDiff> {
+  if (!app.serviceId) return diffPending(app, from, to)
   const [fromRows, toRows] = await Promise.all([listVarRows(app, from.slot), listVarRows(app, to.slot)])
   const toByKey = new Map(toRows.map((r) => [r.key, r]))
   const entries: VarDiffEntry[] = []
@@ -298,6 +417,43 @@ export async function diffEnvironments(
   }
 }
 
+/** The same preview over pending variables: values compared here, secrets never returned. */
+async function diffPending(app: ApplicationRow, from: AppEnvironmentRow, to: AppEnvironmentRow): Promise<VarDiff> {
+  const [fromVars, toVars] = await Promise.all([readPending(app, from.slot), readPending(app, to.slot)])
+  const toByKey = new Map(toVars.map((v) => [v.key, v]))
+  const fromKeys = new Set(fromVars.map((v) => v.key))
+  const shown = (v: PendingVar) => (v.isSecret ? null : v.value)
+  const entries: VarDiffEntry[] = []
+  for (const source of fromVars) {
+    const target = toByKey.get(source.key)
+    if (!target) {
+      entries.push({ key: source.key, kind: 'added', isSecret: source.isSecret, fromValue: shown(source), toValue: null })
+      continue
+    }
+    const same = source.isSecret === target.isSecret && source.value === target.value
+    entries.push({
+      key: source.key,
+      kind: same ? 'unchanged' : 'changed',
+      isSecret: source.isSecret || target.isSecret,
+      fromValue: shown(source),
+      toValue: shown(target),
+    })
+  }
+  for (const target of toVars) {
+    if (fromKeys.has(target.key)) continue
+    entries.push({ key: target.key, kind: 'removed', isSecret: target.isSecret, fromValue: null, toValue: shown(target) })
+  }
+  entries.sort((a, b) => a.key.localeCompare(b.key))
+  const counts: Record<DiffKind, number> = { added: 0, changed: 0, removed: 0, unchanged: 0 }
+  for (const entry of entries) counts[entry.kind] += 1
+  return {
+    from: { environmentId: from.id, name: from.name, slot: from.slot },
+    to: { environmentId: to.id, name: to.name, slot: to.slot },
+    entries,
+    counts,
+  }
+}
+
 /** Compare two secrets without either value leaving this function. */
 async function sameSecret(fromRowId: string, toRowId: string): Promise<boolean> {
   const [a, b] = await Promise.all([
@@ -335,9 +491,10 @@ export async function copyVars(
   opts: CopyOptions = {},
 ): Promise<CopyResult> {
   if (from.id === to.id) throw errors.badRequest('same_environment', 'Pick a different environment to copy from')
-  const serviceId = serviceIdOrThrow(app)
   const overwrite = opts.overwrite ?? true
   const wanted = opts.keys ? new Set(opts.keys) : null
+  const serviceId = app.serviceId
+  if (!serviceId) return copyPending(app, from, to, { overwrite, wanted, prune: opts.prune ?? false })
 
   const [fromRows, toRows] = await Promise.all([listVarRows(app, from.slot), listVarRows(app, to.slot)])
   const toByKey = new Map(toRows.map((r) => [r.key, r]))
@@ -393,6 +550,41 @@ export async function copyVars(
   return result
 }
 
+async function copyPending(
+  app: ApplicationRow,
+  from: AppEnvironmentRow,
+  to: AppEnvironmentRow,
+  opts: { overwrite: boolean; wanted: Set<string> | null; prune: boolean },
+): Promise<CopyResult> {
+  const result: CopyResult = { added: [], updated: [], removed: [], skipped: [] }
+  // two environments on one slot address the same variables — nothing to move
+  if (from.slot === to.slot) return result
+  const [fromVars, toVars] = await Promise.all([readPending(app, from.slot), readPending(app, to.slot)])
+  const next = new Map(toVars.map((v) => [v.key, v]))
+  const now = new Date().toISOString()
+  for (const source of fromVars) {
+    if (opts.wanted && !opts.wanted.has(source.key)) continue
+    const existing = next.has(source.key)
+    if (existing && !opts.overwrite) {
+      result.skipped.push(source.key)
+      continue
+    }
+    next.set(source.key, { ...source, updatedAt: now })
+    ;(existing ? result.updated : result.added).push(source.key)
+  }
+  if (opts.prune) {
+    const fromKeys = new Set(fromVars.map((v) => v.key))
+    for (const target of toVars) {
+      if (fromKeys.has(target.key)) continue
+      if (opts.wanted && !opts.wanted.has(target.key)) continue
+      next.delete(target.key)
+      result.removed.push(target.key)
+    }
+  }
+  await writePending(app, to.slot, [...next.values()])
+  return result
+}
+
 // ---- approvals -----------------------------------------------------------------------------
 
 /**
@@ -420,7 +612,7 @@ export async function environmentsWithCounts(
 ): Promise<Map<string, number>> {
   const out = new Map<string, number>()
   if (!app.serviceId) {
-    for (const env of environments) out.set(env.id, 0)
+    for (const env of environments) out.set(env.id, (await readPending(app, env.slot)).length)
     return out
   }
   const rows = await db

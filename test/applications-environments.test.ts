@@ -221,3 +221,120 @@ describe('promotion (§16)', () => {
     expect(res.json().error.code).toBe('confirmation_required')
   })
 })
+
+/**
+ * Variables before the first deploy. `env_vars` is keyed on the deploy service,
+ * which the first deploy creates — so "deploy first" used to be the answer to
+ * adding the variable that deploy needed. They are held pending instead, and
+ * move onto the service when the application gains one.
+ */
+describe('variables before the first deploy', () => {
+  let pendingAppId: string
+  let pendingProdId: string
+  let pendingStagingId: string
+  const url = (envId: string) => `/api/v1/applications/${pendingAppId}/environments/${envId}/vars`
+
+  it('accepts variables at create time and applies runtime ones to every environment', async () => {
+    const created = await app.inject(
+      asOwner({
+        method: 'POST',
+        url: '/api/v1/applications',
+        payload: {
+          name: `Pending App ${run}`,
+          environments: ['staging', 'production'],
+          vars: [
+            { key: 'LOG_LEVEL', value: 'info' },
+            { key: 'API_KEY', value: `pending-secret-${run}`, isSecret: true },
+          ],
+        },
+      }),
+    )
+    expect(created.statusCode, created.body).toBe(201)
+    pendingAppId = created.json().id
+    expect(created.json().serviceId).toBeNull()
+    const envs = created.json().environments as { id: string; slot: string }[]
+    pendingProdId = envs.find((e) => e.slot === 'production')!.id
+    pendingStagingId = envs.find((e) => e.slot === 'staging')!.id
+
+    for (const envId of [pendingProdId, pendingStagingId]) {
+      const read = await app.inject(asOwner({ method: 'GET', url: url(envId) }))
+      expect(read.statusCode, read.body).toBe(200)
+      expect(read.body).not.toContain(`pending-secret-${run}`)
+      const items = read.json().items as { key: string; value: string | null; isSecret: boolean }[]
+      expect(items.map((i) => i.key)).toEqual(['API_KEY', 'LOG_LEVEL'])
+      expect(items.find((i) => i.key === 'LOG_LEVEL')!.value).toBe('info')
+      expect(items.find((i) => i.key === 'API_KEY')!.value).toBeNull()
+    }
+  })
+
+  it('refuses a build-time variable on an application with no repository', async () => {
+    const res = await app.inject(
+      asOwner({
+        method: 'POST',
+        url: '/api/v1/applications',
+        payload: { name: `No Repo ${run}`, vars: [{ key: 'NPM_TOKEN', value: 'x', scope: 'build' }] },
+      }),
+    )
+    expect(res.statusCode).toBe(400)
+    expect(res.json().error.code).toBe('build_secret_needs_repository')
+  })
+
+  it('adds and removes a variable without a deploy', async () => {
+    const put = await app.inject(
+      asOwner({ method: 'PUT', url: url(pendingStagingId), payload: { vars: [{ key: 'FEATURE_X', value: 'on' }] } }),
+    )
+    expect(put.statusCode, put.body).toBe(200)
+    const del = await app.inject(asOwner({ method: 'DELETE', url: `${url(pendingStagingId)}/LOG_LEVEL` }))
+    expect(del.statusCode).toBe(204)
+    const read = await app.inject(asOwner({ method: 'GET', url: url(pendingStagingId) }))
+    expect((read.json().items as { key: string }[]).map((i) => i.key)).toEqual(['API_KEY', 'FEATURE_X'])
+    // production still asks for its name, pending or not
+    const prod = await app.inject(
+      asOwner({ method: 'PUT', url: url(pendingProdId), payload: { vars: [{ key: 'FEATURE_X', value: 'on' }] } }),
+    )
+    expect(prod.statusCode).toBe(400)
+  })
+
+  it('moves them onto the deploy service once the application has one', async () => {
+    const target = await app.inject(
+      asOwner({
+        method: 'POST',
+        url: '/api/v1/deploy-targets',
+        payload: {
+          name: `pending-target-${run}`,
+          type: 'ssh',
+          config: { host: '127.0.0.1', port: 22, user: 'deploy' },
+          secrets: { sshPassword: `hunter2-${run}` },
+        },
+      }),
+    )
+    const service = await app.inject(
+      asOwner({
+        method: 'POST',
+        url: '/api/v1/services-deploy',
+        payload: {
+          name: `pending-svc-${run}`,
+          targetId: target.json().id,
+          strategy: 'rolling',
+          deployConfig: { deployScript: 'echo deploy' },
+        },
+      }),
+    )
+    expect(service.statusCode, service.body).toBe(201)
+    const linked = await app.inject(
+      asOwner({
+        method: 'PATCH',
+        url: `/api/v1/applications/${pendingAppId}`,
+        payload: { serviceId: service.json().id },
+      }),
+    )
+    expect(linked.statusCode, linked.body).toBe(200)
+
+    // the shipped per-service route now sees them — they are real env_vars rows
+    const read = await app.inject(asOwner({ method: 'GET', url: url(pendingStagingId) }))
+    expect((read.json().items as { key: string }[]).map((i) => i.key)).toEqual(['API_KEY', 'FEATURE_X'])
+    const prod = await app.inject(asOwner({ method: 'GET', url: url(pendingProdId) }))
+    expect((prod.json().items as { key: string }[]).map((i) => i.key)).toEqual(['API_KEY', 'LOG_LEVEL'])
+    expect(prod.body).not.toContain(`pending-secret-${run}`)
+  })
+})

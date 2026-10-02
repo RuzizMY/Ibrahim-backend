@@ -111,6 +111,8 @@ export type SecretOwnerType =
    * (DATADOG_IMPLT_2 O5). Stored under the nil workspace/owner id.
    */
   | 'platform'
+  /** variables an application was given before its deploy service existed — see applications/environments.ts */
+  | 'application'
 
 export const vault = {
   async put(workspaceId: string, ownerType: SecretOwnerType, ownerId: string, key: string, plaintext: string): Promise<void> {

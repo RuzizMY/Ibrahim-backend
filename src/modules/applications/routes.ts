@@ -5,6 +5,7 @@ import { db } from '../../db/index.js'
 import { appEnvironments, applications } from '../../db/schema/applications.js'
 import { writeAudit } from '../../lib/audit.js'
 import { errors } from '../../lib/errors.js'
+import { vault } from '../../lib/vault.js'
 import { decodeCursor, toPage } from '../../lib/pagination.js'
 import {
   approveDeploy,
@@ -36,10 +37,11 @@ import {
   copyVars,
   deleteVar,
   diffEnvironments,
-  listVarRows,
+  discardPendingVars,
+  flushPendingVars,
+  listVarsView,
   pendingRestart,
   putVars,
-  serializeVar,
 } from './environments.js'
 import {
   applyScaling,
@@ -366,6 +368,17 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
       throw errors.badRequest('source_conflict', 'Pass either `source` (bind a new repository) or `projectId`')
     }
     await assertLinksInWorkspace(req.workspaceId!, { projectId: body.projectId, serviceId: body.serviceId })
+    // a build secret belongs to a pipeline — refused before anything is written,
+    // rather than creating the application and quietly dropping the value
+    const buildVars = body.vars.filter((v) => v.scope !== 'runtime')
+    const runtimeVars = body.vars.filter((v) => v.scope !== 'build')
+    if (buildVars.length > 0 && !body.source && !body.projectId) {
+      throw errors.badRequest(
+        'build_secret_needs_repository',
+        `${buildVars[0]!.key} is marked as needed at build time, but this application has no repository to build. ` +
+          'Connect one, or mark the variable as runtime only.',
+      )
+    }
 
     const slug = body.slug
       ? await uniqueAppSlug(req.workspaceId!, body.slug)
@@ -415,6 +428,25 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
       defaultBranch: project?.defaultBranch,
       targetId: createTargetId,
     })
+    // Variables given in the wizard. Runtime ones land on every environment just
+    // created (pending until the first deploy creates the service); build ones
+    // become secrets on the pipeline, the same store Settings → Build secrets edits.
+    if (runtimeVars.length > 0) {
+      const input = runtimeVars.map((v) => ({ key: v.key, value: v.value, isSecret: v.isSecret }))
+      for (const slot of new Set(envs.map((e) => e.slot))) await putVars(row, slot, input)
+    }
+    const buildProjectId = row.projectId
+    if (buildProjectId) {
+      for (const v of buildVars) await vault.put(req.workspaceId!, 'pipeline', buildProjectId, v.key, v.value)
+    }
+    if (body.vars.length > 0) {
+      await audit(req, 'application.env_vars_set', row.id, {
+        // values never enter the audit trail, keys do
+        runtimeKeys: runtimeVars.map((v) => v.key),
+        buildKeys: buildVars.map((v) => v.key),
+        at: 'create',
+      })
+    }
     await audit(req, 'application.create', row.id, {
       name: row.name,
       kind: row.kind,
@@ -612,6 +644,9 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
         .returning()
       row = updated ?? existing
     }
+    // linking a deploy service is the other way an application gains one — its
+    // pending variables move onto it, or they would vanish from every read
+    if (!existing.serviceId && row.serviceId) await flushPendingVars(row)
     await audit(req, 'application.update', id, { fields: Object.keys(body) })
     const envs = await listEnvironments(req.workspaceId!, id)
     return serializeApplication(row, { environments: envs })
@@ -627,6 +662,7 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
     const row = await loadApplication(req.workspaceId!, id)
     await db.delete(appEnvironments).where(eq(appEnvironments.appId, id))
     await db.delete(applications).where(and(eq(applications.id, id), eq(applications.workspaceId, req.workspaceId!)))
+    await discardPendingVars(id)
     await audit(req, 'application.delete', id, { name: row.name, projectId: row.projectId, serviceId: row.serviceId })
     return reply.status(204).send()
   })
@@ -944,13 +980,13 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
     const { id, envId } = req.params as { id: string; envId: string }
     const row = await loadApplication(req.workspaceId!, id)
     const environment = await loadEnvironment(req.workspaceId!, id, envId)
-    const [rows, pending] = await Promise.all([
-      listVarRows(row, environment.slot),
+    const [items, pending] = await Promise.all([
+      listVarsView(row, environment.slot),
       pendingRestart(row, environment.slot),
     ])
     return {
       environment: serializeEnvironment(environment),
-      items: rows.map(serializeVar),
+      items,
       ...pending,
     }
   })

@@ -20,6 +20,7 @@ import { generatePipeline, PIPELINE_TEMPLATES, type PipelineTemplate } from './t
 import type { AppConfig, AppDetected } from './schemas.js'
 import type { ApplicationRow, AppEnvironmentRow } from './service.js'
 import { emitAppEvent } from './timeline.js'
+import { flushPendingVars } from './environments.js'
 import {
   RUNTIMES_BY_TARGET,
   runtimeOf,
@@ -316,6 +317,11 @@ export async function provisionApplication(
       .returning()
     if (updated) app = updated
   }
+  // Variables typed before a service existed were waiting in the vault — they
+  // become real rows now, so the first deployment already runs with them. Run on
+  // every pass, not only when the service was just created: an application can
+  // also gain its service by being linked to an existing one.
+  await flushPendingVars({ ...app, serviceId: serviceId! })
 
   // A service provisioned before the telemetry seam existed still runs a script with
   // no identity block, so its container would emit logs and spans that correlate to

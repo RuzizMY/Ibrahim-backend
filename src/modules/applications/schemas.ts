@@ -189,6 +189,13 @@ export const patchEnvironmentSchema = z.object({
  */
 export const environmentSlotsSchema = z.array(z.enum(APP_ENV_SLOTS)).default(['production'])
 
+// declared above its first use: the create schema and the A4 variable schemas share it
+const ENV_KEY = z
+  .string()
+  .min(1)
+  .max(256)
+  .regex(/^[A-Za-z_][A-Za-z0-9_]*$/, 'variable names are letters, digits and underscores, not starting with a digit')
+
 export const createApplicationSchema = z.object({
   name: z.string().min(1).max(120),
   slug: z
@@ -210,6 +217,23 @@ export const createApplicationSchema = z.object({
   targetId: z.string().uuid().nullable().optional(),
   /** A1 — bind a repository at create time; mutually exclusive with `projectId` */
   source: applicationSourceSchema.optional(),
+  /**
+   * Variables given in the wizard. `scope` is where each one is needed:
+   * `runtime` → the running application (every environment created here),
+   * `build` → a build secret on the pipeline, `both` → both. Asked once per
+   * variable so nobody has to learn two screens to answer one question.
+   */
+  vars: z
+    .array(
+      z.object({
+        key: ENV_KEY,
+        value: z.string().max(65536),
+        isSecret: z.boolean().default(false),
+        scope: z.enum(['runtime', 'build', 'both']).default('runtime'),
+      }),
+    )
+    .max(200)
+    .default([]),
 })
 
 export const patchApplicationSchema = z.object({
@@ -296,12 +320,6 @@ export const listApplicationsQuerySchema = z.object({
 })
 
 // ---- A4: variables, secrets, promotion (§16) ------------------------------------------------
-
-const ENV_KEY = z
-  .string()
-  .min(1)
-  .max(256)
-  .regex(/^[A-Za-z_][A-Za-z0-9_]*$/, 'variable names are letters, digits and underscores, not starting with a digit')
 
 /**
  * A variable write. `value` is optional ONLY to allow flipping an existing plain
