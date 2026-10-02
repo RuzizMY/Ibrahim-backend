@@ -258,7 +258,11 @@ export async function ensureRouting(ctx: AppDeployContext, hosts: string[]): Pro
   let ingress: V1Ingress
   try {
     ingress = await networking.createNamespacedIngress({ namespace: ctx.namespace, body })
-  } catch {
+  } catch (err) {
+    // only "already exists" means replace. Anything else (forbidden, a rejected
+    // spec) is the real answer, and replacing would bury it under a 404.
+    const code = (err as { code?: number; statusCode?: number }).code ?? (err as { statusCode?: number }).statusCode
+    if (code !== 409) throw new Error(k8sMessage(err))
     ingress = await networking.replaceNamespacedIngress({
       name: ctx.deploymentName,
       namespace: ctx.namespace,
@@ -279,18 +283,49 @@ export async function ensureRouting(ctx: AppDeployContext, hosts: string[]): Pro
   }
 }
 
-/** Re-read the ingress address only — the check loop needs it, not the whole apply. */
-async function readIngressAddress(ctx: AppDeployContext): Promise<string> {
-  if (ctx.target.type !== 'kubernetes') return ''
+const k8sMessage = (err: unknown): string => {
+  const e = err as { body?: unknown; message?: string }
+  if (typeof e?.body === 'string') {
+    try {
+      const parsed = JSON.parse(e.body) as { message?: string }
+      if (parsed.message) return parsed.message
+    } catch {
+      return e.body.slice(0, 300)
+    }
+  }
+  if (e?.body && typeof e.body === 'object' && 'message' in e.body) return String((e.body as { message: unknown }).message)
+  return e?.message ?? 'unknown error'
+}
+
+/**
+ * Make the cluster agree with the domain list, and say so when it cannot.
+ *
+ * Adding a domain writes the Ingress once, and that write can fail — the
+ * workload is not there yet, the kubeconfig may not create Ingresses — while the
+ * domain row is kept so it can be retried. Nothing retried it: the check loop
+ * only RE-READ the address, so such a domain sat in the application reading
+ * "waiting for DNS" with no route on the cluster for DNS to ever lead to. The
+ * loop now compares the Ingress's hosts with the ones the application owns and
+ * rewrites it when they differ, and a failure is returned instead of swallowed.
+ */
+async function syncRouting(ctx: AppDeployContext, hosts: string[]): Promise<{ address: string; error: string | null }> {
+  if (ctx.target.type !== 'kubernetes') return { address: '', error: null }
   try {
     const kc = await kubeFor(ctx)
     const ingress = await kc
       .makeApiClient(NetworkingV1Api)
       .readNamespacedIngress({ name: ctx.deploymentName, namespace: ctx.namespace })
-    const lb = ingress.status?.loadBalancer?.ingress?.[0]
-    return lb?.hostname ?? lb?.ip ?? ''
-  } catch {
-    return ''
+      .catch(() => null)
+    const routed = new Set((ingress?.spec?.rules ?? []).map((r) => r.host).filter(Boolean))
+    const inSync = ingress !== null && hosts.length === routed.size && hosts.every((h) => routed.has(h))
+    if (!inSync) {
+      const result = await ensureRouting(ctx, hosts)
+      return { address: result.address, error: result.error ?? null }
+    }
+    const lb = ingress?.status?.loadBalancer?.ingress?.[0]
+    return { address: lb?.hostname ?? lb?.ip ?? '', error: null }
+  } catch (err) {
+    return { address: '', error: k8sMessage(err) }
   }
 }
 
@@ -563,15 +598,24 @@ export async function verifyDomain(app: ApplicationRow, domainId: string): Promi
   let routing = (ext.routing ?? {}) as Record<string, unknown>
   let cert: CertificateStatus = { state: ext.acmeState, expiresAt: ext.certExpiresAt, message: null }
   let ctx: AppDeployContext | null = null
+  let routingError: string | null = null
 
   if (environment) {
     ctx = await resolveAppTarget(app, environment).catch(() => null)
     if (ctx) {
-      // the load balancer may only have got its address after the domain was added
-      const address = await readIngressAddress(ctx)
-      if (address && address !== target) {
-        target = address
-        routing = { ...routing, address }
+      // re-assert the route, then read its address: the load balancer may only
+      // have got one after the domain was added, and the Ingress may never have
+      // been written at all
+      const hosts = (await listDomains(app)).map((d) => d.domain)
+      const synced = await syncRouting(ctx, hosts)
+      routingError = synced.error
+      if (synced.address && synced.address !== target) {
+        target = synced.address
+        routing = { ...routing, address: synced.address }
+      }
+      if (routing.error && !synced.error) {
+        const { error: _cleared, ...rest } = routing
+        routing = rest
       }
     }
   }
@@ -599,7 +643,13 @@ export async function verifyDomain(app: ApplicationRow, domainId: string): Promi
       acmeState: cert.state,
       certExpiresAt: cert.expiresAt,
       lastCheckAt: new Date().toISOString(),
-      lastError: check.ok ? (cert.message ?? null) : check.message,
+      // a route that could not be written outranks the DNS message: until it
+      // exists, publishing the record leads nowhere
+      lastError: routingError
+        ? `The route could not be written to the cluster: ${routingError}`
+        : check.ok
+          ? (cert.message ?? null)
+          : check.message,
       attempts: check.ok ? 0 : ext.attempts + 1,
     })
     .where(eq(appDomainsExt.id, ext.id))
