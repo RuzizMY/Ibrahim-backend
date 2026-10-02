@@ -85,13 +85,28 @@ export interface GitProviderDriver {
 
 export type GitProvider = 'github' | 'gitlab' | 'bitbucket'
 
+/**
+ * A provider that REFUSED us (4xx) is answered 424, not 502: an edge proxy
+ * replaces a 502 with its own page, which drops both the reason and the CORS
+ * headers, so the browser reports a CORS failure instead of "token lacks a scope".
+ */
 const providerError = (provider: string, res: Response, body: string): AppError =>
   new AppError(
     'git_provider_error',
-    `${provider} API responded ${res.status}`,
-    res.status === 401 || res.status === 403 ? 502 : 502,
+    `${provider} API responded ${res.status}${providerReason(body)}`,
+    res.status >= 400 && res.status < 500 ? 424 : 502,
     { status: res.status, body: body.slice(0, 300) },
   )
+
+function providerReason(body: string): string {
+  try {
+    const parsed = JSON.parse(body) as { error?: { message?: string }; message?: string }
+    const reason = parsed.error?.message ?? parsed.message
+    return typeof reason === 'string' && reason ? `: ${reason.slice(0, 200)}` : ''
+  } catch {
+    return ''
+  }
+}
 
 async function request(provider: string, url: string, headers: Record<string, string>): Promise<unknown> {
   const res = await fetch(url, { headers })
@@ -350,6 +365,18 @@ function bitbucket(token: string, baseUrl?: string | null, username?: string | n
     url: c.links?.html?.href ?? '',
   })
 
+  /** Workspaces the credential can see — the current endpoint, then the one it replaced. */
+  const workspaceSlugs = async (): Promise<string[]> => {
+    let page: { values?: Array<Record<string, any>> }
+    try {
+      page = (await get('/user/workspaces?pagelen=100')) as typeof page
+    } catch {
+      page = (await get('/workspaces?role=member&pagelen=100')) as typeof page
+    }
+    const slugs = (page.values ?? []).map((v) => v.workspace?.slug ?? v.slug).filter((s): s is string => typeof s === 'string')
+    return [...new Set(slugs)].slice(0, 20)
+  }
+
   return {
     async whoami() {
       const user = (await get('/user')) as { username?: string; nickname?: string; display_name?: string }
@@ -358,9 +385,19 @@ function bitbucket(token: string, baseUrl?: string | null, username?: string | n
       return { login, scopes: [] }
     },
     async listRepos(search) {
-      const q = search ? `&q=${encodeURIComponent(`full_name~"${search}"`)}` : ''
-      const page = (await get(`/repositories?role=member&pagelen=100${q}`)) as { values?: Array<Record<string, any>> }
-      return (page.values ?? []).map((r) => ({
+      // Bitbucket retired the cross-workspace `/repositories?role=member` listing,
+      // so repositories are read one workspace at a time.
+      const q = search ? `&q=${encodeURIComponent(`name~"${search}"`)}` : ''
+      const slugs = await workspaceSlugs()
+      const pages = await Promise.all(
+        slugs.map(
+          (slug) =>
+            get(`/repositories/${encodeURIComponent(slug)}?pagelen=100&sort=-updated_on${q}`) as Promise<{
+              values?: Array<Record<string, any>>
+            }>,
+        ),
+      )
+      return pages.flatMap((page) => page.values ?? []).map((r) => ({
         id: String(r.uuid ?? r.full_name),
         fullName: r.full_name,
         defaultBranch: r.mainbranch?.name ?? 'main',

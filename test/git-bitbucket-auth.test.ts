@@ -36,6 +36,31 @@ describe('bitbucket driver auth', () => {
     expect(who.login).toBe('dev@acme.io')
   })
 
+  it('lists repositories one workspace at a time', async () => {
+    const calls: string[] = []
+    vi.stubGlobal('fetch', async (url: string) => {
+      calls.push(String(url))
+      const body = String(url).includes('/user/workspaces')
+        ? { values: [{ workspace: { slug: 'acme' } }, { workspace: { slug: 'beta' } }] }
+        : { values: [{ uuid: '{1}', full_name: `${String(url).split('/repositories/')[1]!.split('?')[0]}/web` }] }
+      return new Response(JSON.stringify(body), { status: 200 })
+    })
+    const repos = await getGitDriver('bitbucket', 't', null, 'dev@acme.io').listRepos()
+    expect(repos.map((r) => r.fullName)).toEqual(['acme/web', 'beta/web'])
+    expect(calls.some((u) => u.includes('role=member'))).toBe(false)
+  })
+
+  it('answers a provider refusal 424 with the provider reason', async () => {
+    vi.stubGlobal(
+      'fetch',
+      async () => new Response(JSON.stringify({ error: { message: 'Token lacks a scope' } }), { status: 403 }),
+    )
+    await expect(getGitDriver('bitbucket', 't', null, 'dev@acme.io').whoami()).rejects.toMatchObject({
+      statusCode: 424,
+      message: 'bitbucket API responded 403: Token lacks a scope',
+    })
+  })
+
   it('downloads the archive from the web host', async () => {
     const calls = capture({})
     await getGitDriver('bitbucket', 't', null, 'dev@acme.io').downloadArchive('acme/web', 'main')
