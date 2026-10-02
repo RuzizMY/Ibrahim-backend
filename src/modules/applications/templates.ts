@@ -149,6 +149,42 @@ export const TEMPLATE_COPY: Record<PipelineTemplate, { title: string; summary: s
  * needs no change. Users who outgrow it commit a real Dockerfile: detection finds
  * it, and this generator stops being used.
  */
+/**
+ * A Node major out of whatever a repository wrote down. `engines.node` is a
+ * semver RANGE (`>=18`, `^20.1`, `18.x`, `20 || 22`) and `.nvmrc` can be an alias
+ * (`lts/iron`), so the text is not a version and must never be pasted into an
+ * image tag — `node:>=18-slim` is not a reference docker can parse.
+ *
+ * An open lower bound (`>=18`, `>18`) is satisfied by the current default, so it
+ * takes that rather than pinning a build to the oldest release the author still
+ * tolerated. Anything with no number in it reads as the default.
+ */
+const DEFAULT_NODE_MAJOR = 20
+export function nodeMajor(version?: string | null): string {
+  const text = (version ?? '').trim()
+  const match = /(\d+)/.exec(text)
+  if (!match) return String(DEFAULT_NODE_MAJOR)
+  const n = Number(match[1])
+  const lowerBound = /^>=?\s*v?\d/.exec(text)
+  if (lowerBound && !text.includes('<') && !text.includes('||')) {
+    const floor = text.startsWith('>=') ? n : n + 1
+    return String(Math.max(floor, DEFAULT_NODE_MAJOR))
+  }
+  return String(n)
+}
+
+/**
+ * Repair a generated Dockerfile heredoc whose base image carries a range instead
+ * of a version. Only the `FROM node:<tag>-slim` line this file writes is touched,
+ * and only when its tag is not already a plain major.
+ */
+export function repairNodeBaseImage(run: string): string {
+  if (!run.includes('IBRAHIM_EOF')) return run
+  return run.replace(/^FROM node:(.+)-slim$/m, (line, tag: string) =>
+    /^\d+$/.test(tag) ? line : `FROM node:${nodeMajor(tag)}-slim`,
+  )
+}
+
 export function generateDockerfile(
   language: string | null,
   cfg: AppConfig,
@@ -180,7 +216,7 @@ export function generateDockerfile(
     case 'static':
       return ['FROM nginx:alpine', `COPY ${sub || '.'} /usr/share/nginx/html`, 'EXPOSE 80'].join('\n')
     default: {
-      const major = (nodeVersion ?? '20').split('.')[0]
+      const major = nodeMajor(nodeVersion)
       return [`FROM node:${major}-slim`, 'WORKDIR /app', ...copy, `EXPOSE ${port}`, `CMD ${start}`].join('\n')
     }
   }
@@ -190,7 +226,7 @@ export function generateDockerfile(
 export function runnerImageFor(language: string | null, nodeVersion?: string | null): string {
   if (language === 'python') return 'python-3.12'
   if (language === 'node' || language === null) {
-    const major = (nodeVersion ?? '20').split('.')[0] ?? '20'
+    const major = nodeMajor(nodeVersion)
     return ['18', '20', '22'].includes(major) ? `node-${major}` : 'node-20'
   }
   return 'ubuntu-latest'

@@ -460,3 +460,26 @@ describe('proposing a pipeline (R5 §38)', () => {
     expect(project?.branchRules).toEqual([{ pattern: 'main', environment: 'production', autoDeploy: true }])
   })
 })
+
+describe('node base image from a version range', () => {
+  it('never pastes a semver range into an image tag', async () => {
+    const { nodeMajor, generateDockerfile, repairNodeBaseImage } = await import('../src/modules/applications/templates.js')
+    expect(nodeMajor('>=18')).toBe('20')
+    expect(nodeMajor('>=22.0.0')).toBe('22')
+    expect(nodeMajor('>20')).toBe('21')
+    expect(nodeMajor('^18.17.0')).toBe('18')
+    expect(nodeMajor('18.x')).toBe('18')
+    expect(nodeMajor('>=18 <21')).toBe('18')
+    expect(nodeMajor('20.11.0')).toBe('20')
+    expect(nodeMajor('lts/iron')).toBe('20')
+    expect(nodeMajor(null)).toBe('20')
+    expect(generateDockerfile('node', {}, '>=18').split('\n')[0]).toBe('FROM node:20-slim')
+
+    const broken = "cat > Dockerfile <<'IBRAHIM_EOF'\nFROM node:>=18-slim\nWORKDIR /app\nIBRAHIM_EOF"
+    expect(repairNodeBaseImage(broken)).toContain('FROM node:20-slim')
+    const fine = "cat > Dockerfile <<'IBRAHIM_EOF'\nFROM node:22-slim\nIBRAHIM_EOF"
+    expect(repairNodeBaseImage(fine)).toBe(fine)
+    // somebody's own script is not ours to rewrite
+    expect(repairNodeBaseImage('echo "FROM node:>=18-slim"')).toBe('echo "FROM node:>=18-slim"')
+  })
+})

@@ -16,7 +16,7 @@ import { enqueuePipelineRun } from '../pipelines/scheduling.js'
 import { staticAssetBaseUrl } from '../pipelines/staticassets.js'
 import type { CommitRef } from '../pipelines/service.js'
 import { credentialsFor, ensurePullSecret, imageBaseForWorkspace, registryConfiguredFor } from './registry.js'
-import { generatePipeline, PIPELINE_TEMPLATES, type PipelineTemplate } from './templates.js'
+import { generatePipeline, PIPELINE_TEMPLATES, repairNodeBaseImage, type PipelineTemplate } from './templates.js'
 import type { AppConfig, AppDetected } from './schemas.js'
 import type { ApplicationRow, AppEnvironmentRow } from './service.js'
 import { emitAppEvent } from './timeline.js'
@@ -342,6 +342,7 @@ export async function provisionApplication(
   // keeps pushing to the old path and the cluster keeps pulling from it.
   if (needsRegistry && hasRegistry) await reconcileImageBase(app, serviceId!, imageBase)
   await reconcilePort(app, serviceId!, cfg)
+  await repairGeneratedDockerfile(app)
 
   // ---- pipeline definition + webhook
   if (app.projectId) {
@@ -425,6 +426,38 @@ async function reconcileImageBase(app: ApplicationRow, serviceId: string, imageB
       if ((step.uses !== 'docker-build' && step.uses !== 'docker-push') || !ours(step.with?.tags)) return step
       changed = true
       return { ...step, with: { ...step.with, tags: want } }
+    }),
+  }))
+  if (!changed) return
+  await db
+    .update(projects)
+    .set({ pipelineSource: { ...source, definition: { ...source.definition, jobs } } })
+    .where(eq(projects.id, project.id))
+}
+
+/**
+ * A pipeline generated while `engines.node` was pasted straight into the image
+ * tag carries `FROM node:>=18-slim` in its stored definition, and fails every
+ * build with "invalid reference format". The definition is written once, so
+ * fixing the generator alone would leave those applications broken forever.
+ */
+async function repairGeneratedDockerfile(app: ApplicationRow): Promise<void> {
+  if (!app.projectId) return
+  const project = await loadProject(app.workspaceId, app.projectId)
+  const source = project.pipelineSource as {
+    type: string
+    definition?: { jobs?: { steps?: { run?: string }[] }[] }
+  }
+  if (source.type !== 'visual' || !Array.isArray(source.definition?.jobs)) return
+  let changed = false
+  const jobs = source.definition.jobs.map((job) => ({
+    ...job,
+    steps: (job.steps ?? []).map((step) => {
+      if (typeof step.run !== 'string') return step
+      const run = repairNodeBaseImage(step.run)
+      if (run === step.run) return step
+      changed = true
+      return { ...step, run }
     }),
   }))
   if (!changed) return
