@@ -266,7 +266,7 @@ const promptFor = (input: TemplateInput, template: PipelineTemplate, kind: AppKi
       language: input.detected.language,
       packageManager: input.detected.packageManager,
       nodeVersion: input.detected.nodeVersion,
-      dockerfile: Boolean(input.detected.dockerfilePath || input.config.dockerfilePath),
+      dockerfile: input.config.dockerfilePath === '' ? false : Boolean(input.detected.dockerfilePath || input.config.dockerfilePath),
       monorepo: input.detected.monorepo ?? false,
       evidence: (input.detected.evidence ?? []).slice(0, 12),
     })}`,

@@ -204,6 +204,29 @@ describe('the Simple template', () => {
       'COPY . .\nWORKDIR /app/apps/web',
     )
   })
+
+  it('names a committed Dockerfile relative to the context it is built from', () => {
+    const base = {
+      imageRef: 'registry/app:{version}',
+      environment: 'production',
+      branches: ['main'],
+      rootDir: 'backend',
+    }
+    const build = (config: object, detected: object) =>
+      buildSimplePipeline({ ...base, config, detected } as never).jobs[0]!.steps.find((s) => s.uses === 'docker-build')!
+        .with
+
+    const own = build({}, { dockerfilePath: 'backend/Dockerfile.prod', dockerContext: 'backend' })
+    expect(own).toMatchObject({ context: 'backend', dockerfile: 'Dockerfile.prod' })
+
+    const root = build({}, { dockerfilePath: 'backend/Dockerfile', dockerContext: '' })
+    expect(root).toMatchObject({ dockerfile: 'backend/Dockerfile' })
+    expect(root).not.toHaveProperty('context')
+
+    // an empty path in the reviewed config opts out of the detected file
+    const off = build({ dockerfilePath: '' }, { dockerfilePath: 'backend/Dockerfile', language: 'python' })
+    expect(off).not.toHaveProperty('dockerfile')
+  })
 })
 
 describe('image tag templating', () => {

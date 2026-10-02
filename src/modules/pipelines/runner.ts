@@ -1052,8 +1052,22 @@ async function runStep(
       const w = (stepDef.with ?? {}) as Record<string, unknown>
       const tag = typeof w.tags === 'string' ? w.tags : Array.isArray(w.tags) ? String(w.tags[0]) : `${ctx.project.slug}:${ctx.ref.slice(0, 7)}`
       logger.write(jobDef.id, stepId, 'system', `docker build → ${tag}`)
-      const workspace = (await container.getArchive({ path: '/workspace' })) as unknown as Readable
-      const context = stripTarPrefix(workspace) // getArchive roots entries at "workspace/"
+      // `with.context` — a folder of the checkout to build from, for a Dockerfile
+      // written to be built inside its own directory (`COPY requirements.txt .`).
+      // Normalized before it reaches a path: no `..`, no absolute escape.
+      const sub = (typeof w.context === 'string' ? w.context : '')
+        .split('/')
+        .filter((seg) => seg && seg !== '.')
+      if (sub.includes('..')) {
+        logger.write(jobDef.id, stepId, 'stderr', 'docker-build: `with.context` must stay inside the checkout')
+        return false
+      }
+      if (sub.length > 0) logger.write(jobDef.id, stepId, 'system', `build context: ${sub.join('/')}`)
+      const workspace = (await container.getArchive({
+        path: ['/workspace', ...sub].join('/'),
+      })) as unknown as Readable
+      // getArchive roots entries at the folder's own name ("workspace/", "backend/")
+      const context = stripTarPrefix(workspace)
       const stream = await docker().buildImage(context as never, {
         t: tag,
         dockerfile: typeof w.dockerfile === 'string' ? w.dockerfile : 'Dockerfile',

@@ -78,7 +78,19 @@ export const appConfigSchema = z
     installCommand: z.string().max(2000).nullable().optional(),
     port: z.number().int().min(1).max(65535).nullable().optional(),
     rootDir: z.string().max(512).optional(),
+    /**
+     * Repository-relative. Absent or null follows detection; an EMPTY string is
+     * "do not use the repository's Dockerfile" — the one way to opt out of one
+     * detection found.
+     */
     dockerfilePath: z.string().max(512).nullable().optional(),
+    /** folder the image is built from, repository-relative; '' is the whole checkout */
+    dockerContext: z
+      .string()
+      .max(512)
+      .refine((v) => !v.split('/').includes('..'), 'must stay inside the repository')
+      .nullable()
+      .optional(),
     nodeVersion: z.string().max(32).nullable().optional(),
     /** which A7 template generates this app's pipeline definition */
     template: z.enum(['simple', 'automatic', 'safe', 'enterprise']).optional(),

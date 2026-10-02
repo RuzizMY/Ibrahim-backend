@@ -200,8 +200,31 @@ export function runnerImageFor(language: string | null, nodeVersion?: string | n
 
 const cdPrefix = (rootDir: string): string => (rootDir ? `cd ${rootDir} && ` : '')
 
-const hasDockerfile = (input: TemplateInput): boolean =>
-  Boolean(input.detected.dockerfilePath || input.config.dockerfilePath)
+const trimSlashes = (path: string): string => path.replace(/^\/+|\/+$/g, '')
+
+/**
+ * The repository's own Dockerfile, when one is in use. The reviewed config wins
+ * over detection, and an empty string there is the reader saying "not that one".
+ */
+const dockerfileFor = (input: TemplateInput): string | null => {
+  const chosen = input.config.dockerfilePath
+  if (chosen === '') return null
+  return chosen || input.detected.dockerfilePath || null
+}
+
+const hasDockerfile = (input: TemplateInput): boolean => dockerfileFor(input) !== null
+
+/** `with` for `docker-build`: the Dockerfile is named relative to its context. */
+function dockerBuildWith(input: TemplateInput): Record<string, string> {
+  const file = dockerfileFor(input)
+  if (!file) return {}
+  const path = trimSlashes(file)
+  const stored = input.config.dockerContext ?? (input.detected as { dockerContext?: string }).dockerContext ?? ''
+  const context = trimSlashes(stored)
+  // a context the Dockerfile is not inside cannot name it — build from the root
+  if (!context || !path.startsWith(`${context}/`)) return { dockerfile: path }
+  return { context, dockerfile: path.slice(context.length + 1) }
+}
 
 /**
  * PLAN_11 R6 §30 — which stacks leave a directory of content-hashed assets that
@@ -329,9 +352,7 @@ function buildSteps(input: TemplateInput, opts: { withTests: boolean; scanImage?
     name: 'Package',
     with: {
       tags: input.imageRef,
-      ...(hasDockerfile(input) && (detected.dockerfilePath || cfg.dockerfilePath)
-        ? { dockerfile: (cfg.dockerfilePath ?? detected.dockerfilePath) as string }
-        : {}),
+      ...dockerBuildWith(input),
     },
   })
   // PLAN_11 R2 §12 — scan the image BEFORE it is published. A scan after the

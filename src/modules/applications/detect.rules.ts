@@ -382,6 +382,20 @@ export const LOCKFILES: { file: string; packageManager: 'pnpm' | 'yarn' | 'bun' 
 /** Files that mean "this repo holds many apps" — one Application per package, not per repo. */
 export const MONOREPO_MARKERS = ['pnpm-workspace.yaml', 'lerna.json', 'turbo.json', 'nx.json'] as const
 
+/**
+ * Where a Dockerfile lives when it is not `./Dockerfile`, best first. Probed only
+ * when the plain name is absent. Development and test variants are deliberately
+ * not here: building production from `Dockerfile.dev` is a wrong answer that works.
+ */
+export const DOCKERFILE_CANDIDATES = [
+  'Dockerfile',
+  'dockerfile',
+  'Containerfile',
+  'Dockerfile.prod',
+  'Dockerfile.production',
+  'docker/Dockerfile',
+] as const
+
 export const NODE_VERSION_FILES = ['.nvmrc', '.node-version'] as const
 
 /** Below this the wizard asks instead of prefilling (§8, call 7). */

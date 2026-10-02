@@ -72,11 +72,14 @@ const REPOS: Record<string, Record<string, string>> = {
       dependencies: { next: '15.0.0', '@acme/ui': 'workspace:*' },
     }),
     'apps/api/package.json': MONO_API_PKG,
+    'apps/web/Dockerfile':
+      'FROM node:20 AS build\nCOPY pnpm-lock.yaml pnpm-workspace.yaml ./\nCOPY apps/web ./apps/web\nFROM node:20-slim\nCOPY --from=build /app .\n',
     'packages/ui/package.json': JSON.stringify({ name: '@acme/ui', scripts: { build: 'tsc' } }),
   },
   'acme/split': {
     'README.md': '# split',
     'backend/requirements.txt': 'fastapi==0.115.0\n',
+    'backend/Dockerfile.prod': 'FROM python:3.12-slim\nCOPY requirements.txt .\nEXPOSE 8800\nCMD ["uvicorn", "main:app"]\n',
     'frontend/package.json': NEXT_PKG,
     'docs/index.md': 'docs',
   },
@@ -242,6 +245,24 @@ describe('detection', () => {
     expect(d.packages.map((p: { path: string }) => p.path)).toEqual(['backend', 'frontend'])
     expect(d.packages[0]).toMatchObject({ framework: 'fastapi', language: 'python' })
     expect(d.needsReview).toBe(true)
+  })
+
+  it('finds a Dockerfile under another name and builds it from its own folder', async () => {
+    const res = await detect({ repo: 'acme/split', rootDir: 'backend' })
+    expect(res.statusCode, res.body).toBe(200)
+    const d = res.json()
+    expect(d.dockerfilePath).toBe('backend/Dockerfile.prod')
+    // `COPY requirements.txt .` only resolves with the folder as the context
+    expect(d.dockerContext).toBe('backend')
+    expect(d.port).toBe(8800)
+    expect(d.evidence).toContain('Dockerfile.prod')
+  })
+
+  it('builds a workspace Dockerfile from the repository root when it copies by full path', async () => {
+    const res = await detect({ repo: 'acme/turbo', rootDir: 'apps/web' })
+    const d = res.json()
+    expect(d.dockerfilePath).toBe('apps/web/Dockerfile')
+    expect(d.dockerContext).toBe('')
   })
 
   it('detects the package once a root directory is chosen', async () => {

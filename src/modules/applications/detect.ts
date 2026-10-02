@@ -1,6 +1,7 @@
 import type { GitProviderDriver } from '../pipelines/providers.js'
 import {
   CORE_PROBE_FILES,
+  DOCKERFILE_CANDIDATES,
   EXTRA_PROBE_FILES,
   LOCKFILES,
   MONOREPO_MARKERS,
@@ -39,7 +40,13 @@ export interface Detection {
   testCommand: string | null
   port: number | null
   rootDir: string
+  /** relative to the repository root */
   dockerfilePath: string | null
+  /**
+   * The folder the image is built FROM, relative to the repository root ('' is
+   * the whole checkout). Read off the Dockerfile itself — see `dockerContextFor`.
+   */
+  dockerContext: string
   nodeVersion: string | null
   monorepo: boolean
   /** workspace globs as written in the repo — not expanded, see `monorepoNote` */
@@ -147,6 +154,33 @@ function matchRule(rule: StackRule, files: FileMap, deps: Set<string>): string[]
     if (hit.length > 0) evidence.push(`${rule.manifestContains.file} → ${hit.join(', ')}`)
   }
   return evidence.length > 0 ? evidence : null
+}
+
+/**
+ * Which folder a Dockerfile in a subfolder expects to be built from.
+ *
+ * Both layouts are common and they are not interchangeable: `backend/Dockerfile`
+ * saying `COPY requirements.txt .` builds from `backend/`, while
+ * `apps/web/Dockerfile` saying `COPY apps/web ./apps/web` (or pruning a
+ * workspace) builds from the repository root. The file says which — a COPY
+ * source that names the folder's own path, or a workspace file that only exists
+ * at the root, means the root.
+ */
+export function dockerContextFor(dockerfile: string, rootDir: string): string {
+  if (!rootDir) return ''
+  const top = rootDir.split('/')[0]!
+  const sources = [...dockerfile.matchAll(/^\s*(?:COPY|ADD)\s+(?:--\S+\s+)*(.+)$/gim)]
+    // a multi-stage `COPY --from=` reads another image, not the context
+    .filter((m) => !/--from=/i.test(m[0]))
+    .flatMap((m) => m[1]!.trim().replace(/^\[|\]$/g, '').split(/[\s,]+/).slice(0, -1))
+    .map((src) => src.replace(/^["']|["']$/g, '').replace(/^\.\//, ''))
+  const namesRoot = sources.some(
+    (src) =>
+      src === top ||
+      src.startsWith(`${top}/`) ||
+      /^(pnpm-workspace\.yaml|pnpm-lock\.yaml|turbo\.json|nx\.json|lerna\.json)$/.test(src),
+  )
+  return namesRoot || /\bturbo\s+prune\b/.test(dockerfile) ? '' : rootDir
 }
 
 /** `EXPOSE 8080` in a Dockerfile beats any framework default — the image says so. */
@@ -265,7 +299,7 @@ async function discoverPackages(
     const pkg = parsePackageJson(files.get('package.json'))
     const deps = new Set([...Object.keys(pkg?.dependencies ?? {}), ...Object.keys(pkg?.devDependencies ?? {})])
     const rule = STACK_RULES.filter((r) => matchRule(r, files, deps) !== null).sort((a, b) => b.weight - a.weight)[0]
-    const dockerfile = has(files, 'Dockerfile')
+    const dockerfile = DOCKERFILE_CANDIDATES.some((f) => !f.includes('/') && has(files, f))
     if (!rule && !dockerfile) return
     found.push({
       path: dir,
@@ -390,7 +424,7 @@ export async function detectRepo(
   // leaving a glob for the reader to expand in their head
   const packages = !rootDir && (monorepo || !primary) ? await discoverPackages(driver, repo, ref, globs) : []
   // a Dockerfile at the root is already an answer; folders beside it are not a question
-  const manyApps = monorepo || (!has(files, 'Dockerfile') && packages.some((p) => p.deployable))
+  const manyApps = monorepo || (!DOCKERFILE_CANDIDATES.some((f) => has(files, f)) && packages.some((p) => p.deployable))
 
   const render = (cmd: string | null | undefined): string | null =>
     cmd == null ? null : cmd.replace('{pm}', packageManager ?? 'npm')
@@ -413,7 +447,13 @@ export async function detectRepo(
       : render(primary?.rule.startCommand)
   const testCommand = scripts.test ? render('{pm} test') : null
 
-  const dockerfilePath = has(files, 'Dockerfile') ? joinPath(rootDir, 'Dockerfile') : null
+  // `Dockerfile` came back with the core probe; the other spellings cost a round
+  // of calls, so they are asked for only when it is absent
+  if (!has(files, 'Dockerfile')) await fetchAll(driver, repo, ref, rootDir, DOCKERFILE_CANDIDATES, files)
+  const dockerfileName = DOCKERFILE_CANDIDATES.find((f) => has(files, f)) ?? null
+  const dockerfileText = dockerfileName ? files.get(dockerfileName)! : null
+  const dockerfilePath = dockerfileName ? joinPath(rootDir, dockerfileName) : null
+  const dockerContext = dockerfileText ? dockerContextFor(dockerfileText, rootDir) : ''
   const nodeVersion =
     (files.get('.nvmrc') ?? files.get('.node-version'))?.trim().replace(/^v/, '') ??
     pkg?.engines?.node ??
@@ -422,7 +462,7 @@ export async function detectRepo(
     null
 
   const evidence = [...(primary?.evidence ?? [])]
-  if (dockerfilePath) evidence.push('Dockerfile')
+  if (dockerfileName) evidence.push(dockerfileName)
   // only when the detected start command RUNS that script — a rule that starts
   // the app some other way never reads the flag
   const pinnedPort =
@@ -458,9 +498,10 @@ export async function detectRepo(
     buildCommand,
     startCommand,
     testCommand,
-    port: exposedPort(files.get('Dockerfile')) ?? pinnedPort ?? primary?.rule.port ?? null,
+    port: exposedPort(dockerfileText) ?? pinnedPort ?? primary?.rule.port ?? null,
     rootDir,
     dockerfilePath,
+    dockerContext,
     nodeVersion,
     monorepo: manyApps,
     monorepoPackages: globs,
