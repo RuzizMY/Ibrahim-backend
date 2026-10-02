@@ -309,7 +309,12 @@ export const appInstanceLogsQuerySchema = z.object({
   environmentId: z.string().uuid().optional(),
   tailLines: z.coerce.number().int().min(10).max(2000).default(300),
   /** the container's PREVIOUS run — what it printed before it last restarted */
-  previous: z.coerce.boolean().default(false),
+  // NOT z.coerce.boolean(): a query string arrives as text and Boolean("false")
+  // is true, which asked every pod for a previous run it never had
+  previous: z
+    .enum(['true', 'false', '1', '0'])
+    .default('false')
+    .transform((v) => v === 'true' || v === '1'),
 })
 
 export const failuresQuerySchema = z.object({
