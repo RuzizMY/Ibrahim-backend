@@ -320,6 +320,11 @@ export const createGitConnectionSchema = z.object({
   authType: z.enum(['oauth', 'pat']),
   /** OAuth access token or PAT — write-only, stored in the vault */
   token: z.string().min(1).max(4096),
+  /**
+   * Bitbucket only: the Atlassian account email an API token is paired with.
+   * Present → Basic auth; absent → the token is sent as Bearer (access tokens).
+   */
+  username: z.string().trim().min(1).max(320).optional(),
   baseUrl: z.string().url().optional(),
 })
 

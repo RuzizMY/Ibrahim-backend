@@ -66,7 +66,8 @@ export async function gitConnectionRoutes(app: FastifyInstance): Promise<void> {
   app.post('/git-connections', { preHandler: write }, async (req, reply) => {
     const body = createGitConnectionSchema.parse(req.body)
     // validate the token before storing anything — also resolves accountLogin
-    const probe = getGitDriver(body.provider, body.token, body.baseUrl)
+    const username = body.provider === 'bitbucket' ? body.username : undefined
+    const probe = getGitDriver(body.provider, body.token, body.baseUrl, username)
     let who: { login: string; scopes: string[] }
     try {
       who = await probe.whoami()
@@ -87,6 +88,7 @@ export async function gitConnectionRoutes(app: FastifyInstance): Promise<void> {
       .returning()
     if (!row) throw errors.internal('git connection insert failed')
     await vault.put(req.workspaceId!, 'pipeline', row.id, 'token', body.token)
+    if (username) await vault.put(req.workspaceId!, 'pipeline', row.id, 'username', username)
     await writeAudit({
       workspaceId: req.workspaceId!,
       actorId: req.auth!.userId,

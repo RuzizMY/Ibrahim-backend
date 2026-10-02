@@ -325,9 +325,18 @@ function gitlab(token: string, baseUrl?: string | null): GitProviderDriver {
 
 // ---- bitbucket ----------------------------------------------------------------
 
-function bitbucket(token: string, baseUrl?: string | null): GitProviderDriver {
+/**
+ * Bitbucket has two credential shapes and they do not share a scheme. An API
+ * token (and the app password it replaced) belongs to a person and is sent as
+ * Basic `email:token`; a repository/workspace access token and an OAuth token
+ * are Bearer. Sending the first as Bearer is a 401, so the username decides.
+ */
+function bitbucket(token: string, baseUrl?: string | null, username?: string | null): GitProviderDriver {
   const base = baseUrl ?? config.BITBUCKET_API_BASE
-  const headers = { authorization: `Bearer ${token}`, 'user-agent': 'ibrahim-service' }
+  const authorization = username
+    ? `Basic ${Buffer.from(`${username}:${token}`).toString('base64')}`
+    : `Bearer ${token}`
+  const headers = { authorization, 'user-agent': 'ibrahim-service' }
   const get = (path: string) => request('bitbucket', base + path, headers)
 
   const toCommit = (c: Record<string, any>, branch: string | null): CommitInfo => ({
@@ -343,8 +352,10 @@ function bitbucket(token: string, baseUrl?: string | null): GitProviderDriver {
 
   return {
     async whoami() {
-      const user = (await get('/user')) as { username: string }
-      return { login: user.username, scopes: [] }
+      const user = (await get('/user')) as { username?: string; nickname?: string; display_name?: string }
+      const login = user.username ?? user.nickname ?? user.display_name ?? username
+      if (!login) throw new AppError('git_provider_error', 'bitbucket did not name the account', 502)
+      return { login, scopes: [] }
     },
     async listRepos(search) {
       const q = search ? `&q=${encodeURIComponent(`full_name~"${search}"`)}` : ''
@@ -392,7 +403,7 @@ function bitbucket(token: string, baseUrl?: string | null): GitProviderDriver {
     downloadArchive(repo, ref) {
       // bitbucket serves archives from the web host, not the API host
       const web = base.replace('api.bitbucket.org/2.0', 'bitbucket.org')
-      return requestStream('bitbucket', `${web}/repositories/${repo}/tarball/${encodeURIComponent(ref)}`, headers)
+      return requestStream('bitbucket', `${web}/${repo}/get/${encodeURIComponent(ref)}.tar.gz`, headers)
     },
     async createWebhook(repo, url, secret) {
       const res = await fetch(`${base}/repositories/${repo}/hooks`, {
@@ -426,14 +437,22 @@ function bitbucket(token: string, baseUrl?: string | null): GitProviderDriver {
   }
 }
 
-const drivers: Record<GitProvider, (token: string, baseUrl?: string | null) => GitProviderDriver> = {
+const drivers: Record<
+  GitProvider,
+  (token: string, baseUrl?: string | null, username?: string | null) => GitProviderDriver
+> = {
   github,
   gitlab,
   bitbucket,
 }
 
-export function getGitDriver(provider: string, token: string, baseUrl?: string | null): GitProviderDriver {
+export function getGitDriver(
+  provider: string,
+  token: string,
+  baseUrl?: string | null,
+  username?: string | null,
+): GitProviderDriver {
   const factory = drivers[provider as GitProvider]
   if (!factory) throw errors.badRequest('unknown_provider', `Unknown git provider: ${provider}`)
-  return factory(token, baseUrl)
+  return factory(token, baseUrl, username)
 }

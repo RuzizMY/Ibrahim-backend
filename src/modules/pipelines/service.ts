@@ -46,7 +46,8 @@ export async function loadRun(workspaceId: string, runId: string): Promise<Pipel
 export async function driverForConnection(conn: GitConnectionRow): Promise<GitProviderDriver> {
   const token = await vault.get('pipeline', conn.id, 'token')
   if (!token) throw errors.internal('git connection token missing from vault')
-  return getGitDriver(conn.provider, token, conn.baseUrl)
+  const username = conn.provider === 'bitbucket' ? await vault.get('pipeline', conn.id, 'username') : null
+  return getGitDriver(conn.provider, token, conn.baseUrl, username)
 }
 
 export async function driverForProject(project: ProjectRow): Promise<GitProviderDriver> {
