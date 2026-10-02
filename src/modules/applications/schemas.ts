@@ -304,6 +304,14 @@ export const appLogsQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(5000).default(500),
 })
 
+/** Live instance output — a tail read from the cluster, not a search. */
+export const appInstanceLogsQuerySchema = z.object({
+  environmentId: z.string().uuid().optional(),
+  tailLines: z.coerce.number().int().min(10).max(2000).default(300),
+  /** the container's PREVIOUS run — what it printed before it last restarted */
+  previous: z.coerce.boolean().default(false),
+})
+
 export const failuresQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(100).default(20),
 })

@@ -5,6 +5,7 @@ import { db } from '../../db/index.js'
 import { appEnvironments, applications } from '../../db/schema/applications.js'
 import { writeAudit } from '../../lib/audit.js'
 import { errors } from '../../lib/errors.js'
+import { appInstanceLogs } from './podlogs.js'
 import { vault } from '../../lib/vault.js'
 import { decodeCursor, toPage } from '../../lib/pagination.js'
 import {
@@ -88,6 +89,7 @@ import {
 } from './timeline.js'
 import {
   adoptApplicationSchema,
+  appInstanceLogsQuerySchema,
   appLogsQuerySchema,
   appMetricsQuerySchema,
   approvalDecisionSchema,
@@ -834,6 +836,18 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
    * over the technical lines (no model, no cost, no invention); technical mode
    * is exactly what the runner wrote, plus the channel to keep streaming it.
    */
+  /**
+   * What the instances are printing right now, read from the cluster. Works with
+   * no collector installed, which is the case the Runtime tab could not answer.
+   */
+  app.get('/applications/:id/logs/instances', { preHandler: read }, async (req) => {
+    const { id } = req.params as { id: string }
+    const query = appInstanceLogsQuerySchema.parse(req.query ?? {})
+    const row = await loadApplication(req.workspaceId!, id)
+    const environment = await resolveEnvironment(req.workspaceId!, row.id, query.environmentId)
+    return appInstanceLogs(row, environment, { tailLines: query.tailLines, previous: query.previous })
+  })
+
   app.get('/applications/:id/logs', { preHandler: read }, async (req) => {
     const { id } = req.params as { id: string }
     const query = appLogsQuerySchema.parse(req.query ?? {})
