@@ -719,9 +719,13 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
     const query = timelineQuerySchema.parse(req.query ?? {})
     await loadApplication(req.workspaceId!, id)
     const rows = await listAppEvents(req.workspaceId!, id, query)
+    const attempts = groupAttempts(rows)
     return {
-      phase: phaseOf(rows),
-      attempts: groupAttempts(rows),
+      // the NEWEST attempt's phase. Folding every attempt's events through one
+      // phaseOf stops at the first terminal phase it meets, so an old failure
+      // would keep the app reading "failed" after a later deploy went live.
+      phase: attempts[0]?.phase ?? 'pending',
+      attempts,
       events: rows.map(serializeAppEvent),
       channel: appChannel(id),
     }
