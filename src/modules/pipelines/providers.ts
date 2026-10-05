@@ -370,8 +370,11 @@ function bitbucket(token: string, baseUrl?: string | null, username?: string | n
     let page: { values?: Array<Record<string, any>> }
     try {
       page = (await get('/user/workspaces?pagelen=100')) as typeof page
-    } catch {
-      page = (await get('/workspaces?role=member&pagelen=100')) as typeof page
+    } catch (first) {
+      // the first refusal is the one worth reporting: the fallback is a retired route
+      page = (await get('/workspaces?role=member&pagelen=100').catch(() => {
+        throw first
+      })) as typeof page
     }
     const slugs = (page.values ?? []).map((v) => v.workspace?.slug ?? v.slug).filter((s): s is string => typeof s === 'string')
     return [...new Set(slugs)].slice(0, 20)
@@ -389,7 +392,7 @@ function bitbucket(token: string, baseUrl?: string | null, username?: string | n
       // so repositories are read one workspace at a time.
       const q = search ? `&q=${encodeURIComponent(`name~"${search}"`)}` : ''
       const slugs = await workspaceSlugs()
-      const pages = await Promise.all(
+      const settled = await Promise.allSettled(
         slugs.map(
           (slug) =>
             get(`/repositories/${encodeURIComponent(slug)}?pagelen=100&sort=-updated_on${q}`) as Promise<{
@@ -397,6 +400,10 @@ function bitbucket(token: string, baseUrl?: string | null, username?: string | n
             }>,
         ),
       )
+      // one workspace the token cannot read must not hide the ones it can
+      const pages = settled.flatMap((r) => (r.status === 'fulfilled' ? [r.value] : []))
+      const refused = settled.find((r) => r.status === 'rejected')
+      if (pages.length === 0 && refused) throw (refused as PromiseRejectedResult).reason
       return pages.flatMap((page) => page.values ?? []).map((r) => ({
         id: String(r.uuid ?? r.full_name),
         fullName: r.full_name,

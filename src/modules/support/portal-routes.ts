@@ -1,4 +1,5 @@
 import type { FastifyInstance, FastifyRequest, preHandlerHookHandler } from 'fastify'
+import { notifyTrackers } from '../trackers/outbound.js'
 import { and, asc, desc, eq, ilike, or, sql } from 'drizzle-orm'
 import { z } from 'zod'
 import { db } from '../../db/index.js'
@@ -487,6 +488,7 @@ export async function supportPortalRoutes(app: FastifyInstance): Promise<void> {
           : 'Customer reported the issue is not resolved — case reopened',
         data: { from: row.status, to: status, source: 'portal' },
       })
+      await notifyTrackers(session.workspaceId, row.id, { type: 'status', status })
       const result = updated ?? row
       await fireSupportWorkflows(
         app.redis,

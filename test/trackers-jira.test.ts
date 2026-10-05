@@ -28,7 +28,8 @@ vi.mock('../src/lib/ssrf.js', async (orig) => ({
 const { jiraProvider, parseIssueRef, requiredFieldSpecs, coerceFieldValue, jqlString, caseLabel } = await import(
   '../src/modules/trackers/jira/provider.js'
 )
-const { toAdf, toWiki } = await import('../src/modules/trackers/jira/render.js')
+const { toAdf, toWiki, adfToText } = await import('../src/modules/trackers/jira/render.js')
+const { createHmac } = await import('node:crypto')
 const { inlineWithCommits } = await import('../src/modules/trackers/record-builder.js')
 const { CONNECTOR_REGISTRY } = await import('../src/modules/data-sources/registry.js')
 const { TrackerError } = await import('../src/modules/trackers/provider.js')
@@ -78,7 +79,7 @@ describe('connector config', () => {
   it('is a tracker with a real ping, and keeps tokens out of config', () => {
     expect(spec.category).toBe('tracker')
     expect(spec.hasDriver).toBe(true)
-    expect(spec.secretKeys).toEqual(['apiToken', 'personalAccessToken'])
+    expect(spec.secretKeys).toEqual(['apiToken', 'personalAccessToken', 'webhookToken', 'webhookSecret'])
     expect(() => spec.config.parse({ ...CLOUD.config, apiToken: 'x' })).toThrow()
   })
 
@@ -276,5 +277,106 @@ describe('commit tokens in a record body', () => {
       { type: 'text', text: '9999999', code: true },
       { type: 'text', text: '.' },
     ])
+  })
+})
+
+// ─── TRACKER_SYNC step 4 (JIRA.md J2) — the two-way half ─────────────────────
+
+describe('two-way', () => {
+  const transitions = [
+    { id: '11', name: 'Start', to: { id: '3', name: 'In Progress' } },
+    { id: '21', name: 'Finish', to: { id: '5', name: 'Done' } },
+  ]
+
+  it('reaches a status through the one transition that leads there, by id or by name', async () => {
+    handler = (c) => {
+      if (c.url.pathname.endsWith('/transitions') && c.method === 'GET') return { status: 200, body: { transitions } }
+      if (c.url.pathname.endsWith('/transitions')) return { status: 204 }
+      if (c.url.pathname.endsWith('/issue/10001')) return { status: 200, body: issue('10001', 'OPS-1', { status: { id: '1', name: 'To Do', statusCategory: { key: 'new' } } }) }
+      return { status: 404 }
+    }
+    expect(await jiraProvider.setStatus(CLOUD, '10001', '5')).toEqual({ ok: true })
+    expect(calls.at(-1)!.body).toEqual({ transition: { id: '21' } })
+    expect(await jiraProvider.setStatus(CLOUD, '10001', 'in progress')).toEqual({ ok: true })
+    expect(calls.at(-1)!.body).toEqual({ transition: { id: '11' } })
+  })
+
+  it('does nothing when already there, and says why when the workflow offers no hop — never a multi-hop guess', async () => {
+    handler = (c) => {
+      if (c.url.pathname.endsWith('/transitions')) return { status: 200, body: { transitions: [transitions[0]] } }
+      if (c.url.pathname.endsWith('/issue/10001')) return { status: 200, body: issue('10001', 'OPS-1') }
+      return { status: 404 }
+    }
+    expect(await jiraProvider.setStatus(CLOUD, '10001', '3')).toEqual({ ok: true })
+    expect(calls.some((c) => c.url.pathname.endsWith('/transitions'))).toBe(false)
+    const res = await jiraProvider.setStatus(CLOUD, '10001', 'Done')
+    expect(res).toMatchObject({ ok: false })
+    expect((res as { reason: string }).reason).toMatch(/no transition to "Done" from "In Progress" \(available: In Progress\)/)
+    expect(calls.some((c) => c.method === 'POST')).toBe(false)
+  })
+
+  it('sends a priority only when one is mapped', async () => {
+    handler = () => ({ status: 204 })
+    expect(await jiraProvider.setPriority(CLOUD, '10001', 'P2')).toEqual({ ok: true, skipped: true })
+    expect(calls).toHaveLength(0)
+    expect(await jiraProvider.setPriority(CLOUD, '10001', 'P1')).toEqual({ ok: true })
+    expect(calls[0]).toMatchObject({ method: 'PUT', body: { fields: { priority: { id: '1' } } } })
+  })
+
+  it('comments: ADF out and text back on Cloud, wiki both ways on Data Center', async () => {
+    const adf = { type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'fix is ' }, { type: 'text', text: 'merged', marks: [{ type: 'strong' }] }] }, { type: 'bulletList', content: [{ type: 'listItem', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'one' }] }] }] }] }
+    expect(adfToText(adf)).toBe('fix is merged\n\n- one')
+    handler = (c) => {
+      if (c.method === 'POST') return { status: 201, body: { id: '900' } }
+      if (c.url.pathname.endsWith('/comment/900')) return { status: 200, body: { id: '900', author: { accountId: 'acc-1', displayName: 'Dana' }, body: adf, created: '2026-10-04T10:00:00.000+0000', updated: '2026-10-04T10:05:00.000+0000' } }
+      if (c.url.pathname.endsWith('/comment/901')) return { status: 404 }
+      return { status: 200, body: { comments: [{ id: '1', author: { name: 'dana' }, body: 'old', updated: '2026-10-01T00:00:00.000+0000' }, { id: '2', author: { name: 'dana' }, body: 'h1. new', updated: '2026-10-04T12:00:00.000+0000' }] } }
+    }
+    const doc = { blocks: [{ type: 'paragraph' as const, content: [{ type: 'text' as const, text: 'hello' }] }] }
+    expect(await jiraProvider.addComment(CLOUD, '10001', doc)).toEqual({ commentId: '900' })
+    expect(calls[0]!.body.body.type).toBe('doc')
+    await jiraProvider.addComment(DC, '10001', doc)
+    expect(calls[1]!.body).toEqual({ body: 'hello' })
+    expect(await jiraProvider.comment(CLOUD, '10001', '900')).toMatchObject({ id: '900', authorId: 'acc-1', authorName: 'Dana', body: 'fix is merged\n\n- one' })
+    expect(await jiraProvider.comment(CLOUD, '10001', '901')).toBeNull()
+    expect((await jiraProvider.commentsSince(DC, '10001', '2026-10-03T00:00:00.000Z')).map((c) => c.body)).toEqual(['h1. new'])
+  })
+
+  it('changedSince asks with a relative window, never an absolute date in an unknown timezone', async () => {
+    handler = () => ({ status: 200, body: { issues: [issue('10001', 'OPS-1')] } })
+    const since = new Date(Date.now() - 10 * 60_000).toISOString()
+    const out = await jiraProvider.changedSince(CLOUD, [{ remoteId: '10001', containerId: 'OPS' }, { remoteId: 'x; DROP', containerId: '' }], since)
+    expect(out.map((r) => r.remoteId)).toEqual(['10001'])
+    expect(calls[0]!.body.jql).toMatch(/^id in \(10001\) AND updated >= -1[12]m$/)
+  })
+
+  it('lists the statuses of the target issue type with their category', async () => {
+    handler = () => ({ status: 200, body: [{ id: '10001', statuses: [{ id: '1', name: 'To Do', statusCategory: { key: 'new' } }, { id: '5', name: 'Done', statusCategory: { key: 'done' } }] }, { id: '10002', statuses: [{ id: '9', name: 'Other', statusCategory: { key: 'indeterminate' } }] }] })
+    expect(await jiraProvider.statuses(CLOUD, { projectKey: 'OPS', issueTypeId: '10001' })).toEqual([
+      { id: '1', name: 'To Do', category: 'todo' },
+      { id: '5', name: 'Done', category: 'done' },
+    ])
+  })
+
+  it('webhook: X-Hub-Signature over the raw bytes; no secret is unverifiable, not valid', () => {
+    const raw = Buffer.from(JSON.stringify({ webhookEvent: 'jira:issue_updated', issue: { id: 10001 }, user: { accountId: 'acc-1' } }))
+    const signed = { ...CLOUD, secrets: { ...CLOUD.secrets, webhookSecret: 'shh' } }
+    const sig = `sha256=${createHmac('sha256', 'shh').update(raw).digest('hex')}`
+    expect(jiraProvider.webhook.verify(CLOUD, {}, raw).status).toBe('unverifiable')
+    expect(jiraProvider.webhook.verify(signed, {}, raw).status).toBe('failed')
+    expect(jiraProvider.webhook.verify(signed, { 'x-hub-signature': 'sha256=00' }, raw).status).toBe('failed')
+    expect(jiraProvider.webhook.verify(signed, { 'x-hub-signature': sig }, raw).status).toBe('verified')
+    expect(jiraProvider.webhook.verify(signed, { 'x-hub-signature': sig }, Buffer.concat([raw, Buffer.from(' ')])).status).toBe('failed')
+  })
+
+  it('webhook: thin events — ids, actor and a dedup id, nothing else', () => {
+    const parse = (body: object, headers = {}) => jiraProvider.webhook.parse(CLOUD, headers, Buffer.from(JSON.stringify(body)))
+    expect(parse({ webhookEvent: 'jira:issue_updated', issue: { id: 10001, fields: { status: { name: 'Done' } } }, user: { accountId: 'acc-1' } }, { 'x-atlassian-webhook-identifier': 'w-1' })).toEqual([
+      { kind: 'record.changed', remoteId: '10001', actorId: 'acc-1', eventId: 'w-1' },
+    ])
+    expect(parse({ webhookEvent: 'jira:issue_deleted', issue: { id: '10001' }, user: { name: 'dana' } })[0]).toMatchObject({ kind: 'record.deleted', actorId: 'dana' })
+    expect(parse({ webhookEvent: 'comment_created', issue: { id: '10001' }, comment: { id: 77, author: { accountId: 'acc-2' } } })[0]).toMatchObject({ kind: 'comment.changed', commentId: '77', actorId: 'acc-2' })
+    expect(parse({ webhookEvent: 'sprint_started' })).toEqual([])
+    expect(parse({ webhookEvent: 'jira:issue_created', issue: { id: '1' } })).toEqual([])
   })
 })

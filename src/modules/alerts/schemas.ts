@@ -120,6 +120,29 @@ const workflowQuerySchema = z.object({
 export type WorkflowAlertQuery = z.infer<typeof workflowQuerySchema>
 
 /**
+ * K6_TESTING L3 — a condition over performance test runs.
+ *
+ * `run-failure` counts runs in `window` that failed, crossed a threshold or
+ * timed out (omit `testId` to watch every test). The other three read the
+ * LATEST run with a result and need the test named: `p95` in milliseconds,
+ * `error-rate` in percent, `regression` as p95 against the test's baseline, in
+ * percent (+50 = half again as slow). See `loadtests/alerts.ts` for why those
+ * three take no window.
+ */
+export const LOADTEST_ALERT_CHECKS = ['run-failure', 'p95', 'error-rate', 'regression'] as const
+export type LoadTestAlertCheck = (typeof LOADTEST_ALERT_CHECKS)[number]
+
+const loadTestQuerySchema = z.object({
+  /** reads the platform's own run rows, so it carries no data source */
+  kind: z.literal('loadtest'),
+  check: z.enum(LOADTEST_ALERT_CHECKS),
+  testId: z.string().uuid().optional(),
+  /** `run-failure` only: how far back the count looks */
+  window: durationField.default('24h'),
+})
+export type LoadTestAlertQuery = z.infer<typeof loadTestQuerySchema>
+
+/**
  * PLAN_7 × alerts — a condition over the logs the platform collected itself.
  *
  * The query half is `{ q, filters }`, the SAME structured shape `/logs` searches
@@ -258,6 +281,7 @@ export const conditionQuerySchema = z.discriminatedUnion('kind', [
   analyticsQueryConditionSchema,
   k8sQuerySchema,
   workflowQuerySchema,
+  loadTestQuerySchema,
   logsQuerySchema,
   tracesQuerySchema,
   z.object({
@@ -302,7 +326,7 @@ export const conditionQuerySchema = z.discriminatedUnion('kind', [
  * `analytics` reads a customer source, but names it through its DATASET, so a
  * `sourceId` beside it would be a second answer to the same question.
  */
-export const OWN_STORE_QUERY_KINDS = ['metric', 'k8s', 'workflow', 'logs', 'traces', 'analytics', 'composite'] as const
+export const OWN_STORE_QUERY_KINDS = ['metric', 'k8s', 'workflow', 'loadtest', 'logs', 'traces', 'analytics', 'composite'] as const
 
 /**
  * O4 — the kinds whose value is a measurement on a scale, so "close to the threshold"
@@ -332,8 +356,24 @@ export const conditionSchema = z
     warning: z.object({ threshold: z.number().finite() }).optional(),
     /** O4 — open a support case of type `incident` when this fires (one per open incident) */
     openIncident: z.boolean().optional(),
+    /**
+     * TRACKER_SYNC.md §6.3 — also open a record in these trackers when the INCIDENT
+     * opens. One record per incident, never per alert: a re-fire comments on it.
+     * `target` absent = the connector's default target, read when the incident opens.
+     */
+    incidentTrackers: z
+      .array(z.object({ connectorId: z.string().uuid(), target: z.record(z.unknown()).optional() }))
+      .max(3)
+      .optional(),
   })
   .superRefine((c, ctx) => {
+    if (c.incidentTrackers?.length && !c.openIncident) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['incidentTrackers'],
+        message: 'a tracker record belongs to the incident — turn on "open an incident" first',
+      })
+    }
     if (c.warning) {
       if (!(WARNING_KINDS as readonly string[]).includes(c.query.kind)) {
         ctx.addIssue({
@@ -386,6 +426,14 @@ export const conditionSchema = z
         code: z.ZodIssueCode.custom,
         path: ['query', 'field'],
         message: 'a distinct condition needs the field it counts distinct values of',
+      })
+    }
+    // "the latest run" of no test in particular would be whichever test ran last
+    if (c.query.kind === 'loadtest' && c.query.check !== 'run-failure' && !c.query.testId) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['query', 'testId'],
+        message: `a ${c.query.check} condition reads one test's latest run — name the test`,
       })
     }
     // A window with nothing to measure it on would silently become "all time",

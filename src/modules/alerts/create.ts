@@ -5,6 +5,7 @@ import { writeAudit } from '../../lib/audit.js'
 import { errors } from '../../lib/errors.js'
 import { requireMemberRole } from '../../plugins/auth.js'
 import { loadSource } from '../data-sources/service.js'
+import { validateIncidentTrackers } from '../trackers/incident.js'
 import { SQL_SOURCE_TYPES } from '../data-sources/registry.js'
 import { loadService } from '../observe/service.js'
 import { syncAlertSchedule } from './scheduling.js'
@@ -38,6 +39,8 @@ export async function validateRefs(
   ruleId: string | null = null,
 ): Promise<void> {
   await validateComposite(workspaceId, condition, ruleId)
+  // TRACKER_SYNC §6.3 — each must be a tracker connector here, with somewhere to put the record
+  if (condition.incidentTrackers?.length) await validateIncidentTrackers(workspaceId, condition.incidentTrackers)
   const wanted: Record<string, string[]> = {
     es: ['elasticsearch'],
     sql: SQL_SOURCE_TYPES,

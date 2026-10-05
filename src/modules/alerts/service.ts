@@ -8,6 +8,7 @@ import { errors } from '../../lib/errors.js'
 import { registerDependentCheck } from '../data-sources/dependents.js'
 import { evaluateK8sCheck } from '../k8s/alerts.js'
 import { evaluateWorkflowCheck } from '../workflows/alerts.js'
+import { evaluateLoadTestCheck } from '../loadtests/alerts.js'
 import { evaluateLogsCheck, evaluateTracesCheck } from '../telemetry/alerts.js'
 import { METRIC_INDEX } from '../observe/service.js'
 import { registerRecentAlertsProvider } from '../overview/registry.js'
@@ -271,6 +272,8 @@ export async function extractConditionValue(workspaceId: string, condition: Aler
   // WORKFLOW_DAG W6: an SLA breach, a failed run or a schedule that stopped
   // firing — all read from the platform's own run history, so no data source
   if (query.kind === 'workflow') return evaluateWorkflowCheck(workspaceId, query)
+  // K6_TESTING L3: performance test runs — the platform's own rows again
+  if (query.kind === 'loadtest') return evaluateLoadTestCheck(workspaceId, query)
   // PLAN_7 × alerts: logs and traces we collected ourselves — the same query
   // shape `/logs` and `/traces` search with, so no data source either
   if (query.kind === 'logs') return evaluateLogsCheck(workspaceId, query)
@@ -340,6 +343,8 @@ registerDependentCheck(async (workspaceId, sourceId) => {
       const escalation = r.escalation as AlertEscalation | null
       return (
         condition.sourceId === sourceId ||
+        // TRACKER_SYNC §5.1 — a tracker connector a rule opens incident records in
+        (condition.incidentTrackers ?? []).some((t) => t.connectorId === sourceId) ||
         channels.some((c) => c.sourceId === sourceId) ||
         (escalation?.channels ?? []).some((c) => c.sourceId === sourceId)
       )

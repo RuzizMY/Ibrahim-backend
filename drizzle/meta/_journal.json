@@ -498,6 +498,41 @@
       "when": 1789232400000,
       "tag": "0070_k8s_blueprints",
       "breakpoints": true
+    },
+    {
+      "idx": 71,
+      "version": "7",
+      "when": 1789236000000,
+      "tag": "0071_tracker_link_target_idx",
+      "breakpoints": true
+    },
+    {
+      "idx": 72,
+      "version": "7",
+      "when": 1789239600000,
+      "tag": "0072_load_tests",
+      "breakpoints": true
+    },
+    {
+      "idx": 73,
+      "version": "7",
+      "when": 1789243200000,
+      "tag": "0073_load_test_baseline",
+      "breakpoints": true
+    },
+    {
+      "idx": 74,
+      "version": "7",
+      "when": 1789246800000,
+      "tag": "0074_load_test_targets",
+      "breakpoints": true
+    },
+    {
+      "idx": 75,
+      "version": "7",
+      "when": 1789333200000,
+      "tag": "0075_load_test_generators",
+      "breakpoints": true
     }
   ]
 }

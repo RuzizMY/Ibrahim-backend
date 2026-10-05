@@ -67,7 +67,7 @@ export function inlineWithCommits(text: string, commits: Map<string, { shortSha:
   return out
 }
 
-function textBlocks(text: string, commits: Map<string, { shortSha: string; url: string | null }>): Block[] {
+export function textBlocks(text: string, commits: Map<string, { shortSha: string; url: string | null }>): Block[] {
   return text
     .split(/\n\s*\n/)
     .map((p) => p.trim())
@@ -75,7 +75,7 @@ function textBlocks(text: string, commits: Map<string, { shortSha: string; url: 
     .map((p) => ({ type: 'paragraph', content: inlineWithCommits(p, commits) }) as Block)
 }
 
-function linkLine(l: LinkRow): Inline[] {
+export function linkLine(l: LinkRow): Inline[] {
   const data = (l.data ?? {}) as Record<string, unknown>
   const title =
     typeof data.title === 'string' && data.title
@@ -153,6 +153,60 @@ export async function buildRecordDraft(
     body,
     priority: (['P1', 'P2', 'P3', 'P4'].includes(row.priority) ? row.priority : 'P3') as RecordDraft['priority'],
     caseRef: ref,
+    severity: row.severity,
+    openedAt: new Date(row.createdAt).toISOString(),
     fields: opts.fields ?? {},
   }
+}
+
+/**
+ * An internal note → the comment a tracker receives. Says who wrote it and on
+ * which case, because in the tracker every synced comment is authored by the one
+ * connector account. Commit tokens render as links here, as they do in a body.
+ */
+export async function buildNoteDoc(row: CaseRow, note: { authorName: string; body: string }): Promise<NeutralDoc> {
+  const ref = caseRefOf(row)
+  const links = await db
+    .select()
+    .from(supportCaseLinks)
+    .where(and(eq(supportCaseLinks.caseId, row.id), eq(supportCaseLinks.workspaceId, row.workspaceId), eq(supportCaseLinks.targetType, 'commit')))
+    .limit(50)
+  const commits = new Map<string, { shortSha: string; url: string | null }>()
+  for (const l of links) {
+    const d = (l.data ?? {}) as Record<string, unknown>
+    commits.set(l.targetId.toLowerCase(), {
+      shortSha: typeof d.shortSha === 'string' ? d.shortSha : (l.targetId.split(':')[1] ?? '').slice(0, 7),
+      url: typeof d.url === 'string' && d.url ? d.url : null,
+    })
+  }
+  return {
+    blocks: [
+      para(t(`${note.authorName || 'Someone'} on `, { bold: true }), link(caseNumberLabel(row.number), ref.caseUrl), t(':', { bold: true })),
+      ...textBlocks(note.body, commits),
+    ],
+  }
+}
+
+/** A NeutralDoc as plain text with links written out — for trackers whose comments are plain. */
+export function docToCommentText(doc: NeutralDoc): string {
+  const inline = (xs: Inline[]) => xs.map((x) => (x.type === 'link' && x.text !== x.href ? `${x.text} (${x.href})` : x.text)).join('')
+  return doc.blocks
+    .map((b) => {
+      switch (b.type) {
+        case 'heading':
+        case 'paragraph':
+          return inline(b.content)
+        case 'bullets':
+          return b.items.map((i) => `- ${inline(i)}`).join('\n')
+        case 'code':
+          return b.text
+        case 'divider':
+          return '---'
+        case 'todo':
+          return b.items.map((i) => `[${i.checked ? 'x' : ' '}] ${inline(i.content)}`).join('\n')
+        case 'callout':
+          return inline(b.content)
+      }
+    })
+    .join('\n\n')
 }

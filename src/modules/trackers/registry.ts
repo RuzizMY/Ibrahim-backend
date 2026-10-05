@@ -1,10 +1,14 @@
 import { loadSource, loadSourceSecrets, type DataSourceRow } from '../data-sources/service.js'
+import { clickupProvider } from './clickup/provider.js'
 import { jiraProvider } from './jira/provider.js'
+import { notionProvider } from './notion/provider.js'
 import { isTrackerType, TrackerError, type TrackerConn, type TrackerKind, type TrackerProvider } from './provider.js'
 
 /** TRACKER_SYNC.md §9 — the one place a connector type picks its provider. */
 const PROVIDERS: Record<TrackerKind, TrackerProvider<any>> = {
   jira: jiraProvider,
+  notion: notionProvider,
+  clickup: clickupProvider,
 }
 
 export function providerFor(kind: TrackerKind): TrackerProvider<unknown> {
@@ -21,7 +25,7 @@ export interface LoadedTracker {
 /**
  * A workspace-scoped tracker connector, or a refusal. Any other connector type is
  * refused by name: an id pointing at a Postgres connection must not get as far as
- * a provider that would read its config as a Jira site.
+ * a provider that would read its config as a tracker's.
  */
 export async function loadTracker(workspaceId: string, connectorId: string): Promise<LoadedTracker> {
   const row = await loadSource(workspaceId, connectorId)

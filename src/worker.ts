@@ -38,6 +38,8 @@ import { closeTelemetryTail } from './modules/telemetry/tail.js'
 import { reconcileScrapeSchedulers } from './modules/observe/scheduling.js'
 import { reconcileInfraSchedulers } from './modules/infra/scheduling.js'
 import { reconcileSupportSchedulers, sweepSlaBreaches } from './modules/support/scheduling.js'
+import { reconcileTrackerSchedulers } from './modules/trackers/scheduling.js'
+import { processTrackerJob, reconcileAll as reconcileTrackers } from './modules/trackers/sync.js'
 import { runSupportRetentionSweep } from './modules/support/settings.js'
 import { reconcileK8sSchedulers, runK8sTick } from './modules/k8s/scheduling.js'
 import { closeK8sSync } from './modules/k8s/watch.js'
@@ -46,6 +48,7 @@ import { expireStaleCommands } from './modules/infra/command-service.js'
 import { tickAgentRollouts } from './modules/infra/rollouts.js'
 import { closeAgentEvents } from './modules/infra/agent-events.js'
 import { reconcilePipelineSchedulers } from './modules/pipelines/scheduling.js'
+import { processLoadTestRun } from './modules/loadtests/runner.js'
 import { closeRemediationEngine } from './modules/remediation/engine.js'
 import { processRemediationRun } from './modules/remediation/runner.js'
 import { reconcileRemediationSchedulers } from './modules/remediation/scheduling.js'
@@ -107,6 +110,18 @@ workers.push(createWorker('support-sla-sweep', async () => sweepSlaBreaches(), {
 // stuck behind a minute-by-minute backlog.
 workers.push(createWorker('support-jobs', async () => runSupportRetentionSweep(), { concurrency: 1 }))
 
+// TRACKER_SYNC.md §7 — outbound pushes + inbound events on one queue (pushes carry the
+// higher job priority), and the reconcile tick. On every role: whether a case change
+// reaches Jira must not depend on which roles are deployed. Their own Redis
+// connection: the inbound handler fans out to workflows.
+let trackerRedis: ReturnType<typeof createRedis> | null = null
+workers.push(
+  createWorker('tracker-sync', async (job) => processTrackerJob((trackerRedis ??= createRedis('tracker-sync')), job.data), { concurrency: 4 }),
+)
+workers.push(
+  createWorker('tracker-reconcile', async () => reconcileTrackers((trackerRedis ??= createRedis('tracker-sync'))), { concurrency: 1 }),
+)
+
 // plan 16: heartbeat-timeout sweep — cheap single-row update, rides on every role
 workers.push(
   createWorker('infra-node-sweep', async () => {
@@ -155,6 +170,9 @@ if (has('alert')) {
 if (has('pipeline')) {
   // plan 09: Docker job runner — one queue job per run, DAG inside (§12.3)
   workers.push(createWorker('pipeline-jobs', processPipelineRun, { concurrency: 5 }))
+  // K6_TESTING L0: load generators are Docker containers too, so they ride the
+  // role that already has a Docker host. A job holds its slot for the whole test.
+  workers.push(createWorker('loadtest-runs', processLoadTestRun, { concurrency: 4 }))
 }
 if (has('deploy')) {
   // plan 10: deploy driver runner — health monitoring can hold a slot for the
@@ -241,6 +259,7 @@ if (schedulerRedis) {
     await reconcileTelemetrySchedulers()
     await reconcileAssistantSchedulers()
     await reconcileSupportSchedulers()
+    await reconcileTrackerSchedulers()
     await reconcileFineractSchedulers()
   })
 }

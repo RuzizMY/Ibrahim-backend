@@ -58,6 +58,7 @@ import {
 } from './schemas.js'
 import { supportEvidenceRoutes } from './evidence-routes.js'
 import { supportChannelWebhookRoutes } from './channel-webhooks.js'
+import { notifyTrackers } from '../trackers/outbound.js'
 import { supportAiRoutes } from './ai-routes.js'
 import { autoLinkCommitTokens, supportCorrelationRoutes } from './correlation-routes.js'
 import { hasCommitToken } from './commit-tokens.js'
@@ -536,6 +537,9 @@ export async function supportRoutes(app: FastifyInstance): Promise<void> {
       })
     }
     await audit(req, 'support_case.update', 'support_case', id, { fields: Object.keys(body) })
+    // TRACKER_SYNC §7 — after the write, best-effort: a tracker never costs a case update
+    if (body.status && body.status !== existing.status) await notifyTrackers(req.workspaceId!, id, { type: 'status', status: body.status })
+    if (priorityChanged) await notifyTrackers(req.workspaceId!, id, { type: 'priority', priority: body.priority! })
     // Phase 5 — fan out to workflows subscribed to case.updated. Workflow-made
     // edits mutate through the support executor (no HTTP), so this cannot loop.
     await fireSupportWorkflows(
@@ -632,6 +636,8 @@ export async function supportRoutes(app: FastifyInstance): Promise<void> {
     }
     // after the note is safely written — a provider stall must not cost it
     if (body.direction === 'internal') await autoLinkCommitTokens(req, id, body.body)
+    // TRACKER_SYNC §7.1 — an internal note is mirrored as a comment on linked records
+    if (body.direction === 'internal') await notifyTrackers(req.workspaceId!, id, { type: 'note', messageId: row.id })
     await recordCaseEvent({
       workspaceId: req.workspaceId!,
       caseId: id,

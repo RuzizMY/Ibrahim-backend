@@ -15,6 +15,7 @@ import { emitForProject, type AppEventPhase } from '../applications/timeline.js'
 import { esClient } from '../../events/index.js'
 import type { QueuePayloads } from '../../queue/types.js'
 import { createRedis } from '../../redis.js'
+import { baselineSummary, gateVerdict, resolveTest, runAndWait, runDigest } from '../loadtests/automation.js'
 import { notifyUser, publishRealtimeEvent } from '../../realtime/hub.js'
 import { vault } from '../../lib/vault.js'
 import { recordArtifact, uploadArtifact } from './artifacts.js'
@@ -218,6 +219,8 @@ type StepState = {
   attempts?: number
   /** PLAN_11 R1 §43 — the step failed but `continueOnError` let the job carry on */
   tolerated?: boolean
+  /** K6_TESTING L3 — set by `load-test`: the run it started and how that run went */
+  loadTest?: { runId: string; number: number; status: string; requests: number | null; p95Ms: number | null; errorRate: number | null; vusMax: number | null }
   /** PLAN_11 R2 §12 — set by `scan` */
   scan?: { kind: string; critical: number; high: number; medium: number; low: number; unknown: number }
 }
@@ -234,7 +237,7 @@ const nowIso = (): string => new Date().toISOString()
 
 /** PLAN_6 §33 phase a builtin step belongs to — anything else is still "building". */
 function phaseForStep(uses: string | undefined): AppEventPhase {
-  if (uses === 'test' || uses === 'test-report' || uses === 'scan') return 'testing'
+  if (uses === 'test' || uses === 'test-report' || uses === 'scan' || uses === 'load-test') return 'testing'
   if (uses === 'http-test') return 'health_check'
   if (uses === 'docker-build' || uses === 'docker-push' || uses === 'upload-artifact' || uses === 'publish-static')
     return 'packaging'
@@ -911,6 +914,7 @@ const HOST_SIDE_STEPS = new Set([
   'deploy',
   'scan',
   'publish-static',
+  'load-test',
 ])
 const runsInShell = (step: PipelineStep): boolean => step.uses === undefined || !HOST_SIDE_STEPS.has(step.uses)
 
@@ -1318,6 +1322,48 @@ async function runStep(
       }
       state.exitCode = ok ? 0 : 1
       return ok
+    }
+
+    /**
+     * K6_TESTING L3 — a saved performance test as a gate. Nothing about the
+     * load is decided here: the step names a test, and the run goes through the
+     * same door a person's does (caps, approved target, production
+     * confirmation, concurrency). The generated traffic comes from the test's
+     * load generator, never from this job's container.
+     */
+    case 'load-test': {
+      const w = (stepDef.with ?? {}) as Record<string, unknown>
+      const ref = typeof w.test === 'string' ? w.test.trim() : ''
+      if (!ref) throw new Error('load-test: `with.test` is required — the name or id of a performance test')
+      const test = await resolveTest(ctx.project.workspaceId, ref)
+      const failOnRegression = w.failOnRegression === true
+      // A step timeout only stops this step WAITING. Without this the load
+      // would carry on behind a job that already reported red.
+      const giveUpAt = stepDef.timeoutSeconds ? Date.now() + stepDef.timeoutSeconds * 1000 - 5_000 : null
+      logger.write(jobDef.id, stepId, 'system', `running performance test "${test.name}"`)
+      const run = await runAndWait({
+        redis: redis(),
+        test,
+        userId: ctx.project.createdBy ?? null,
+        trigger: 'pipeline',
+        // production has to be said in the definition itself, where a reviewer reads it
+        confirmProduction: w.confirmProduction === true,
+        shouldStop: async () => (giveUpAt !== null && Date.now() > giveUpAt) || (await ctx.isCanceled()),
+        onStatus: (status) => logger.write(jobDef.id, stepId, 'system', `run ${status}`),
+      })
+      const verdict = gateVerdict(run, { failOnRegression, baseline: failOnRegression ? await baselineSummary(test) : null })
+      state.loadTest = runDigest(run)
+      const digest = state.loadTest
+      logger.write(
+        jobDef.id,
+        stepId,
+        'stdout',
+        `run #${run.number}: ${digest.requests ?? 0} requests, p95 ${digest.p95Ms == null ? '—' : `${Math.round(digest.p95Ms)}ms`}, ` +
+          `${digest.errorRate == null ? '—' : `${(digest.errorRate * 100).toFixed(2)}%`} errors — /performance/runs/${run.id}`,
+      )
+      logger.write(jobDef.id, stepId, verdict.ok ? 'stdout' : 'stderr', verdict.reason)
+      state.exitCode = verdict.ok ? 0 : 1
+      return verdict.ok
     }
 
     case 'deploy': {

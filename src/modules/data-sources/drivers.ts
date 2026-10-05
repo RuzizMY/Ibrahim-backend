@@ -446,6 +446,18 @@ async function pingByType(type: string, config: Config, secrets: Secrets, ctx: P
       const result = await jiraProvider.test({ workspaceId: ctx.workspaceId, config, secrets })
       return result.summary
     }
+    case 'notion': {
+      if (!ctx.workspaceId) throw new Error('a Notion test needs a workspace (egress is checked per workspace)')
+      const { notionProvider } = await import('../trackers/notion/provider.js')
+      const result = await notionProvider.test({ workspaceId: ctx.workspaceId, config, secrets })
+      return result.summary
+    }
+    case 'clickup': {
+      if (!ctx.workspaceId) throw new Error('a ClickUp test needs a workspace (egress is checked per workspace)')
+      const { clickupProvider } = await import('../trackers/clickup/provider.js')
+      const result = await clickupProvider.test({ workspaceId: ctx.workspaceId, config, secrets })
+      return result.summary
+    }
     default:
       throw new Error(`No driver for connector type "${type}" yet`)
   }

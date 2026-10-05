@@ -138,6 +138,32 @@ export const actionSchema = z.discriminatedUnion('type', [
     modelId: z.string().uuid().optional(),
   }),
   /**
+   * TRACKER_SYNC.md §6.4 — act on the tracker records of a support case. With a
+   * `support` trigger this is how "every P1 incident → Jira + Notion" is said:
+   * there is no second auto-create setting anywhere.
+   *
+   * `sourceId` is the tracker connector — named like every other action's
+   * connector so the delete guard sees it. `create`, `link` and
+   * `publish_postmortem` need one; `comment` and `set_status` without one act on
+   * every record linked to the case. `template` is the comment body, the record
+   * title (`create`), or the key / id / link to attach (`link`); `status` is the
+   * REMOTE status, by id or name.
+   */
+  z.object({
+    type: z.literal('tracker'),
+    op: z.enum(['create', 'comment', 'set_status', 'link', 'publish_postmortem']),
+    caseId: templateField.default('{{ctx.caseId}}'),
+    /** '' (the builder's "every linked record") reads as absent */
+    sourceId: z
+      .union([z.literal(''), z.string().uuid()])
+      .optional()
+      .transform((v) => v || undefined),
+    /** `create` only; absent = the connector's default target */
+    target: z.record(z.unknown()).optional(),
+    status: z.string().max(200).optional(),
+    template: templateField.default(''),
+  }),
+  /**
    * PLAN_12 D6 §20 — the scheduled report, delivered as a DIGEST.
    *
    * PLAN_12_IMPLT §2.1 removed server-side export, so there is no PDF and no
@@ -166,6 +192,30 @@ export const actionSchema = z.discriminatedUnion('type', [
     template: templateField.default(''),
     /** absolute base for the link back — falls back to APP_ORIGIN */
     dashboardUrl: z.string().url().max(2048).optional(),
+  }),
+  /**
+   * K6_TESTING L3 — run a saved performance test. With a cron trigger this is a
+   * scheduled test; after a deployment trigger it is "test what just shipped".
+   * There is no schedule field on a test for that reason: the workflow engine
+   * already owns schedules, catchup and run history.
+   *
+   * It runs as the workflow's AUTHOR with the role they hold today, through the
+   * same door the Run button uses — so the caps, the approved-target rule and
+   * the production confirmation all apply, and a workflow written by somebody
+   * since demoted stops generating traffic.
+   *
+   * `wait: true` (the default) holds the task until the run ends and fails it
+   * on a crossed threshold, so a `when:` on the next task can read the verdict.
+   * `wait: false` starts the run and moves on.
+   */
+  z.object({
+    type: z.literal('loadtest'),
+    testId: z.string().uuid(),
+    wait: z.boolean().default(true),
+    /** wait only: also fail when the run is slower than the test's baseline */
+    failOnRegression: z.boolean().default(false),
+    /** must be true for a production test — stated in the graph, where it is reviewed */
+    confirmProduction: z.boolean().default(false),
   }),
 ])
 

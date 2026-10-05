@@ -240,6 +240,8 @@ export const supportCaseLinks = dbSchema.table(
     index('support_case_links_case_idx').on(t.caseId, t.createdAt),
     // one link per (case, kind of thing, id) — re-linking updates the snapshot
     uniqueIndex('support_case_links_case_target_idx').on(t.caseId, t.targetType, t.targetId),
+    // TRACKER_SYNC.md §5.4 — an inbound tracker event names a RECORD, not a case
+    index('support_case_links_target_idx').on(t.targetType, t.targetId),
   ],
 )
 

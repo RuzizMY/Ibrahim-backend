@@ -159,6 +159,56 @@ const envSchema = z.object({
   DOCKER_SSH_KEY_PASSPHRASE: z.string().optional(),
   /** docker image used when a job's runsOn has no alias mapping and no "/" */
   PIPELINE_DEFAULT_IMAGE: z.string().default('node:20-bookworm'),
+  /**
+   * K6_TESTING L0 — performance tests. The engine image is pinned so a run is
+   * reproducible. The caps are deployment-wide ceilings: a test may ask for less,
+   * never more, and a `production` test is held to the tighter pair.
+   */
+  LOADTEST_K6_IMAGE: z.string().default('grafana/k6:1.0.0'),
+  LOADTEST_MAX_VUS: z.coerce.number().int().min(1).default(500),
+  LOADTEST_MAX_DURATION_SECONDS: z.coerce.number().int().min(10).default(1800),
+  LOADTEST_MAX_RPS: z.coerce.number().int().min(1).default(2000),
+  LOADTEST_PRODUCTION_MAX_VUS: z.coerce.number().int().min(1).default(100),
+  LOADTEST_PRODUCTION_MAX_DURATION_SECONDS: z.coerce.number().int().min(10).default(300),
+  LOADTEST_PRODUCTION_MAX_RPS: z.coerce.number().int().min(1).default(500),
+  /** what one load generator container may use on its Docker host */
+  LOADTEST_CPUS: z.coerce.number().min(0.1).default(2),
+  LOADTEST_MEMORY_MB: z.coerce.number().int().min(128).default(2048),
+  /** L1 test data: a file past either ceiling is refused, never truncated */
+  LOADTEST_DATA_MAX_ROWS: z.coerce.number().int().min(1).default(50_000),
+  LOADTEST_DATA_MAX_BYTES: z.coerce.number().int().min(1024).default(20 * 1024 * 1024),
+  /**
+   * L3: a run is refused unless its target host is a verified domain of the
+   * workspace or one an admin approved. Off only for a deployment whose every
+   * member is trusted to aim load anywhere — it is the control that stops the
+   * platform being used against somebody else's site.
+   */
+  LOADTEST_REQUIRE_APPROVED_TARGET: z
+    .enum(['true', 'false'])
+    .default('true')
+    .transform((v) => v === 'true'),
+  /**
+   * L5: browser journeys. A second pinned image (the engine plus Chromium), and
+   * caps of their own — one browser user is a whole browser, hundreds of MB, so
+   * the ceiling is a handful, not hundreds.
+   */
+  LOADTEST_K6_BROWSER_IMAGE: z.string().default('grafana/k6:1.0.0-with-browser'),
+  LOADTEST_BROWSER_MAX_VUS: z.coerce.number().int().min(1).default(10),
+  LOADTEST_PRODUCTION_BROWSER_MAX_VUS: z.coerce.number().int().min(1).default(3),
+  LOADTEST_BROWSER_MEMORY_MB: z.coerce.number().int().min(512).default(4096),
+  /** L4: load generators one run may be spread across */
+  LOADTEST_MAX_GENERATORS: z.coerce.number().int().min(1).max(20).default(5),
+  /**
+   * L4: a script-mode run may only dial the hosts its test declares (the target
+   * plus `target.extraHosts`), each of which must be an approved target. Off
+   * restores the L0 behaviour, where a script may call any public host.
+   */
+  LOADTEST_SCRIPT_HOST_ALLOWLIST: z
+    .enum(['true', 'false'])
+    .default('true')
+    .transform((v) => v === 'true'),
+  /** runs one workspace may have in flight at once */
+  LOADTEST_MAX_CONCURRENT_RUNS: z.coerce.number().int().min(1).default(2),
   /** §23 per-panel data timeout — one slow source 504s its own panel only */
   PANEL_TIMEOUT_MS: z.coerce.number().int().min(100).default(10_000),
   /** §16 model provider proxies — overridable so tests can point drivers at mock servers */

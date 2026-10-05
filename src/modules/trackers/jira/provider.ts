@@ -1,15 +1,19 @@
 import { z } from 'zod'
+import { bodyDigest, parseJson, verifyHmacSha256 } from '../hmac.js'
 import {
+  headerOf,
   TrackerError,
   type CaseRef,
   type RecordDraft,
+  type RemoteComment,
   type RemoteRecord,
   type StatusCategory,
   type TrackerConn,
+  type TrackerEvent,
   type TrackerProvider,
 } from '../provider.js'
 import { dialectOf, jiraRequest } from './client.js'
-import { toAdf, toWiki } from './render.js'
+import { adfToText, toAdf, toWiki } from './render.js'
 
 /**
  * JIRA.md §4 — the tracker contract over Jira Cloud (REST v3) and Data Center (v2).
@@ -221,6 +225,31 @@ async function getIssue(c: TrackerConn, idOrKey: string): Promise<RemoteRecord> 
   return toRecord(c, issue)
 }
 
+interface JiraComment {
+  id: string
+  author?: { accountId?: string; key?: string; name?: string; displayName?: string }
+  body?: unknown
+  created?: string
+  updated?: string
+}
+
+const actorOf = (u: { accountId?: string; key?: string; name?: string } | null | undefined): string | null =>
+  u?.accountId ?? u?.key ?? u?.name ?? null
+
+function toComment(c: TrackerConn, x: JiraComment): RemoteComment {
+  return {
+    id: String(x.id),
+    authorId: actorOf(x.author) ?? '',
+    authorName: x.author?.displayName ?? x.author?.name ?? '',
+    // v3 answers ADF, v2 the wiki source — both land as text, never as markup
+    body: dialectOf(c).cloud ? adfToText(x.body) : String(x.body ?? ''),
+    createdAt: x.created ?? '',
+    updatedAt: x.updated ?? x.created ?? '',
+  }
+}
+
+const sameStatus = (s: { id: string; name: string }, ref: string) => s.id === ref || s.name.trim().toLowerCase() === ref.trim().toLowerCase()
+
 export const jiraProvider: TrackerProvider<JiraTarget> = {
   kind: 'jira',
   label: 'Jira',
@@ -374,4 +403,119 @@ export const jiraProvider: TrackerProvider<JiraTarget> = {
   },
 
   get: getIssue,
+
+  // ── two-way ───────────────────────────────────────────────────────────────
+
+  commentsTouchRecord: true,
+
+  async whoami(c) {
+    const me = await jiraRequest<{ accountId?: string; key?: string; name?: string }>(c, { path: '/myself' })
+    return (dialectOf(c).cloud ? me.accountId : (me.key ?? me.name)) ?? ''
+  },
+
+  async changedSince(c, records, since) {
+    const ids = records.map((r) => r.remoteId).filter((id) => /^\d{1,20}$/.test(id))
+    if (ids.length === 0) return []
+    // A relative window, not a timestamp: JQL reads an absolute date in the
+    // ACCOUNT's timezone, which we do not know. Minutes ago is the same everywhere.
+    const minutes = Math.max(1, Math.ceil((Date.now() - Date.parse(since)) / 60_000) + 1)
+    const out: RemoteRecord[] = []
+    for (let i = 0; i < ids.length; i += 100) {
+      const batch = ids.slice(i, i + 100)
+      const issues = await searchJql(c, `id in (${batch.join(',')}) AND updated >= -${minutes}m`, 100)
+      out.push(...issues.map((x) => toRecord(c, x)))
+    }
+    return out
+  },
+
+  /**
+   * A Jira status is reached through a TRANSITION, and only the ones the workflow
+   * offers from here exist. One hop or nothing: guessing a multi-hop path would
+   * walk an issue through states nobody asked for.
+   */
+  async setStatus(c, remoteId, ref) {
+    const current = (await getIssue(c, remoteId)).status
+    if (current && sameStatus(current, ref)) return { ok: true }
+    const { transitions = [] } = await jiraRequest<{ transitions?: Array<{ id: string; name: string; to?: { id: string; name: string } }> }>(c, {
+      path: `/issue/${encodeURIComponent(remoteId)}/transitions`,
+    })
+    const hop = transitions.find((t) => t.to && sameStatus({ id: String(t.to.id), name: t.to.name }, ref))
+    if (!hop) {
+      const offered = transitions.map((t) => t.to?.name).filter(Boolean).join(', ') || 'none'
+      return { ok: false, reason: `the workflow has no transition to "${ref}" from "${current?.name ?? 'its status'}" (available: ${offered})` }
+    }
+    // a transition screen with a required field refuses here — the engine reports Jira's own words
+    await jiraRequest(c, { method: 'POST', path: `/issue/${encodeURIComponent(remoteId)}/transitions`, body: { transition: { id: hop.id } } })
+    return { ok: true }
+  },
+
+  async setPriority(c, remoteId, priority) {
+    const id = c.config[`priority${priority}`]?.trim()
+    if (!id) return { ok: true, skipped: true }
+    await jiraRequest(c, { method: 'PUT', path: `/issue/${encodeURIComponent(remoteId)}`, body: { fields: { priority: { id } } } })
+    return { ok: true }
+  },
+
+  async addComment(c, remoteId, doc) {
+    const created = await jiraRequest<{ id: string }>(c, {
+      method: 'POST',
+      path: `/issue/${encodeURIComponent(remoteId)}/comment`,
+      body: { body: dialectOf(c).cloud ? toAdf(doc) : toWiki(doc) },
+    })
+    return { commentId: String(created.id) }
+  },
+
+  async commentsSince(c, remoteId, since) {
+    const { comments = [] } = await jiraRequest<{ comments?: JiraComment[] }>(c, {
+      path: `/issue/${encodeURIComponent(remoteId)}/comment`,
+      query: { orderBy: '-created', maxResults: 50 },
+    })
+    const from = Date.parse(since)
+    return comments.map((x) => toComment(c, x)).filter((x) => Date.parse(x.updatedAt) >= from)
+  },
+
+  async comment(c, remoteId, commentId) {
+    const x = await jiraRequest<JiraComment | null>(c, {
+      path: `/issue/${encodeURIComponent(remoteId)}/comment/${encodeURIComponent(commentId)}`,
+      allow404: true,
+    })
+    return x ? toComment(c, x) : null
+  },
+
+  async statuses(c, target) {
+    const types = await jiraRequest<Array<{ id: string; statuses?: Array<{ id: string; name: string; statusCategory?: { key?: string } }> }>>(c, {
+      path: `/project/${encodeURIComponent(target.projectKey)}/statuses`,
+    })
+    const forType = types.filter((t) => String(t.id) === target.issueTypeId)
+    const seen = new Map<string, { id: string; name: string; category: StatusCategory }>()
+    for (const t of forType.length ? forType : types) {
+      for (const s of t.statuses ?? []) {
+        seen.set(String(s.id), { id: String(s.id), name: s.name, category: CATEGORY[s.statusCategory?.key ?? ''] ?? 'todo' })
+      }
+    }
+    return [...seen.values()]
+  },
+
+  webhook: {
+    /** `X-Hub-Signature: sha256=<hex>` — sent when the webhook was created with a secret */
+    verify(c, headers, raw) {
+      return verifyHmacSha256(raw, c.secrets.webhookSecret, headerOf(headers, 'x-hub-signature'), { header: 'X-Hub-Signature', prefix: 'sha256=' })
+    },
+    parse(_c, headers, raw) {
+      const body = parseJson(raw)
+      const kind = String(body.webhookEvent ?? '')
+      const remoteId = body.issue?.id != null ? String(body.issue.id) : ''
+      if (!remoteId) return []
+      const eventId = headerOf(headers, 'x-atlassian-webhook-identifier') ?? bodyDigest(raw)
+      const actorId = actorOf(body.user) ?? actorOf(body.comment?.updateAuthor) ?? actorOf(body.comment?.author)
+      const base = { remoteId, actorId, eventId }
+      const events: TrackerEvent[] = []
+      if (kind === 'jira:issue_updated') events.push({ kind: 'record.changed', ...base })
+      else if (kind === 'jira:issue_deleted') events.push({ kind: 'record.deleted', ...base })
+      else if (/^comment_(created|updated|deleted)$/.test(kind) && body.comment?.id != null) {
+        events.push({ kind: 'comment.changed', commentId: String(body.comment.id), ...base })
+      }
+      return events
+    },
+  },
 }

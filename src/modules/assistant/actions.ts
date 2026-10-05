@@ -1,4 +1,7 @@
 import { randomUUID } from 'node:crypto'
+import { loadCase, userName } from '../support/service.js'
+import { loadTracker } from '../trackers/registry.js'
+import { createRecord as createTrackerRecord, linkRecord as linkTrackerRecord } from '../trackers/service.js'
 import { and, eq } from 'drizzle-orm'
 import type { Redis } from 'ioredis'
 import { z } from 'zod'
@@ -857,6 +860,129 @@ const createWorkflowTool: AssistantActionTool<z.infer<typeof draftWorkflowInput>
   },
 }
 
+// ---- tracker records (TRACKER_SYNC §6.4) -------------------------------------------
+
+const trackerCreateInput = z.object({
+  caseId: z.string().uuid(),
+  connectorId: z.string().uuid(),
+  title: z.string().max(255).optional(),
+  /** resolved by `prepare` for the approval card — never supplied by the model */
+  connectorName: z.string().max(200).optional(),
+  caseKey: z.string().max(40).optional(),
+})
+type TrackerCreateInput = z.infer<typeof trackerCreateInput>
+
+const caseCitation = (caseId: string, label: string): ToolCitation[] => [
+  { kind: 'case', label, href: `/support/cases/${caseId}`, resourceId: caseId },
+]
+
+/**
+ * Open a record for a case in a connected tracker. Never on the model's say-so:
+ * the call becomes a proposal, and approving runs the SAME idempotent create the
+ * case card's button runs, as the approver. It goes into the connector's default
+ * target — picking a project is a person's decision, made on the connector.
+ */
+const createTrackerRecordTool: AssistantActionTool<TrackerCreateInput> = {
+  name: 'createTrackerRecord',
+  description:
+    'Propose opening a record (a Jira issue, a Notion row, a ClickUp task) for a support case in a connected tracker. Requires human approval before anything is created.',
+  risk: 'write',
+  input: trackerCreateInput,
+  parameters: objectSchema(
+    {
+      caseId: { type: 'string', description: 'the support case id (uuid)' },
+      connectorId: { type: 'string', description: 'the tracker connector id' },
+      title: { type: 'string', description: 'record title; defaults to the case title' },
+    },
+    ['caseId', 'connectorId'],
+  ),
+  async prepare(ctx, input) {
+    const kase = await loadCase(ctx.workspaceId, input.caseId)
+    const tr = await loadTracker(ctx.workspaceId, input.connectorId)
+    if (!tr.provider.defaultTarget(tr.conn)) {
+      throw errors.badRequest('tracker_target_required', `"${tr.row.name}" has no default target, so there is nowhere to propose a record — set one on the connector`)
+    }
+    return { ...input, connectorName: tr.row.name, caseKey: `SUP-${kase.number}` }
+  },
+  propose: (input) => ({
+    title: `Open a record in ${input.connectorName ?? 'the tracker'} for ${input.caseKey ?? 'this case'}`,
+    description: `Creates one record${input.title ? ` titled "${input.title}"` : ' titled after the case'} in the connector's default target and links it to the case. If a record already exists for this case there, it is linked instead of creating a second.`,
+  }),
+  async run() {
+    throw new Error('createTrackerRecord requires approval')
+  },
+  async execute(ctx, input) {
+    const { link, reused } = await createTrackerRecord(actionRedis(), {
+      workspaceId: ctx.workspaceId,
+      caseId: input.caseId,
+      connectorId: input.connectorId,
+      title: input.title,
+      actor: { id: ctx.userId, name: await userName(ctx.userId) },
+    })
+    const name = link.key ?? link.title
+    return {
+      summary: reused ? `${name} already existed for this case — linked it` : `Created ${name}`,
+      result: { caseId: input.caseId, linkId: link.id, key: link.key, url: link.url, reused, kind: 'tracker_record' },
+    }
+  },
+  cite: (input) => caseCitation(input.caseId, input.caseKey ?? 'case'),
+}
+
+const trackerLinkInput = z.object({
+  caseId: z.string().uuid(),
+  connectorId: z.string().uuid(),
+  ref: z.string().trim().min(1).max(2_000),
+  connectorName: z.string().max(200).optional(),
+  caseKey: z.string().max(40).optional(),
+  recordLabel: z.string().max(400).optional(),
+})
+type TrackerLinkInput = z.infer<typeof trackerLinkInput>
+
+const linkTrackerRecordTool: AssistantActionTool<TrackerLinkInput> = {
+  name: 'linkTrackerRecord',
+  description:
+    'Propose linking an EXISTING tracker record (found with searchTrackerRecords or named by the user) to a support case. Requires human approval. Nothing in the tracker is changed.',
+  risk: 'write',
+  input: trackerLinkInput,
+  parameters: objectSchema(
+    {
+      caseId: { type: 'string', description: 'the support case id (uuid)' },
+      connectorId: { type: 'string', description: 'the tracker connector id' },
+      ref: { type: 'string', description: 'a key (OPS-12), an id, or a link to the record' },
+    },
+    ['caseId', 'connectorId', 'ref'],
+  ),
+  async prepare(ctx, input) {
+    const kase = await loadCase(ctx.workspaceId, input.caseId)
+    const tr = await loadTracker(ctx.workspaceId, input.connectorId)
+    // read it now, as the requester: a reference that names nothing is refused here, not on an approver's desk
+    const rec = await tr.provider.resolve(tr.conn, input.ref)
+    return { ...input, ref: rec.remoteId, connectorName: tr.row.name, caseKey: `SUP-${kase.number}`, recordLabel: `${rec.key ? `${rec.key} ` : ''}${rec.title}`.slice(0, 400) }
+  },
+  propose: (input) => ({
+    title: `Link ${input.recordLabel ?? input.ref} to ${input.caseKey ?? 'this case'}`,
+    description: `Links the existing record in ${input.connectorName ?? 'the tracker'} to the case. The record itself is not changed.`,
+  }),
+  async run() {
+    throw new Error('linkTrackerRecord requires approval')
+  },
+  async execute(ctx, input) {
+    const { link, existed } = await linkTrackerRecord({
+      workspaceId: ctx.workspaceId,
+      caseId: input.caseId,
+      connectorId: input.connectorId,
+      ref: input.ref,
+      actor: { id: ctx.userId, name: await userName(ctx.userId) },
+    })
+    const name = link.key ?? link.title
+    return {
+      summary: existed ? `${name} was already linked` : `Linked ${name}`,
+      result: { caseId: input.caseId, linkId: link.id, key: link.key, url: link.url, existed, kind: 'tracker_record' },
+    }
+  },
+  cite: (input) => caseCitation(input.caseId, input.caseKey ?? 'case'),
+}
+
 // ---- registries ------------------------------------------------------------------
 
 /** Inert writes: they run in the turn, like a read tool, because nothing acts on them. */
@@ -878,6 +1004,8 @@ export const ASSISTANT_ACTION_TOOLS: AssistantActionTool<never>[] = [
   runWorkflowTool,
   enableModelApiTool,
   updateModelStageTool,
+  createTrackerRecordTool,
+  linkTrackerRecordTool,
 ] as unknown as AssistantActionTool<never>[]
 
 const ACTIONS_BY_NAME = new Map(ASSISTANT_ACTION_TOOLS.map((tool) => [tool.name, tool]))

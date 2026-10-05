@@ -48,6 +48,8 @@ const ACTION_SOURCE_TYPES: Record<string, string[]> = {
   email: ['email_smtp', 'resend'],
   telegram: ['telegram'],
   index: ['elasticsearch'],
+  // TRACKER_SYNC §6.4 — the `tracker` action's connector must be a tracker
+  tracker: ['jira', 'notion', 'clickup'],
 }
 
 export async function validateQueryRef(workspaceId: string, kind: string, sourceId: string): Promise<void> {
@@ -59,7 +61,7 @@ export async function validateQueryRef(workspaceId: string, kind: string, source
 }
 
 export async function validateActionRef(workspaceId: string, action: WorkflowAction): Promise<void> {
-  if (!('sourceId' in action)) return
+  if (!('sourceId' in action) || !action.sourceId) return
   const row = await loadSource(workspaceId, action.sourceId)
   const allowed = ACTION_SOURCE_TYPES[action.type] ?? []
   if (allowed.length > 0 && !allowed.includes(row.type)) {

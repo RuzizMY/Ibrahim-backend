@@ -32,6 +32,21 @@ export interface ConnectorSpec {
 
 /** open config for registered-but-driverless types (slack etc. — drivers in later plans) */
 const passthroughConfig = z.record(z.string()).default({})
+/** a JSON object carried in a string — connector config is flat strings */
+const jsonObjectStr = (name: string) =>
+  z
+    .string()
+    .max(20_000)
+    .default('')
+    .refine((s) => {
+      if (!s) return true
+      try {
+        const v = JSON.parse(s)
+        return !!v && typeof v === 'object' && !Array.isArray(v)
+      } catch {
+        return false
+      }
+    }, `${name} must be a JSON object`)
 
 export const CONNECTOR_REGISTRY: Record<string, ConnectorSpec> = {
   elasticsearch: {
@@ -271,6 +286,7 @@ export const CONNECTOR_REGISTRY: Record<string, ConnectorSpec> = {
         priorityP2: str(),
         priorityP3: str(),
         priorityP4: str(),
+        sync: jsonObjectStr('sync'),
       })
       .strict()
       .superRefine((c, ctx) => {
@@ -282,7 +298,59 @@ export const CONNECTOR_REGISTRY: Record<string, ConnectorSpec> = {
         }
       }),
     // `apiToken` for Cloud (basic auth), `personalAccessToken` for Data Center (bearer)
-    secretKeys: ['apiToken', 'personalAccessToken'],
+    // `webhookToken` is the door's path token, `webhookSecret` the HMAC key (TRACKER_SYNC §5.1)
+    secretKeys: ['apiToken', 'personalAccessToken', 'webhookToken', 'webhookSecret'],
+    hasDriver: true,
+  },
+  // NOTION.md §4 — one connector per Notion internal integration (so per Notion
+  // workspace). The integration reaches only what was shared with it. `roles` is a
+  // JSON object in a string — data source id → which property plays which role —
+  // because config is flat strings; the tracker module validates its content
+  // against the live schema when it is saved (`PUT /trackers/:id/targets/settings`).
+  // `priorityP1..P4` are option names (or ids) of the priority property.
+  notion: {
+    category: 'tracker',
+    config: z
+      .object({
+        defaultDataSourceId: str(),
+        roles: jsonObjectStr('roles'),
+        sync: jsonObjectStr('sync'),
+        /** NOTION.md §8 — where a postmortem is published: a page (it becomes a sub-page) or a database */
+        postmortemParent: z.string().max(500).default(''),
+        postmortemParentKind: z.enum(['page', 'data_source']).default('page'),
+        postmortemIncludeNotes: boolStr('false'),
+        postmortemIncludeCustomer: boolStr('false'),
+        priorityP1: str(),
+        priorityP2: str(),
+        priorityP3: str(),
+        priorityP4: str(),
+      })
+      .strict(),
+    secretKeys: ['integrationToken', 'webhookToken', 'webhookSecret'],
+    hasDriver: true,
+  },
+  // CLICKUP.md §3 — one connector per ClickUp workspace ("team"). `teamId` may stay
+  // blank while the token sees exactly one. `caseLinkFields` is list id → URL
+  // custom field id as a JSON string, written through the tracker settings route.
+  // `priorityP1..P4` are ClickUp's fixed priority ids (1 Urgent … 4 Low); blank
+  // means the obvious P1→1 … P4→4.
+  clickup: {
+    category: 'tracker',
+    config: z
+      .object({
+        teamId: z.string().regex(/^\d{0,30}$/, 'a ClickUp workspace id is numeric').default(''),
+        defaultListId: z.string().regex(/^\d{0,30}$/, 'a ClickUp list id is numeric').default(''),
+        caseLinkFields: jsonObjectStr('caseLinkFields'),
+        sync: jsonObjectStr('sync'),
+        /** the webhook we registered through ClickUp's API — what Re-register deletes first */
+        webhookId: str(),
+        priorityP1: str(),
+        priorityP2: str(),
+        priorityP3: str(),
+        priorityP4: str(),
+      })
+      .strict(),
+    secretKeys: ['apiToken', 'webhookToken', 'webhookSecret'],
     hasDriver: true,
   },
   // extensible types (§5.1) — accepted by CRUD now, drivers in later plans

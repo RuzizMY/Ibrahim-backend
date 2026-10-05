@@ -1,4 +1,5 @@
 import { and, desc, eq } from 'drizzle-orm'
+import { notifyTrackers } from '../trackers/outbound.js'
 import { db } from '../../db/index.js'
 import { workspaceMembers } from '../../db/schema/auth.js'
 import { workflows } from '../../db/schema/workflows.js'
@@ -38,7 +39,7 @@ export interface SupportOpSpec {
 const ACTOR = 'automation'
 
 /** Accept a uuid or a rendered `SUP-n` key — templates naturally produce either. */
-async function resolveCase(workspaceId: string, ref: string): Promise<CaseRow> {
+export async function resolveCase(workspaceId: string, ref: string): Promise<CaseRow> {
   const key = /^SUP-(\d+)$/i.exec(ref.trim())
   if (key) {
     const [row] = await db
@@ -97,6 +98,7 @@ export async function runSupportOp(
         message: `Status ${row.status} → ${status} by ${via}`,
         data: { from: row.status, to: status },
       })
+      await notifyTrackers(workspaceId, row.id, { type: 'status', status })
       return { caseId: row.id, status }
     }
     case 'set_priority': {
@@ -117,6 +119,7 @@ export async function runSupportOp(
         message: `Priority ${row.priority} → ${priority} by ${via}`,
         data: { from: row.priority, to: priority },
       })
+      await notifyTrackers(workspaceId, row.id, { type: 'priority', priority })
       return { caseId: row.id, priority }
     }
     case 'add_note': {
@@ -142,6 +145,7 @@ export async function runSupportOp(
         message: `Internal note added by ${via}`,
         data: { direction: 'internal', messageId: message.id },
       })
+      await notifyTrackers(workspaceId, row.id, { type: 'note', messageId: message.id })
       return { caseId: row.id, messageId: message.id }
     }
     case 'create_task': {

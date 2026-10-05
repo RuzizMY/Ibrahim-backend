@@ -15,6 +15,7 @@ import { policiesForAlertRule } from '../remediation/service.js'
 import type { StoredTrigger } from '../workflows/schemas.js'
 import { enqueueWorkflowRun } from '../workflows/scheduling.js'
 import { noteIncidentAlertResolved, openOrAppendIncident } from '../support/incidents.js'
+import { enqueueIncidentTrackers } from '../trackers/incident.js'
 import { enqueueAlertNotifications, enqueueWarnNotifications } from './notify.js'
 import { parseDuration, type AlertChannel, type AlertCondition, type AlertEscalation, type RuleEvalState } from './schemas.js'
 import { cancelEscalation, saveRuleEvalState, scheduleEscalation } from './scheduling.js'
@@ -349,6 +350,14 @@ async function openIncident(r: Redis, rule: AlertRuleRow, alert: AlertRow): Prom
       { alertId: alert.id, ruleId: rule.id, name: rule.name, caseId },
       ruleLabels(rule),
     )
+    // TRACKER_SYNC §6.3 — the evaluator never calls a tracker: it enqueues, after the case exists
+    await enqueueIncidentTrackers(rule.workspaceId, caseId, {
+      event: created ? 'opened' : 'refired',
+      ruleName: rule.name,
+      value: alert.value,
+      threshold: alert.threshold,
+      trackers: (rule.condition as AlertCondition).incidentTrackers ?? [],
+    })
     return caseId
   } catch (err) {
     log.warn({ err: (err as Error).message, ruleId: rule.id }, 'incident case could not be opened')
@@ -401,6 +410,14 @@ export async function resolveAlertInternal(
     await noteIncidentAlertResolved(rule.workspaceId, incidentCaseId, { alertId: alert.id, ruleName: rule.name, note }).catch(
       (err: Error) => log.warn({ err: err.message, ruleId: rule.id }, 'incident timeline entry not written'),
     )
+    await enqueueIncidentTrackers(rule.workspaceId, incidentCaseId, {
+      event: 'resolved',
+      ruleName: rule.name,
+      value: resolved.value,
+      threshold: resolved.threshold,
+      note: note ?? undefined,
+      trackers: [],
+    })
   }
   return resolved
 }

@@ -49,11 +49,45 @@ function adfBlock(b: Block): AdfNode | null {
       return b.text ? { type: 'codeBlock', content: [{ type: 'text', text: b.text }] } : null
     case 'divider':
       return { type: 'rule' }
+    case 'todo':
+      // a plain list with the box written out: ADF task lists need per-item local ids
+      if (b.items.length === 0) return null
+      return {
+        type: 'bulletList',
+        content: b.items.map((i) => ({
+          type: 'listItem',
+          content: [{ type: 'paragraph', content: adfInline([{ type: 'text', text: i.checked ? '[x] ' : '[ ] ' }, ...i.content]) }],
+        })),
+      }
+    case 'callout': {
+      const content = adfInline(b.content)
+      return content.length ? { type: 'panel', attrs: { panelType: 'note' }, content: [{ type: 'paragraph', content }] } : null
+    }
   }
 }
 
 export function toAdf(doc: NeutralDoc): AdfNode {
   return { version: 1, type: 'doc', content: doc.blocks.map(adfBlock).filter((n): n is AdfNode => n !== null) }
+}
+
+/**
+ * ADF a person wrote in Jira → plain text for a pulled note. Text only: marks,
+ * media and panels are dropped rather than rendered, because the note is DATA the
+ * case shows, never markup it interprets.
+ */
+export function adfToText(node: unknown): string {
+  const walk = (n: any): string => {
+    if (!n || typeof n !== 'object') return ''
+    if (n.type === 'text') return typeof n.text === 'string' ? n.text : ''
+    if (n.type === 'hardBreak') return '\n'
+    if (n.type === 'mention' || n.type === 'emoji' || n.type === 'status') return String(n.attrs?.text ?? n.attrs?.shortName ?? '')
+    if (n.type === 'inlineCard') return String(n.attrs?.url ?? '')
+    const inner = Array.isArray(n.content) ? n.content.map(walk).join('') : ''
+    if (n.type === 'listItem') return `- ${inner.trim()}\n`
+    if (n.type === 'paragraph' || n.type === 'heading' || n.type === 'codeBlock' || n.type === 'blockquote') return `${inner}\n\n`
+    return inner
+  }
+  return walk(node).replace(/\n{3,}/g, '\n\n').trim()
 }
 
 // ─── Wiki markup (Data Center) ───────────────────────────────────────────────
@@ -93,6 +127,10 @@ function wikiBlock(b: Block): string {
       return `{noformat}\n${b.text.replace(/\{noformat\}/g, '{ noformat}')}\n{noformat}`
     case 'divider':
       return '----'
+    case 'todo':
+      return b.items.map((i) => `* ${i.checked ? '(/)' : '(x)'} ${wikiInline(i.content)}`).join('\n')
+    case 'callout':
+      return `{quote}${wikiInline(b.content)}{quote}`
   }
 }
 

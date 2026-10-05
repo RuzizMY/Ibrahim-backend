@@ -28,6 +28,8 @@ export const BUILTIN_STEPS = [
   'scan',
   // PLAN_11 R6 §30 — keep this release's static assets served after the next one
   'publish-static',
+  // K6_TESTING L3 — run a saved performance test and fail the job on its verdict
+  'load-test',
 ] as const
 
 /**
@@ -88,6 +90,11 @@ export const stepSchema = z
   })
   .refine((s) => !(s.continueOnError && s.uses !== undefined && SHIPPING_STEPS.has(s.uses)), {
     message: '`continueOnError` is not allowed on a step that ships (`deploy`, `docker-push`)',
+  })
+  // K6_TESTING: a retried load test is a second burst of traffic nobody asked
+  // for — the rule a run's own queue job follows, held here too
+  .refine((s) => !(s.uses === 'load-test' && (s.retry?.attempts ?? 1) > 1), {
+    message: 'a `load-test` step cannot be retried — every attempt would generate the load again',
   })
   .refine((s) => !((s.continueOnError || s.always) && isGatingScan(s)), {
     message: 'a `scan` step that gates cannot be marked `always` or `continueOnError` — set `with.failOn: "none"` for an advisory scan',

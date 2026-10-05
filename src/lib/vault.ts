@@ -102,6 +102,9 @@ export type SecretOwnerType =
   | 'monitored_service'
   /** PLAN_5 K0 — a pasted cluster kubeconfig. Adopted clusters reuse 'deployment' instead. */
   | 'cluster'
+  /** K6_TESTING L0 — a load test's secret variables, and a runner's TLS / ssh credential */
+  | 'load_test'
+  | 'load_test_runner'
   /** workspace-scoped platform keys — e.g. the agent command signing keypair (PLAN_2 §2.2) */
   | 'workspace'
   /** PLAN_12 D4 §18 — an embed's HMAC signing key; the host mints tokens with it */

@@ -23,6 +23,7 @@ import { datasetRoutes } from './datasets/routes.js'
 import { healthRoutes } from './health/routes.js'
 import { infraRoutes } from './infra/routes.js'
 import { k8sRoutes } from './k8s/routes.js'
+import { loadTestRoutes } from './loadtests/routes.js'
 import { modelRoutes } from './models/routes.js'
 import { observeRoutes } from './observe/routes.js'
 import { overviewRoutes } from './overview/routes.js'
@@ -97,6 +98,8 @@ export const apiModules: RoutePlugin[] = [
   pageDatabaseRoutes,
   // TRACKER_SYNC.md step 1 — external issue trackers (Jira) linked from cases
   trackerRoutes,
+  // K6_TESTING L0 — performance tests, runs and load generator hosts
+  loadTestRoutes,
 ]
 
 export const rootModules: RoutePlugin[] = [

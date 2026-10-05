@@ -16,6 +16,9 @@ import { runOperation } from '../k8s/ops.js'
 import { K8S_VERBS, OPERATION_SCHEMAS, type K8sVerb, type OperationInput } from '../k8s/schemas.js'
 import type { ClusterRow } from '../k8s/client.js'
 import { runSupportAiOp, runSupportOp, type SupportAiOpSpec, type SupportOpSpec } from '../support/workflow-actions.js'
+import { runTrackerOp, type TrackerOpSpec } from '../trackers/workflow-actions.js'
+import { automationActor, baselineSummary, gateVerdict, resolveTest, runAndWait, runDigest } from '../loadtests/automation.js'
+import { startRun } from '../loadtests/service.js'
 import { buildDigest, deliverDigest, digestSpecSchema } from '../dashboards/digest.js'
 import { workflows } from '../../db/schema/workflows.js'
 import type { WorkflowAction } from './schemas.js'
@@ -135,6 +138,23 @@ export function renderAction(action: WorkflowAction, tpl: TemplateContext): Rend
         },
       }
     }
+    case 'tracker': {
+      // render resolves the case reference and the templated text. Nothing here
+      // talks to a tracker, so a dry run previews without creating anything.
+      const caseId = renderTemplate(action.caseId, tpl).trim()
+      if (!caseId) throw new Error('tracker action rendered an empty caseId — is ctx.caseId present on this trigger?')
+      return {
+        type: 'tracker',
+        preview: {
+          op: action.op,
+          caseId,
+          text: renderTemplate(action.template, tpl),
+          ...(action.sourceId ? { connectorId: action.sourceId } : {}),
+          ...(action.target ? { target: action.target } : {}),
+          ...(action.status ? { status: action.status } : {}),
+        },
+      }
+    }
     case 'support_ai': {
       const caseId = renderTemplate(action.caseId, tpl).trim()
       if (!caseId) throw new Error('support_ai action rendered an empty caseId — is ctx.caseId present on this trigger?')
@@ -143,6 +163,13 @@ export function renderAction(action: WorkflowAction, tpl: TemplateContext): Rend
         preview: { op: action.op, caseId, ...(action.modelId ? { modelId: action.modelId } : {}) },
       }
     }
+    case 'loadtest':
+      // nothing to template and nothing to send: a dry run names the test and
+      // generates no traffic, which is the whole point of previewing this one
+      return {
+        type: 'loadtest',
+        preview: { testId: action.testId, wait: action.wait, failOnRegression: action.failOnRegression },
+      }
   }
 }
 
@@ -325,6 +352,38 @@ export async function dispatchAction(
           channels: results,
         },
       }
+    }
+    case 'loadtest': {
+      const actor = await automationActor(workspaceId, tpl.workflow.id)
+      const test = await resolveTest(workspaceId, action.testId)
+      if (!action.wait) {
+        const run = await startRun({ test, userId: actor, trigger: 'workflow', confirmProduction: action.confirmProduction })
+        return { delivered: true, detail: { ...runDigest(run), waited: false } }
+      }
+      const run = await runAndWait({
+        redis: commandRedis(),
+        test,
+        userId: actor,
+        trigger: 'workflow',
+        confirmProduction: action.confirmProduction,
+      })
+      const verdict = gateVerdict(run, {
+        failOnRegression: action.failOnRegression,
+        baseline: action.failOnRegression ? await baselineSummary(test) : null,
+      })
+      // a failed verdict fails the TASK: retries, `when:` guards and the run
+      // page all read task state, and a green task over a red test would hide it
+      if (!verdict.ok) throw new Error(`performance test "${test.name}" run #${run.number} did not pass — ${verdict.reason}`)
+      return { delivered: true, detail: { ...runDigest(run), waited: true, reason: verdict.reason } }
+    }
+    case 'tracker': {
+      /**
+       * TRACKER_SYNC §6.4. The same engine functions the case card calls —
+       * idempotent create, the snapshot the server read, the timeline entry —
+       * with the workflow as the recorded actor.
+       */
+      const detail = await runTrackerOp(commandRedis(), workspaceId, rendered.preview as unknown as TrackerOpSpec, tpl.workflow.name)
+      return { delivered: true, detail }
     }
     case 'support_ai': {
       /**

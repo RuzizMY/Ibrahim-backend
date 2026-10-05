@@ -25,7 +25,7 @@ const inCidr4 = (ip: string, cidr: string): boolean => {
   return (ipv4ToInt(ip) & mask) === (ipv4ToInt(base!) & mask)
 }
 
-const PRIVATE_V4 = [
+export const PRIVATE_V4 = [
   '0.0.0.0/8', // "this network"
   '10.0.0.0/8',
   '100.64.0.0/10', // CGNAT
@@ -58,7 +58,7 @@ function isPrivateIp(ip: string): boolean {
   return false
 }
 
-async function loadAllowlist(workspaceId: string): Promise<string[]> {
+export async function loadAllowlist(workspaceId: string): Promise<string[]> {
   const rows = await db
     .select({ host: egressAllowlist.host })
     .from(egressAllowlist)

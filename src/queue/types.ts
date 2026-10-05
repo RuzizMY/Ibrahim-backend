@@ -44,6 +44,8 @@ export interface QueuePayloads {
   }
   /** one queue job per RUN — the runner orchestrates the job DAG itself (§12.3) */
   'pipeline-jobs': { meta: JobMeta; runId: string; projectId: string }
+  /** K6_TESTING L0 — one job per performance test run; the job holds its slot for the whole test */
+  'loadtest-runs': { meta: JobMeta; runId: string }
   deployments: { meta: JobMeta; deploymentId: string }
   'app-installs': { meta: JobMeta; installId: string }
   /**
@@ -143,6 +145,42 @@ export interface QueuePayloads {
    * behind a minute-by-minute backlog.
    */
   'support-jobs': { meta: JobMeta; task: 'retention' }
+  /**
+   * TRACKER_SYNC.md §9 — one queue, two lanes by job priority: a `push` (a case
+   * change going out) always runs before `inbound` work, so a big reconcile sweep
+   * can never starve a status push.
+   */
+  'tracker-sync':
+    | {
+        meta: JobMeta
+        kind: 'push'
+        caseId: string
+        change:
+          | { type: 'status'; status: string }
+          | { type: 'priority'; priority: string }
+          | { type: 'note'; messageId: string }
+      }
+    | {
+        /** TRACKER_SYNC §6.3 — an alert rule's incident: open records, or comment on the ones it has */
+        meta: JobMeta
+        kind: 'incident'
+        caseId: string
+        event: 'opened' | 'refired' | 'resolved'
+        ruleName: string
+        value: number
+        threshold: number
+        note?: string
+        /** `opened` only: where the rule wants a record */
+        trackers: Array<{ connectorId: string; target?: Record<string, unknown> }>
+      }
+    | {
+        meta: JobMeta
+        kind: 'inbound'
+        connectorId: string
+        events: Array<{ kind: string; remoteId: string; commentId?: string; actorId: string | null; eventId: string }>
+      }
+  /** one fleet tick: each tracker connector is reconciled when its own `pollMinutes` is due */
+  'tracker-reconcile': { meta: JobMeta }
   'system-test': { meta: JobMeta; echo: string }
 }
 
@@ -154,6 +192,7 @@ export const QUEUE_NAMES: QueueName[] = [
   'workflow-backfills',
   'alert-evals',
   'pipeline-jobs',
+  'loadtest-runs',
   'deployments',
   'app-installs',
   'fineract-streams',
@@ -172,5 +211,7 @@ export const QUEUE_NAMES: QueueName[] = [
   'assistant-jobs',
   'support-sla-sweep',
   'support-jobs',
+  'tracker-sync',
+  'tracker-reconcile',
   'system-test',
 ]

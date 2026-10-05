@@ -24,9 +24,11 @@ import { ASSISTANT_CLOUDFLARE_TOOLS } from './tools.cloudflare.js'
 import { ASSISTANT_EVENT_TOOLS } from './tools.events.js'
 import { ASSISTANT_INFRA_TOOLS } from './tools.infra.js'
 import { ASSISTANT_K8S_TOOLS } from './tools.k8s.js'
+import { ASSISTANT_LOADTEST_TOOLS } from './tools.loadtests.js'
 import { ASSISTANT_PIPELINE_TOOLS } from './tools.pipelines.js'
 import { ASSISTANT_PLATFORM_TOOLS } from './tools.platform.js'
 import { ASSISTANT_SUPPORT_TOOLS } from './tools.support.js'
+import { ASSISTANT_TRACKER_TOOLS } from './tools.trackers.js'
 import { ASSISTANT_TELEMETRY_TOOLS } from './tools.telemetry.js'
 import { ASSISTANT_TRIAGE_TOOLS } from './tools.triage.js'
 import { ASSISTANT_WORKFLOW_TOOLS } from './tools.workflows.js'
@@ -1255,10 +1257,12 @@ export const ASSISTANT_TOOLS: AssistantTool<never>[] = [
   ...ASSISTANT_APP_TOOLS,
   ...ASSISTANT_K8S_TOOLS,
   ...ASSISTANT_SUPPORT_TOOLS,
+  ...ASSISTANT_TRACKER_TOOLS,
   ...ASSISTANT_ANALYTICS_TOOLS,
   ...ASSISTANT_WORKFLOW_TOOLS,
   ...ASSISTANT_INFRA_TOOLS,
   ...ASSISTANT_PIPELINE_TOOLS,
+  ...ASSISTANT_LOADTEST_TOOLS,
   ...ASSISTANT_CLOUD_TOOLS,
   ...ASSISTANT_EVENT_TOOLS,
   ...ASSISTANT_TELEMETRY_TOOLS,

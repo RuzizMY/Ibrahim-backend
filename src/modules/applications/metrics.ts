@@ -1,9 +1,10 @@
 import { AppsV1Api, CoreV1Api, Metrics } from '@kubernetes/client-node'
-import { and, desc, eq } from 'drizzle-orm'
+import { and, desc, eq, gte, sql } from 'drizzle-orm'
 import { db } from '../../db/index.js'
 import { appEnvironments, applications } from '../../db/schema/applications.js'
 import { deployments } from '../../db/schema/deployments.js'
 import { infraNodes } from '../../db/schema/infra.js'
+import { loadTestRuns } from '../../db/schema/loadtests.js'
 import { k8sClusterHealth, k8sClusters } from '../../db/schema/k8s.js'
 import { monitoredServices } from '../../db/schema/observe.js'
 import { telemetryServices } from '../../db/schema/telemetry.js'
@@ -381,6 +382,8 @@ export interface AppMetrics {
   monitoredServiceId: string | null
   /** deployments into this environment inside the window — chart annotations */
   deployMarkers: { id: string; at: string; version: string; status: string }[]
+  /** K6_TESTING L2 — load tests that watched this application inside the window */
+  loadTestMarkers: { id: string; at: string; endedAt: string | null; name: string; number: number; status: string }[]
 }
 
 const emptySeries = (): Record<AppMetricKey, SeriesPoint[]> =>
@@ -404,7 +407,7 @@ export async function appMetrics(
 
   const monitored = await findMonitoredService(app, environment)
 
-  const [runtime, probe, current, markers] = await Promise.all([
+  const [runtime, probe, current, markers, loadTestMarkers] = await Promise.all([
     getMetricSeriesMulti(
       environment.id,
       RUNTIME_KEYS.map((key) => ({ key, agg: key === 'restarts' ? ('max' as const) : ('avg' as const) })),
@@ -423,6 +426,7 @@ export async function appMetrics(
       : Promise.resolve({ series: {} as Record<string, SeriesPoint[]>, step: 0 }),
     sampleAppRuntime(app, environment),
     deployMarkers(app, environment, range),
+    loadTestRunMarkers(app, range),
   ])
 
   for (const key of RUNTIME_KEYS) {
@@ -445,6 +449,7 @@ export async function appMetrics(
     current: current ?? { cpu: null, memory: null, instances: null, restarts: null },
     monitoredServiceId: monitored?.id ?? null,
     deployMarkers: markers,
+    loadTestMarkers,
   }
 }
 
@@ -552,6 +557,40 @@ export async function infrastructureSummary(workspaceId: string): Promise<Infras
 }
 
 /** §21 — a chart is worth much more when it says which spike was a deploy. */
+/**
+ * K6_TESTING L2 — runs of a load test whose definition names this application.
+ * Read off the run's own snapshot, so a test re-pointed elsewhere later still
+ * marks the charts of what it loaded at the time.
+ */
+async function loadTestRunMarkers(app: ApplicationRow, range: RangeKey): Promise<AppMetrics['loadTestMarkers']> {
+  const from = new Date(Date.now() - RANGES[range]).toISOString()
+  const rows = await db
+    .select({
+      id: loadTestRuns.id,
+      startedAt: loadTestRuns.startedAt,
+      finishedAt: loadTestRuns.finishedAt,
+      testName: loadTestRuns.testName,
+      number: loadTestRuns.number,
+      status: loadTestRuns.status,
+    })
+    .from(loadTestRuns)
+    .where(
+      and(
+        eq(loadTestRuns.workspaceId, app.workspaceId),
+        gte(loadTestRuns.startedAt, from),
+        sql`${loadTestRuns.definition} -> 'watch' ->> 'appId' = ${app.id}`,
+      ),
+    )
+    .orderBy(loadTestRuns.startedAt)
+    .limit(100)
+    .catch(() => [])
+  return rows.flatMap((row) =>
+    row.startedAt
+      ? [{ id: row.id, at: row.startedAt, endedAt: row.finishedAt, name: row.testName, number: row.number, status: row.status }]
+      : [],
+  )
+}
+
 async function deployMarkers(
   app: ApplicationRow,
   environment: AppEnvironmentRow,
