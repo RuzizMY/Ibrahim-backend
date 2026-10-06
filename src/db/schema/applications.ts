@@ -321,6 +321,11 @@ export const appScaling = dbSchema.table(
     cpuTargetPct: integer('cpu_target_pct').notNull().default(70),
     /** null = no memory-based target on the HPA, which is the common case */
     memoryTargetPct: integer('memory_target_pct'),
+    /**
+     * What one instance asks the scheduler for — `{ cpuMillis, memoryMb, memoryLimitMb }`.
+     * null = never set here, and whatever the Deployment already carries is left alone.
+     */
+    resources: jsonb('resources'),
     appliedAt: timestamp('applied_at', { withTimezone: true, mode: 'string' }),
     lastError: text('last_error'),
     createdAt: createdAt(),

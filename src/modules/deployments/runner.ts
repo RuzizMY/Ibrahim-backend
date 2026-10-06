@@ -26,6 +26,7 @@ import { runSecretsFor } from '../applications/registry.js'
 // PLAN_6 × PLAN_7 — an app-owned service deploys with its telemetry identity, and
 // registers with observe the moment it is live. Both are additive and best-effort.
 import { onAppDeploymentHealthy } from '../applications/metrics.js'
+import { containerResources, resourcesForService } from '../applications/scaling.js'
 import { appIdentityForService } from '../applications/telemetry.js'
 import { describeObservation, judge, observe, type CanaryVerdict } from './canary.js'
 import {
@@ -375,6 +376,9 @@ async function artifactsForDeploy(
     // OTEL_SERVICE_NAME meant it
     const identity = await appIdentityForService(service.id, deployment.environment).catch(() => null)
     const env = { ...(identity?.env ?? {}), ...groupSecrets, ...varEnv } // service env vars win on clash
+    // what the Scaling tab asked each instance to request — best-effort, a deploy
+    // must not fail because a placement hint could not be read
+    const instanceResources = await resourcesForService(service.id, deployment.environment).catch(() => null)
     logger = new DeployLog(
       r,
       deployment.id,
@@ -389,6 +393,7 @@ async function artifactsForDeploy(
       // k8s stdout carries no resource attributes, so the identity rides on the pod
       // template instead — the T5 kubernetes filter reads it off the labels
       identity: identity ? { labels: identity.labels, env: identity.env } : undefined,
+      resources: instanceResources ? containerResources(instanceResources) : undefined,
       log: ((stream, line) => logger.write(stream, line)) satisfies DeployLogSink,
     }
     // what CI built, fetchable by a host that does not run containers

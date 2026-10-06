@@ -46,6 +46,12 @@ export interface DeployContext {
    * workload spec, where the rest of `env` (secrets included) must never go.
    */
   identity?: { labels: Record<string, string>; env: Record<string, string> }
+  /**
+   * The container `resources` block the application's Scaling tab asked for.
+   * Absent = nothing was set there, and the driver writes no resources at all —
+   * whatever the Deployment already carries stays.
+   */
+  resources?: { requests: Record<string, string>; limits?: Record<string, string> }
   log: DeployLogSink
   isCanceled?: () => boolean
   /**
@@ -199,6 +205,7 @@ export function deploymentPatchBody(
   drain?: DrainConfig,
   portMove?: PortMove | null,
   envSecret?: EnvSecretPatch | null,
+  resources?: DeployContext['resources'],
 ): V1Deployment {
   // `ports` strategic-merges on containerPort, so the old entry has to be
   // deleted by name — otherwise two ports would both be called `http`
@@ -243,6 +250,7 @@ export function deploymentPatchBody(
               image,
               ...(env.length ? { env } : {}),
               ...(envSecret ? { envFrom: envSecret.envFrom } : {}),
+              ...(resources ? { resources } : {}),
               ...lifecycle,
               ...port,
             },
@@ -412,7 +420,13 @@ export function newDeploymentBody(
   namespace: string,
   containerName: string,
   image: string,
-  opts: { port?: number; replicas?: number; imagePullSecret?: string; identity?: DeployContext['identity'] },
+  opts: {
+    port?: number
+    replicas?: number
+    imagePullSecret?: string
+    identity?: DeployContext['identity']
+    resources?: DeployContext['resources']
+  },
 ): V1Deployment {
   // the selector is IMMUTABLE once created, so it carries only what will never
   // need to change — never the identity labels, which a redeploy rewrites
@@ -433,6 +447,7 @@ export function newDeploymentBody(
             {
               name: containerName,
               image,
+              ...(opts.resources ? { resources: opts.resources } : {}),
               ...(port ? { ports: [{ containerPort: port, name: 'http' }] } : {}),
               ...(port
                 ? {
@@ -494,6 +509,7 @@ async function ensureWorkload(
       replicas,
       imagePullSecret,
       identity: ctx.identity,
+      resources: ctx.resources,
     }),
   })
 
@@ -554,7 +570,7 @@ async function setDeploymentImage(
     ctx,
   )
   await apps.patchNamespacedDeployment(
-    { name, namespace, body: deploymentPatchBody(containerName, image, ctx.identity, drain, portMove, envSecret) },
+    { name, namespace, body: deploymentPatchBody(containerName, image, ctx.identity, drain, portMove, envSecret, ctx.resources) },
     setHeaderOptions('Content-Type', PatchStrategy.StrategicMergePatch),
   )
   await watchRollout(apps, namespace, name, ctx)

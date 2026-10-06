@@ -406,6 +406,24 @@ export const scalingQuerySchema = z.object({
  * Advanced sends the same body plus the CPU/memory targets. There is no second
  * "advanced" endpoint to drift from this one.
  */
+/**
+ * What one instance asks the scheduler for. Requests only, plus an optional
+ * memory ceiling: a CPU limit throttles a healthy pod and is left to the YAML
+ * editor for the people who want one.
+ */
+export const instanceResourcesSchema = z
+  .object({
+    cpuMillis: z.number().int().min(10).max(64_000),
+    memoryMb: z.number().int().min(16).max(262_144),
+    memoryLimitMb: z.number().int().min(16).max(262_144).nullable().default(null),
+  })
+  .strict()
+  .refine((r) => r.memoryLimitMb === null || r.memoryLimitMb >= r.memoryMb, {
+    message: 'The memory limit must be at least the memory request',
+    path: ['memoryLimitMb'],
+  })
+export type InstanceResources = z.infer<typeof instanceResourcesSchema>
+
 export const scalingPutSchema = z.object({
   environmentId: z.string().uuid().optional(),
   instances: z.number().int().min(0).max(100).default(1),
@@ -419,6 +437,11 @@ export const scalingPutSchema = z.object({
    * as it is; explicit `null` clears it back to the cluster's own defaults.
    */
   drain: drainSchema.optional(),
+  /**
+   * Omitted leaves the stored value as it is; explicit `null` clears it and
+   * removes the requests this screen wrote.
+   */
+  resources: instanceResourcesSchema.nullable().optional(),
   confirmEnvironment: z.string().max(80).optional(),
 })
 

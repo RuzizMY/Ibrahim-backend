@@ -49,6 +49,7 @@ import {
   intentOf,
   loadDrain,
   loadScaling,
+  resourcesOf,
   markApplied,
   readLiveScaling,
   saveDrain,
@@ -1288,6 +1289,7 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
     return {
       environment: serializeEnvironment(environment),
       ...intentOf(stored),
+      resources: resourcesOf(stored),
       appliedAt: stored?.appliedAt ?? null,
       lastError: stored?.lastError ?? null,
       // PLAN_11 R3 §29 — a property of the workload, not of this environment's
@@ -1314,7 +1316,7 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
       cpuTargetPct: body.cpuTargetPct,
       memoryTargetPct: body.memoryTargetPct ?? null,
     }
-    const stored = await saveScaling(row, environment, intent)
+    const stored = await saveScaling(row, environment, intent, body.resources)
     // takes effect on the NEXT deploy: it is rendered into the workload spec by
     // the deploy driver, not patched onto a running Deployment behind the user
     if (body.drain !== undefined) await saveDrain(row, body.drain)
@@ -1323,7 +1325,7 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
     // change must not also lose what the user asked for
     let result: Awaited<ReturnType<typeof applyScaling>>
     try {
-      result = await applyScaling(row, environment, intent)
+      result = await applyScaling(row, environment, intent, body.resources)
       await markApplied(stored.id, result)
     } catch (err) {
       const message = (err as Error).message
@@ -1336,10 +1338,12 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
       instances: intent.instances,
       autoscale: intent.autoscale,
       mode: result.mode,
+      ...(body.resources !== undefined ? { resources: body.resources } : {}),
     })
     return {
       environment: serializeEnvironment(environment),
       ...intent,
+      resources: resourcesOf(stored),
       drain: await loadDrain(row),
       appliedAt: result.applied ? new Date().toISOString() : null,
       lastError: null,

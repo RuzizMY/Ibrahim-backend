@@ -1,5 +1,13 @@
 import { describe, expect, it } from 'vitest'
-import { deploymentPatchBody, envSecretData, envSecretName, envSecretPatch } from '../src/modules/deployments/drivers.js'
+import { containerResources } from '../src/modules/applications/scaling.js'
+import { instanceResourcesSchema } from '../src/modules/applications/schemas.js'
+import {
+  deploymentPatchBody,
+  envSecretData,
+  envSecretName,
+  envSecretPatch,
+  newDeploymentBody,
+} from '../src/modules/deployments/drivers.js'
 
 /**
  * The kubernetes driver resolved an application's variables and wrote none of
@@ -58,5 +66,28 @@ describe('kubernetes env delivery', () => {
     const body = deploymentPatchBody('admin', 'i', identity)
     expect(container(body).envFrom).toBeUndefined()
     expect(body.spec!.template.metadata).toEqual({ labels: identity.labels })
+  })
+})
+
+describe('instance resources on the Deployment', () => {
+  const resources = containerResources({ cpuMillis: 250, memoryMb: 512, memoryLimitMb: null })
+
+  it('renders requests in cluster quantities, and a limit only when one was set', () => {
+    expect(resources).toEqual({ requests: { cpu: '250m', memory: '512Mi' } })
+    expect(containerResources({ cpuMillis: 500, memoryMb: 256, memoryLimitMb: 1024 }).limits).toEqual({ memory: '1024Mi' })
+  })
+
+  it('writes them on create and on the deploy patch, and nothing at all when unset', () => {
+    const created = newDeploymentBody('web', 'default', 'web', 'img:1', { resources })
+    expect(created.spec?.template.spec?.containers[0]?.resources).toEqual(resources)
+    const patched = deploymentPatchBody('web', 'img:2', undefined, undefined, null, null, resources)
+    expect(patched.spec?.template.spec?.containers[0]?.resources).toEqual(resources)
+    // absent must stay absent: a patch carrying `resources` would overwrite hand-written ones
+    const bare = deploymentPatchBody('web', 'img:2')
+    expect('resources' in (bare.spec?.template.spec?.containers[0] ?? {})).toBe(false)
+  })
+
+  it('refuses a limit below the request', () => {
+    expect(instanceResourcesSchema.safeParse({ cpuMillis: 250, memoryMb: 512, memoryLimitMb: 256 }).success).toBe(false)
   })
 })

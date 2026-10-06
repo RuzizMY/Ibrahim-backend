@@ -8,12 +8,13 @@ import {
 } from '@kubernetes/client-node'
 import { and, eq } from 'drizzle-orm'
 import { db } from '../../db/index.js'
-import { appScaling } from '../../db/schema/applications.js'
+import { appEnvironments, appScaling, applications } from '../../db/schema/applications.js'
 import { servicesDeploy } from '../../db/schema/deployments.js'
 import { errors } from '../../lib/errors.js'
 import { vault } from '../../lib/vault.js'
 import { kubeClientFor } from '../deployments/drivers.js'
-import type { DrainConfig, TargetSecrets } from '../deployments/schemas.js'
+import type { DeployEnvironment, DrainConfig, TargetSecrets } from '../deployments/schemas.js'
+import { instanceResourcesSchema, type InstanceResources } from './schemas.js'
 import { resolveAppTarget, type AppDeployContext, type ApplicationRow, type AppEnvironmentRow } from './service.js'
 
 /**
@@ -52,6 +53,8 @@ export interface ApplyResult {
 export interface LiveScaling {
   replicas: number | null
   readyReplicas: number | null
+  /** the container's resources as the cluster wrote them — raw quantities, e.g. "250m", "512Mi" */
+  resources: { cpuRequest: string | null; memoryRequest: string | null; memoryLimit: string | null }
   /** null when no HPA exists for this app */
   hpa: { min: number; max: number; current: number | null; desired: number | null; cpuTargetPct: number | null } | null
 }
@@ -112,10 +115,48 @@ export function validateIntent(intent: ScalingIntent): void {
   }
 }
 
+/** A stored value that no longer parses reads as "not set", never as a half-applied request. */
+export function resourcesOf(row: AppScalingRow | null): InstanceResources | null {
+  const parsed = instanceResourcesSchema.safeParse(row?.resources)
+  return parsed.success ? parsed.data : null
+}
+
+/** The `resources` block of a container, in the quantities Kubernetes reads. */
+export function containerResources(r: InstanceResources): {
+  requests: Record<string, string>
+  limits?: Record<string, string>
+} {
+  return {
+    requests: { cpu: `${r.cpuMillis}m`, memory: `${r.memoryMb}Mi` },
+    ...(r.memoryLimitMb !== null ? { limits: { memory: `${r.memoryLimitMb}Mi` } } : {}),
+  }
+}
+
+/**
+ * The requests for the application a deploy service belongs to, for the deploy
+ * driver: a Deployment it creates, or one somebody recreated, must come up with
+ * the same requests the Scaling tab shows.
+ */
+export async function resourcesForService(serviceId: string, slot: DeployEnvironment): Promise<InstanceResources | null> {
+  const [row] = await db
+    .select({ scaling: appScaling })
+    .from(applications)
+    .innerJoin(appEnvironments, and(eq(appEnvironments.appId, applications.id), eq(appEnvironments.slot, slot)))
+    .innerJoin(
+      appScaling,
+      and(eq(appScaling.appId, applications.id), eq(appScaling.environmentId, appEnvironments.id)),
+    )
+    .where(eq(applications.serviceId, serviceId))
+    .limit(1)
+  return resourcesOf(row?.scaling ?? null)
+}
+
 export async function saveScaling(
   app: ApplicationRow,
   environment: AppEnvironmentRow,
   intent: ScalingIntent,
+  /** undefined = leave the stored value alone */
+  resources?: InstanceResources | null,
 ): Promise<AppScalingRow> {
   validateIntent(intent)
   const [row] = await db
@@ -130,6 +171,7 @@ export async function saveScaling(
       maxInstances: intent.maxInstances,
       cpuTargetPct: intent.cpuTargetPct,
       memoryTargetPct: intent.memoryTargetPct,
+      resources: resources ?? null,
     })
     .onConflictDoUpdate({
       target: [appScaling.appId, appScaling.environmentId],
@@ -140,6 +182,7 @@ export async function saveScaling(
         maxInstances: intent.maxInstances,
         cpuTargetPct: intent.cpuTargetPct,
         memoryTargetPct: intent.memoryTargetPct,
+        ...(resources !== undefined ? { resources } : {}),
         updatedAt: new Date().toISOString(),
       },
     })
@@ -195,6 +238,13 @@ export async function applyScaling(
   app: ApplicationRow,
   environment: AppEnvironmentRow,
   intent: ScalingIntent,
+  /**
+   * undefined = not part of this save. A value is patched onto the container;
+   * null removes what this screen wrote. Either one changes the pod template,
+   * so the instances are replaced one at a time — and only when it differs from
+   * what the cluster already has, so saving an unchanged form restarts nothing.
+   */
+  resources?: InstanceResources | null,
 ): Promise<ApplyResult> {
   validateIntent(intent)
   const ctx = await resolveAppTarget(app, environment)
@@ -212,6 +262,51 @@ export async function applyScaling(
   const autoscaling = kc.makeApiClient(AutoscalingV2Api)
   const name = hpaNameFor(ctx.deploymentName)
 
+  let restarted = ''
+  if (resources !== undefined) {
+    const dep = await apps.readNamespacedDeployment({ name: ctx.deploymentName, namespace: ctx.namespace })
+    const containers = dep.spec?.template.spec?.containers ?? []
+    const container = containers.find((c) => c.name === ctx.containerName) ?? containers[0]
+    if (!container) throw errors.badRequest('no_container', `Deployment ${ctx.deploymentName} has no containers`)
+    const live = container.resources ?? {}
+    const want: Partial<ReturnType<typeof containerResources>> = resources ? containerResources(resources) : {}
+    const same =
+      JSON.stringify(sortKeys(live.requests)) === JSON.stringify(sortKeys(want.requests)) &&
+      JSON.stringify(sortKeys(live.limits)) === JSON.stringify(sortKeys(want.limits))
+    if (!same) {
+      // strategic merge MERGES maps, so a key we no longer set (a dropped memory
+      // limit) has to be removed by name with an explicit null
+      const cleared = (now: Record<string, string> | undefined, next: Record<string, string> | undefined) => ({
+        ...Object.fromEntries(Object.keys(now ?? {}).map((k) => [k, null])),
+        ...(next ?? {}),
+      })
+      await apps.patchNamespacedDeployment(
+        {
+          name: ctx.deploymentName,
+          namespace: ctx.namespace,
+          body: {
+            spec: {
+              template: {
+                spec: {
+                  containers: [
+                    {
+                      name: container.name,
+                      resources: { requests: cleared(live.requests, want.requests), limits: cleared(live.limits, want.limits) },
+                    },
+                  ],
+                },
+              },
+            },
+          },
+        },
+        strategicMerge,
+      )
+      restarted = resources
+        ? ` Each instance now requests ${resources.cpuMillis}m CPU and ${resources.memoryMb} MB; instances are being replaced one at a time.`
+        : ' Resource requests removed; instances are being replaced one at a time.'
+    }
+  }
+
   if (intent.autoscale) {
     const body = hpaManifest(ctx, intent)
     try {
@@ -223,7 +318,7 @@ export async function applyScaling(
     return {
       applied: true,
       mode: 'hpa',
-      message: `Autoscaling between ${intent.minInstances} and ${intent.maxInstances} instances at ${intent.cpuTargetPct}% CPU.`,
+      message: `Autoscaling between ${intent.minInstances} and ${intent.maxInstances} instances at ${intent.cpuTargetPct}% CPU.${restarted}`,
     }
   }
 
@@ -238,9 +333,12 @@ export async function applyScaling(
   return {
     applied: true,
     mode: 'replicas',
-    message: `Running ${intent.instances} instance${intent.instances === 1 ? '' : 's'}.`,
+    message: `Running ${intent.instances} instance${intent.instances === 1 ? '' : 's'}.${restarted}`,
   }
 }
+
+const sortKeys = (m: Record<string, string> | undefined): Array<[string, string]> =>
+  Object.entries(m ?? {}).sort(([a], [b]) => a.localeCompare(b))
 
 /** Record the outcome on the row so the UI can say "applied 2 minutes ago". */
 export async function markApplied(rowId: string, result: ApplyResult, error?: string): Promise<void> {
@@ -279,9 +377,16 @@ export async function readLiveScaling(
       .readNamespacedHorizontalPodAutoscaler({ name: hpaNameFor(ctx.deploymentName), namespace: ctx.namespace })
       .catch(() => null)
 
+    const containers = deployment.spec?.template.spec?.containers ?? []
+    const container = containers.find((c) => c.name === ctx.containerName) ?? containers[0]
     return {
       replicas: deployment.spec?.replicas ?? null,
       readyReplicas: deployment.status?.readyReplicas ?? 0,
+      resources: {
+        cpuRequest: container?.resources?.requests?.cpu ?? null,
+        memoryRequest: container?.resources?.requests?.memory ?? null,
+        memoryLimit: container?.resources?.limits?.memory ?? null,
+      },
       hpa: hpa
         ? {
             min: hpa.spec?.minReplicas ?? 1,
