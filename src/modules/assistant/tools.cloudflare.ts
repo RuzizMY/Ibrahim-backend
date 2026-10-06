@@ -10,6 +10,8 @@ import {
   resolveCloudflareAccount,
   type CloudflareAccountRef,
 } from '../cloudflare/service.js'
+import { getZoneSettings } from '../cloudflare/settings.js'
+import { getZoneSsl } from '../cloudflare/ssl.js'
 import { getZoneThreats } from '../cloudflare/threats.js'
 import type { AssistantTool, ToolContext } from './tools.js'
 
@@ -343,10 +345,86 @@ const listCloudflareFirewallRules: AssistantTool<z.infer<typeof listCloudflareFi
   cite: (_input, output) => zoneCitation((output as { zone: { zoneId: string; name: string } }).zone, 'firewall'),
 }
 
+// ---- zone settings + certificates -------------------------------------------------------------
+
+const zoneOnlyInput = z.object({ zone: z.string().min(1).max(253) })
+
+const getCloudflareZoneSettings: AssistantTool<z.infer<typeof zoneOnlyInput>> = {
+  name: 'getCloudflareZoneSettings',
+  description:
+    'How one Cloudflare zone is configured: cache level and browser TTL, development mode, minification and compression, security level, ' +
+    'bot and challenge settings, HSTS — each with its current value, when it last changed and whether the zone\'s plan lets it be edited. ' +
+    'This is where "the site is serving stale content" and "everyone is getting a challenge page" are decided. ' +
+    'development_mode ON means the cache is bypassed and it switches itself back off.',
+  risk: 'read',
+  input: zoneOnlyInput,
+  parameters: objectSchema({ zone: zoneRef }, ['zone']),
+  async run(ctx, input) {
+    const zone = await resolveZone(ctx, input.zone)
+    const { items } = await getZoneSettings(zone.ref, zone.zoneId)
+    return {
+      zone: { zoneId: zone.zoneId, name: zone.name, plan: zone.plan, status: zone.status },
+      total: items.length,
+      items: items.map((item) => ({
+        id: item.id,
+        label: item.label,
+        group: item.group,
+        value: item.value,
+        // false = the plan does not include this setting; it is shown because its value
+        // still applies, and it explains why nobody could change it
+        editable: item.editable,
+        modifiedOn: item.modifiedOn,
+        ...(item.timeRemaining !== undefined ? { secondsUntilItTurnsOff: item.timeRemaining } : {}),
+      })),
+      note: 'Only the curated settings this platform manages are listed. A setting Cloudflare did not return does not exist on this zone or plan.',
+    }
+  },
+  cite: (_input, output) => zoneCitation((output as { zone: { zoneId: string; name: string } }).zone, 'cache'),
+}
+
+const getCloudflareSsl: AssistantTool<z.infer<typeof zoneOnlyInput>> = {
+  name: 'getCloudflareSsl',
+  description:
+    'TLS for one Cloudflare zone: the encryption mode (off, flexible, full, strict), the minimum TLS version, whether HTTP is redirected, ' +
+    'and every certificate pack — hosts covered, issuing authority, status, and days until it expires. ' +
+    'Use it for certificate errors, redirect loops (flexible mode in front of an origin that redirects to HTTPS is the classic one) ' +
+    'and "is the certificate about to expire". Parts the API token may not read are named rather than shown as empty.',
+  risk: 'read',
+  input: zoneOnlyInput,
+  parameters: objectSchema({ zone: zoneRef }, ['zone']),
+  async run(ctx, input) {
+    const zone = await resolveZone(ctx, input.zone)
+    const ssl = await getZoneSsl(zone.ref, zone.zoneId)
+    const packs = ssl.certificatePacks
+    const expiring = (packs ?? []).filter((pack) => pack.daysToExpiry !== null && pack.daysToExpiry <= 14)
+    return {
+      zone: { zoneId: zone.zoneId, name: zone.name, plan: zone.plan, status: zone.status },
+      mode: ssl.mode,
+      minTlsVersion: ssl.minTlsVersion,
+      alwaysUseHttps: ssl.alwaysUseHttps,
+      universalSslEnabled: ssl.universalSslEnabled,
+      // null = this token could not read certificates, which is NOT "there are none"
+      certificatePacks: packs,
+      verification: ssl.verification,
+      unavailable: ssl.unavailable,
+      ...(expiring.length > 0
+        ? {
+            note: `${expiring.length} certificate pack${expiring.length === 1 ? '' : 's'} expire${expiring.length === 1 ? 's' : ''} within 14 days or already ${expiring.length === 1 ? 'has' : 'have'} (negative days = expired).`,
+          }
+        : ssl.unavailable.length > 0
+          ? { note: 'Some parts could not be read with this API token — see "unavailable". A null there means "not readable", never "not configured".' }
+          : {}),
+    }
+  },
+  cite: (_input, output) => zoneCitation((output as { zone: { zoneId: string; name: string } }).zone, 'ssl'),
+}
+
 export const ASSISTANT_CLOUDFLARE_TOOLS: AssistantTool<never>[] = [
   listCloudflareZones,
   listCloudflareDns,
   getCloudflareTraffic,
   getCloudflareThreats,
   listCloudflareFirewallRules,
+  getCloudflareZoneSettings,
+  getCloudflareSsl,
 ] as unknown as AssistantTool<never>[]

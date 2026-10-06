@@ -131,7 +131,7 @@ export interface QueuePayloads {
    * pay a model resolve). `retention` (N5) is one fleet-wide purge sweep; absent
    * task = `index`.
    */
-  'assistant-jobs': { meta: JobMeta; task?: 'index' | 'retention' }
+  'assistant-jobs': { meta: JobMeta; task?: 'index' | 'retention' | 'reindex' }
   /**
    * PLAN_10 Phase 5: one fleet tick of the SLA breach sweep. The job IS the
    * sweep — it stamps each breached clock once, so retries and overlapping

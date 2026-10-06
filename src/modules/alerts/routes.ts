@@ -8,7 +8,7 @@ import { errors } from '../../lib/errors.js'
 import { DEFAULT_LIMIT, MAX_LIMIT, decodeCursor, toPage } from '../../lib/pagination.js'
 import { loadSource } from '../data-sources/service.js'
 import { loadService } from '../observe/service.js'
-import { publishAlertEvent, resolveAlertInternal, ruleLabels } from './evaluator.js'
+import { resolveAlertInternal } from './evaluator.js'
 import {
   buildAlertScope,
   defaultTemplateFor,
@@ -30,6 +30,7 @@ import {
 } from './schemas.js'
 import { cancelEscalation, removeAlertSchedule, syncAlertSchedule } from './scheduling.js'
 import { createAlertRule, validateRefs } from './create.js'
+import { acknowledgeAlert, silenceAlert } from './instance-actions.js'
 import { listTransitions, recordTransitions } from './transitions.js'
 import { compareValue, extractConditionValue, loadAlert, loadRule, type AlertRow, type AlertRuleRow } from './service.js'
 
@@ -71,17 +72,6 @@ const listAlertsQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(MAX_LIMIT).default(DEFAULT_LIMIT),
   cursor: z.string().optional(),
 })
-
-/**
- * Rule labels for an alert-instance event. Correlation metadata only — a
- * deleted rule (or any read failure) must not fail the acknowledge/silence
- * itself, so it degrades to no labels.
- */
-async function labelsForAlert(workspaceId: string, ruleId: string): Promise<Record<string, unknown>> {
-  return loadRule(workspaceId, ruleId)
-    .then(ruleLabels)
-    .catch(() => ({}))
-}
 
 const serializeRule = (row: AlertRuleRow) => {
   const state = row.evalState as RuleEvalState
@@ -132,6 +122,12 @@ const serializeAlert = (row: AlertRow) => ({
 export async function alertRoutes(app: FastifyInstance): Promise<void> {
   const read: preHandlerHookHandler[] = [app.requireRole('viewer'), app.requireScope('read:alerts')]
   const write: preHandlerHookHandler[] = [app.requireRole('editor'), app.requireScope('write:alerts')]
+
+  const actorOf = (req: { workspaceId?: string | null; auth: { userId: string } | null; ip: string }) => ({
+    workspaceId: req.workspaceId!,
+    userId: req.auth!.userId,
+    ip: req.ip,
+  })
 
   const audit = (
     req: { workspaceId?: string | null; auth: { userId: string } | null; ip: string },
@@ -346,24 +342,7 @@ export async function alertRoutes(app: FastifyInstance): Promise<void> {
 
   app.post('/alerts/:id/acknowledge', { preHandler: write }, async (req) => {
     const { id } = req.params as { id: string }
-    const alert = await loadAlert(req.workspaceId!, id)
-    if (alert.status !== 'active') throw errors.conflict('invalid_transition', `Alert is already ${alert.status}`)
-    const [row] = await db
-      .update(alerts)
-      .set({ status: 'acknowledged', acknowledgedAt: new Date().toISOString(), acknowledgedBy: req.auth!.userId })
-      .where(and(eq(alerts.id, id), eq(alerts.status, 'active')))
-      .returning()
-    if (!row) throw errors.conflict('invalid_transition', 'Alert changed state concurrently')
-    await cancelEscalation(id) // §9.3: acknowledge cancels the escalation timer
-    await publishAlertEvent(
-      app.redis,
-      req.workspaceId!,
-      'acknowledged',
-      { alertId: id, ruleId: row.ruleId, severity: row.severity, by: req.auth!.userId },
-      await labelsForAlert(req.workspaceId!, row.ruleId),
-    )
-    await audit(req, 'alert.acknowledge', 'alert', id)
-    return serializeAlert(row)
+    return serializeAlert(await acknowledgeAlert(actorOf(req), app.redis, id))
   })
 
   app.post('/alerts/:id/resolve', { preHandler: write }, async (req) => {
@@ -393,25 +372,7 @@ export async function alertRoutes(app: FastifyInstance): Promise<void> {
   app.post('/alerts/:id/silence', { preHandler: write }, async (req) => {
     const { id } = req.params as { id: string }
     const body = silenceBodySchema.parse(req.body)
-    const until = new Date(body.until)
-    if (until <= new Date()) throw errors.badRequest('invalid_until', '`until` must be in the future')
-    const alert = await loadAlert(req.workspaceId!, id)
-    if (alert.status === 'resolved') throw errors.conflict('invalid_transition', 'Alert is already resolved')
-    const [row] = await db
-      .update(alerts)
-      .set({ silencedUntil: until.toISOString() })
-      .where(and(eq(alerts.id, id), eq(alerts.workspaceId, req.workspaceId!)))
-      .returning()
-    if (!row) throw errors.internal('alert update failed')
-    await publishAlertEvent(
-      app.redis,
-      req.workspaceId!,
-      'silenced',
-      { alertId: id, ruleId: row.ruleId, until: row.silencedUntil },
-      await labelsForAlert(req.workspaceId!, row.ruleId),
-    )
-    await audit(req, 'alert.silence', 'alert', id, { until: row.silencedUntil })
-    return serializeAlert(row)
+    return serializeAlert(await silenceAlert(actorOf(req), app.redis, id, body.until))
   })
 
   // §9.2: state-transition timeline + notification log. Transitions come from

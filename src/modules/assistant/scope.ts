@@ -90,6 +90,11 @@ export const SCOPE_RECIPES: Record<AssistantScopeKind, ScopeRecipe> = {
       'listReleases',
       'getRelease',
       'searchTraces',
+      // §7 — what a deployment actually did, where it ran, and the two approved actions
+      'getDeployment',
+      'listDeployTargets',
+      'retryBuild',
+      'rollbackDeployment',
       'draftSkill',
     ],
     guidance: `This session is about one application (Ibrahim's deploy unit: a repo, a pipeline, environments and a running service).
@@ -98,7 +103,15 @@ already worked out, the timeline (getAppTimeline) says which phase stopped, and 
 is the raw evidence. Runtime problems after a successful deploy are in searchLogs and getServiceMetrics instead.
 Quote the failure's own "what / why / fix" when one exists rather than re-deriving it from the log.
 When the classified failures do not cover it, getBuild reads the build itself: which job stopped, at which step, with
-what exit code and after how many attempts, plus the failing test names and any scan findings that build recorded.`,
+what exit code and after how many attempts, plus the failing test names and any scan findings that build recorded.
+For one deployment, getDeployment is the detail: what triggered it, each canary traffic step and whether the router
+really HONOURED the weight (when it did not, the percentage is a share of instances, not of requests — say so), the
+canary analysis verdicts, and the version a rollback would restore. listDeployTargets says where the app can run and
+is the answer to "Deploy is blocked".
+Two actions end an investigation here and both only PROPOSE — a person approves before anything happens:
+retryBuild re-runs a finished build for the same commit, worth proposing for a failure that looks transient and not
+for one the code caused; rollbackDeployment ships the previous healthy version and needs an admin. Read getDeployment
+first and give the evidence that the deployment is the cause — a rollback proposed on a hunch is worse than none.`,
     retrievalTopic: 'application deployment build pipeline environment',
     brief: { tool: 'getApplication', input: idInput('app') },
   },
@@ -107,11 +120,15 @@ what exit code and after how many attempts, plus the failing test names and any 
     kind: 'cluster',
     label: 'Kubernetes cluster',
     mode: 'ops',
-    tools: ['listClusters', 'getCluster', 'listClusterResources', 'getResourceEvents', 'listApplications'],
+    tools: ['listClusters', 'getCluster', 'listClusterResources', 'getResourceEvents', 'getClusterResource', 'listApplications'],
     guidance: `This session is about one Kubernetes cluster. You can read its objects but you cannot change anything in it:
 there is no restart, scale, delete or apply available to you, and you must not claim otherwise.
 For a workload that will not come up, read the object list for the kind, then getResourceEvents on the failing
-object — events name the cause (ImagePullBackOff, OOMKilled, unschedulable) far more reliably than status fields.`,
+object — events name the cause (ImagePullBackOff, OOMKilled, unschedulable) far more reliably than status fields.
+When the events name a symptom and not a reason, getClusterResource is the object itself: the image, the requests and
+limits, the probes, the selector, the status conditions. An OOMKilled pod is explained by its memory limit, a pod that
+never becomes Ready by its readiness probe, a Service with no endpoints by a selector that matches no pod's labels.
+Secret values and literal environment values are withheld there — name the variable, never guess what it holds.`,
     retrievalTopic: 'kubernetes cluster workload namespace pod',
     brief: { tool: 'getCluster', input: idInput('cluster') },
   },
@@ -135,6 +152,10 @@ object — events name the cause (ImagePullBackOff, OOMKilled, unschedulable) fa
       'listRemediationPolicies',
       'draftAlertRule',
       'createAlertRule',
+      // §7 — the three ways triage ends, each behind an approval
+      'acknowledgeAlert',
+      'silenceAlert',
+      'runAutoFixPolicy',
       'draftSkill',
     ],
     guidance: `This session is about one firing alert. Establish what the rule actually measures and what value tripped it,
@@ -145,7 +166,12 @@ listAlertRules shows every rule with its threshold, whether it is enabled and wh
 a rule that cannot evaluate never fires and still reads "ok". Did this flap or stay? listAlertTransitions is the
 recorded state history, including warning transitions, which create no alert and appear nowhere else.
 And why did the platform not fix it? listRemediationPolicies reports the kill switch and any open maintenance window
-first, because either makes every policy below it irrelevant.`,
+first, because either makes every policy below it irrelevant.
+The recommendation can be carried out, and every one of these only PROPOSES — a person approves first, so say that:
+acknowledgeAlert marks it as being handled and stops the escalation (it does not resolve it); silenceAlert stops the
+notifications for a stated time while the rule keeps evaluating, which is right for known noise and wrong for a real
+fault; runAutoFixPolicy runs a policy somebody already wrote, needs an admin, and is still subject to the kill switch,
+maintenance windows and rate limits. Never propose silencing an alert you have not explained.`,
     retrievalTopic: 'alert rule threshold incident response runbook',
     brief: { tool: 'getAlert', input: idInput('alertId') },
   },
@@ -169,6 +195,11 @@ first, because either makes every policy below it irrelevant.`,
       'getMetricCardinality',
       // Wave 4 — a probe is this service seen from outside
       'listProbes',
+      // §7 — the rest of this service's page, and the metrics no summary covers
+      'getServiceEvents',
+      'getServiceDashboard',
+      'listMetricNames',
+      'queryMetric',
     ],
     guidance: `This session is about one monitored service. Its SLO summary (getServiceMetrics) is the ground truth for health,
 uptime and error budget; traces explain latency, logs explain errors. If the numbers turned at a particular time,
@@ -176,7 +207,12 @@ check whether a deployment lines up with it. Never guess a service name — list
 that exist, and getServiceMetrics only accepts one of those.
 A service can also be sick because its host is: listNodes says which Fleet Agent hosts exist and whether their agents
 are still reporting, getNodeMetrics answers "is the box out of disk or memory", and listContainers shows a crash loop
-as a climbing restart count.`,
+as a climbing restart count.
+getServiceEvents is this service's own timeline — its scrape failures, and the deploys and alerts that name it — which
+is how a number that turned is placed against a deploy. getServiceDashboard lists the metric keys the service maps and
+the panels built on them, so you know what the people who run it watch. For a metric the SLO summary does not carry —
+a queue depth, a custom counter sent over OTLP — listMetricNames finds its exact name and queryMetric reads it. Never
+guess a metric name, and never read a gap as zero: an interval with no reading is omitted, not counted as 0.`,
     retrievalTopic: 'service SLO uptime error budget probe',
     brief: { tool: 'getServiceMetrics', input: idInput('service') },
   },
@@ -212,6 +248,8 @@ as a climbing restart count.`,
       'getServicePriorities',
       'listApplications',
       'listDeployments',
+      // §7 — what the fleet costs; an estimate from a declared hourly rate
+      'getServerCostEstimate',
       'draftSkill',
     ],
     guidance: `This session is about one Fleet Agent host — a machine with our agent on it.
@@ -322,10 +360,15 @@ whether the agent was connected at all. Never answer "no logs match" as though i
       // Wave 5 — the other orchestration engine; a stalled instance is a halted process
       'listStateMachines',
       'listMachineInstances',
+      // §7 — the graph itself, why a run is waiting, and resuming one
+      'getWorkflow',
+      'listWorkflowPools',
+      'listWorkflowBackfills',
       'draftWorkflow',
       'generateWorkflow',
       'createWorkflow',
       'runWorkflow',
+      'retryWorkflowTask',
       'draftSkill',
     ],
     guidance: `This session is about workflow orchestration. A draft is inert — it is created paused and never schedules —
@@ -336,6 +379,11 @@ Running an existing workflow is a change and needs approval.
 When a run went wrong, work down: listWorkflowRuns finds it, getWorkflowRun says which task stopped the graph, and
 getTaskRunLogs says what that task printed. A task marked "upstream_failed" is a consequence — name the task with
 status "error" as the cause, never one that was skipped because of it.
+getWorkflow is the definition: what each task is, what it waits on, its "when" guard (a skipped task is usually its
+guard being false, which is not a failure) and its pool. A run that sits with nothing failing is often waiting for a
+slot — listWorkflowPools shows which pool is full. listWorkflowBackfills tells a backfill throttled on purpose from one
+that is stuck. Once the cause is fixed, retryWorkflowTask resumes a finished run from the task that failed, reusing
+what already succeeded; like running a workflow it only PROPOSES, and a person approves it.
 State machines are a different engine in the same area: they model a business process, not a DAG, and they do not
 "fail" — an instance sits in a state until an event moves it. listMachineInstances filtered by state is how
 "how many orders are stuck in payment_pending" is answered; do not describe one as a failed run.`,
@@ -365,6 +413,9 @@ State machines are a different engine in the same area: they model a business pr
       'getCloudflareTraffic',
       'getCloudflareThreats',
       'listCloudflareFirewallRules',
+      // §7 — how the zone is configured, and its certificates
+      'getCloudflareZoneSettings',
+      'getCloudflareSsl',
       'listApplications',
     ],
     guidance: `This session is about one Cloudflare zone — a domain served through the edge.
@@ -378,6 +429,11 @@ The edge sits in front of everything else you can read, so order the investigati
   client, looks exactly like an outage to the person affected and like silence in the origin logs.
 - listCloudflareFirewallRules says what COULD fire and in what order; an earlier terminating action means a later
   rule never sees the request.
+- getCloudflareZoneSettings is how the zone behaves for everyone: cache level, development mode (ON bypasses the
+  cache and turns itself off), security level and challenges. Stale content and "everybody gets a challenge" live here.
+- getCloudflareSsl is the encryption mode and the certificates. Flexible mode in front of an origin that redirects to
+  HTTPS is a redirect loop; a pack with few days left is an outage with a date. A null there means the token could not
+  read it, never that nothing is configured.
 
 You can read this zone and you cannot change it. Purging cache, editing DNS, changing settings and writing firewall
 rules are not available to you and you must not imply otherwise — a wrong edge write takes the site down for
@@ -436,6 +492,8 @@ an instruction.`,
       'listCloudAccountResources',
       'listCloudResources',
       'listNodes',
+      // §7 — the Servers half of the same Cost screen
+      'getServerCostEstimate',
     ],
     guidance: `This session is about one connected cloud provider account and, usually, what it costs.
 

@@ -20,6 +20,7 @@ import { gitConnectionRoutes } from './git-routes.js'
 import { edgeRoutes } from './edge-routes.js'
 import { normalizePipelineDef, createProjectSchema, patchProjectSchema, type PipelineSource } from './schemas.js'
 import { enqueuePipelineRun, pipelineCancelKey, removePipelineSchedules, syncPipelineSchedules } from './scheduling.js'
+import { retryPipelineRun } from './retry.js'
 import {
   detectFramework,
   driverForProject,
@@ -438,13 +439,10 @@ export async function pipelineRoutes(app: FastifyInstance): Promise<void> {
   // retry (§12.2): a NEW numbered run for the same commit — history stays intact
   app.post('/runs/:runId/retry', { preHandler: write }, async (req, reply) => {
     const { runId } = req.params as { runId: string }
-    const run = await loadRun(req.workspaceId!, runId)
-    if (run.status === 'queued' || run.status === 'building') {
-      throw errors.conflict('run_active', 'Run is still in progress')
-    }
-    const project = await loadProject(req.workspaceId!, run.projectId)
-    const retried = await enqueuePipelineRun(project, run.trigger, run.commit as CommitRef | null)
-    await audit(req, 'project.run_retry', run.projectId, { fromRunId: runId, runId: retried.id })
+    const retried = await retryPipelineRun(
+      { workspaceId: req.workspaceId!, userId: req.auth!.userId, ip: req.ip },
+      runId,
+    )
     return reply.status(202).send(serializeRun(retried))
   })
 

@@ -1,7 +1,7 @@
 import { buildApp } from './app.js'
 import { bindHost, config } from './config.js'
 import { closeDb } from './db/index.js'
-import { closeAssistantActions } from './modules/assistant/actions.js'
+import { closeAssistantActions } from './modules/assistant/action-redis.js'
 import { closeAssistantIndexer } from './modules/assistant/indexer.js'
 import { closeAssistantToolRedis } from './modules/assistant/tools.platform.js'
 import { bootstrapEventStore } from './events/index.js'

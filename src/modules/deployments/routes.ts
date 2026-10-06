@@ -12,6 +12,7 @@ import { getMemberRole } from '../../plugins/auth.js'
 import { openStream } from '../realtime/routes.js'
 import { loadRelease } from '../pipelines/releases.js'
 import { hashScript } from './agent.js'
+import { rollbackDeployment } from './rollback.js'
 import { deployDrivers } from './drivers.js'
 import {
   createSecretGroupSchema,
@@ -32,7 +33,6 @@ import {
   type TrafficRouting,
 } from './schemas.js'
 import {
-  findRollbackCandidate,
   loadDeployment,
   loadSecretGroup,
   loadServiceDeploy,
@@ -578,30 +578,10 @@ export async function deploymentRoutes(app: FastifyInstance): Promise<void> {
   // §13.3 rollback: NEW deployment redeploying the previous healthy version, Editor+
   app.post('/deployments/:id/rollback', { preHandler: write }, async (req, reply) => {
     const { id } = req.params as { id: string }
-    const deployment = await loadDeployment(req.workspaceId!, id)
-    if (deployment.status === 'pending' || deployment.status === 'in_progress') {
-      throw errors.conflict('deployment_active', 'Deployment is still in progress')
-    }
-    const candidate = await findRollbackCandidate(deployment)
-    if (!candidate) {
-      throw errors.conflict('no_rollback_target', 'No previous healthy deployment to roll back to')
-    }
-    const service = await loadServiceDeploy(req.workspaceId!, deployment.serviceId)
-    const rollback = await triggerDeployment(service, {
-      environment: deployment.environment,
-      version: candidate.version,
-      commitSha: candidate.commitSha,
-      // §36: roll back to the previous RELEASE, not just to its version string
-      releaseId: candidate.releaseId,
-      triggeredBy: { kind: 'rollback', fromDeploymentId: deployment.id },
-      createdBy: req.auth!.userId,
-    })
-    await audit(req, 'deployment.rollback', 'deployment', rollback.id, {
-      fromDeploymentId: deployment.id,
-      serviceId: service.id,
-      environment: deployment.environment,
-      version: candidate.version,
-    })
+    const { rollback } = await rollbackDeployment(
+      { workspaceId: req.workspaceId!, userId: req.auth!.userId, ip: req.ip },
+      id,
+    )
     return reply.status(202).send(serializeDeployment(rollback))
   })
 

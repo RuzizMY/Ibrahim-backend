@@ -7,7 +7,14 @@ import { errors } from '../../lib/errors.js'
 import { commandsPendingCount, getNodePolicy, listNodeCommands } from '../infra/command-service.js'
 import { listNodeRollouts } from '../infra/rollouts.js'
 import { NODE_METRIC_KEYS, type NodeMetricKey } from '../infra/schemas.js'
-import { effectiveStatus, getNodeMetricSeries, latestNodeMetric, loadNode, type InfraNodeRow } from '../infra/service.js'
+import {
+  effectiveStatus,
+  estimateCost,
+  getNodeMetricSeries,
+  latestNodeMetric,
+  loadNode,
+  type InfraNodeRow,
+} from '../infra/service.js'
 import { RANGES, type RangeKey } from '../observe/schemas.js'
 import { loadCollectorRow, serializeCollector } from '../telemetry/collectors.js'
 import type { AssistantTool, ToolContext } from './tools.js'
@@ -574,6 +581,51 @@ const getAgentRollout: AssistantTool<z.infer<typeof getAgentRolloutInput>> = {
   cite: (_input, output) => nodeCitation((output as { node: { id: string; name: string } }).node),
 }
 
+// ---- server spend -------------------------------------------------------------------------------
+
+const getServerCostEstimateInput = z.object({ range: z.enum(RANGE_KEYS as [RangeKey, ...RangeKey[]]).optional() })
+
+const getServerCostEstimate: AssistantTool<z.infer<typeof getServerCostEstimateInput>> = {
+  name: 'getServerCostEstimate',
+  description:
+    'What the Fleet Agent hosts cost over a window: each host\'s hourly rate multiplied by the hours its agent was actually reporting, and the total. ' +
+    'This is the Servers half of the Cost screen. It is an ESTIMATE from a declared hourly rate, not a bill — for what a cloud provider charged, ' +
+    'use getCloudCost. Hosts with no hourly rate set are listed as excluded rather than counted as free.',
+  risk: 'read',
+  input: getServerCostEstimateInput,
+  parameters: objectSchema({ range: { type: 'string', enum: RANGE_KEYS, description: 'time window (default 24h)' } }),
+  async run(ctx, input) {
+    const range = input.range ?? '24h'
+    const report = await estimateCost(ctx.workspaceId, range)
+    const limit = Math.min(20, config.ASSISTANT_MAX_TOOL_RESULTS)
+    const nodes = report.nodes.slice().sort((a, b) => b.estimatedCostUsd - a.estimatedCostUsd)
+    const windowHours = RANGES[range] / 3_600_000
+    return {
+      range,
+      windowHours,
+      totalUsd: report.totalUsd,
+      pricedHosts: nodes.length,
+      nodes: nodes.slice(0, limit).map((node) => ({
+        ...node,
+        // hours the agent reported, out of the window: a host that was down for half of it
+        // cost half, by this estimate — which may not be what the provider billed
+        uptimeShare: windowHours > 0 ? Number((node.uptimeHours / windowHours).toFixed(3)) : null,
+      })),
+      ...(nodes.length > limit ? { truncated: true } : {}),
+      excludedHosts: report.excluded.length,
+      excluded: report.excluded.slice(0, limit).map((node) => ({ nodeId: node.nodeId, name: node.name, reason: node.reason })),
+      note:
+        nodes.length === 0
+          ? report.excluded.length > 0
+            ? 'No host has an hourly rate set, so there is nothing to estimate. This is "not priced", not "costs nothing" — a rate is set on the node (cloud.hourlyCostUsd).'
+            : 'There are no Fleet Agent hosts in this workspace.'
+          : 'An estimate: declared hourly rate × hours the agent was reporting. A host that is powered on with a stopped agent is under-counted, ' +
+            `and ${report.excluded.length} host${report.excluded.length === 1 ? ' has' : 's have'} no rate and ${report.excluded.length === 1 ? 'is' : 'are'} left out of the total.`,
+    }
+  },
+  cite: () => [{ kind: 'metric', label: 'Server cost', href: '/cost' }],
+}
+
 export const ASSISTANT_INFRA_TOOLS: AssistantTool<never>[] = [
   listNodes,
   getNodeMetrics,
@@ -582,4 +634,5 @@ export const ASSISTANT_INFRA_TOOLS: AssistantTool<never>[] = [
   getNodePolicyTool,
   getCollectorStatus,
   getAgentRollout,
+  getServerCostEstimate,
 ] as unknown as AssistantTool<never>[]

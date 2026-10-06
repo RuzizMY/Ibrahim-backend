@@ -1,8 +1,8 @@
-import { and, desc, eq, or } from 'drizzle-orm'
+import { and, asc, desc, eq, inArray, or, sql } from 'drizzle-orm'
 import { z } from 'zod'
 import { config } from '../../config.js'
 import { db } from '../../db/index.js'
-import { applications, deployments } from '../../db/schema.js'
+import { appDeployEvents, applications, deployments, deployTargets, servicesDeploy } from '../../db/schema.js'
 import { errors } from '../../lib/errors.js'
 import {
   listAppDeployments,
@@ -14,6 +14,7 @@ import {
   type ApplicationRow,
 } from '../applications/service.js'
 import { listFailures, serializeFailure } from '../applications/explain.js'
+import { findRollbackCandidate, loadDeployment } from '../deployments/service.js'
 import { latestAttempt, loadLogs } from '../applications/logs.js'
 import { listAppEvents, phaseOf, serializeAppEvent } from '../applications/timeline.js'
 import type { AssistantTool, ToolContext } from './tools.js'
@@ -403,6 +404,8 @@ const listDeployments: AssistantTool<z.infer<typeof listDeploymentsInput>> = {
           version: row.version,
           commitSha: row.commitSha,
           strategy: row.strategy,
+          // pipeline · manual · rollback — a run of "rollback" entries is the rollback history
+          trigger: (row.triggeredBy as { kind?: string } | null)?.kind ?? null,
           error: row.error,
           startedAt: row.startedAt,
           finishedAt: row.finishedAt,
@@ -423,6 +426,243 @@ const listDeployments: AssistantTool<z.infer<typeof listDeploymentsInput>> = {
       })),
 }
 
+// ---- one deployment -----------------------------------------------------------------------------
+
+/**
+ * `docs/AI_ASSISTANT_TOOLS.md` §7 — deployment depth: the canary, the rollback, the target.
+ *
+ * `listDeployments` says a deployment finished `unhealthy`. It cannot say what PLAN_11 R3
+ * exists to record: whether the traffic split it reports was HONOURED by the cluster or
+ * approximated by scaling replicas, what the canary analysis measured, and what a rollback
+ * would put back. Those live on the deploy timeline and in the engine's own candidate
+ * rule, and neither was reachable.
+ */
+
+const getDeploymentInput = z.object({ deploymentId: z.string().uuid() })
+
+const TRAFFIC_EVENT_TYPES = ['TrafficShifted', 'CanaryAnalysis']
+
+const getDeployment: AssistantTool<z.infer<typeof getDeploymentInput>> = {
+  name: 'getDeployment',
+  description:
+    'One deployment in full: what was shipped and to which environment, what triggered it (a pipeline, a person, or a ROLLBACK and of what), ' +
+    'the target it ran on, every canary traffic step with whether the weight was really honoured by the router or only approximated by instance count, ' +
+    'each canary analysis verdict with what it measured, the version a rollback would restore, and any rollback already made from it. ' +
+    'Use the id from listDeployments. Read this before proposing rollbackDeployment.',
+  risk: 'read',
+  input: getDeploymentInput,
+  parameters: objectSchema({ deploymentId: { type: 'string', description: 'deployment id (from listDeployments)' } }, ['deploymentId']),
+  async run(ctx, input) {
+    const row = await loadDeployment(ctx.workspaceId, input.deploymentId)
+    const finished = row.status !== 'pending' && row.status !== 'in_progress'
+    const [[service], [app], events, rolledBackBy, candidate] = await Promise.all([
+      db
+        .select()
+        .from(servicesDeploy)
+        .where(and(eq(servicesDeploy.id, row.serviceId), eq(servicesDeploy.workspaceId, ctx.workspaceId)))
+        .limit(1),
+      db
+        .select({ id: applications.id, name: applications.name })
+        .from(applications)
+        .where(and(eq(applications.serviceId, row.serviceId), eq(applications.workspaceId, ctx.workspaceId)))
+        .limit(1),
+      db
+        .select()
+        .from(appDeployEvents)
+        .where(
+          and(
+            eq(appDeployEvents.workspaceId, ctx.workspaceId),
+            eq(appDeployEvents.deploymentId, row.id),
+            inArray(appDeployEvents.type, TRAFFIC_EVENT_TYPES),
+          ),
+        )
+        .orderBy(asc(appDeployEvents.at))
+        .limit(50),
+      db
+        .select({ id: deployments.id, status: deployments.status, version: deployments.version, createdAt: deployments.createdAt })
+        .from(deployments)
+        .where(
+          and(
+            eq(deployments.workspaceId, ctx.workspaceId),
+            eq(deployments.serviceId, row.serviceId),
+            sql`${deployments.triggeredBy}->>'fromDeploymentId' = ${row.id}`,
+          ),
+        )
+        .orderBy(desc(deployments.createdAt))
+        .limit(5),
+      // the engine's own rule for "previous healthy", so what this reports is what a
+      // rollback would actually ship
+      finished ? findRollbackCandidate(row) : Promise.resolve(null),
+    ])
+    const [target] = service
+      ? await db
+          .select({ id: deployTargets.id, name: deployTargets.name, type: deployTargets.type, config: deployTargets.config })
+          .from(deployTargets)
+          .where(and(eq(deployTargets.id, service.targetId), eq(deployTargets.workspaceId, ctx.workspaceId)))
+          .limit(1)
+      : []
+
+    const shifts = events
+      .filter((event) => event.type === 'TrafficShifted')
+      .map((event) => {
+        const data = (event.data ?? {}) as { weightPct?: number; routing?: string; honored?: boolean; detail?: string }
+        return {
+          at: event.at,
+          weightPct: data.weightPct ?? null,
+          routing: data.routing ?? null,
+          // false = the router could not split traffic, so replicas were scaled instead:
+          // the percentage is then a share of INSTANCES, not of requests
+          honored: data.honored ?? null,
+          message: event.message,
+        }
+      })
+    const analyses = events
+      .filter((event) => event.type === 'CanaryAnalysis')
+      .map((event) => ({ at: event.at, status: event.status, message: event.message, data: event.data }))
+    const approximated = shifts.filter((shift) => shift.honored === false).length
+
+    return {
+      id: row.id,
+      app: app ?? null,
+      service: service ? { id: service.id, name: service.name, autoRollback: service.autoRollback } : null,
+      status: row.status,
+      environment: row.environment,
+      version: row.version,
+      commitSha: row.commitSha,
+      releaseId: row.releaseId,
+      strategy: row.strategy,
+      triggeredBy: row.triggeredBy,
+      error: row.error,
+      startedAt: row.startedAt,
+      finishedAt: row.finishedAt,
+      createdAt: row.createdAt,
+      target: target
+        ? {
+            id: target.id,
+            name: target.name,
+            type: target.type,
+            // what the last Test probed: nginx / traefik really split traffic, `replicas`
+            // approximates it, `none` cannot split at all
+            trafficRouting: (target.config as { trafficRouting?: string } | null)?.trafficRouting ?? null,
+          }
+        : null,
+      canary: service?.canary ?? null,
+      trafficShifts: shifts,
+      canaryAnalyses: analyses,
+      rollbackTarget: candidate
+        ? { deploymentId: candidate.id, version: candidate.version, commitSha: candidate.commitSha, releaseId: candidate.releaseId }
+        : null,
+      rolledBackBy,
+      note: !finished
+        ? 'This deployment is still in progress, so no rollback target is reported — a rollback is refused until it finishes.'
+        : approximated > 0
+          ? `${approximated} traffic step${approximated === 1 ? ' was' : 's were'} NOT honoured by the router: the weight was approximated by instance count, ` +
+            'so "40%" there means 2 of 5 instances, not 40% of requests. Say so rather than quoting the percentage as traffic.'
+          : !candidate
+            ? 'There is no earlier healthy deployment of this service in this environment, so there is nothing to roll back to.'
+            : 'rollbackTarget is what a rollback would ship right now. It is re-read at the moment a rollback runs.',
+    }
+  },
+  cite: (_input, output) => {
+    const out = output as { id: string; app: { id: string; name: string } | null }
+    return out.app
+      ? [{ kind: 'document' as const, label: out.app.name, href: `/apps/${out.app.id}/deployments`, resourceId: out.id }]
+      : []
+  },
+}
+
+// ---- deploy targets -----------------------------------------------------------------------------
+
+const listDeployTargetsInput = z.object({
+  type: z.enum(['kubernetes', 'ssh', 'agent', 'docker_swarm', 'vercel', 'railway']).optional(),
+  limit: limitSchema,
+})
+
+/**
+ * `config` is documented as non-secret and is still not forwarded whole: it is a jsonb an
+ * operator typed into, and a host, a namespace and a routing mode answer every question a
+ * target is asked without trusting that nobody ever pasted something else beside them.
+ */
+const TARGET_CONFIG_KEYS = [
+  'namespace',
+  'context',
+  'host',
+  'port',
+  'user',
+  'nodeId',
+  'project',
+  'projectId',
+  'team',
+  'teamId',
+  'environment',
+  'ingressClass',
+  'trafficRouting',
+  'tls',
+] as const
+
+const listDeployTargets: AssistantTool<z.infer<typeof listDeployTargetsInput>> = {
+  name: 'listDeployTargets',
+  description:
+    'Where this workspace can deploy: every deploy target with its type (kubernetes, ssh, fleet agent, docker swarm, vercel, railway), ' +
+    'which one is the workspace default, how many deploy services use it, and how it routes canary traffic — a real weighted split, ' +
+    'an approximation by instance count, or none at all. Use it for "where does this run", "why can it not canary" and "Deploy is blocked: no target". ' +
+    'Credentials are never part of a target\'s readable config.',
+  risk: 'read',
+  input: listDeployTargetsInput,
+  parameters: objectSchema({
+    type: {
+      type: 'string',
+      enum: ['kubernetes', 'ssh', 'agent', 'docker_swarm', 'vercel', 'railway'],
+      description: 'only targets of this type',
+    },
+    limit: limitField('how many targets to return (default 20)'),
+  }),
+  async run(ctx, input) {
+    const conds = [eq(deployTargets.workspaceId, ctx.workspaceId)]
+    if (input.type) conds.push(eq(deployTargets.type, input.type))
+    const rows = await db
+      .select()
+      .from(deployTargets)
+      .where(and(...conds))
+      .orderBy(desc(deployTargets.isDefault), desc(deployTargets.createdAt))
+      .limit(clampLimit(input.limit))
+    const usage = rows.length
+      ? await db
+          .select({ targetId: servicesDeploy.targetId, n: sql<number>`count(*)::int` })
+          .from(servicesDeploy)
+          .where(and(eq(servicesDeploy.workspaceId, ctx.workspaceId), inArray(servicesDeploy.targetId, rows.map((r) => r.id))))
+          .groupBy(servicesDeploy.targetId)
+      : []
+    const used = new Map(usage.map((u) => [u.targetId, u.n]))
+    return {
+      total: rows.length,
+      defaultTargetId: rows.find((row) => row.isDefault)?.id ?? null,
+      items: rows.map((row) => {
+        const cfg = (row.config ?? {}) as Record<string, unknown>
+        return {
+          id: row.id,
+          name: row.name,
+          type: row.type,
+          isDefault: row.isDefault,
+          services: used.get(row.id) ?? 0,
+          config: Object.fromEntries(TARGET_CONFIG_KEYS.filter((key) => cfg[key] !== undefined).map((key) => [key, cfg[key]])),
+          createdAt: row.createdAt,
+        }
+      }),
+      ...(rows.length === 0
+        ? {
+            note: input.type
+              ? `No ${input.type} deploy target exists.`
+              : 'This workspace has no deploy target, so no application can deploy: the first Deploy answers target_required. One is created at /apps → Settings.',
+          }
+        : !rows.some((row) => row.isDefault) && rows.length > 1
+          ? { note: 'Several targets exist and none is the default, so a new application has to be told where to run.' }
+          : {}),
+    }
+  },
+  cite: () => [{ kind: 'document', label: 'Deploy targets', href: '/apps?tab=settings' }],
+}
+
 export const ASSISTANT_APP_TOOLS: AssistantTool<never>[] = [
   listApplications,
   getApplication,
@@ -430,4 +670,6 @@ export const ASSISTANT_APP_TOOLS: AssistantTool<never>[] = [
   getAppLogs,
   getAppTimeline,
   listDeployments,
+  getDeployment,
+  listDeployTargets,
 ] as unknown as AssistantTool<never>[]

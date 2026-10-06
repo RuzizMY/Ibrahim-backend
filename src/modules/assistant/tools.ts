@@ -24,7 +24,9 @@ import { ASSISTANT_CLOUDFLARE_TOOLS } from './tools.cloudflare.js'
 import { ASSISTANT_EVENT_TOOLS } from './tools.events.js'
 import { ASSISTANT_INFRA_TOOLS } from './tools.infra.js'
 import { ASSISTANT_K8S_TOOLS } from './tools.k8s.js'
+import { ASSISTANT_LIBRARY_TOOLS } from './tools.library.js'
 import { ASSISTANT_LOADTEST_TOOLS } from './tools.loadtests.js'
+import { ASSISTANT_METRIC_TOOLS } from './tools.metrics.js'
 import { ASSISTANT_PIPELINE_TOOLS } from './tools.pipelines.js'
 import { ASSISTANT_PLATFORM_TOOLS } from './tools.platform.js'
 import { ASSISTANT_SUPPORT_TOOLS } from './tools.support.js'
@@ -40,7 +42,8 @@ import { getSummary, loadService } from '../observe/service.js'
 import type { RangeKey } from '../observe/schemas.js'
 import { listReleases as listProjectReleases, loadRelease, serializeRelease } from '../pipelines/releases.js'
 import { searchLogs as searchLogDocs } from '../telemetry/search.js'
-import { getTrace as getTraceById, searchTraces as searchTraceSummaries } from '../telemetry/traces.js'
+import { checkTimeRange } from '../telemetry/query-guard.js'
+import { getTrace as getTraceById, searchTraces as searchTraceSummaries, serviceEdges } from '../telemetry/traces.js'
 
 /**
  * PLAN_9 N3 — the read tool set.
@@ -1111,28 +1114,38 @@ const listAutoFixExecutions: AssistantTool<z.infer<typeof listAutoFixExecutionsI
 
 const getServiceGraphInput = z.object({
   status: z.enum(['healthy', 'degraded', 'critical']).optional(),
+  from: timeSchema,
+  to: timeSchema,
   limit: limitSchema,
 })
+
+/** Spans read to build the call edges — the route's own floor, so a turn stays cheap. */
+const GRAPH_SAMPLE_SIZE = 2_000
 
 const getServiceGraph: AssistantTool<z.infer<typeof getServiceGraphInput>> = {
   name: 'getServiceGraph',
   description:
-    'Return a compact workspace service graph: monitored services as nodes, active alerts as attached risk signals.',
+    'The service call graph: monitored services as nodes, the calls between services as edges (who calls whom, how often, the error rate and p95 of each call), ' +
+    'and active alerts as risk signals. Edges are read from the trace store, so they exist only between services that send traces. ' +
+    'Use it for "what does this service depend on" and "what breaks if this one is slow". For what uses a data source or dataset, use getDependencyGraph instead.',
   risk: 'read',
   input: getServiceGraphInput,
   parameters: objectSchema({
-    status: { type: 'string', enum: ['healthy', 'degraded', 'critical'], description: 'only services in this state' },
+    status: { type: 'string', enum: ['healthy', 'degraded', 'critical'], description: 'only monitored services in this state' },
+    from: { type: 'string', description: 'start of the window the call edges are read over (default "now-1h")' },
+    to: timeFields.to,
     limit: limitField('how many services to include (default 20)'),
   }),
   async run(ctx, input) {
     const conds = [eq(monitoredServices.workspaceId, ctx.workspaceId)]
     if (input.status) conds.push(eq(monitoredServices.computedStatus, input.status))
+    const limit = clampLimit(input.limit)
     const services = await db
       .select()
       .from(monitoredServices)
       .where(and(...conds))
       .orderBy(desc(monitoredServices.createdAt))
-      .limit(clampLimit(input.limit))
+      .limit(limit)
     const activeAlerts = await db
       .select({
         id: alerts.id,
@@ -1148,29 +1161,88 @@ const getServiceGraph: AssistantTool<z.infer<typeof getServiceGraphInput>> = {
       .where(and(eq(alerts.workspaceId, ctx.workspaceId), eq(alerts.status, 'active')))
       .orderBy(desc(alerts.triggeredAt))
       .limit(50)
+
+    // A tool calls the loader, not the route, so the route's range guard is applied here
+    // by hand: a window is chosen rather than omitted, and one wider than the ceiling is
+    // refused exactly as the service map would refuse it.
+    const window = { from: input.from ?? 'now-1h', ...(input.to ? { to: input.to } : {}) }
+    checkTimeRange('traces', window, 'required')
+    /**
+     * `null` is "the trace store could not be read"; an empty list is "it was read and no
+     * service called another in this window". They are different answers and a model told
+     * only "no edges" would report an isolated service where there is a dead search.
+     */
+    const graph = await serviceEdges(ctx.workspaceId, { ...window, sampleSize: GRAPH_SAMPLE_SIZE }).catch(() => null)
+
+    const monitored = new Map<string, (typeof services)[number]>()
+    for (const row of services) {
+      monitored.set(row.name.toLowerCase(), row)
+      monitored.set(row.slug.toLowerCase(), row)
+    }
+    const traced = new Map((graph?.nodes ?? []).map((node) => [node.name.toLowerCase(), node]))
+    const edges = (graph?.edges ?? [])
+      .slice()
+      .sort((a, b) => b.count - a.count)
+      .slice(0, limit * 3)
+    // a service that only ever appears in traces is still a real dependency: leaving it out
+    // would draw an edge to a node the answer never mentions
+    const inEdges = new Set(edges.flatMap((edge) => [edge.source.toLowerCase(), edge.target.toLowerCase()]))
+    const tracedOnly = [...traced.values()].filter(
+      (node) => !monitored.has(node.name.toLowerCase()) && (!input.status ? true : inEdges.has(node.name.toLowerCase())),
+    )
+
     return {
-      nodes: services.map((row) => ({
-        id: row.id,
-        kind: 'service',
-        name: row.name,
-        slug: row.slug,
-        env: row.env,
-        status: row.computedStatus,
-        team: row.team,
-        enabled: row.enabled,
-      })),
-      edges: [],
+      nodes: [
+        ...services.map((row) => {
+          const seen = traced.get(row.name.toLowerCase()) ?? traced.get(row.slug.toLowerCase())
+          return {
+            id: row.id,
+            kind: 'service',
+            name: row.name,
+            slug: row.slug,
+            env: row.env,
+            status: row.computedStatus,
+            team: row.team,
+            enabled: row.enabled,
+            monitored: true,
+            // null = this service sent no spans in the window, so it has no edges to read
+            traced: seen ? { spans: seen.spanCount, errors: seen.errorCount, p95DurationMs: seen.p95DurationMs } : null,
+          }
+        }),
+        ...tracedOnly.slice(0, limit).map((node) => ({
+          id: null,
+          kind: 'service',
+          name: node.name,
+          monitored: false,
+          traced: { spans: node.spanCount, errors: node.errorCount, p95DurationMs: node.p95DurationMs },
+        })),
+      ],
+      // source CALLS target
+      edges: graph ? edges : null,
+      edgeWindow: window,
+      sampledSpans: graph?.sampled ?? 0,
+      ...(graph?.truncated ? { edgesTruncated: true } : {}),
       signals: activeAlerts,
-      note: 'No dedicated dependency table is present, so edges are empty until topology/dependency data is added.',
+      note: !graph
+        ? 'The trace store could not be read, so the call edges are unknown — this is not evidence that services are independent.'
+        : graph.sampled === 0
+          ? 'No spans arrived in this window, so there are no call edges to draw. Services that do not send traces never appear as callers or callees.'
+          : graph.truncated
+            ? `Edges are built from the most recent ${graph.sampled} spans in the window, not all of them: a rare call may be missing, and counts are a sample.`
+            : `Edges are built from all ${graph.sampled} spans in the window. A service that sends no traces has no edges here whatever it really calls.`,
     }
   },
   cite: (_input, output) =>
-    ((output as { nodes: Array<{ id: string; name: string }> }).nodes ?? []).slice(0, 5).map((node) => ({
-      kind: 'metric' as const,
-      label: node.name,
-      href: `/observe/${node.id}`,
-      resourceId: node.id,
-    })),
+    ((output as { nodes: Array<{ id: string | null; name: string }> }).nodes ?? [])
+      // a traced-only service has no Observe page to link to
+      .filter((node): node is { id: string; name: string } => node.id !== null)
+      .slice(0, 5)
+      .map((node) => ({
+        kind: 'metric' as const,
+        label: node.name,
+        href: `/observe/${node.id}`,
+        resourceId: node.id,
+      })),
 }
 
 const listWorkflowsInput = z.object({
@@ -1269,6 +1341,8 @@ export const ASSISTANT_TOOLS: AssistantTool<never>[] = [
   ...ASSISTANT_TRIAGE_TOOLS,
   ...ASSISTANT_CLOUDFLARE_TOOLS,
   ...ASSISTANT_PLATFORM_TOOLS,
+  ...ASSISTANT_METRIC_TOOLS,
+  ...ASSISTANT_LIBRARY_TOOLS,
 ] as unknown as AssistantTool<never>[]
 
 /**

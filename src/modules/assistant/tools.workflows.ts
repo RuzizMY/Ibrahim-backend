@@ -7,6 +7,9 @@ import { workflowRuns, workflows } from '../../db/schema.js'
 import { errors } from '../../lib/errors.js'
 import { replayRealtimeChannel } from '../../realtime/hub.js'
 import { createRedis } from '../../redis.js'
+import { backfillProgress, listBackfills } from '../workflows/backfills.js'
+import { compileWorkflow } from '../workflows/compile.js'
+import { listPools, poolUsage } from '../workflows/pools.js'
 import { loadRunLogs } from '../workflows/run-observe.js'
 import {
   loadRunByIdOnly,
@@ -235,8 +238,192 @@ const getTaskRunLogs: AssistantTool<z.infer<typeof getTaskRunLogsInput>> = {
   cite: (_input, output) => runCitation({ id: (output as { runId: string }).runId }),
 }
 
+// ---- the definition ----------------------------------------------------------------------------
+
+/**
+ * `docs/AI_ASSISTANT_TOOLS.md` §7 — the DEFINITION, the pools and the backfills.
+ *
+ * The run tools above say which task failed. They cannot say what that task was meant to
+ * do, what it waits on, or why a run that looks idle is in fact waiting for a slot — all
+ * three are properties of the graph and of the workspace's pools, not of a run.
+ *
+ * A task's `run` block is returned as its KIND and the NAMES of its settings, never their
+ * values. A script task's settings are the script; an http task's are its URL and headers;
+ * a notify task's are a message template. The shape of the graph answers "what does this
+ * do and in what order", and the values are where an inline token ends up.
+ */
+
+const getWorkflowInput = z.object({ workflow: z.string().min(1).max(200) })
+
+/** A webhook trigger stores its token beside its type; everything else is schedule shape. */
+function safeTrigger(raw: unknown): Record<string, unknown> {
+  if (!raw || typeof raw !== 'object') return {}
+  const { token: _token, ...rest } = raw as Record<string, unknown>
+  return rest
+}
+
+const getWorkflow: AssistantTool<z.infer<typeof getWorkflowInput>> = {
+  name: 'getWorkflow',
+  description:
+    'The definition of one workflow: its trigger, whether it is active or paused, its concurrency and retry settings, and every task in the graph — ' +
+    'what kind of task it is, which tasks it waits on, its guard expression, its pool, where it runs, and its retry and timeout. ' +
+    'Use it to explain what a workflow does, why a task was skipped (its "when" guard), why one is waiting (its pool or its upstream), ' +
+    'and to find the task id that retryWorkflowTask needs. Task settings are listed by name only — scripts, URLs and templates are not returned.',
+  risk: 'read',
+  input: getWorkflowInput,
+  parameters: objectSchema({ workflow: { type: 'string', description: 'workflow slug or id (from listWorkflows)' } }, ['workflow']),
+  async run(ctx, input) {
+    const row = await resolveWorkflow(ctx, input.workflow)
+    // the SAME compile the engine runs, so a legacy source→transform→action row reads as
+    // the three-task graph it executes as, not as three columns the model has to interpret
+    const tasks = compileWorkflow(row)
+    const approval = row.executorApproval as { approvedBy?: string; approvedAt?: string } | null
+    return {
+      id: row.id,
+      slug: row.slug,
+      name: row.name,
+      description: row.description,
+      status: row.status,
+      trigger: safeTrigger(row.trigger),
+      maxParallelTasks: row.maxParallelTasks,
+      maxActiveRuns: row.maxActiveRuns,
+      retries: row.retries,
+      backoffSeconds: row.backoffSeconds,
+      dryRunDefault: row.dryRunDefault,
+      catchup: row.catchup,
+      // set only when the graph runs something on a host: an unapproved one does not start
+      hostExecutionApproved: approval?.approvedAt ? { at: approval.approvedAt } : null,
+      taskCount: tasks.length,
+      tasks: tasks.map((task) => {
+        const run = (task.run ?? {}) as Record<string, unknown>
+        const { kind, ...settings } = run
+        return {
+          id: task.id,
+          name: task.name,
+          kind: typeof kind === 'string' ? kind : 'unknown',
+          needs: task.needs,
+          settings: Object.keys(settings),
+          ...(task.when ? { when: task.when } : {}),
+          onFailure: task.onFailure,
+          ...(task.pool ? { pool: task.pool } : {}),
+          ...(task.executor ? { executor: (task.executor as { kind?: string }).kind ?? 'custom' } : {}),
+          ...(task.mapOver ? { fanOut: true } : {}),
+          ...(task.retries !== undefined ? { retries: task.retries } : {}),
+          ...(task.timeoutMs !== undefined ? { timeoutMs: task.timeoutMs } : {}),
+          ...(task.expectedDurationMs !== undefined ? { expectedDurationMs: task.expectedDurationMs } : {}),
+        }
+      }),
+    }
+  },
+  cite: (_input, output) => {
+    const wf = output as { id: string; name: string }
+    return [{ kind: 'document' as const, label: wf.name, href: `/workflows/${wf.id}/edit`, resourceId: wf.id }]
+  },
+}
+
+// ---- pools ------------------------------------------------------------------------------------
+
+const listWorkflowPoolsInput = z.object({})
+
+const listWorkflowPools: AssistantTool<z.infer<typeof listWorkflowPoolsInput>> = {
+  name: 'listWorkflowPools',
+  description:
+    'The concurrency pools in this workspace: each pool\'s slot count and how many slots are held right now. ' +
+    'A task that names a pool waits in "scheduled" until a slot frees, so a full pool is why a run looks stuck while nothing is failing. ' +
+    'getWorkflow shows which pool each task uses.',
+  risk: 'read',
+  input: listWorkflowPoolsInput,
+  parameters: objectSchema({}),
+  async run(ctx) {
+    const pools = await listPools(ctx.workspaceId)
+    const redis = workflowRedis()
+    const items = await Promise.all(
+      pools.map(async (pool) => {
+        // `null` when the lease store could not be read: a pool reported as empty when it
+        // is in fact unknown would send the investigation somewhere else
+        const inUse = await poolUsage(redis, ctx.workspaceId, pool.name).catch(() => null)
+        return {
+          id: pool.id,
+          name: pool.name,
+          slots: pool.slots,
+          inUse,
+          free: inUse === null ? null : Math.max(0, pool.slots - inUse),
+          full: inUse === null ? null : inUse >= pool.slots,
+          description: pool.description,
+        }
+      }),
+    )
+    const full = items.filter((pool) => pool.full).map((pool) => pool.name)
+    return {
+      total: items.length,
+      items,
+      ...(items.length === 0
+        ? { note: 'No pools are defined. A task with no pool is limited only by its workflow\'s maxParallelTasks.' }
+        : full.length > 0
+          ? { note: `Full right now: ${full.join(', ')}. Tasks naming ${full.length === 1 ? 'it' : 'one of them'} wait until a slot is released.` }
+          : {}),
+    }
+  },
+  cite: () => [{ kind: 'document', label: 'Workflow pools', href: '/workflows?tab=pools' }],
+}
+
+// ---- backfills --------------------------------------------------------------------------------
+
+const listWorkflowBackfillsInput = z.object({ workflow: z.string().min(1).max(200).optional(), limit: limitSchema })
+
+/** Each backfill costs one count query for its progress, so a turn reads a handful, not fifty. */
+const MAX_BACKFILLS = 10
+
+const listWorkflowBackfills: AssistantTool<z.infer<typeof listWorkflowBackfillsInput>> = {
+  name: 'listWorkflowBackfills',
+  description:
+    'Backfills — a workflow re-run over a range of past intervals — newest first, with the window each covers, how many of its runs are ' +
+    'pending, running, succeeded and failed, and how many it releases at once. Use it for "is the backfill done", "which intervals failed" ' +
+    'and to tell a slow backfill (throttled on purpose by maxParallel) from a stuck one.',
+  risk: 'read',
+  input: listWorkflowBackfillsInput,
+  parameters: objectSchema({
+    workflow: { type: 'string', description: 'workflow slug or id; omit for every workflow in the workspace' },
+    limit: { type: 'integer', minimum: 1, maximum: MAX_BACKFILLS, description: `how many backfills to return (default 5, at most ${MAX_BACKFILLS})` },
+  }),
+  async run(ctx, input) {
+    const workflow = input.workflow ? await resolveWorkflow(ctx, input.workflow) : null
+    const rows = await listBackfills(ctx.workspaceId, workflow?.id, Math.min(input.limit ?? 5, MAX_BACKFILLS))
+    const items = await Promise.all(
+      rows.map(async (row) => {
+        const progress = await backfillProgress(row.id)
+        return {
+          id: row.id,
+          workflowId: row.workflowId,
+          status: row.status,
+          from: row.fromTs,
+          to: row.toTs,
+          maxParallel: row.maxParallel,
+          createdAt: row.createdAt,
+          progress,
+          // pending is "not released yet", which is the throttle working — not a failure
+          settled: progress.success + progress.error + progress.skipped + progress.canceled,
+        }
+      }),
+    )
+    return {
+      ...(workflow ? { workflow: { id: workflow.id, name: workflow.name } } : {}),
+      total: items.length,
+      items,
+      ...(items.length === 0 ? { note: 'No backfills have been started. A scheduled run is not a backfill and is listed by listWorkflowRuns.' } : {}),
+    }
+  },
+  cite: (_input, output) => {
+    const wf = (output as { workflow?: { id: string; name: string } }).workflow
+    return wf ? [{ kind: 'document' as const, label: `${wf.name} — backfills`, href: `/workflows/${wf.id}/edit`, resourceId: wf.id }] : []
+  },
+}
+
 export const ASSISTANT_WORKFLOW_TOOLS: AssistantTool<never>[] = [
   listWorkflowRuns,
   getWorkflowRun,
   getTaskRunLogs,
+  getWorkflow,
+  listWorkflowPools,
+  listWorkflowBackfills,
 ] as unknown as AssistantTool<never>[]

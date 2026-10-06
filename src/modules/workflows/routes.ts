@@ -78,6 +78,7 @@ import {
   type WorkflowSource,
 } from './schemas.js'
 import { cancelKey, enqueueWorkflowRun, removeWorkflowSchedule, syncWorkflowSchedule } from './scheduling.js'
+import { retryWorkflowRun } from './retry.js'
 import {
   hashWebhookToken,
   loadRun,
@@ -1119,22 +1120,14 @@ export async function workflowRoutes(app: FastifyInstance): Promise<void> {
   /** Retry one task and everything downstream of it — a run-level retry, scoped. */
   app.post('/workflows/:id/runs/:runId/tasks/:taskId/retry', { preHandler: write }, async (req, reply) => {
     const { id, runId, taskId } = req.params as { id: string; runId: string; taskId: string }
-    const workflow = await loadWorkflow(req.workspaceId!, id)
-    const prior = await loadRun(req.workspaceId!, id, runId)
-    if (prior.status === 'queued' || prior.status === 'running') {
-      throw errors.conflict('run_active', 'Run is still active — cancel it before retrying')
-    }
-    const tasks = compileWorkflow(workflow)
-    if (!tasks.some((t) => t.id === taskId)) {
-      throw errors.badRequest('unknown_task', `workflow has no task "${taskId}"`)
-    }
-    const { runId: newRunId, status } = await enqueueWorkflowRun(app.redis, workflow, {
-      trigger: 'manual',
-      retryOfRunId: runId,
-      fromTaskId: taskId,
-    })
-    await audit(req, 'workflow.task_retry', id, { runId, newRunId, taskId })
-    return reply.status(202).send({ runId: newRunId, status, retryOfRunId: runId, fromTaskId: taskId })
+    const result = await retryWorkflowRun(
+      { workspaceId: req.workspaceId!, userId: req.auth!.userId, ip: req.ip },
+      app.redis,
+      { workflowId: id, runId, fromTaskId: taskId, auditAs: 'workflow.task_retry' },
+    )
+    return reply
+      .status(202)
+      .send({ runId: result.runId, status: result.status, retryOfRunId: runId, fromTaskId: taskId })
   })
 
   /**
@@ -1173,23 +1166,18 @@ export async function workflowRoutes(app: FastifyInstance): Promise<void> {
   app.post('/workflows/:id/runs/:runId/retry', { preHandler: write }, async (req, reply) => {
     const { id, runId } = req.params as { id: string; runId: string }
     const body = retryBodySchema.parse(req.body ?? {})
-    const workflow = await loadWorkflow(req.workspaceId!, id)
-    const prior = await loadRun(req.workspaceId!, id, runId)
-    if (prior.status === 'queued' || prior.status === 'running') {
-      throw errors.conflict('run_active', 'Run is still active — cancel it before retrying')
-    }
-    const tasks = compileWorkflow(workflow)
-    if (body.fromTaskId && !tasks.some((t) => t.id === body.fromTaskId)) {
-      throw errors.badRequest('unknown_task', `workflow has no task "${body.fromTaskId}"`)
-    }
-    const { runId: newRunId, status } = await enqueueWorkflowRun(app.redis, workflow, {
-      trigger: 'manual',
-      dryRun: body.dryRun ?? false,
-      retryOfRunId: runId,
-      fromTaskId: body.fromTaskId,
-    })
-    await audit(req, 'workflow.run_retry', id, { runId, newRunId, fromTaskId: body.fromTaskId ?? null })
-    return reply.status(202).send({ runId: newRunId, status, retryOfRunId: runId })
+    const result = await retryWorkflowRun(
+      { workspaceId: req.workspaceId!, userId: req.auth!.userId, ip: req.ip },
+      app.redis,
+      {
+        workflowId: id,
+        runId,
+        fromTaskId: body.fromTaskId,
+        dryRun: body.dryRun ?? false,
+        auditAs: 'workflow.run_retry',
+      },
+    )
+    return reply.status(202).send({ runId: result.runId, status: result.status, retryOfRunId: runId })
   })
 
   app.get('/workflows/:id/metrics', { preHandler: read }, async (req) => {

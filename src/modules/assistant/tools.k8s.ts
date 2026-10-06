@@ -4,7 +4,7 @@ import { config } from '../../config.js'
 import { db } from '../../db/index.js'
 import { k8sClusters } from '../../db/schema.js'
 import { errors } from '../../lib/errors.js'
-import { listResources, namespaceOverview, objectEvents } from '../k8s/reader.js'
+import { getResource, listResources, namespaceOverview, objectEvents } from '../k8s/reader.js'
 import { K8S_KINDS } from '../k8s/schemas.js'
 import {
   latestHealthFor,
@@ -252,9 +252,133 @@ const getResourceEvents: AssistantTool<z.infer<typeof getResourceEventsInput>> =
   cite: (_input, output) => clusterCitation((output as { cluster: { id: string; name: string } }).cluster),
 }
 
+// ---- one object, in full ----------------------------------------------------------------------
+
+/**
+ * `docs/AI_ASSISTANT_TOOLS.md` §7 — "deeper k8s object detail".
+ *
+ * The four reads above answer whether an object exists and what the cluster said about it.
+ * They cannot answer the question that follows: what is it CONFIGURED to do — which image,
+ * what limits, which probe, which selector, what the status conditions actually say.
+ *
+ * The object is shaped rather than forwarded, for two reasons that both come from what a
+ * manifest is:
+ *
+ *  - most of its bytes are bookkeeping (`managedFields`, the last-applied annotation — a
+ *    second copy of the whole object) and would spend the turn's byte budget on nothing
+ *  - `reader.ts` masks a Secret's data, and a Secret is not the only place a credential
+ *    lives: a container's literal `env` value is where one is pasted when nobody set up a
+ *    secret reference, and a ConfigMap's data is arbitrary. Names and references are kept —
+ *    "DATABASE_URL comes from secret db-creds" is the useful half — and literal values are
+ *    withheld and counted
+ */
+
+const DROPPED_ANNOTATIONS = new Set([
+  'kubectl.kubernetes.io/last-applied-configuration',
+  'deployment.kubernetes.io/revision-history',
+])
+
+type Json = Record<string, unknown>
+const isObject = (value: unknown): value is Json => typeof value === 'object' && value !== null && !Array.isArray(value)
+
+/** Env entries keep their name and where the value comes from; a literal value is replaced. */
+function shapeEnv(env: unknown, counter: { withheld: number }): unknown {
+  if (!Array.isArray(env)) return env
+  return env.map((entry) => {
+    if (!isObject(entry)) return entry
+    if (entry.valueFrom !== undefined) return { name: entry.name, valueFrom: entry.valueFrom }
+    counter.withheld += 1
+    return { name: entry.name, value: '(literal value withheld)' }
+  })
+}
+
+/** Walk the object once: drop bookkeeping, and shape every container-like `env` on the way. */
+function shapeObject(value: unknown, counter: { withheld: number }, depth = 0): unknown {
+  if (depth > 40) return null
+  if (Array.isArray(value)) return value.map((item) => shapeObject(item, counter, depth + 1))
+  if (!isObject(value)) return value
+  const out: Json = {}
+  for (const [key, child] of Object.entries(value)) {
+    if (key === 'managedFields') continue
+    if (key === 'env') {
+      out.env = shapeEnv(child, counter)
+      continue
+    }
+    if (key === 'annotations' && isObject(child)) {
+      out.annotations = Object.fromEntries(Object.entries(child).filter(([name]) => !DROPPED_ANNOTATIONS.has(name)))
+      continue
+    }
+    out[key] = shapeObject(child, counter, depth + 1)
+  }
+  return out
+}
+
+const getClusterResourceInput = z.object({
+  cluster: z.string().min(1).max(200),
+  kind: z.enum(K8S_KINDS),
+  name: z.string().min(1).max(253),
+  namespace: z.string().max(253).optional(),
+})
+
+const getClusterResource: AssistantTool<z.infer<typeof getClusterResourceInput>> = {
+  name: 'getClusterResource',
+  description:
+    'One Kubernetes object in full — its spec and its status, the way "kubectl get -o yaml" shows it: container images, resource requests and limits, ' +
+    'probes, selectors, replicas, volumes, and the status conditions with their reasons. Use it after listClusterResources named the object, ' +
+    'when the summary is not enough to say WHY (a limit too low, a probe pointing at the wrong port, a selector that matches nothing). ' +
+    'Secret values and literal environment values are never returned — names and references are.',
+  risk: 'read',
+  input: getClusterResourceInput,
+  parameters: objectSchema(
+    {
+      cluster: clusterRef,
+      kind: { type: 'string', enum: [...K8S_KINDS], description: 'resource kind, lowercase plural as kubectl spells it' },
+      name: { type: 'string', description: 'the object\'s name' },
+      namespace: { type: 'string', description: 'the object\'s namespace — required for a namespaced kind' },
+    },
+    ['cluster', 'kind', 'name'],
+  ),
+  async run(ctx, input) {
+    const row = await resolveCluster(ctx, input.cluster)
+    // the reader's own function: namespace_required, the wrapped API error and the Secret
+    // mask are all its logic, and stay its logic
+    const { summary, object } = await getResource(row, input.kind, input.name, input.namespace ?? '')
+    const counter = { withheld: 0 }
+    const shaped = shapeObject(object, counter) as Json
+    // a ConfigMap's data is arbitrary text: the keys say what it configures, the values are
+    // whatever somebody put there
+    const isConfigMap = input.kind === 'configmaps'
+    if (isConfigMap) {
+      for (const field of ['data', 'binaryData']) {
+        if (isObject(shaped[field])) {
+          const keys = Object.keys(shaped[field] as Json)
+          counter.withheld += keys.length
+          shaped[field] = Object.fromEntries(keys.map((key) => [key, '(value withheld)']))
+        }
+      }
+    }
+    return {
+      cluster: { id: row.id, name: row.name },
+      kind: input.kind,
+      summary,
+      object: shaped,
+      ...(counter.withheld > 0
+        ? {
+            note:
+              `${counter.withheld} literal value${counter.withheld === 1 ? ' was' : 's were'} withheld (${isConfigMap ? 'ConfigMap data' : 'container env'}). ` +
+              'The names are shown; the values are not, because that is where a credential ends up when it was not stored as a secret reference.',
+          }
+        : {}),
+    }
+  },
+  cite: (input, output) =>
+    clusterCitation((output as { cluster: { id: string; name: string } }).cluster, `?kind=${input.kind}`),
+}
+
 export const ASSISTANT_K8S_TOOLS: AssistantTool<never>[] = [
   listClusters,
   getCluster,
   listClusterResources,
   getResourceEvents,
+  getClusterResource,
 ] as unknown as AssistantTool<never>[]

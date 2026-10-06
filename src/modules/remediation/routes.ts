@@ -7,10 +7,9 @@ import { writeAudit } from '../../lib/audit.js'
 import { errors } from '../../lib/errors.js'
 import { DEFAULT_LIMIT, MAX_LIMIT, decodeCursor, encodeCursor, toPage } from '../../lib/pagination.js'
 import { getMemberRole } from '../../plugins/auth.js'
-import { loadNode } from '../infra/service.js'
 import { openStream } from '../realtime/routes.js'
 import { remediationChannel } from './engine.js'
-import { fanOut } from './runner.js'
+import { runPolicyNow } from './manual.js'
 import {
   createPolicySchema,
   createWindowSchema,
@@ -22,7 +21,7 @@ import {
   VERIFY_ACTIONS,
   type RemediationTarget,
 } from './schemas.js'
-import { enqueuePolicyRun, removePolicySchedule, syncPolicySchedule } from './scheduling.js'
+import { removePolicySchedule, syncPolicySchedule } from './scheduling.js'
 import {
   getSettings,
   listExecutions,
@@ -231,22 +230,11 @@ export async function remediationRoutes(app: FastifyInstance): Promise<void> {
   app.post('/remediation/policies/:id/run', { preHandler: admin }, async (req, reply) => {
     const { id } = req.params as { id: string }
     const body = runPolicyBodySchema.parse(req.body ?? {})
-    const policy = await loadPolicy(req.workspaceId!, id)
-    const trigger = { kind: 'manual', actorId: req.auth!.userId }
-
-    if (body.nodeId) {
-      const node = await loadNode(req.workspaceId!, body.nodeId)
-      const allowed = await resolveTargetNodes(req.workspaceId!, policy.target as RemediationTarget)
-      if (!allowed.some((n) => n.id === node.id)) {
-        throw errors.badRequest('node_not_targeted', "Node is not selected by this policy's target")
-      }
-      await enqueuePolicyRun({ policy, nodeId: node.id, trigger, dryRunOverride: body.dryRun })
-      await audit(req, 'remediation.policy_run', id, { nodeId: node.id, dryRun: body.dryRun ?? policy.dryRun })
-      return reply.status(202).send({ enqueued: 1 })
-    }
-
-    const enqueued = await fanOut(policy, trigger)
-    await audit(req, 'remediation.policy_run', id, { nodes: enqueued, dryRun: policy.dryRun })
+    const { enqueued } = await runPolicyNow(
+      { workspaceId: req.workspaceId!, userId: req.auth!.userId, ip: req.ip },
+      id,
+      body,
+    )
     return reply.status(202).send({ enqueued })
   })
 

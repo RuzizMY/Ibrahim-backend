@@ -3,12 +3,10 @@ import { loadCase, userName } from '../support/service.js'
 import { loadTracker } from '../trackers/registry.js'
 import { createRecord as createTrackerRecord, linkRecord as linkTrackerRecord } from '../trackers/service.js'
 import { and, eq } from 'drizzle-orm'
-import type { Redis } from 'ioredis'
 import { z } from 'zod'
 import { db } from '../../db/index.js'
 import { dataSources } from '../../db/schema.js'
 import { AppError, errors } from '../../lib/errors.js'
-import { createRedis } from '../../redis.js'
 import { enforceDashboardInvariants } from '../analytics/ai.js'
 import { CHART_TYPES, modelPanelSchema } from '../analytics/schemas.js'
 import { loadCatalog } from '../analytics/plan.js'
@@ -28,6 +26,8 @@ import { enqueueWorkflowRun } from '../workflows/scheduling.js'
 import { modelStageSchema } from '../models/schemas.js'
 import { loadModel, promoteModelStage, setModelApiEnabled } from '../models/service.js'
 import type { AssistantTool, ToolCitation, ToolContext } from './tools.js'
+import { actionRedis } from './action-redis.js'
+import { ASSISTANT_OPS_ACTION_TOOLS } from './actions.ops.js'
 import { resolveDataset } from './tools.analytics.js'
 import { createSkill } from './skills.js'
 
@@ -527,15 +527,6 @@ const runWorkflowInput = z.object({
   dryRun: z.boolean().optional(),
 })
 
-let redis: Redis | null = null
-/** Lazily opened: most turns never run a workflow, and a connection per boot is waste. */
-const actionRedis = (): Redis => (redis ??= createRedis('assistant-actions'))
-
-export const closeAssistantActions = (): void => {
-  redis?.disconnect()
-  redis = null
-}
-
 const runWorkflowTool: AssistantActionTool<z.infer<typeof runWorkflowInput>> = {
   name: 'runWorkflow',
   description:
@@ -1006,8 +997,11 @@ export const ASSISTANT_ACTION_TOOLS: AssistantActionTool<never>[] = [
   updateModelStageTool,
   createTrackerRecordTool,
   linkTrackerRecordTool,
+  ...ASSISTANT_OPS_ACTION_TOOLS,
 ] as unknown as AssistantActionTool<never>[]
 
 const ACTIONS_BY_NAME = new Map(ASSISTANT_ACTION_TOOLS.map((tool) => [tool.name, tool]))
 
 export const actionToolByName = (name: string): AssistantActionTool<never> | undefined => ACTIONS_BY_NAME.get(name)
+
+export { closeAssistantActions } from './action-redis.js'

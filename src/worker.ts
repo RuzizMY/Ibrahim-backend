@@ -8,10 +8,11 @@ import { bootstrapEventStore, emitEvent } from './events/index.js'
 import { closeAlertEvaluator, processAlertEval } from './modules/alerts/evaluator.js'
 import { processAppInstall } from './modules/apps/installer.js'
 import { processFineractStreamJob, reconcileFineractSchedulers } from './modules/apps/fineract-runner.js'
-import { closeAssistantActions } from './modules/assistant/actions.js'
+import { closeAssistantActions } from './modules/assistant/action-redis.js'
 import { closeAssistantIndexer, runIndex } from './modules/assistant/indexer.js'
 import { closeAssistantToolRedis } from './modules/assistant/tools.platform.js'
 import { runRetentionSweep } from './modules/assistant/retention.js'
+import { runReindexSweep } from './modules/assistant/reindex.js'
 import { reconcileAssistantSchedulers } from './modules/assistant/scheduling.js'
 import { processAlertNotification } from './modules/alerts/notify.js'
 import { reconcileAlertSchedulers } from './modules/alerts/scheduling.js'
@@ -228,7 +229,11 @@ if (has('assistant')) {
     createWorker(
       'assistant-jobs',
       async (job) =>
-        job.data.task === 'retention' ? runRetentionSweep() : runIndex(job.data.meta.workspaceId),
+        job.data.task === 'retention'
+          ? runRetentionSweep()
+          : job.data.task === 'reindex'
+            ? runReindexSweep()
+            : runIndex(job.data.meta.workspaceId),
       { concurrency: 1 },
     ),
   )
