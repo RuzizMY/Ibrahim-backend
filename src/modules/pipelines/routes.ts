@@ -9,6 +9,7 @@ import { errors } from '../../lib/errors.js'
 import { DEFAULT_LIMIT, MAX_LIMIT, decodeCursor, toPage } from '../../lib/pagination.js'
 import { vault } from '../../lib/vault.js'
 import { getMemberRole } from '../../plugins/auth.js'
+import { emitForProject } from '../applications/timeline.js'
 import { openStream } from '../realtime/routes.js'
 import { listArtifacts } from './artifacts.js'
 import { listScanRunsForRun, rollUpScans, serializeScanRun } from './scan.js'
@@ -433,11 +434,14 @@ export async function pipelineRoutes(app: FastifyInstance): Promise<void> {
     }
     // cooperative flag — the runner's poller kills live job containers (§12.3)
     await app.redis.set(pipelineCancelKey(runId), '1', 'EX', 3600)
+    let finishedHere = false
     if (run.status === 'queued') {
-      await db
+      const closed = await db
         .update(pipelineRuns)
         .set({ status: 'canceled', error: 'canceled while queued', finishedAt: new Date().toISOString() })
         .where(and(eq(pipelineRuns.id, runId), eq(pipelineRuns.status, 'queued')))
+        .returning({ id: pipelineRuns.id })
+      finishedHere = closed.length > 0
     }
     // A `building` run no worker holds — the worker was restarted or killed
     // mid-build — has nobody left to honour the flag, so it would stay
@@ -455,7 +459,21 @@ export async function pipelineRoutes(app: FastifyInstance): Promise<void> {
       if (closed.length > 0) {
         const slot = pipelineActiveKey(run.projectId)
         if (Number(await app.redis.get(slot)) > 0) await app.redis.decr(slot)
+        finishedHere = true
       }
+    }
+    // The application page derives "a deploy is in flight" from the timeline,
+    // and the runner writes the terminal event when IT finishes a run. A run
+    // finished here has no runner, so without this the Deploy button stays busy.
+    if (finishedHere) {
+      await emitForProject(run.projectId, {
+        runId,
+        type: 'BuildCanceled',
+        phase: 'canceled',
+        status: 'skipped',
+        message: 'Build canceled',
+        data: { runNumber: run.number },
+      }).catch(() => {})
     }
     await audit(req, 'project.run_cancel', run.projectId, { runId })
     return reply.status(202).send({ runId, canceling: true })
