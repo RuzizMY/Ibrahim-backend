@@ -2,7 +2,9 @@ import type { FastifyInstance, preHandlerHookHandler } from 'fastify'
 import { and, desc, eq, lt, ne, or } from 'drizzle-orm'
 import { z } from 'zod'
 import { db } from '../../db/index.js'
+import { appEnvironments, applications } from '../../db/schema/applications.js'
 import { deployments, deployTargets, envVars, secretGroups, servicesDeploy } from '../../db/schema/deployments.js'
+import { k8sClusters } from '../../db/schema/k8s.js'
 import { esClient } from '../../events/index.js'
 import { writeAudit } from '../../lib/audit.js'
 import { errors } from '../../lib/errors.js'
@@ -272,6 +274,33 @@ export async function deploymentRoutes(app: FastifyInstance): Promise<void> {
       throw errors.conflict('target_in_use', `Deploy target is used by service "${dependent.name}"`, {
         serviceId: dependent.id,
       })
+    }
+    // an environment names its target directly, with no service in between
+    const [env] = await db
+      .select({ id: appEnvironments.id, name: appEnvironments.name, appId: applications.id, appName: applications.name })
+      .from(appEnvironments)
+      .innerJoin(applications, eq(applications.id, appEnvironments.appId))
+      .where(and(eq(appEnvironments.targetId, id), eq(appEnvironments.workspaceId, req.workspaceId!)))
+      .limit(1)
+    if (env) {
+      throw errors.conflict(
+        'target_in_use',
+        `Deploy target is used by the ${env.name} environment of application "${env.appName}"`,
+        { appId: env.appId, environmentId: env.id },
+      )
+    }
+    // an adopted cluster has no kubeconfig of its own — it reads this target's
+    const [cluster] = await db
+      .select({ id: k8sClusters.id, name: k8sClusters.name })
+      .from(k8sClusters)
+      .where(and(eq(k8sClusters.deployTargetId, id), eq(k8sClusters.workspaceId, req.workspaceId!)))
+      .limit(1)
+    if (cluster) {
+      throw errors.conflict(
+        'target_in_use',
+        `Deploy target holds the credential for Kubernetes cluster "${cluster.name}". Remove the cluster first.`,
+        { clusterId: cluster.id },
+      )
     }
     await vault.removeAll('deployment', id)
     await db.delete(deployTargets).where(and(eq(deployTargets.id, id), eq(deployTargets.workspaceId, req.workspaceId!)))
