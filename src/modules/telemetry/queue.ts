@@ -47,8 +47,11 @@ export async function enqueueTelemetry(
         // restart, and the backoff is what stops a retry storm from being the outage
         attempts: 6,
         backoff: { type: 'exponential', delay: 2_000 },
-        removeOnComplete: 1_000,
-        removeOnFail: 5_000,
+        // a job here CARRIES its documents (up to TELEMETRY_BATCH_MAX_DOCS of
+        // them), so a kept job is megabytes, not a status row: a written batch is
+        // dropped at once, and only a handful of failures stay to be looked at
+        removeOnComplete: true,
+        removeOnFail: { age: 24 * 3600, count: 50 },
       },
     })
   }

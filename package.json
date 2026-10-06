@@ -19,7 +19,8 @@
     "db:generate": "drizzle-kit generate",
     "db:migrate": "drizzle-kit migrate",
     "agent:release": "tsx --tsconfig tsconfig.runtime.json scripts/agent-release.ts",
-    "vault:rotate": "tsx --tsconfig tsconfig.runtime.json scripts/vault-rotate.ts"
+    "vault:rotate": "tsx --tsconfig tsconfig.runtime.json scripts/vault-rotate.ts",
+    "queue:clean": "tsx --tsconfig tsconfig.runtime.json scripts/queue-clean.ts"
   },
   "dependencies": {
     "@aws-sdk/client-auto-scaling": "^3.1080.0",

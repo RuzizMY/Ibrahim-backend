@@ -6,6 +6,19 @@ import type { QueueName, QueuePayloads } from './types.js'
 let connection: Redis | null = null
 const queues = new Map<QueueName, Queue>()
 
+/**
+ * How long a finished job stays in Redis. BullMQ's own default is FOREVER, for
+ * completed and failed alike — and the schedulers here (scrapes, alert
+ * evaluation, sweeps) finish a job every few seconds, so without a bound the
+ * keyspace only ever grows until Redis refuses writes and every queue stalls.
+ * Nothing reads a finished job back: run state lives in Postgres. A job that
+ * passes its own `removeOn*` still wins over these.
+ */
+const FINISHED_JOB_RETENTION = {
+  removeOnComplete: { age: 3600, count: 1_000 },
+  removeOnFail: { age: 7 * 24 * 3600, count: 1_000 },
+}
+
 function getConnection(): Redis {
   if (!connection) connection = createRedis('bullmq')
   return connection
@@ -14,7 +27,7 @@ function getConnection(): Redis {
 export function getQueue<N extends QueueName>(name: N): Queue<QueuePayloads[N]> {
   let q = queues.get(name)
   if (!q) {
-    q = new Queue(name, { connection: getConnection() })
+    q = new Queue(name, { connection: getConnection(), defaultJobOptions: FINISHED_JOB_RETENTION })
     queues.set(name, q)
   }
   return q as Queue<QueuePayloads[N]>
