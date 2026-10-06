@@ -19,7 +19,14 @@ import { loadStaticIndex, staticAssetBaseUrl } from './staticassets.js'
 import { gitConnectionRoutes } from './git-routes.js'
 import { edgeRoutes } from './edge-routes.js'
 import { normalizePipelineDef, createProjectSchema, patchProjectSchema, type PipelineSource } from './schemas.js'
-import { enqueuePipelineRun, pipelineCancelKey, removePipelineSchedules, syncPipelineSchedules } from './scheduling.js'
+import {
+  enqueuePipelineRun,
+  pipelineActiveKey,
+  pipelineAliveKey,
+  pipelineCancelKey,
+  removePipelineSchedules,
+  syncPipelineSchedules,
+} from './scheduling.js'
 import { retryPipelineRun } from './retry.js'
 import {
   detectFramework,
@@ -431,6 +438,24 @@ export async function pipelineRoutes(app: FastifyInstance): Promise<void> {
         .update(pipelineRuns)
         .set({ status: 'canceled', error: 'canceled while queued', finishedAt: new Date().toISOString() })
         .where(and(eq(pipelineRuns.id, runId), eq(pipelineRuns.status, 'queued')))
+    }
+    // A `building` run no worker holds — the worker was restarted or killed
+    // mid-build — has nobody left to honour the flag, so it would stay
+    // `building` forever. Finish it here, and give its concurrency slot back.
+    if (run.status === 'building' && (await app.redis.exists(pipelineAliveKey(runId))) === 0) {
+      const closed = await db
+        .update(pipelineRuns)
+        .set({
+          status: 'canceled',
+          error: 'canceled — the worker running this build had stopped',
+          finishedAt: new Date().toISOString(),
+        })
+        .where(and(eq(pipelineRuns.id, runId), eq(pipelineRuns.status, 'building')))
+        .returning({ id: pipelineRuns.id })
+      if (closed.length > 0) {
+        const slot = pipelineActiveKey(run.projectId)
+        if (Number(await app.redis.get(slot)) > 0) await app.redis.decr(slot)
+      }
     }
     await audit(req, 'project.run_cancel', run.projectId, { runId })
     return reply.status(202).send({ runId, canceling: true })

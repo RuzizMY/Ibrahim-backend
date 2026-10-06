@@ -11,6 +11,13 @@ const log = pino({ name: 'pipeline-scheduler', level: config.LOG_LEVEL })
 
 /** Cooperative cancel flag — checked between steps, kills the job container. */
 export const pipelineCancelKey = (runId: string) => `pl:cancel:${runId}`
+/**
+ * "A worker is running this build right now" — refreshed while the run is in a
+ * worker's hands and left to expire when it is not. A worker that was killed
+ * mid-build leaves a `building` row behind that nothing will ever finish; this
+ * is how cancel tells that row from a live one.
+ */
+export const pipelineAliveKey = (runId: string) => `pl:alive:${runId}`
 /** Per-project running-run counter — the §12.3 concurrency semaphore. */
 export const pipelineActiveKey = (projectId: string) => `pl:active:${projectId}`
 

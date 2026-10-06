@@ -1,4 +1,4 @@
-import { Writable, type Readable } from 'node:stream'
+import { Transform, Writable, type Readable } from 'node:stream'
 import { createGunzip } from 'node:zlib'
 import { pipeline as pump } from 'node:stream/promises'
 import type Docker from 'dockerode'
@@ -38,7 +38,7 @@ import {
   type PipelineJob,
   type PipelineStep,
 } from './schemas.js'
-import { pipelineActiveKey, pipelineCancelKey, requeuePipelineRun } from './scheduling.js'
+import { pipelineActiveKey, pipelineAliveKey, pipelineCancelKey, requeuePipelineRun } from './scheduling.js'
 import {
   createRun,
   driverForProject,
@@ -336,6 +336,11 @@ async function executeRun(data: QueuePayloads['pipeline-jobs']): Promise<void> {
       for (const container of containers.values()) void container.kill().catch(() => {})
     })
   }, 1000)
+  // liveness: what lets cancel finish a run whose worker died (see pipelineAliveKey)
+  const aliveKey = pipelineAliveKey(run.id)
+  const markAlive = () => void r.set(aliveKey, '1', 'EX', 60).catch(() => {})
+  markAlive()
+  const alivePoller = setInterval(markAlive, 15_000)
 
   // secrets injected as env + masked in every log line (§22.7); secret groups
   // (§13.4, plan 10) merge underneath — project-level secrets win on key clash
@@ -586,6 +591,8 @@ async function executeRun(data: QueuePayloads['pipeline-jobs']): Promise<void> {
     }
   } finally {
     clearInterval(cancelPoller)
+    clearInterval(alivePoller)
+    await r.del(aliveKey).catch(() => {})
     for (const container of containers.values()) {
       void container.remove({ force: true }).catch(() => {})
     }
@@ -994,6 +1001,12 @@ async function runStepAttempt(
   }
 }
 
+/**
+ * How long a docker build may move no context bytes, or hold a delivered
+ * context without a word, before it is called dead rather than slow.
+ */
+const BUILD_CONTEXT_STALL_MS = 5 * 60_000
+
 /** Returns false on nonzero exit. */
 async function runStep(
   ctx: JobContext,
@@ -1072,13 +1085,89 @@ async function runStep(
       })) as unknown as Readable
       // getArchive roots entries at the folder's own name ("workspace/", "backend/")
       const context = stripTarPrefix(workspace)
-      const stream = await docker().buildImage(context as never, {
-        t: tag,
-        dockerfile: typeof w.dockerfile === 'string' ? w.dockerfile : 'Dockerfile',
+      // The daemon says nothing until it holds the WHOLE context, and the context
+      // is the checkout as the build left it (node_modules included) crossing the
+      // link to the Docker host. Unmetered, a slow transfer and a dead one are the
+      // same silent log line — and since this step runs on the host, killing the
+      // job container (what cancel and the job timeout do) never ended it.
+      let sentBytes = 0
+      let lastByteAt = Date.now()
+      let contextSent = false
+      let daemonAnswered = false
+      const sentMb = () => `${(sentBytes / 1_048_576).toFixed(1)} MB`
+      const meter = new Transform({
+        transform(chunk: Buffer, _encoding, done) {
+          sentBytes += chunk.length
+          lastByteAt = Date.now()
+          done(null, chunk)
+        },
+        flush(done) {
+          contextSent = true
+          logger.write(jobDef.id, stepId, 'system', `build context sent (${sentMb()}) — waiting for the Docker host`)
+          done()
+        },
       })
-      await followDockerStream(stream, (event) => {
-        if (event.stream?.trim()) logger.write(jobDef.id, stepId, 'stdout', event.stream.trim())
+      workspace.on('error', (err) => meter.destroy(err))
+      context.on('error', (err) => meter.destroy(err))
+      context.pipe(meter)
+
+      const abort = new AbortController()
+      const buildStartedAt = Date.now()
+      let stopReason: string | null = null
+      let rejectStopped: (err: Error) => void = () => {}
+      const stopped = new Promise<never>((_, reject) => {
+        rejectStopped = reject
       })
+      stopped.catch(() => {})
+      const stop = (reason: string) => {
+        if (stopReason) return
+        stopReason = reason
+        abort.abort()
+        meter.destroy()
+        rejectStopped(new Error(reason))
+      }
+      const watch = setInterval(() => {
+        if (!daemonAnswered) {
+          if (!contextSent) logger.write(jobDef.id, stepId, 'system', `sending build context… ${sentMb()}`)
+          const quietMs = Date.now() - lastByteAt
+          if (quietMs > BUILD_CONTEXT_STALL_MS) {
+            return stop(
+              contextSent
+                ? `the Docker host accepted the build context (${sentMb()}) and then said nothing for ${Math.round(quietMs / 1000)}s`
+                : `build context stalled at ${sentMb()} — no data reached the Docker host for ${Math.round(quietMs / 1000)}s`,
+            )
+          }
+        }
+        if (Date.now() - buildStartedAt > config.PIPELINE_JOB_TIMEOUT_MS) {
+          return stop(`docker build stopped — past the job timeout (${config.PIPELINE_JOB_TIMEOUT_MS}ms)`)
+        }
+        void ctx.isCanceled().then((canceled) => {
+          if (canceled) stop('docker build stopped — the run was canceled')
+        })
+      }, 10_000)
+      try {
+        const stream = await Promise.race([
+          docker().buildImage(meter as never, {
+            t: tag,
+            dockerfile: typeof w.dockerfile === 'string' ? w.dockerfile : 'Dockerfile',
+            abortSignal: abort.signal,
+          }),
+          stopped,
+        ])
+        await Promise.race([
+          followDockerStream(stream, (event) => {
+            daemonAnswered = true
+            if (event.stream?.trim()) logger.write(jobDef.id, stepId, 'stdout', event.stream.trim())
+          }),
+          stopped,
+        ])
+      } catch (err) {
+        if (!stopReason) throw err
+        logger.write(jobDef.id, stepId, 'stderr', stopReason)
+        return false
+      } finally {
+        clearInterval(watch)
+      }
       // a built-but-unpushed tag is still the best reference we have; a push
       // below will overwrite it with one another machine can actually pull
       ctx.images.ref = tag
