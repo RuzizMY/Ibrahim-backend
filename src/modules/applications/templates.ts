@@ -180,10 +180,118 @@ export function nodeMajor(version?: string | null): string {
  */
 export function repairNodeBaseImage(run: string): string {
   if (!run.includes('IBRAHIM_EOF')) return run
-  return run.replace(/^FROM node:(.+)-slim$/m, (line, tag: string) =>
+  const based = run.replace(/^FROM node:(.+)-slim$/m, (line, tag: string) =>
     /^\d+$/.test(tag) ? line : `FROM node:${nodeMajor(tag)}-slim`,
   )
+  // a definition stored before the guard existed, or with an earlier version of it
+  if (!/^FROM node:\d+-slim$/m.test(based) || based.includes(NATIVE_GUARD)) return based
+  const bare = based
+    .replace(`${LEGACY_PRISMA_OPENSSL}\n`, '')
+    .replace(new RegExp(`^${GUARD_MARK}.*\\n(?:RUN .*\\n)*`, 'm'), '')
+  return bare.replace(/^EXPOSE /m, `${NATIVE_GUARD}\nEXPOSE `)
 }
+
+/**
+ * docs/NATIVE_RUNTIME_GUARDRAILS.md — `node_modules` arrives from the build job
+ * (`node:<n>-bookworm`) and is copied into `node:<n>-slim`, so anything native in
+ * it was built for an image this one is not. Two steps, both inside the FINAL
+ * image, because that is the only place the answer is true:
+ *
+ *  1. the system libraries a detected package needs. Only Prisma has one on a
+ *     Debian slim image: with no libssl at all it cannot tell which OpenSSL it
+ *     is on, assumes 1.1 and fails every query looking for an engine nobody
+ *     generated. `ca-certificates` rides along because its engine verifies a
+ *     TLS database against the system store, not Node's bundled one.
+ *  2. a load test. Each native package the application DEPENDS on is loaded the
+ *     way the application will load it, and a failure fails the image build —
+ *     before a release exists, so before any traffic could move.
+ *
+ * Only `dependencies` are tested: a devDependency that cannot load here is a
+ * test tool nobody runs in production, and failing a build over it would be a
+ * guard that costs more than it protects. A package that is absent is skipped
+ * for the same reason — this is about what cannot LOAD, not what is installed.
+ */
+const GUARD_MARK = '# ibrahim native-runtime guard'
+
+const LEGACY_PRISMA_OPENSSL =
+  'RUN if [ -d node_modules/@prisma/client ] || [ -d /app/node_modules/@prisma/client ]; then ' +
+  'apt-get update && apt-get install -y --no-install-recommends openssl && rm -rf /var/lib/apt/lists/*; fi'
+
+const NATIVE_SYSTEM_LIBS =
+  'RUN if [ -d node_modules/@prisma/client ] || [ -d /app/node_modules/@prisma/client ]; then ' +
+  'apt-get update && apt-get install -y --no-install-recommends openssl ca-certificates && ' +
+  'rm -rf /var/lib/apt/lists/*; fi'
+
+/** What `require()` failing usually means, per package — printed beside the error. */
+const NATIVE_PACKAGES: Record<string, string> = {
+  sharp: 'installed for another platform or libc; reinstall it in the build job without --ignore-scripts',
+  canvas: 'built from source against cairo/pango, which this image does not have; needs a Dockerfile of your own',
+  '@napi-rs/canvas': 'the prebuilt binary for this platform was not installed',
+  bcrypt: 'compiled for another Node version or platform; keep one Node version for build and runtime',
+  argon2: 'compiled for another Node version or platform; keep one Node version for build and runtime',
+  sqlite3: 'compiled for another Node version or platform; keep one Node version for build and runtime',
+  'better-sqlite3': 'compiled for another Node version or platform; keep one Node version for build and runtime',
+  'pg-native': 'needs libpq in the image; use pg without pg-native or a Dockerfile of your own',
+  odbc: 'needs unixODBC and a driver in the image; needs a Dockerfile of your own',
+}
+
+/**
+ * A browser needs dozens of shared libraries a slim image does not carry, and
+ * the browser itself lives in the build job's home directory, which is never
+ * copied. Named, not failed: `puppeteer-core` against a remote browser is a
+ * working application, and nothing here can tell the two apart.
+ */
+const BROWSER_PACKAGES = ['playwright', 'playwright-core', '@playwright/test', 'puppeteer', 'puppeteer-core']
+
+/**
+ * The load test, as one line of JavaScript for `node -e "…"`. It sits inside a
+ * double-quoted shell string inside a Dockerfile inside a heredoc, so it is
+ * written with none of `"`, `$`, backtick, backslash or a newline — the test
+ * holds it to that.
+ *
+ * Prisma is the one package `require()` proves nothing about: the query engine
+ * is opened on the first query. So the engine files are opened directly, and
+ * one loading is a pass — a client generated for several targets carries
+ * engines that are SUPPOSED not to load here.
+ */
+const NATIVE_CHECK_JS = [
+  `const fs=require('fs'),path=require('path');`,
+  `let pkg={};try{pkg=JSON.parse(fs.readFileSync('package.json','utf8'))}catch(e){}`,
+  `const deps=Object.assign({},pkg.optionalDependencies,pkg.dependencies);`,
+  `const hints=${JSON.stringify(NATIVE_PACKAGES).replace(/"/g, "'")};`,
+  `const browsers=${JSON.stringify(BROWSER_PACKAGES).replace(/"/g, "'")};`,
+  `const line=(e)=>String((e&&e.message)||e).split(String.fromCharCode(10)).map((l)=>l.trim()).filter(Boolean)[0]||'unknown error';`,
+  `const bad=[];`,
+  `const from=(n,dirs)=>{try{return require.resolve(n,{paths:dirs})}catch(e){return null}};`,
+  `const found=(n)=>from(n,[process.cwd()]);`,
+  `for(const n of Object.keys(hints)){if(!deps[n]||!found(n))continue;`,
+  `try{require(found(n))}catch(e){bad.push([n,line(e),hints[n]])}}`,
+  `if(deps['@prisma/client']&&found('@prisma/client')){`,
+  `const near=[path.dirname(found('@prisma/client')),process.cwd()];`,
+  `const hit=from('.prisma/client/package.json',near)||from('.prisma/client/default',near);`,
+  `const dir=hit?path.dirname(hit):null;`,
+  `const engines=dir?fs.readdirSync(dir).filter((f)=>f.includes('query_engine')&&f.endsWith('.node')):[];`,
+  `const errs=[];let ok=engines.length===0;`,
+  `for(const f of engines){try{process.dlopen({exports:{}},path.join(dir,f));ok=true}catch(e){errs.push(f+': '+line(e))}}`,
+  `if(!ok)bad.push(['@prisma/client',errs.join('; '),`,
+  `'no generated query engine can load in this image. Add the matching target to binaryTargets in schema.prisma `,
+  `(debian-openssl-3.0.x here); binaryTargets alone is not enough when the system library is missing'])}`,
+  `for(const n of browsers){if(deps[n])console.log('native-runtime guard: '+n+' is a dependency. `,
+  `This image carries no browser and none of the libraries one needs; launching one here will fail.')}`,
+  `if(bad.length){console.error('Deployment image cannot load native packages the application depends on.');`,
+  `console.error('Runtime image: node '+process.version+' '+process.platform+'-'+process.arch);`,
+  `for(const b of bad){console.error('');console.error('Package: '+b[0]);console.error('Problem: '+b[1]);console.error('Likely cause: '+b[2])}`,
+  `console.error('');console.error('The build stops here so this image never receives traffic. `,
+  `To build the image your own way, commit a Dockerfile.');process.exit(1)}`,
+  `process.exit(0)`,
+]
+  .join('')
+
+export const NATIVE_GUARD = [
+  `${GUARD_MARK} v1 (docs/NATIVE_RUNTIME_GUARDRAILS.md)`,
+  NATIVE_SYSTEM_LIBS,
+  `RUN node -e "${NATIVE_CHECK_JS}"`,
+].join('\n')
 
 export function generateDockerfile(
   language: string | null,
@@ -217,7 +325,9 @@ export function generateDockerfile(
       return ['FROM nginx:alpine', `COPY ${sub || '.'} /usr/share/nginx/html`, 'EXPOSE 80'].join('\n')
     default: {
       const major = nodeMajor(nodeVersion)
-      return [`FROM node:${major}-slim`, 'WORKDIR /app', ...copy, `EXPOSE ${port}`, `CMD ${start}`].join('\n')
+      return [`FROM node:${major}-slim`, 'WORKDIR /app', ...copy, NATIVE_GUARD, `EXPOSE ${port}`, `CMD ${start}`].join(
+        '\n',
+      )
     }
   }
 }
@@ -227,7 +337,9 @@ export function runnerImageFor(language: string | null, nodeVersion?: string | n
   if (language === 'python') return 'python-3.12'
   if (language === 'node' || language === null) {
     const major = nodeMajor(nodeVersion)
-    return ['18', '20', '22'].includes(major) ? `node-${major}` : 'node-20'
+    // a native addon is compiled for the Node that installed it, so the job
+    // must run the major the image will; an alias where one exists, else the image
+    return ['18', '20', '22'].includes(major) ? `node-${major}` : `node:${major}-bookworm`
   }
   return 'ubuntu-latest'
 }

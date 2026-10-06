@@ -481,5 +481,14 @@ describe('node base image from a version range', () => {
     expect(repairNodeBaseImage(fine)).toBe(fine)
     // somebody's own script is not ours to rewrite
     expect(repairNodeBaseImage('echo "FROM node:>=18-slim"')).toBe('echo "FROM node:>=18-slim"')
+
+    // a Prisma client copied into a slim image needs libssl to pick its engine
+    const generated = generateDockerfile('node', {}, '20')
+    expect(generated).toContain('install -y --no-install-recommends openssl')
+    const stored = "cat > Dockerfile <<'IBRAHIM_EOF'\nFROM node:20-slim\nWORKDIR /app\nCOPY . .\nEXPOSE 3000\nCMD npm start\nIBRAHIM_EOF"
+    const repaired = repairNodeBaseImage(stored)
+    expect(repaired).toBe(`cat > Dockerfile <<'IBRAHIM_EOF'\n${generated}\nIBRAHIM_EOF`)
+    expect(repairNodeBaseImage(repaired)).toBe(repaired)
+    expect(generateDockerfile('python', {}, null)).not.toContain('openssl')
   })
 })
