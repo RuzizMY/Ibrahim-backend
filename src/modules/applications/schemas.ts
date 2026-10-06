@@ -387,7 +387,8 @@ export const createDomainSchema = z
     domain: z.string().min(3).max(253),
     environmentId: z.string().uuid().optional(),
     /** `manual` prints the record; `cloudflare` publishes it through a cloud account */
-    provider: z.enum(APP_DOMAIN_PROVIDERS).default('manual'),
+    /** `auto` = the server looks up which connected account holds the zone, else prints the record */
+    provider: z.enum([...APP_DOMAIN_PROVIDERS, 'auto']).default('manual'),
     cloudAccountId: z.string().uuid().nullable().optional(),
   })
   .refine((v) => v.provider !== 'cloudflare' || !!v.cloudAccountId, {

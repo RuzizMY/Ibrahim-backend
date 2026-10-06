@@ -31,7 +31,7 @@ import {
 } from './registry.js'
 import { detectRepo } from './detect.js'
 import { proposePipeline, recommendTemplate } from './generate.js'
-import { addDomain, listDomains, loadDomain, removeDomain, verifyDomain } from './domains.js'
+import { addDomain, detectDnsProvider, listDomains, loadDomain, removeDomain, verifyDomain } from './domains.js'
 import {
   assertAppWritable,
   assertEnvironmentConfirmed,
@@ -1102,6 +1102,17 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
   })
 
   /**
+   * Which connected DNS provider holds a hostname — what the form says before
+   * anything is added. Reads only.
+   */
+  app.get('/applications/:id/domains/detect', { preHandler: read }, async (req) => {
+    const { id } = req.params as { id: string }
+    const { domain } = z.object({ domain: z.string().min(3).max(253) }).parse(req.query ?? {})
+    await loadApplication(req.workspaceId!, id)
+    return detectDnsProvider(req.workspaceId!, domain)
+  })
+
+  /**
    * Add a hostname. Routes it (Service + Ingress), publishes the DNS record when
    * the workspace connected a provider, and hands it to the check loop — the
    * request never blocks on DNS propagation.
@@ -1113,12 +1124,18 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
     assertAppWritable(row)
     const environment = await resolveEnvironment(req.workspaceId!, row.id, body.environmentId)
 
+    // `auto` is resolved here, so what is stored is always what was done
+    const dns =
+      body.provider === 'auto'
+        ? await detectDnsProvider(req.workspaceId!, body.domain)
+        : { provider: body.provider, cloudAccountId: body.cloudAccountId ?? null }
+
     const result = await addDomain({
       app: row,
       environment,
       domain: body.domain,
-      provider: body.provider,
-      cloudAccountId: body.cloudAccountId ?? null,
+      provider: dns.provider,
+      cloudAccountId: dns.cloudAccountId,
       actorId: req.auth!.userId,
     })
     await audit(req, 'application.domain_add', id, {

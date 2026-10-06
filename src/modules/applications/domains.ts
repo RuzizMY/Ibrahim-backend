@@ -15,7 +15,12 @@ import { config } from '../../config.js'
 import { AppError, errors } from '../../lib/errors.js'
 import { vault } from '../../lib/vault.js'
 import { cfFetch, invalidateAccountCache } from '../cloudflare/client.js'
-import { resolveCloudflareAccount, zoneForHostname, type CloudflareAccountRef } from '../cloudflare/service.js'
+import {
+  listCloudflareAccounts,
+  resolveCloudflareAccount,
+  zoneForHostname,
+  type CloudflareAccountRef,
+} from '../cloudflare/service.js'
 import { kubeClientFor } from '../deployments/drivers.js'
 import { routingFor } from '../deployments/routing-config.js'
 import type { TargetSecrets } from '../deployments/schemas.js'
@@ -242,6 +247,18 @@ export function ingressManifest(ctx: AppDeployContext, hosts: string[], serviceN
  * target. Called with the FULL host list, never a delta: an Ingress rewritten
  * from one host would silently drop the others.
  */
+/**
+ * Where DNS should point. A stated address on the target wins: a load balancer
+ * made outside the cluster is invisible to it, so the Ingress would report
+ * nothing, or a node's private address. Otherwise the Ingress's own status.
+ */
+function entryAddressOf(ctx: AppDeployContext, ingress: V1Ingress | null | undefined): string {
+  const stated = routingFor(ctx.target.config).entryAddress
+  if (stated) return stated
+  const lb = ingress?.status?.loadBalancer?.ingress?.[0]
+  return lb?.hostname ?? lb?.ip ?? ''
+}
+
 export async function ensureRouting(ctx: AppDeployContext, hosts: string[]): Promise<RoutingResult> {
   if (ctx.target.type !== 'kubernetes') {
     return {
@@ -270,7 +287,6 @@ export async function ensureRouting(ctx: AppDeployContext, hosts: string[]): Pro
     })
   }
 
-  const lb = ingress.status?.loadBalancer?.ingress?.[0]
   return {
     kind: 'ingress',
     namespace: ctx.namespace,
@@ -278,7 +294,7 @@ export async function ensureRouting(ctx: AppDeployContext, hosts: string[]): Pro
     service: serviceName,
     port: ctx.port,
     // an IP takes a moment to be assigned; the check job reads it again later
-    address: lb?.hostname ?? lb?.ip ?? '',
+    address: entryAddressOf(ctx, ingress),
     tlsSecret: tlsSecretFor(ctx.deploymentName),
   }
 }
@@ -322,8 +338,7 @@ async function syncRouting(ctx: AppDeployContext, hosts: string[]): Promise<{ ad
       const result = await ensureRouting(ctx, hosts)
       return { address: result.address, error: result.error ?? null }
     }
-    const lb = ingress?.status?.loadBalancer?.ingress?.[0]
-    return { address: lb?.hostname ?? lb?.ip ?? '', error: null }
+    return { address: entryAddressOf(ctx, ingress), error: null }
   } catch (err) {
     return { address: '', error: k8sMessage(err) }
   }
@@ -502,6 +517,41 @@ export async function readCertificate(ctx: AppDeployContext): Promise<Certificat
   }
 }
 
+// ---- which provider holds this name ------------------------------------------------------------
+
+export interface DnsDetection {
+  /** `cloudflare` only when a connected account really has a zone covering the name */
+  provider: DomainExtRow['provider']
+  cloudAccountId: string | null
+  accountName: string | null
+  zone: string | null
+  /** connected accounts that could not be asked — "not found" must not hide "could not look" */
+  unreadable: Array<{ name: string; reason: string }>
+}
+
+/**
+ * Find the connected Cloudflare account whose zone covers a hostname, so nobody
+ * has to answer "manual or Cloudflare, and which account" for a fact the server
+ * can look up. The longest matching zone wins across accounts.
+ */
+export async function detectDnsProvider(workspaceId: string, input: string): Promise<DnsDetection> {
+  const domain = normalizeDomain(input)
+  assertValidDomain(domain)
+  const none: DnsDetection = { provider: 'manual', cloudAccountId: null, accountName: null, zone: null, unreadable: [] }
+  let best: { account: { id: string; name: string }; zone: string } | null = null
+  for (const account of await listCloudflareAccounts(workspaceId)) {
+    try {
+      const ref = await resolveCloudflareAccount(workspaceId, account.id)
+      const zone = await zoneForHostname(ref, domain)
+      if (zone && (!best || zone.name.length > best.zone.length)) best = { account, zone: zone.name }
+    } catch (err) {
+      none.unreadable.push({ name: account.name, reason: (err as Error).message })
+    }
+  }
+  if (!best) return none
+  return { ...none, provider: 'cloudflare', cloudAccountId: best.account.id, accountName: best.account.name, zone: best.zone }
+}
+
 // ---- mutations ---------------------------------------------------------------------------------
 
 export interface AddDomainInput {
@@ -620,6 +670,19 @@ export async function verifyDomain(app: ApplicationRow, domainId: string): Promi
     }
   }
 
+  // the record could not be published when the domain was added (no address
+  // yet, or the provider refused), or the address has moved since: publish it
+  // now, so "add it for me" does not quietly depend on timing
+  let published: { zoneId: string; recordId: string } | null = null
+  let publishError: string | null = null
+  if (ext.provider === 'cloudflare' && ext.cloudAccountId && target && (!ext.recordId || target !== ext.target)) {
+    try {
+      published = await publishCloudflareRecord(app.workspaceId, ext.cloudAccountId, recordFor(row.domain, target))
+    } catch (err) {
+      publishError = (err as Error).message
+    }
+  }
+
   const check = await checkDns(row.domain, target)
   // a domain that resolved once and stopped is an error, not a fresh "pending"
   const status: DomainRow['status'] = check.ok ? 'active' : row.status === 'active' ? 'error' : 'pending'
@@ -640,6 +703,7 @@ export async function verifyDomain(app: ApplicationRow, domainId: string): Promi
     .set({
       target,
       routing,
+      ...(published ? { zoneId: published.zoneId, recordId: published.recordId } : {}),
       acmeState: cert.state,
       certExpiresAt: cert.expiresAt,
       lastCheckAt: new Date().toISOString(),
@@ -649,7 +713,9 @@ export async function verifyDomain(app: ApplicationRow, domainId: string): Promi
         ? `The route could not be written to the cluster: ${routingError}`
         : check.ok
           ? (cert.message ?? null)
-          : check.message,
+          : publishError
+            ? `The DNS record could not be published: ${publishError}`
+            : check.message,
       attempts: check.ok ? 0 : ext.attempts + 1,
     })
     .where(eq(appDomainsExt.id, ext.id))

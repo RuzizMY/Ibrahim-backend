@@ -618,6 +618,7 @@ export async function k8sRoutes(app: FastifyInstance): Promise<void> {
       targetId: saved.targetId,
       ingressClass: saved.routing.ingressClass,
       tlsMode: saved.routing.tlsMode,
+      entryAddress: saved.routing.entryAddress,
     })
     return saved
   })

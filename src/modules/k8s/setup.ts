@@ -27,7 +27,7 @@ import { apisFor, type ClusterApis, type ClusterRow } from './client.js'
 export const K8S_OLDEST_SUPPORTED_MINOR = 33
 
 export type CheckStatus = 'ok' | 'warn' | 'fail' | 'unknown'
-export type FixId = 'namespace' | 'traefik' | 'https' | 'pull-secret'
+export type FixId = 'namespace' | 'traefik' | 'https' | 'pull-secret' | 'entry'
 export type CheckId =
   | 'api'
   | 'nodes'
@@ -557,35 +557,67 @@ export function deriveChecks(f: SetupFacts): SetupCheck[] {
     // ---- entry point
     if (controller && controller.podsReady > 0) {
       const lb = controller.services.find((s) => s.type === 'LoadBalancer')
-      if (lb && !lb.externalAddress) {
+      const stated = f.routing.entryAddress
+      const services = controller.services.map((s) => `${s.name} is ${s.type}`).join(', ') || 'no Service'
+      // the address is stored on the deploy target, so there has to be one
+      const entryFix = (label: string) => ({
+        fix: {
+          id: 'entry' as const,
+          label,
+          available: !!f.target,
+          ...(f.target ? {} : { unavailableReason: 'No deploy target uses this cluster yet' }),
+        },
+      })
+      if (stated) {
+        // somebody said where the front door is — that outranks what the cluster can see
+        checks.push({
+          id: 'entry',
+          title: 'Entry point',
+          status: 'ok',
+          detail: `App domains point at ${stated}, set here. Controller: ${services}.${
+            lb?.externalAddress && lb.externalAddress !== stated
+              ? ` The cluster's own load balancer reports ${lb.externalAddress}, which is not used.`
+              : ''
+          } That it forwards ports 80 and 443 to this cluster cannot be checked from here.`,
+          ...entryFix('Change'),
+        })
+      } else if (lb && !lb.externalAddress) {
         checks.push({
           id: 'entry',
           title: 'Entry point',
           status: 'warn',
           detail: `Service ${lb.name} is a LoadBalancer whose external address is still pending — nothing in this cluster provisions one`,
           manual: [
+            'If you made a load balancer yourself (AWS console), enter its address with Set address',
             'On a cloud VM: attach an Elastic/reserved IP to the server and reinstall the controller with host ports',
-            'On AWS: create a Network Load Balancer forwarding 80/443 to the nodes, or install the AWS Load Balancer Controller',
+            'On AWS: install the AWS Load Balancer Controller or the cloud controller, with an IAM role on the nodes — the cluster then creates one itself',
             'Do not install MetalLB on AWS — its L2 mode does not work inside a VPC',
           ],
+          ...entryFix('Set address'),
         })
       } else if (lb?.externalAddress) {
-        checks.push({ id: 'entry', title: 'Entry point', status: 'ok', detail: `Load balancer at ${lb.externalAddress}` })
+        checks.push({
+          id: 'entry',
+          title: 'Entry point',
+          status: 'ok',
+          detail: `Load balancer at ${lb.externalAddress}, created by the cluster (${lb.name} is LoadBalancer)`,
+          ...entryFix('Change'),
+        })
       } else if (controller.usesHostPort) {
         checks.push({
           id: 'entry',
           title: 'Entry point',
           status: 'ok',
-          detail: 'The controller listens on ports 80 and 443 of its servers. Those ports must be open to the internet in your firewall or security group — that cannot be checked from here.',
+          detail: `The controller listens on ports 80 and 443 of its servers (${services}). Those ports must be open to the internet in your firewall or security group — that cannot be checked from here. If a load balancer sits in front, set its address so app domains point at it.`,
+          ...entryFix('Set address'),
         })
       } else {
         checks.push({
           id: 'entry',
           title: 'Entry point',
           status: 'warn',
-          detail: `The controller has no LoadBalancer Service and no host ports, so nothing outside the cluster can reach it (${controller.services
-            .map((s) => `${s.name}: ${s.type}`)
-            .join(', ') || 'no Service'})`,
+          detail: `The controller has no LoadBalancer Service and no host ports (${services}), so app domains have no address to point at. If a load balancer forwards to its node ports, set that address.`,
+          ...entryFix('Set address'),
         })
       }
     }
@@ -766,7 +798,13 @@ export interface ClusterSetup {
   /** what the Traefik form offers */
   nodes: NodeChoice[]
   ingressClasses: IngressClassFact[]
-  controller: { kind: ControllerFact['kind']; namespace: string } | null
+  controller: {
+    kind: ControllerFact['kind']
+    namespace: string
+    /** how the controller is reachable — what the entry-point dialog shows before it changes anything */
+    usesHostPort: boolean
+    services: ControllerFact['services']
+  } | null
   certManagerInstalled: boolean
 }
 
@@ -786,7 +824,12 @@ export function setupFromFacts(facts: SetupFacts): ClusterSetup {
     ingressClasses: facts.ingressClasses.ok ? facts.ingressClasses.value : [],
     controller:
       facts.controller.ok && facts.controller.value
-        ? { kind: facts.controller.value.kind, namespace: facts.controller.value.namespace }
+        ? {
+            kind: facts.controller.value.kind,
+            namespace: facts.controller.value.namespace,
+            usesHostPort: facts.controller.value.usesHostPort,
+            services: facts.controller.value.services,
+          }
         : null,
     certManagerInstalled: facts.certManager.ok ? facts.certManager.value.crd : false,
   }

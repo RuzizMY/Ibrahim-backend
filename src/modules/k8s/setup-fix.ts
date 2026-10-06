@@ -1,4 +1,5 @@
 import { and, eq } from 'drizzle-orm'
+import { stringify } from 'yaml'
 import { z } from 'zod'
 import { db } from '../../db/index.js'
 import { deployTargets } from '../../db/schema/deployments.js'
@@ -22,7 +23,8 @@ import {
 } from './addons.js'
 import { runApply, type ApplyAuthz, type ApplyResult } from './apply.js'
 import { kubeConfigFor, type ClusterRow } from './client.js'
-import { createRepo, listRepos, normalizeRepoUrl } from './helm.js'
+import { mergeValues } from './blueprints.js'
+import { createRepo, latestRecords, listRepos, normalizeRepoUrl, type ChartSource } from './helm.js'
 import type { OperationActor } from './ops.js'
 import { assertOperationAllowed } from './rbac.js'
 import { gatherFacts } from './setup.js'
@@ -51,6 +53,8 @@ export const setupFixSchema = z.discriminatedUnion('fix', [
     address: z.string().max(64).optional(),
   }),
   z.object({ fix: z.literal('cert-manager') }),
+  /** switch the controller's Service to a cloud load balancer the cluster creates itself */
+  z.object({ fix: z.literal('entry-loadbalancer') }),
   z.object({
     fix: z.literal('cluster-issuer'),
     email: z.string().min(3).max(320),
@@ -68,6 +72,8 @@ export type SetupFixInput = z.infer<typeof setupFixSchema>
 
 export const setupRoutingSchema = z.object({
   ingressClass: z.string().max(253).optional(),
+  /** the public address app domains point at; '' goes back to what the cluster reports */
+  entryAddress: z.string().max(253).optional(),
   tls: z
     .object({ mode: z.enum(TLS_MODES), clusterIssuer: z.string().max(253).optional() })
     .optional(),
@@ -86,6 +92,16 @@ export type FixPlan =
       releaseName: string
       namespace: string
       createNamespace: boolean
+      values: string
+      warnings: string[]
+    }
+  | {
+      /** an upgrade of a release that is already there, prefilled — reviewed in the §9 dialog like any other */
+      kind: 'helm-upgrade'
+      title: string
+      releaseName: string
+      namespace: string
+      source: ChartSource | null
       values: string
       warnings: string[]
     }
@@ -181,6 +197,42 @@ export async function planFix(cluster: ClusterRow, ctx: FixContext, input: Setup
       return helmPlan(ADDONS.traefik, await ensureRepo(ctx, ADDONS.traefik), plan)
     }
 
+    case 'entry-loadbalancer': {
+      assertAdmin(ctx, "Changing the ingress controller's Service")
+      if (!facts.controller.ok) throw errors.badRequest('setup_unreadable', `The ingress controller could not be read: ${facts.controller.error}`)
+      const controller = facts.controller.value
+      if (!controller) throw errors.conflict('ingress_missing', 'Install an ingress controller first')
+      if (controller.kind !== 'traefik') {
+        throw errors.conflict('entry_unsupported', `This cluster runs ${controller.kind}. Change its Service from the Helm tab, or state the load balancer address instead.`)
+      }
+      const release = (await latestRecords(cluster, controller.namespace)).find((r) => r.chart.metadata.name === 'traefik')
+      if (!release) {
+        // k3s ships Traefik through its own HelmChart object, which leaves no release record we can upgrade
+        throw errors.conflict(
+          'entry_not_helm',
+          `Traefik in ${controller.namespace} was not installed as a Helm release this platform can read (k3s ships its own), so it cannot be upgraded from here. State the load balancer address instead.`,
+        )
+      }
+      return {
+        kind: 'helm-upgrade',
+        title: 'Let the cluster create a load balancer',
+        releaseName: release.name,
+        namespace: release.namespace,
+        source: release.ibrahim?.source ?? null,
+        values: stringify(loadBalancerValues(release.config)),
+        warnings: [
+          'This only works where something in the cluster creates load balancers: built in on EKS, GKE, AKS and DigitalOcean. On servers you run yourself on EC2 it needs the AWS cloud controller or the AWS Load Balancer Controller, with an IAM role on the NODES — never a key given to this platform. Without one the address stays pending.',
+          'Your cloud bills for the load balancer it creates.',
+          ...(controller.usesHostPort
+            ? ['The controller stops listening on ports 80 and 443 of the servers themselves. Domains pointing at a server address stop answering until their DNS moves to the load balancer — records this platform published through Cloudflare move by themselves on the next check.']
+            : []),
+          ...(facts.routing.entryAddress
+            ? [`App domains currently point at ${facts.routing.entryAddress}, which was set by hand. Clear it afterwards (Set address → use what the cluster reports), or they keep pointing there.`]
+            : []),
+        ],
+      }
+    }
+
     case 'cert-manager': {
       assertAdmin(ctx, 'Installing cert-manager')
       return helmPlan(ADDONS['cert-manager'], await ensureRepo(ctx, ADDONS['cert-manager']), certManagerValues())
@@ -235,6 +287,30 @@ export async function planFix(cluster: ClusterRow, ctx: FixContext, input: Setup
     }
   }
 }
+/**
+ * The release's own values with the Service turned into a LoadBalancer. A MERGE:
+ * which servers Traefik runs on, its resources and anything else somebody set
+ * survive. What is removed is exactly what contradicts the new shape — the host
+ * ports, and the fixed address Traefik was told to publish instead of the
+ * Service's.
+ */
+export function loadBalancerValues(live: Record<string, unknown>): Record<string, unknown> {
+  const merged = mergeValues(structuredClone(live), {
+    service: { type: 'LoadBalancer' },
+    providers: { kubernetesIngress: { publishedService: { enabled: true } } },
+  })
+  const ports = merged.ports as Record<string, Record<string, unknown> | undefined> | undefined
+  for (const entry of ['web', 'websecure']) {
+    if (ports?.[entry] && 'hostPort' in ports[entry]!) delete ports[entry]!.hostPort
+  }
+  if (Array.isArray(merged.additionalArguments)) {
+    merged.additionalArguments = merged.additionalArguments.filter(
+      (arg) => !(typeof arg === 'string' && arg.toLowerCase().startsWith('--providers.kubernetesingress.ingressendpoint')),
+    )
+    if ((merged.additionalArguments as unknown[]).length === 0) delete merged.additionalArguments
+  }
+  return merged
+}
 
 /**
  * Write the routing answers onto the linked target — a MERGE, so the namespace,
@@ -260,6 +336,11 @@ export async function saveRouting(
   if (input.ingressClass !== undefined) {
     if (input.ingressClass) config.ingressClass = input.ingressClass
     else delete config.ingressClass
+  }
+  if (input.entryAddress !== undefined) {
+    const address = input.entryAddress.trim().toLowerCase().replace(/\.$/, '')
+    if (address) config.entryAddress = address
+    else delete config.entryAddress
   }
   if (input.tls) {
     config.tls =

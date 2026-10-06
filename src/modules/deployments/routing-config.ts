@@ -20,6 +20,12 @@ export interface TargetRouting {
   tlsMode: TlsMode
   /** set only for `acme` */
   clusterIssuer: string
+  /**
+   * The public address DNS records point at, when somebody stated it: a load
+   * balancer made outside the cluster, or a fixed IP. Blank = read it off the
+   * Ingress, which is right whenever the cluster knows its own front door.
+   */
+  entryAddress: string
   /** where each answer came from — the setup checklist prints it */
   source: { ingressClass: 'target' | 'env' | 'none'; tls: 'target' | 'env' | 'none' }
 }
@@ -35,6 +41,8 @@ export function routingFor(targetConfig: unknown): TargetRouting {
   const ingressClass = ownClass || envClass
   const classSource = ownClass ? 'target' : envClass ? 'env' : 'none'
 
+  const entryAddress = str(cfg.entryAddress).toLowerCase().replace(/\.$/, '')
+
   const tls = (cfg.tls as { mode?: unknown; clusterIssuer?: unknown } | null | undefined) ?? null
   const envIssuer = config.APP_ACME_CLUSTER_ISSUER.trim()
   if (tls && typeof tls.mode === 'string' && (TLS_MODES as readonly string[]).includes(tls.mode)) {
@@ -44,6 +52,7 @@ export function routingFor(targetConfig: unknown): TargetRouting {
     const clusterIssuer = mode === 'acme' ? str(tls.clusterIssuer) || envIssuer : ''
     return {
       ingressClass,
+      entryAddress,
       tlsMode: mode === 'acme' && !clusterIssuer ? 'none' : mode,
       clusterIssuer,
       source: { ingressClass: classSource, tls: 'target' },
@@ -52,6 +61,7 @@ export function routingFor(targetConfig: unknown): TargetRouting {
   // no per-target answer: today's behaviour — ACME when the env issuer is set
   return {
     ingressClass,
+    entryAddress,
     tlsMode: envIssuer ? 'acme' : 'none',
     clusterIssuer: envIssuer,
     source: { ingressClass: classSource, tls: envIssuer ? 'env' : 'none' },
@@ -59,7 +69,21 @@ export function routingFor(targetConfig: unknown): TargetRouting {
 }
 
 /** Shape check for the two keys, on create and patch of a kubernetes target. */
+const IPV4_RE = /^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}$/
+const HOSTNAME_RE = /^(?=.{1,253}$)([a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/
+
+/** An IPv4 address or a hostname — never a URL, a port or a path, which no DNS record can hold. */
+export const isEntryAddress = (value: string): boolean => IPV4_RE.test(value) || HOSTNAME_RE.test(value.toLowerCase())
+
 export function validateRoutingConfig(cfg: Record<string, unknown>): void {
+  if (cfg.entryAddress !== undefined && cfg.entryAddress !== '') {
+    if (typeof cfg.entryAddress !== 'string' || !isEntryAddress(cfg.entryAddress.trim().replace(/\.$/, ''))) {
+      throw errors.badRequest(
+        'entry_address_invalid',
+        'The public address must be an IP address or a hostname, without http:// or a port',
+      )
+    }
+  }
   if (cfg.ingressClass !== undefined && cfg.ingressClass !== '') {
     if (typeof cfg.ingressClass !== 'string' || !DNS_LABEL_RE.test(cfg.ingressClass)) {
       throw errors.badRequest('ingress_class_invalid', 'config.ingressClass must be an IngressClass name')
