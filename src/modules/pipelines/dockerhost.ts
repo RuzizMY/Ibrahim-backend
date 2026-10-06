@@ -114,7 +114,17 @@ export function stripTarPrefix(source: Readable): Readable {
       stream.on('end', next)
       return
     }
-    const entry = pack.entry({ ...header, name: stripped }, next)
+    // A HARD link names its target by archive path, so the target carries the
+    // same prefix and has to lose it too — otherwise the reader is told to link
+    // to `workspace/…`, which no longer exists (esbuild hard-links its binary,
+    // so any node_modules with it broke the build context). A symlink's target
+    // is relative to the link itself and is left exactly as written.
+    const prefix = `${header.name.split('/')[0]}/`
+    const linkname =
+      header.type === 'link' && header.linkname?.startsWith(prefix)
+        ? header.linkname.slice(prefix.length)
+        : header.linkname
+    const entry = pack.entry({ ...header, name: stripped, linkname }, next)
     stream.pipe(entry)
   })
   extract.on('finish', () => pack.finalize())
