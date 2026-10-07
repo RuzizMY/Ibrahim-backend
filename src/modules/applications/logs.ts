@@ -200,24 +200,27 @@ export async function latestAttempt(app: {
   serviceId: string | null
   projectId: string | null
 }): Promise<{ deploymentId: string | null; runId: string | null }> {
-  if (app.serviceId) {
-    const [row] = await db
-      .select({ id: deployments.id })
-      .from(deployments)
-      .where(and(eq(deployments.serviceId, app.serviceId), eq(deployments.workspaceId, app.workspaceId)))
-      .orderBy(desc(deployments.createdAt))
-      .limit(1)
-    if (row) return { deploymentId: row.id, runId: null }
-  }
-  if (app.projectId) {
-    const [row] = await db
-      .select({ id: pipelineRuns.id })
-      .from(pipelineRuns)
-      .where(and(eq(pipelineRuns.projectId, app.projectId), eq(pipelineRuns.workspaceId, app.workspaceId)))
-      .orderBy(desc(pipelineRuns.createdAt))
-      .limit(1)
-    if (row) return { deploymentId: null, runId: row.id }
-  }
+  // Whichever is NEWER. A build that fails makes no deployment, so preferring
+  // the deployment would show the last successful deploy's log on the page
+  // somebody opened to read why the build after it broke.
+  const [deployment] = app.serviceId
+    ? await db
+        .select({ id: deployments.id, createdAt: deployments.createdAt })
+        .from(deployments)
+        .where(and(eq(deployments.serviceId, app.serviceId), eq(deployments.workspaceId, app.workspaceId)))
+        .orderBy(desc(deployments.createdAt))
+        .limit(1)
+    : []
+  const [run] = app.projectId
+    ? await db
+        .select({ id: pipelineRuns.id, createdAt: pipelineRuns.createdAt })
+        .from(pipelineRuns)
+        .where(and(eq(pipelineRuns.projectId, app.projectId), eq(pipelineRuns.workspaceId, app.workspaceId)))
+        .orderBy(desc(pipelineRuns.createdAt))
+        .limit(1)
+    : []
+  if (run && (!deployment || run.createdAt > deployment.createdAt)) return { deploymentId: null, runId: run.id }
+  if (deployment) return { deploymentId: deployment.id, runId: null }
   return { deploymentId: null, runId: null }
 }
 
