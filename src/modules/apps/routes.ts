@@ -1,8 +1,8 @@
-import type { FastifyInstance, preHandlerHookHandler } from 'fastify'
+import type { FastifyInstance, FastifyRequest, preHandlerHookHandler } from 'fastify'
 import { and, desc, eq, inArray, lt, or } from 'drizzle-orm'
 import { z } from 'zod'
 import { db } from '../../db/index.js'
-import { appInstalls } from '../../db/schema/apps.js'
+import { appInstalls, appStackInstalls } from '../../db/schema/apps.js'
 import { dataSources } from '../../db/schema/data-sources.js'
 import { writeAudit } from '../../lib/audit.js'
 import { errors } from '../../lib/errors.js'
@@ -24,6 +24,27 @@ import {
   seedInstallCollection,
   seedInstallEndpoints,
 } from './endpoints.js'
+import {
+  deployStack,
+  listStackInstalls,
+  loadStackInstall,
+  refreshStackInstall,
+  removeStack,
+  serializeStackInstall,
+  stackActionSchema,
+  stackDeploySchema,
+  stackRemoveSchema,
+} from './stack-deploy.js'
+import {
+  STACK_TARGETS,
+  getStack,
+  listStacks,
+  parseStackOptions,
+  serializeStack,
+  stackK8sManualBundle,
+  stackManualBundle,
+} from './stacks.js'
+import type { WorkspaceRole } from '../k8s/rbac.js'
 import { catalogDdlQuerySchema, installSchema, installsQuerySchema, uninstallSchema } from './schemas.js'
 import {
   createInstall,
@@ -318,5 +339,169 @@ export async function appsRoutes(app: FastifyInstance): Promise<void> {
   app.get('/apps/fineract/health', { preHandler: read }, async (req) => {
     const { dataSourceId } = z.object({ dataSourceId: z.string().uuid() }).parse(req.query)
     return probeFineract(req.workspaceId!, dataSourceId)
+  })
+
+  // ---- container stacks (stacks.ts) ---------------------------------------------------
+  // Compose bundles of software somebody else wrote — Debezium + Kafka, PostgreSQL,
+  // Redis — installed on a host that has Docker and nothing else.
+
+  /**
+   * A stack reaches a machine through somebody else's module, and carries that
+   * module's scope: `infra` for a fleet node's run-script, `k8s` for a cluster.
+   * Reading a cluster is a read; asking a node anything is a command, so that
+   * side is always a write.
+   */
+  const requireTargetScope = async (
+    req: FastifyRequest,
+    target: 'docker' | 'kubernetes',
+    access: 'read' | 'write' = 'write',
+  ): Promise<void> => {
+    const scope = target === 'kubernetes' ? `${access}:k8s` : 'write:infra'
+    // the same check a preHandler would run; it throws, and the error handler answers
+    await (app.requireScope(scope) as unknown as (req: FastifyRequest) => Promise<void>)(req)
+  }
+
+  app.get('/apps/stacks', { preHandler: read }, async () => ({ stacks: listStacks().map(serializeStack) }))
+
+  /**
+   * Manual option: the same files the automated install writes, for copy-paste.
+   * `target` picks which — a compose bundle, or a manifest for a cluster — and
+   * the stack's options ride the query string beside it.
+   */
+  app.get('/apps/stacks/:stackId/manual', { preHandler: read }, async (req) => {
+    const { stackId } = req.params as { stackId: string }
+    const { target, ...options } = z
+      .object({ target: z.enum(STACK_TARGETS).default('docker') })
+      .passthrough()
+      .parse(req.query)
+    const stack = getStack(stackId)
+    const values = parseStackOptions(stack, options, target)
+    return target === 'kubernetes' ? stackK8sManualBundle(stack, values) : stackManualBundle(stack, values)
+  })
+
+  /**
+   * Automated option. `clusterId` installs on a registered cluster through the
+   * Helm and apply engines (their role bindings and audit apply); `nodeId`
+   * writes a compose bundle on a fleet node through the agent's `run-script`
+   * (dual control applies per node policy). Either way images are still being
+   * pulled when this returns — poll the install's `/refresh`.
+   *
+   * One route, two scopes: the target decides which is needed, and it is checked
+   * here because a preHandler cannot read the body's meaning.
+   */
+  app.post('/apps/stacks/:stackId/deploy', { preHandler: write }, async (req, reply) => {
+    const { stackId } = req.params as { stackId: string }
+    const input = stackDeploySchema.parse(req.body)
+    await requireTargetScope(req, input.clusterId ? 'kubernetes' : 'docker')
+    const result = await deployStack({
+      redis: app.redis,
+      workspaceId: req.workspaceId!,
+      userId: req.auth!.userId,
+      role: (req.memberRole ?? 'viewer') as WorkspaceRole,
+      ip: req.ip,
+      stackId,
+      input,
+    })
+    await writeAudit({
+      workspaceId: req.workspaceId!,
+      actorId: req.auth!.userId,
+      action: 'stack.deploy',
+      resourceType: 'stack_install',
+      resourceId: result.install.id,
+      // options carry no secret: generated passwords are never among them
+      metadata: {
+        stackId,
+        target: result.install.target,
+        nodeId: input.nodeId ?? null,
+        clusterId: input.clusterId ?? null,
+        name: result.install.name,
+        commandId: result.commandId,
+        options: result.install.options,
+      },
+      ip: req.ip,
+    })
+    return reply.status(202).send({
+      install: serializeStackInstall(result.install),
+      commandId: result.commandId,
+      secrets: result.secrets,
+      warnings: result.warnings,
+      nextSteps: input.clusterId ? (getStack(stackId).kubernetes?.nextSteps ?? []) : getStack(stackId).nextSteps,
+    })
+  })
+
+  app.get('/apps/stacks/installs', { preHandler: read }, async (req) => ({
+    items: (await listStackInstalls(req.workspaceId!)).map(serializeStackInstall),
+  }))
+
+  app.get('/apps/stacks/installs/:id', { preHandler: read }, async (req) => {
+    const { id } = req.params as { id: string }
+    return serializeStackInstall(await loadStackInstall(req.workspaceId!, id))
+  })
+
+  /**
+   * Ask the host what compose is running and store the answer. A POST, not a
+   * GET: it issues a command to a machine and writes a row.
+   */
+  app.post('/apps/stacks/installs/:id/refresh', { preHandler: write }, async (req) => {
+    const { id } = req.params as { id: string }
+    const body = stackActionSchema.parse(req.body ?? {})
+    const install = await loadStackInstall(req.workspaceId!, id)
+    await requireTargetScope(req, install.target === 'kubernetes' ? 'kubernetes' : 'docker', 'read')
+    const fresh = await refreshStackInstall({
+      redis: app.redis,
+      workspaceId: req.workspaceId!,
+      userId: req.auth!.userId,
+      ip: req.ip,
+      install,
+      approvedBy: body.approvedBy,
+    })
+    return serializeStackInstall(fresh)
+  })
+
+  /**
+   * Stop the stack and remove its directory. Volumes — the data — are kept
+   * unless `removeVolumes` says otherwise. The record is deleted only once the
+   * host confirms, or with `forget` when the host can no longer be asked.
+   */
+  app.delete('/apps/stacks/installs/:id', { preHandler: admin }, async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const body = stackRemoveSchema.parse(req.body ?? {})
+    const install = await loadStackInstall(req.workspaceId!, id)
+    await requireTargetScope(req, install.target === 'kubernetes' ? 'kubernetes' : 'docker')
+    let commandId: string | null = null
+    if (body.forget) {
+      await db.delete(appStackInstalls).where(eq(appStackInstalls.id, install.id))
+    } else {
+      const removed = await removeStack({
+        redis: app.redis,
+        workspaceId: req.workspaceId!,
+        userId: req.auth!.userId,
+        role: (req.memberRole ?? 'viewer') as WorkspaceRole,
+        ip: req.ip,
+        install,
+        removeVolumes: body.removeVolumes,
+        approvedBy: body.approvedBy,
+      })
+      commandId = removed.commandId
+    }
+    await writeAudit({
+      workspaceId: req.workspaceId!,
+      actorId: req.auth!.userId,
+      action: 'stack.remove',
+      resourceType: 'stack_install',
+      resourceId: install.id,
+      metadata: {
+        stackId: install.stackId,
+        target: install.target,
+        nodeId: install.nodeId,
+        clusterId: install.clusterId,
+        name: install.name,
+        commandId,
+        removeVolumes: body.removeVolumes,
+        forget: body.forget,
+      },
+      ip: req.ip,
+    })
+    return reply.status(200).send({ removed: true, commandId })
   })
 }

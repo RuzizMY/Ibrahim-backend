@@ -1,5 +1,5 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest, preHandlerHookHandler } from 'fastify'
-import { eq } from 'drizzle-orm'
+import { count, eq } from 'drizzle-orm'
 import { v7 as newId } from 'uuid'
 import { config } from '../../config.js'
 import { db } from '../../db/index.js'
@@ -8,6 +8,7 @@ import { writeAudit } from '../../lib/audit.js'
 import { errors } from '../../lib/errors.js'
 import { getMemberRole } from '../../plugins/auth.js'
 import { K8S_ALERT_CHECKS } from '../alerts/schemas.js'
+import { installK8sAlertPack } from './alert-pack.js'
 import { openStream } from '../realtime/routes.js'
 import { editableManifest, runApply } from './apply.js'
 import { execWsUrl, storeExecSession } from './exec.js'
@@ -268,8 +269,37 @@ export async function k8sRoutes(app: FastifyInstance): Promise<void> {
     // page that created it, not two minutes later on the fleet dashboard
     const health = await probeClusterHealth(row).catch(() => null)
     await audit(req, 'k8s.cluster_create', row.id, { name: row.name, mode: body.connect.mode })
+    // The FIRST cluster brings the default alert rules; they are workspace-wide,
+    // so a later cluster is already covered and must not put back a rule the
+    // operator deleted. Never fatal — the cluster is registered either way.
+    let alertRulesCreated = 0
+    if (body.defaultAlerts) {
+      const [{ total } = { total: 0 }] = await db
+        .select({ total: count() })
+        .from(k8sClusters)
+        .where(eq(k8sClusters.workspaceId, req.workspaceId!))
+      if (Number(total) === 1) {
+        const pack = await installK8sAlertPack({ workspaceId: req.workspaceId!, userId: req.auth!.userId, ip: req.ip }).catch(
+          () => null,
+        )
+        alertRulesCreated = pack?.created.length ?? 0
+      }
+    }
     const fresh = await loadCluster(req.workspaceId!, row.id)
-    return reply.status(201).send(serializeCluster(fresh, health))
+    return reply.status(201).send({ ...serializeCluster(fresh, health), alertRulesCreated })
+  })
+
+  /**
+   * Install the default Kubernetes alert rules by hand — for a workspace whose
+   * clusters predate the pack, or one that deleted a rule and wants it back.
+   * Adds only what is missing, so calling it twice is harmless.
+   */
+  app.post('/k8s/alert-pack', { preHandler: admin }, async (req) => {
+    const pack = await installK8sAlertPack({ workspaceId: req.workspaceId!, userId: req.auth!.userId, ip: req.ip })
+    return {
+      created: pack.created.map((r) => ({ id: r.id, name: r.name, severity: r.severity, labels: r.labels })),
+      skipped: pack.skipped,
+    }
   })
 
   app.get('/k8s/clusters/:id', { preHandler: read }, async (req) => {

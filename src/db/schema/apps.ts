@@ -44,3 +44,50 @@ export const appInstalls = dbSchema.table(
     index('app_installs_source_idx').on(t.dataSourceId),
   ],
 )
+
+/**
+ * Container stacks (modules/apps/stacks.ts) — a compose bundle running on a
+ * fleet node, or the same software as objects on a cluster. Like the schema apps, the catalog is code and only INSTALLS are
+ * rows. `options` is what the stack was installed with, so its endpoints can be
+ * shown again without asking the host. Generated passwords are NOT here: they
+ * are returned once and live in the stack's `.env` on the host.
+ *
+ * `status` is plain text rather than an enum: it is a reading of what compose
+ * last reported, and a new word for it should not need a migration.
+ */
+export const appStackInstalls = dbSchema.table(
+  'app_stack_installs',
+  {
+    id: id(),
+    workspaceId: uuid('workspace_id').notNull(),
+    stackId: text('stack_id').notNull(),
+    /** `docker` — a compose bundle on a fleet node · `kubernetes` — objects on a registered cluster */
+    target: text('target').notNull().default('docker'),
+    /** set for `docker` */
+    nodeId: uuid('node_id'),
+    /** set for `kubernetes` */
+    clusterId: uuid('cluster_id'),
+    /**
+     * docker: compose project and directory name under /opt/ibrahim/stacks.
+     * kubernetes: the namespace the stack owns.
+     */
+    name: text('name').notNull(),
+    options: jsonb('options').notNull().default({}),
+    /** the address the plane believes the host answers on; null when unknown */
+    host: text('host'),
+    status: text('status').notNull().default('installing'),
+    /** last per-service reading from `docker compose ps` */
+    services: jsonb('services').notNull().default([]),
+    error: text('error'),
+    commandId: uuid('command_id'),
+    checkedAt: timestamp('checked_at', { withTimezone: true, mode: 'string' }),
+    createdBy: uuid('created_by'),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (t) => [
+    index('app_stack_installs_ws_created_idx').on(t.workspaceId, t.createdAt),
+    index('app_stack_installs_node_idx').on(t.nodeId),
+    index('app_stack_installs_cluster_idx').on(t.clusterId),
+  ],
+)

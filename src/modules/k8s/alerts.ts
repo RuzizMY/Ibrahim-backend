@@ -1,4 +1,4 @@
-import { eq, ne, sql, type SQL } from 'drizzle-orm'
+import { eq, inArray, ne, or, sql, type SQL } from 'drizzle-orm'
 import { config } from '../../config.js'
 import { db } from '../../db/index.js'
 import { k8sClusters, k8sResourceCache } from '../../db/schema/k8s.js'
@@ -80,6 +80,33 @@ async function freshClusterIds(workspaceId: string, clusters: ClusterRow[], kind
 const restartsAtLeast = (n: number): SQL =>
   sql`(${k8sResourceCache.summary} -> 'detail' ->> 'restarts') ~ '^[0-9]+$' and (${k8sResourceCache.summary} -> 'detail' ->> 'restarts')::int >= ${n}`
 
+/**
+ * A pod that shows one of these words now, or whose container last died of one.
+ * Three places because the kubelet reports them in three: a waiting or terminated
+ * container becomes the row's status, an eviction is the POD's reason with no
+ * container status at all, and a container that was killed and restarted keeps
+ * the cause only in `lastState` — which is where every OOMKilled ends up.
+ */
+function podStatusIn(statuses: string[]): SQL {
+  const detail = sql`${k8sResourceCache.summary} -> 'detail'`
+  const list = sql.join(
+    statuses.map((s) => sql`${s}`),
+    sql`, `,
+  )
+  return or(
+    inArray(k8sResourceCache.status, statuses),
+    sql`(${detail} ->> 'reason') in (${list})`,
+    // guard the unnest so one row with an odd `containers` cannot break evaluation
+    sql`exists (
+      select 1
+      from jsonb_array_elements(
+        case when jsonb_typeof(${detail} -> 'containers') = 'array' then ${detail} -> 'containers' else '[]'::jsonb end
+      ) as c
+      where c ->> 'lastTerminationReason' in (${list})
+    )`,
+  )!
+}
+
 const WORKLOAD_KINDS = ['deployments', 'statefulsets', 'daemonsets'] as const
 
 /** desired vs ready for each workload kind — the shapes differ, the question does not. */
@@ -144,6 +171,11 @@ export async function evaluateK8sCheck(workspaceId: string, query: K8sAlertQuery
     case 'pods-pending': {
       const ids = await freshClusterIds(workspaceId, clusters, 'pods')
       return cachedCount(workspaceId, ids, 'pods', [eq(k8sResourceCache.status, 'Pending'), ...objectFilters(query)])
+    }
+
+    case 'pod-status': {
+      const ids = await freshClusterIds(workspaceId, clusters, 'pods')
+      return cachedCount(workspaceId, ids, 'pods', [podStatusIn(query.statuses), ...objectFilters(query)])
     }
 
     case 'pod-restarts': {

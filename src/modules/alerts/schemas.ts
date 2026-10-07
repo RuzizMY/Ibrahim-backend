@@ -41,11 +41,18 @@ const METRIC_KEY_RE = /^[a-z][a-z0-9_]*$/
  *    volume stats, which the platform does not collect yet (K7).
  *  - `version-below` is the EOL check, expressed as a floor the fleet must meet
  *    rather than a hardcoded EOL calendar that goes stale.
+ *  - `pod-status` counts pods that carry one of the named status words NOW, or
+ *    whose container last died of one. The second half is what makes OOMKilled
+ *    visible at all: the kubelet restarts the container at once, so the pod's
+ *    own status reads Running or CrashLoopBackOff and only `lastState` still
+ *    says why. Like `pod-restarts` it is not a rate — the pod is counted until
+ *    it is replaced.
  */
 export const K8S_ALERT_CHECKS = [
   'cluster-unreachable',
   'node-not-ready',
   'crashloop',
+  'pod-status',
   'pod-restarts',
   'pods-pending',
   'replicas-unavailable',
@@ -54,6 +61,20 @@ export const K8S_ALERT_CHECKS = [
   'version-below',
 ] as const
 export type K8sAlertCheck = (typeof K8S_ALERT_CHECKS)[number]
+
+/**
+ * What `pod-status` looks for when a rule names nothing. `Error` is left out on
+ * purpose: matched against a container's last termination it would count every
+ * pod that ever exited non-zero and came back, which is `pod-restarts`' job.
+ */
+export const K8S_DEFAULT_POD_STATUSES = [
+  'ImagePullBackOff',
+  'ErrImagePull',
+  'InvalidImageName',
+  'CreateContainerConfigError',
+  'OOMKilled',
+  'Evicted',
+] as const
 
 const k8sQuerySchema = z.object({
   /**
@@ -71,6 +92,12 @@ const k8sQuerySchema = z.object({
   labelSelector: z.string().max(1000).optional(),
   /** `pod-restarts`: the cumulative restart count a pod must reach to be counted */
   minRestarts: z.number().int().min(1).max(10_000).default(5),
+  /** `pod-status`: the status words counted, exactly as the reader spells them */
+  statuses: z
+    .array(z.string().min(1).max(64))
+    .min(1)
+    .max(20)
+    .default([...K8S_DEFAULT_POD_STATUSES]),
   /** `cert-expiry`: certificates expiring inside this window are counted */
   withinDays: z.number().int().min(1).max(365).default(14),
   /** `version-below`: the floor, e.g. "1.28" — clusters under it are counted */

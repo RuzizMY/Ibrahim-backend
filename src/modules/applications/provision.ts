@@ -23,6 +23,8 @@ import { emitAppEvent } from './timeline.js'
 import { flushPendingVars } from './environments.js'
 import {
   RUNTIMES_BY_TARGET,
+  prebuiltImageOf,
+  prebuiltTagOf,
   runtimeOf,
   runtimeSupportedBy,
   type AppRuntime,
@@ -57,7 +59,10 @@ export function deployConfigFor(
   namespace: string,
   targetConfig: Record<string, unknown> = {},
 ): Record<string, unknown> {
-  const port = cfg.port ?? 3000
+  // A prebuilt image listens where its author decided, or nowhere at all (a
+  // worker, a connector). Guessing 3000 would publish a port nothing answers on.
+  const prebuilt = prebuiltImageOf(cfg) !== null
+  const port = cfg.port ?? (prebuilt ? undefined : 3000)
   const inherit = (key: string): string | undefined => {
     const value = targetConfig[key]
     return typeof value === 'string' && value.trim() ? value.trim() : undefined
@@ -68,9 +73,10 @@ export function deployConfigFor(
       deployment: app.slug,
       container: app.slug,
       image: `${imageBase}:{version}`,
-      port,
-      // named by registry.ts and created at provision time
-      imagePullSecret: 'ibrahim-registry',
+      ...(port ? { port } : {}),
+      // named by registry.ts and created at provision time. A prebuilt image is
+      // not in our registry, so our pull secret says nothing about it.
+      ...(prebuilt ? {} : { imagePullSecret: 'ibrahim-registry' }),
     }
   }
   /**
@@ -101,8 +107,7 @@ export function deployConfigFor(
     return {
       service: app.slug,
       image: `${imageBase}:{version}`,
-      port,
-      publishPort: port,
+      ...(port ? { port, publishPort: port } : {}),
       replicas: 1,
     }
   }
@@ -110,6 +115,14 @@ export function deployConfigFor(
   // container is the default and the only thing that shipped before, but both
   // drivers execute arbitrary shell, so a process on the host and a folder of
   // static files are the same driver with a different script.
+  if (prebuilt) {
+    return {
+      image: `${imageBase}:{version}`,
+      ...(port ? { port } : {}),
+      runtime: 'container',
+      deployScript: prebuiltDeployScript(app.slug, imageBase, port),
+    }
+  }
   const runtime = runtimeOf(cfg)
   if (runtime === 'script') {
     const recipe = recipeOf(cfg)
@@ -138,7 +151,7 @@ export function deployConfigFor(
     image: `${imageBase}:{version}`,
     port,
     runtime: 'container',
-    deployScript: sshDeployScript(app.slug, imageBase, port),
+    deployScript: sshDeployScript(app.slug, imageBase, port ?? 3000),
   }
 }
 
@@ -169,6 +182,31 @@ export function sshDeployScript(slug: string, imageBase: string, port: number): 
 }
 
 /**
+ * The ssh / agent script for an image built somewhere else.
+ *
+ * It differs from `sshDeployScript` in the one way that matters for software
+ * nobody here wrote: the application's VARIABLES reach the container. An image
+ * we built is configured by its own code and reads the identity block; a
+ * Debezium or a Postgres is configured by environment and nothing else, so one
+ * that started without it would start wrong. The drivers export every variable
+ * into the script's shell and name them in `IBRAHIM_ENV_KEYS`; `-e KEY` with no
+ * value forwards each one, which keeps the values off the command line and out
+ * of `ps`.
+ */
+export function prebuiltDeployScript(slug: string, imageBase: string, port: number | undefined): string {
+  const identityFlags = IDENTITY_ENV_KEYS.map((key) => `-e ${key}="$${key}"`).join(' ')
+  const publish = port ? `-p ${port}:${port} ` : ''
+  return [
+    `docker pull ${imageBase}:{version}`,
+    `docker rm -f ${slug} || true`,
+    `env_flags=""`,
+    `for key in \${IBRAHIM_ENV_KEYS:-}; do env_flags="$env_flags -e $key"; done`,
+    `docker run -d --name ${slug} --restart unless-stopped ${publish}` +
+      `$env_flags ${identityFlags} --label ibrahim.app-id="$IBRAHIM_APP_ID" ${imageBase}:{version}`,
+  ].join('\n')
+}
+
+/**
  * PLAN_13 S0 — refuse a (runtime, target) pair the driver cannot honour, at the
  * moment it is written rather than at the moment it would fail.
  *
@@ -192,6 +230,25 @@ export async function assertRuntimeCompatible(
     'runtime_unsupported',
     `A ${target.type} target cannot run "${runtime}". ${target.name} supports: ${allowed}.`,
   )
+}
+
+/**
+ * A prebuilt image and a repository are two answers to "where does the thing
+ * that runs come from", and an application gets one. Refused at write time: an
+ * app carrying both would build an image on every push and deploy a different
+ * one, and nothing on any screen would say which.
+ */
+export function assertPrebuiltConfig(cfg: unknown, hasRepository: boolean): void {
+  if (!prebuiltImageOf(cfg)) return
+  if (hasRepository) {
+    throw errors.badRequest(
+      'image_source_conflict',
+      'An application runs a prebuilt image or builds a repository, not both. Remove `config.image`, or do not connect a repository.',
+    )
+  }
+  if (runtimeOf(cfg) !== 'container') {
+    throw errors.badRequest('image_needs_container_runtime', 'A prebuilt image can only run as a container.')
+  }
 }
 
 // ---- provisioning ------------------------------------------------------------------------
@@ -218,7 +275,12 @@ export async function provisionApplication(
   // pm2 or systemd deploy publishes an artifact and the host fetches it, so
   // demanding REGISTRY_SERVER here would refuse the one shape that needs no
   // container infrastructure at all.
-  const needsRegistry = runtime === 'container' || runtime === 'managed'
+  //
+  // The same is true of a prebuilt image: it is pulled from wherever it already
+  // lives, by a host that either can reach it or cannot, and our registry is not
+  // part of that conversation.
+  const prebuiltImage = prebuiltImageOf(cfg)
+  const needsRegistry = !prebuiltImage && (runtime === 'container' || runtime === 'managed')
   const hasRegistry = await registryConfiguredFor(app.workspaceId)
   if (needsRegistry && !hasRegistry) {
     throw errors.badRequest(
@@ -228,7 +290,8 @@ export async function provisionApplication(
   }
   // a placeholder, never used by a non-container pipeline or deploy config —
   // `buildSteps` emits no docker step and `deployConfigFor` writes no image
-  const imageBase = hasRegistry ? await imageBaseForWorkspace(app.workspaceId, app.slug) : `local/${app.slug}`
+  const imageBase =
+    prebuiltImage ?? (hasRegistry ? await imageBaseForWorkspace(app.workspaceId, app.slug) : `local/${app.slug}`)
   const detected = (app.detected ?? {}) as AppDetected
 
   // ---- deploy service
@@ -305,7 +368,7 @@ export async function provisionApplication(
     serviceId = service.id
     created = true
 
-    if (target.type === 'kubernetes') {
+    if (target.type === 'kubernetes' && !prebuiltImage) {
       const creds = await credentialsFor(app.workspaceId)
       // a missing pull secret surfaces as ImagePullBackOff, which A3 explains —
       // it must not stop the first deploy from being attempted
@@ -329,6 +392,12 @@ export async function provisionApplication(
   // no identity block, so its container would emit logs and spans that correlate to
   // no application. Rewriting it is safe precisely BECAUSE the script is generated:
   // the moment it stops looking like the one we wrote, it is left alone.
+  // a prebuilt application's image is a setting somebody can change; every
+  // reconcile below assumes an image WE name, and is skipped for one we do not
+  if (prebuiltImage) {
+    await reconcilePrebuiltImage(app, serviceId!, prebuiltImage, cfg)
+    return { app, serviceId: serviceId!, imageBase, created }
+  }
   await backfillIdentityScript(app, serviceId!, imageBase, cfg)
   // a swarm service provisioned before the shape above was written carries a
   // deployScript no swarm driver reads — it fails at deploy, every time. Same
@@ -435,6 +504,52 @@ async function reconcileImageBase(app: ApplicationRow, serviceId: string, imageB
     .update(projects)
     .set({ pipelineSource: { ...source, definition: { ...source.definition, jobs } } })
     .where(eq(projects.id, project.id))
+}
+
+/**
+ * Follow a prebuilt application whose image or port was edited after its
+ * service was written.
+ *
+ * Same entitlement as every other reconcile here: the stored config is replaced
+ * only while it is still exactly what we would have generated from the image
+ * and port it records. A script an operator has added a volume or a network to
+ * is theirs, and stays.
+ */
+async function reconcilePrebuiltImage(
+  app: ApplicationRow,
+  serviceId: string,
+  image: string,
+  cfg: AppConfig,
+): Promise<void> {
+  const [service] = await db
+    .select()
+    .from(servicesDeploy)
+    .where(and(eq(servicesDeploy.id, serviceId), eq(servicesDeploy.workspaceId, app.workspaceId)))
+    .limit(1)
+  if (!service?.targetId) return
+  const deployConfig = (service.deployConfig as Record<string, unknown> | null) ?? {}
+  const had = typeof deployConfig.image === 'string' ? deployConfig.image : ''
+  const hadPort = typeof deployConfig.port === 'number' ? deployConfig.port : undefined
+  const wantPort = cfg.port ?? undefined
+  if (had === `${image}:{version}` && hadPort === wantPort) return
+  if (!had.endsWith(':{version}')) return
+
+  const script = deployConfig.deployScript
+  if (typeof script === 'string') {
+    const generatedBefore = prebuiltDeployScript(app.slug, had.slice(0, -':{version}'.length), hadPort)
+    if (script.trim() !== generatedBefore.trim()) return
+  }
+  const target = await loadTarget(app.workspaceId, service.targetId).catch(() => null)
+  if (!target) return
+  const namespace = typeof deployConfig.namespace === 'string' ? deployConfig.namespace : 'default'
+  const health = service.healthCheck as { type?: string; port?: number } | null
+  await db
+    .update(servicesDeploy)
+    .set({
+      deployConfig: deployConfigFor(target.type, app, image, cfg, namespace, (target.config ?? {}) as Record<string, unknown>),
+      ...(health?.type === 'tcp' && health.port === hadPort && wantPort ? { healthCheck: { ...health, port: wantPort } } : {}),
+    })
+    .where(eq(servicesDeploy.id, serviceId))
 }
 
 /**
@@ -653,7 +768,7 @@ export interface DeployResult {
 export async function deployApplication(
   app: ApplicationRow,
   environment: AppEnvironmentRow,
-  opts: { actorId: string | null; branch?: string; sha?: string },
+  opts: { actorId: string | null; branch?: string; sha?: string; tag?: string },
 ): Promise<DeployResult> {
   const provisioned = await provisionApplication(app, environment, opts.actorId)
   const target = app
@@ -715,7 +830,11 @@ export async function deployApplication(
 
   const deployment = await triggerDeployment(service, {
     environment: environment.slot,
-    version: opts.sha?.slice(0, 12) ?? 'latest',
+    // a prebuilt application's version IS the tag: the one asked for, else the
+    // one it is configured with. Anything else keeps the old behaviour.
+    version: prebuiltImageOf(app.config)
+      ? (opts.tag ?? prebuiltTagOf(app.config))
+      : (opts.sha?.slice(0, 12) ?? 'latest'),
     commitSha: opts.sha ?? '',
     triggeredBy: { kind: 'manual', userId: opts.actorId ?? '' },
     createdBy: opts.actorId,

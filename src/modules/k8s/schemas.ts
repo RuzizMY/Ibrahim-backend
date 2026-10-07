@@ -104,6 +104,8 @@ export const createClusterSchema = z.object({
       region: z.string().max(64).optional(),
     }),
   ]),
+  /** the workspace's first cluster installs the default alert rules; false opts out */
+  defaultAlerts: z.boolean().default(true),
 })
 export type CreateClusterInput = z.infer<typeof createClusterSchema>
 

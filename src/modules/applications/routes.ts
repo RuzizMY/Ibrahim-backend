@@ -68,7 +68,13 @@ import {
 import { enqueueDomainCheck } from './scheduling.js'
 import { findFailureByRef, listFailures, loadFailure, seedBuiltinFailureRules, serializeFailure } from './explain.js'
 import { latestAttempt, loadLogs, simplify } from './logs.js'
-import { assertRuntimeCompatible, deployApplication, provisionApplication, resolveEnvironment } from './provision.js'
+import {
+  assertPrebuiltConfig,
+  assertRuntimeCompatible,
+  deployApplication,
+  provisionApplication,
+  resolveEnvironment,
+} from './provision.js'
 import {
   APP_RUNTIMES,
   RECIPE_COPY,
@@ -376,6 +382,7 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
     if (body.source && body.projectId) {
       throw errors.badRequest('source_conflict', 'Pass either `source` (bind a new repository) or `projectId`')
     }
+    assertPrebuiltConfig(body.config, Boolean(body.source || body.projectId))
     await assertLinksInWorkspace(req.workspaceId!, { projectId: body.projectId, serviceId: body.serviceId })
     // a build secret belongs to a pipeline — refused before anything is written,
     // rather than creating the application and quietly dropping the value
@@ -632,6 +639,7 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
     await assertLinksInWorkspace(req.workspaceId!, { projectId: body.projectId, serviceId: body.serviceId })
 
     if (body.config !== undefined) {
+      assertPrebuiltConfig(body.config, Boolean(body.projectId === undefined ? existing.projectId : body.projectId))
       const runtime = runtimeOf(body.config)
       for (const env of await listEnvironments(req.workspaceId!, id)) {
         await assertRuntimeCompatible(req.workspaceId!, runtime, env.targetId)
@@ -738,6 +746,7 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
       actorId: req.auth!.userId,
       branch: body.branch,
       sha: body.sha,
+      tag: body.tag,
     })
     if (verdict.approval) await consumeApproval(verdict.approval.id, result.deploymentId)
     await audit(req, 'application.deploy', row.id, {

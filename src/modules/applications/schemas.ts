@@ -72,9 +72,32 @@ export const applicationSourceSchema = z.object({
   defaultBranch: z.string().min(1).max(200).default('main'),
 })
 
+/**
+ * A prebuilt image, named WITHOUT its tag: `quay.io/debezium/connect`,
+ * `registry.local:5000/team/app`. Both halves end up inside a generated shell
+ * script on ssh and agent targets, so the grammar is the registry's own and
+ * nothing wider — no spaces, no quotes, nothing a shell would read.
+ */
+export const IMAGE_REPOSITORY_RE = /^[a-z0-9][a-z0-9._-]*(:[0-9]{1,5})?(\/[a-z0-9][a-z0-9._-]*)*$/
+export const IMAGE_TAG_RE = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/
+
 /** The reviewed config A2 provisions a pipeline + deploy service from. */
 export const appConfigSchema = z
   .object({
+    /**
+     * Run an image somebody else already built. There is no repository, no
+     * pipeline and no registry of ours in the path: a deploy is "pull this tag
+     * and run it". Mutually exclusive with a repository — an application is
+     * built here or it is not.
+     */
+    image: z
+      .string()
+      .max(255)
+      .regex(IMAGE_REPOSITORY_RE, 'an image name without its tag, e.g. "quay.io/debezium/connect"')
+      .nullable()
+      .optional(),
+    /** `image` only — the tag a Deploy with no arguments runs; absent reads as `latest` */
+    imageTag: z.string().regex(IMAGE_TAG_RE, 'an image tag, e.g. "3.0" or "latest"').nullable().optional(),
     buildCommand: z.string().max(2000).nullable().optional(),
     startCommand: z.string().max(2000).nullable().optional(),
     installCommand: z.string().max(2000).nullable().optional(),
@@ -284,6 +307,8 @@ export const deployRequestSchema = z
     environmentId: z.string().uuid().optional(),
     branch: z.string().min(1).max(200).optional(),
     sha: z.string().min(7).max(64).optional(),
+    /** a prebuilt-image application only: run this tag instead of the configured one */
+    tag: z.string().regex(IMAGE_TAG_RE, 'an image tag, e.g. "3.0" or "latest"').optional(),
   })
   .default({})
 

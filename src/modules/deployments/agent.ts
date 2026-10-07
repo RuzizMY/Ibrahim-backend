@@ -6,7 +6,7 @@ import { config } from '../../config.js'
 import { createRedis } from '../../redis.js'
 import { awaitCommandResult, getNodePolicy, issueCommand } from '../infra/command-service.js'
 import { effectiveStatus } from '../infra/service.js'
-import { artifactEnv } from './drivers.js'
+import { artifactEnv, envKeysEnv } from './drivers.js'
 import type { DeployContext, DeployDriver, TrafficShift } from './drivers.js'
 import type { DeployTargetRow, ServiceDeployRow } from './service.js'
 import type { TargetSecrets, TrafficRouting } from './schemas.js'
@@ -153,6 +153,7 @@ async function runAgentScript(ctx: DeployContext, script: string, label: string)
   // prologue is the one portable answer both paths already agree on.
   const env: Record<string, string> = {
     ...ctx.env,
+    ...envKeysEnv(ctx.env),
     IBRAHIM_ENVIRONMENT: ctx.deployment.environment,
     IBRAHIM_VERSION: ctx.deployment.version,
     IBRAHIM_COMMIT_SHA: ctx.deployment.commitSha,

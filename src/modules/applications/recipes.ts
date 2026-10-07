@@ -55,6 +55,21 @@ export function runtimeOf(cfg: unknown): AppRuntime {
     : 'container'
 }
 
+/**
+ * The image a prebuilt application runs, or null when the application is built
+ * here. Read through this everywhere so "is this app prebuilt" has one answer.
+ */
+export function prebuiltImageOf(cfg: unknown): string | null {
+  const value = (cfg as Record<string, unknown> | null)?.image
+  return typeof value === 'string' && value.trim() ? value.trim() : null
+}
+
+/** The tag a prebuilt application deploys when nobody names one. */
+export function prebuiltTagOf(cfg: unknown): string {
+  const value = (cfg as Record<string, unknown> | null)?.imageTag
+  return typeof value === 'string' && value.trim() ? value.trim() : 'latest'
+}
+
 // ---- the scripts -------------------------------------------------------------------------
 
 /**

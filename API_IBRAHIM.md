@@ -2829,7 +2829,91 @@ Content-Type: application/json
 { "account_id": "<uuid>", "amount": 100, "direction": "credit", "description": "opening deposit" }
 → 200 { "data": [{ "id": "...", "account_id": "...", "amount": "100.00", "direction": "credit", ... }], "rowCount": 1, "affected": 1, "cacheHit": false }
 ```
-The matching `UPDATE accounts SET balance = ...` and `INSERT INTO transactions ...` run in the same transaction — a failure in either rolls back both. The other apps (CRM, Inventory, HR & Payroll, E-commerce, Helpdesk) seed analogous CRUD plus their own logic endpoints (e.g. Inventory `POST /stock_movements` adjusts the stock level; E-commerce `POST /order_items` draws down product stock and bumps the order total; Helpdesk `POST /tickets/:id/close`).
+The matching `UPDATE accounts SET balance = ...` and `INSERT INTO transactions ...` run in the same transaction — a failure in either rolls back both. (The example is illustrative: the legacy template apps — Core Banking, CRM, Inventory, HR & Payroll, E-commerce, Helpdesk — are no longer in the catalog, and their ids answer `404`. `apache-fineract` is the one schema app shipped.)
+
+### Container stacks
+
+Software somebody else wrote — Debezium + Kafka, PostgreSQL, Redis — installed from **one catalog onto one of two targets**. The catalog is code (`modules/apps/stacks.ts`); only installs are rows (`app_stack_installs`, migration `0077`).
+
+| Target | What it is | When |
+|---|---|---|
+| `kubernetes` | Objects on a registered cluster, in a namespace of their own. **The production path, and where the catalog grows.** | The cluster restarts a failed pod, moves it when a node dies, and rolls upgrades. |
+| `docker` | A compose bundle on a fleet node that has Docker and nothing else. **The starter path** — frozen at the entries below, with no promise of availability. | One server, no cluster. |
+
+Every stack lists `targets` in the order to offer them: `["kubernetes", "docker"]`.
+
+| `stackId` | On Kubernetes | On Docker |
+|---|---|---|
+| `debezium` | Strimzi-run KRaft Kafka (1–9 brokers) + Debezium Kafka Connect `Deployment` | Kafka Connect + one KRaft broker (+ optional Kafka UI) |
+| `debezium-server` | Debezium Server `StatefulSet` (one replica) + config `Secret` + offsets volume. **No Kafka, no operator.** | One container + offsets volume |
+| `kafka` | Strimzi-run KRaft Kafka (1–9 brokers) | One KRaft broker (+ optional Kafka UI) |
+| `postgres` | One-instance `StatefulSet` + `Secret` + `Service` | One container, generated password |
+| `redis` | One-instance `StatefulSet` + `Secret` + `Service` | One container, generated password, AOF |
+
+**Options are per stack AND per target.** `GET /apps/stacks` returns `options: [{ key, label, type, default, help, min, max, targets }]` (`type` ∈ `port | tag | boolean | host | name | int | optional-name`). A key that belongs to the other target is **refused**, not ignored — a published host port means nothing on a cluster (`400`). Kubernetes asks `brokers`, `storageGi`, `storageClass`; Docker asks ports, `expose`, `advertisedHost`, `withUi`.
+
+**Operator-written files.** A stack may list `files: [{ key, label, help, template }]` — configuration too wide for typed options. `debezium-server` has one, `config` (its `application.properties`): which database it reads and which sink it writes to (Redis Streams, HTTP, Kinesis, Pub/Sub, NATS, Pulsar…). The filled file is sent in the deploy body's `files` and goes **to the target and nowhere else** — it is not stored on the install, not written to the audit trail, and not returned by any read. It travels base64-encoded (a `Secret` on Kubernetes, a `440` file owned by the image's user on Docker), so nothing in it can alter the install script or the manifest. `400 stack_file_required` when missing, `stack_file_unfilled` while it still contains `CHANGE_ME`, `stack_file_too_large` past 64 KB, `stack_file_unknown` for a key the stack does not name. To change it later: remove the install keeping its data and install again — the position survives on the volume.
+
+**Generated passwords are returned once**, in the deploy response's `secrets`, and are not stored by the platform. They live in the stack's `.env` (Docker) or in a `Secret` in its namespace (Kubernetes).
+
+**On Kubernetes**
+
+- There is no second installer. An operator is a Helm release written by the §9 Helm engine; the stack's objects are a manifest written by the §4 apply engine — so preview, Kubernetes role bindings, the admin gate on permission-changing kinds and `k8s_operations` all apply.
+- Each install owns a **namespace named like the install** (`<stackId>-<6 hex>`).
+- The Kafka stacks need the **Strimzi operator** (chart `strimzi-kafka-operator` `1.2.0`, namespace `strimzi`, `watchAnyNamespace: true`). It is installed once per cluster if absent — **admin only**, since it writes ClusterRoles — shared by every stack, and **never removed** with one. Its chart repository is registered in the workspace on first use.
+- Replication follows `brokers`: factor `min(brokers, 3)`, `min.insync.replicas` one less. Three brokers need three schedulable nodes.
+- The cluster needs a default `StorageClass`, or `storageClass` named.
+- **Nothing is exposed outside the cluster.** `endpoints[].url` is the in-cluster address (`<service>.<namespace>.svc:<port>`).
+- `postgres` and `redis` are a single instance on one volume: rescheduled if a node dies, but not replicated and not backed up.
+
+**On Docker**
+
+- Every host-side action is one `run-script` through the Fleet Agent: the node's command allowlist, the workspace kill-switch and dual control (`approvedBy`) apply. The node needs Docker Engine with the compose plugin, `run-script` in its policy, and an agent started with `IBRAHIM_ALLOW_SCRIPT=1`.
+- **Nothing is published by default.** Every port binds to `127.0.0.1` unless `expose` is `true`, which returns a warning naming what is now open — Kafka, Kafka Connect and their UI have no authentication.
+- Each install gets its own directory and compose project: `/opt/ibrahim/stacks/<stackId>-<6 hex>`.
+
+#### `GET /api/v1/apps/stacks`
+- **Auth:** viewer + `read:apps`
+- **Response:** `{ stacks: [{ id, name, description, category, tags, homepageUrl, docsUrl, minMemoryMb, targets, options, secrets, files, endpoints, nextSteps, kubernetes: { operator: { title, chart, version, namespace } | null, nextSteps } | null }] }`
+
+#### `GET /api/v1/apps/stacks/:stackId/manual`
+The same files the automated install writes, for copy-paste. `target` (`docker` default, or `kubernetes`) and the stack's options ride the query string (`?target=kubernetes&brokers=3`).
+- **Auth:** viewer + `read:apps`
+- **Response:** `{ stack, installDir, files: [{ path, content, mode }], commands[], endpoints, requirements[], warnings[], nextSteps[] }` — Docker: `docker-compose.yml` + `.env`; Kubernetes: `stack.yaml`, with the operator's `helm install` among the commands when one is needed.
+
+#### `POST /api/v1/apps/stacks/:stackId/deploy`
+Install on a target. Returns before the images are pulled — poll `/refresh`.
+- **Auth:** editor + `write:apps`, plus `write:k8s` for a cluster or `write:infra` for a node
+- **Body:** `{ clusterId | nodeId, options?, files?, publicHost?, approvedBy? }` — **exactly one** of `clusterId` and `nodeId` (`400` otherwise). `files` is `{ <key>: <content> }` and required when the stack lists any. `publicHost` and `approvedBy` are Docker-only.
+- **Response:** `202 { install, commandId, secrets: { ENV_NAME: value }, warnings[], nextSteps[] }` — `commandId` is `null` on a cluster.
+- **Notes (Kubernetes):** `403` when the operator is missing and the caller is not an admin, or lacks a role binding for `apply`; `409 stack_operator_failed` / `stack_install_failed` with the failing object named. CRDs installed a moment earlier are waited for (up to 30 s).
+- **Notes (Docker):** `409 node_not_enrolled` / `node_offline` / `run_script_not_allowed` / `approval_required` / `stack_install_failed`. With `expose: true` and `advertisedHost` left at `localhost`, the Kafka stacks advertise `publicHost`, else the node's ssh host.
+
+#### `GET /api/v1/apps/stacks/installs` · `GET /api/v1/apps/stacks/installs/:id`
+- **Auth:** viewer + `read:apps`
+- **Response:** `{ items: [install] }` / `install` — `{ id, stackId, stackName, target, nodeId, clusterId, namespace, name, options, host, status, services, error, endpoints, checkedAt, createdAt }`. `status` ∈ `installing | running | degraded | failed` is the **last recorded** reading, not a live one.
+
+#### `POST /api/v1/apps/stacks/installs/:id/refresh`
+Read what is running and store the answer: the pods in the stack's namespace (Kubernetes), or `docker compose ps` through the agent (Docker).
+- **Auth:** editor + `write:apps`, plus `read:k8s` or `write:infra`
+- **Body:** `{ approvedBy? }` (Docker only)
+- **Response:** `install`. On Kubernetes a stack is `running` only once **every pod it ends with** exists and is ready — an operator creates them one after another. A target that could not be asked leaves `status` unchanged and sets `error`.
+
+#### `DELETE /api/v1/apps/stacks/installs/:id`
+- **Auth:** admin + `write:apps`, plus `write:k8s` or `write:infra`
+- **Body:** `{ removeVolumes?: false, forget?: false, approvedBy? }`
+- **Response:** `{ removed: true, commandId }`
+- **Notes:** The data is **kept** unless `removeVolumes: true`. Kubernetes: kept = the stack's objects are deleted and its `PersistentVolumeClaim`s stay in the namespace; erased = the namespace is deleted. Docker: `docker compose down`, with `--volumes` when erasing. The record is deleted only once the target confirms. `forget: true` drops the record without touching the target.
+
+#### Applications from a prebuilt image
+
+An Application may run an image built elsewhere instead of building a repository: set `config.image` (the name **without** a tag, e.g. `quay.io/debezium/connect`) and optionally `config.imageTag` (default `latest`) on `POST /applications`, with no `source` and no `projectId`.
+
+- No CI project, no pipeline, and **no container registry setting is required** — the target pulls the image from where it already lives. A private image needs the host (or cluster) to already hold credentials for it.
+- `POST /applications/:id/deploy` deploys `config.imageTag`; `{ "tag": "3.1" }` deploys that tag instead. The deployment's `version` is the tag, so rollback is a redeploy of the previous one.
+- On `ssh` and `agent` targets the generated `docker run` forwards **every runtime variable** of the environment into the container (`-e KEY`, values never on the command line). `config.port`, when set, is published and TCP health-checked; absent, nothing is published.
+- `400 image_source_conflict` when an image is combined with a repository; `400 image_needs_container_runtime` for any runtime but `container`. `build`-scoped variables are refused (`build_secret_needs_repository`).
+- **Not carried:** volumes, extra networks and a command override. Edit the service's `deployScript` for those (an edited script is never regenerated), or use a container stack. On `docker_swarm`, runtime variables are not applied to the service spec.
 
 ### Infra
 
@@ -3341,8 +3425,9 @@ List clusters with the newest health snapshot attached.
 
 #### `POST /api/v1/k8s/clusters`
 Register a cluster (admin). Probes once before responding, so bad credentials fail on the page that created them.
-- **Body:** `{ name, provider?, region?, distribution?, labels?, connect }` where `connect` is one of `{ mode: "kubeconfig", kubeconfig, context? }`, `{ mode: "deploy_target", targetId, context? }`, `{ mode: "cloud", cloudAccountId, clusterRef, region? }`
-- **Response:** `201` cluster (with `health`). `409 cluster_exists` on a duplicate name.
+- **Body:** `{ name, provider?, region?, distribution?, labels?, connect, defaultAlerts? }` where `connect` is one of `{ mode: "kubeconfig", kubeconfig, context? }`, `{ mode: "deploy_target", targetId, context? }`, `{ mode: "cloud", cloudAccountId, clusterRef, region? }`
+- **Response:** `201` cluster (with `health`) plus `alertRulesCreated`. `409 cluster_exists` on a duplicate name.
+- The workspace's **first** cluster installs the default alert pack (see *Default alert pack* below) unless `defaultAlerts: false`; `alertRulesCreated` is how many rules that added, `0` for every later cluster.
 
 #### `GET|PATCH|DELETE /api/v1/k8s/clusters/:id`
 Read / edit / remove. PATCH accepts `{ name?, provider?, region?, distribution?, labels?, kubeconfig?, context? }`; `kubeconfig` is rejected with `400 kubeconfig_not_editable` unless the mode is `kubeconfig` (rotate cloud and adopted credentials at their source). DELETE drops the registry row, its health history and its resource cache — an adopted target's vault secret is **not** touched.
@@ -3490,7 +3575,7 @@ New **rule kinds in the existing alerts module**, not a new engine: the alert st
 
 ```
 condition: {
-  query: { kind: "k8s", check, clusterId?, namespace?, labelSelector?, minRestarts?, withinDays?, minVersion? },
+  query: { kind: "k8s", check, clusterId?, namespace?, labelSelector?, minRestarts?, statuses?, withinDays?, minVersion? },
   operator, threshold, forDuration?, evaluateEvery
 }
 ```
@@ -3502,6 +3587,7 @@ Every check collapses to a **count of offending objects**, so `> 0` reads as "an
 | `cluster-unreachable` | clusters in `error` **or** with no health probe in 3× the probe interval | health |
 | `node-not-ready` | not-ready nodes | health |
 | `crashloop` | pods in `CrashLoopBackOff` | cache |
+| `pod-status` | pods showing one of `statuses` now, evicted with that reason, or whose container **last died** of one (default `ImagePullBackOff`, `ErrImagePull`, `InvalidImageName`, `CreateContainerConfigError`, `OOMKilled`, `Evicted`) | cache |
 | `pod-restarts` | pods whose **cumulative** restarts ≥ `minRestarts` (default 5) | cache |
 | `pods-pending` | pods stuck `Pending` | cache |
 | `replicas-unavailable` | deployments/statefulsets/daemonsets with ready < desired | cache |
@@ -3509,9 +3595,19 @@ Every check collapses to a **count of offending objects**, so `> 0` reads as "an
 | `cert-expiry` | cert-manager `Certificates` whose `status.notAfter` is inside `withinDays` (default 14) | live |
 | `version-below` | clusters whose server version is under `minVersion` (required), or unknown | registry |
 
-Naming is literal about what is measured. `pod-restarts` is not a rate — the resource cache holds one sample, not a series. `pvc-unbound` is not fill level — that needs kubelet volume stats the platform does not collect yet (K7). `version-below` is the EOL check expressed as a floor the fleet must meet, rather than a hardcoded EOL calendar that goes stale.
+Naming is literal about what is measured. `pod-restarts` is not a rate — the resource cache holds one sample, not a series. `pod-status` reads three places because the kubelet reports in three: the pod's status word, the pod's own `reason` (an eviction has no container status), and each container's last termination — the only place an `OOMKilled` survives once the container has restarted. It is not a rate either: a pod is counted until it is replaced. `Error` is not in the default list, since against a last termination it would count every pod that ever exited non-zero and came back. `pvc-unbound` is not fill level — that needs kubelet volume stats the platform does not collect yet (K7). `version-below` is the EOL check expressed as a floor the fleet must meet, rather than a hardcoded EOL calendar that goes stale.
 
 **Staleness rule.** A cluster whose snapshot is older than 3× its interval is *excluded* from the other checks rather than counted as healthy — silence from a cluster is not evidence of health, and `cluster-unreachable` is the check that catches it. If nothing at all is fresh, the check throws; the evaluator records that as an eval error and keeps the rule's state, which is the right outcome for "I could not tell" and is not the same as "nothing is wrong". `cert-expiry` is the one live read (certificates are not a cached kind, and the alternative — parsing `kubernetes.io/tls` secret bodies — would pull private key material through the platform to answer a question about a date); a cluster without the CRD is skipped, and if no cluster has it the check throws.
+
+**Default alert pack.** A check nobody wrote a rule for watches nothing, so the first cluster a workspace registers brings seven rules with it: `cluster-unreachable` and `node-not-ready` (critical), `crashloop`, `pod-status`, `pods-pending`, `replicas-unavailable` and `pvc-unbound` (warning). Each is `> 0`, evaluated every `1m`, with a `forDuration` of 2–10 minutes so a normal rollout does not page. They are ordinary `alert_rules` rows labelled `{ pack: "k8s-default", check }` — editable, silenceable and deletable like any other.
+
+- **Workspace-wide.** No pack rule names a `clusterId`, so later clusters are covered by the rules the first one brought, and a rule the operator deleted is not put back by registering another cluster.
+- **No channels.** A firing pack rule opens an alert and notifies nobody until a channel is added to it.
+- Left out: `pod-restarts` (cumulative — fires on every long-lived pod), `cert-expiry` (errors without cert-manager) and `version-below` (needs a floor only the operator can choose).
+
+#### `POST /api/v1/k8s/alert-pack`
+Install the default pack by hand (admin) — for a workspace whose clusters predate it, or to restore a deleted rule. Adds only the checks that have no pack rule; a rule that was edited or disabled counts as present.
+- **Response:** `{ created: [{ id, name, severity, labels }], skipped: [check] }`
 
 #### Log and trace alert rule types
 

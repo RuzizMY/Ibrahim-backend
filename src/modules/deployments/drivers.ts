@@ -96,6 +96,19 @@ export interface DeployArtifact {
  * artifact — with several, "the artifact" has no meaning, and picking the first
  * would silently deploy whichever one the pipeline happened to upload first.
  */
+/**
+ * The NAMES of the variables a deploy script was given, space-separated.
+ *
+ * A script that runs a container has to forward the application's variables
+ * into it, and cannot know which they are: they are exported into its shell
+ * beside everything the host already had. This is the list. Names only — a
+ * script forwards with `-e KEY`, so no value is ever written into a command.
+ */
+export function envKeysEnv(env: Record<string, string>): Record<string, string> {
+  const keys = Object.keys(env).filter((key) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(key))
+  return { IBRAHIM_ENV_KEYS: keys.join(' ') }
+}
+
 export function artifactEnv(artifacts: DeployArtifact[] | undefined): Record<string, string> {
   if (!artifacts || artifacts.length === 0) return {}
   const env: Record<string, string> = { IBRAHIM_ARTIFACTS: JSON.stringify(artifacts) }
@@ -951,6 +964,7 @@ async function runSshScript(ctx: DeployContext, script: string): Promise<void> {
   try {
     const env = {
       ...ctx.env,
+      ...envKeysEnv(ctx.env),
       IBRAHIM_ENVIRONMENT: ctx.deployment.environment,
       IBRAHIM_VERSION: ctx.deployment.version,
       IBRAHIM_COMMIT_SHA: ctx.deployment.commitSha,
