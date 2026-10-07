@@ -49,6 +49,17 @@ type Config struct {
 	CardMaxMetrics   int
 	LimitsCacheMs    int64
 	LogRetentionTier []string
+
+	// ---- telemetry worker (cmd/worker) ----
+	// jobs written to Elasticsearch at once; the Node worker's telemetry role uses 20
+	WorkerConcurrency int
+	// 0 disables the worker's own /healthz listener
+	WorkerHealthPort    int
+	TailMaxPerSecond    int
+	DiscoveryIntervalMs int64
+	// BullMQ's worker defaults (30s each). Only a test has a reason to shorten them.
+	LockDurationMs    int64
+	StalledIntervalMs int64
 }
 
 // LoadDotEnv mirrors `process.loadEnvFile()` as config.ts calls it: skipped under
@@ -185,6 +196,13 @@ func Load() (*Config, error) {
 		MaxAttributeSize:  int(l.int("TELEMETRY_MAX_ATTRIBUTE_BYTES", 8*1024, 64, noMax)),
 		CardMaxMetrics:    int(l.int("TELEMETRY_CARDINALITY_MAX_METRICS", 2_000, 10, noMax)),
 		LimitsCacheMs:     l.int("TELEMETRY_LIMITS_CACHE_MS", 30_000, 0, noMax),
+
+		WorkerConcurrency:   int(l.int("TELEMETRY_WORKER_CONCURRENCY", 20, 1, 1000)),
+		WorkerHealthPort:    int(l.int("TELEMETRY_WORKER_HEALTH_PORT", 3002, 0, 65535)),
+		TailMaxPerSecond:    int(l.int("TELEMETRY_TAIL_MAX_PER_SECOND", 50, 0, noMax)),
+		DiscoveryIntervalMs: l.int("TELEMETRY_DISCOVERY_INTERVAL_MS", 30_000, 5_000, noMax),
+		LockDurationMs:      l.int("BULLMQ_LOCK_DURATION_MS", 30_000, 1_000, noMax),
+		StalledIntervalMs:   l.int("BULLMQ_STALLED_INTERVAL_MS", 30_000, 1_000, noMax),
 	}
 
 	switch c.NodeEnv {

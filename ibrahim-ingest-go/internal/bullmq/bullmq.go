@@ -161,28 +161,6 @@ func packBool(v bool) byte {
 	return 0xc2
 }
 
-func packString(b []byte, s string) []byte {
-	switch n := len(s); {
-	case n < 32:
-		b = append(b, 0xa0|byte(n))
-	case n < 256:
-		b = append(b, 0xd9, byte(n))
-	default:
-		b = append(b, 0xda)
-		b = binary.BigEndian.AppendUint16(b, uint16(n))
-	}
-	return append(b, s...)
-}
+func packString(b []byte, s string) []byte { return appendString(b, s) }
 
-func packUint(b []byte, v int) []byte {
-	switch {
-	case v < 0:
-		v = 0
-		fallthrough
-	case v < 128:
-		return append(b, byte(v))
-	case v < 1<<16:
-		return binary.BigEndian.AppendUint16(append(b, 0xcd), uint16(v))
-	}
-	return binary.BigEndian.AppendUint32(append(b, 0xce), uint32(v))
-}
+func packUint(b []byte, v int) []byte { return appendInt(b, int64(max(v, 0))) }

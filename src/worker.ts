@@ -34,7 +34,7 @@ import { closeMachineActions, processMachineAction } from './modules/state-machi
 import { processMetricScrape } from './modules/observe/scraper.js'
 import { processTelemetryIngest } from './modules/telemetry/queue.js'
 import { closeTelemetryDiscovery, drainDiscovery } from './modules/telemetry/discovery.js'
-import { reconcileTelemetrySchedulers } from './modules/telemetry/scheduling.js'
+import { reconcileTelemetrySchedulers, removeTelemetrySchedulers } from './modules/telemetry/scheduling.js'
 import { closeTelemetryTail } from './modules/telemetry/tail.js'
 import { reconcileScrapeSchedulers } from './modules/observe/scheduling.js'
 import { reconcileInfraSchedulers } from './modules/infra/scheduling.js'
@@ -68,14 +68,34 @@ import { createRedis } from './redis.js'
 
 const log = pino({ name: 'worker', level: config.LOG_LEVEL })
 
-const { values } = parseArgs({ options: { role: { type: 'string', default: 'all' } } })
+const { values } = parseArgs({
+  options: {
+    role: { type: 'string', default: 'all' },
+    // roles this process leaves to another one, comma-separated. `--exclude telemetry` is
+    // how the Go telemetry worker (ibrahim-ingest-go/cmd/worker) takes that role over
+    // while everything else stays here.
+    exclude: { type: 'string', default: process.env.WORKER_EXCLUDE_ROLES ?? '' },
+  },
+})
 const role = values.role as string
 const ROLES = ['scheduler', 'workflow', 'alert', 'pipeline', 'deploy', 'apps', 'observe', 'remediation', 'k8s', 'telemetry', 'assistant', 'all'] as const
 if (!ROLES.includes(role as (typeof ROLES)[number])) {
   log.error({ role, allowed: ROLES }, 'unknown --role')
   process.exit(1)
 }
-const has = (r: string) => role === 'all' || role === r
+const excluded = new Set(
+  (values.exclude as string)
+    .split(',')
+    .map((r) => r.trim())
+    .filter(Boolean),
+)
+for (const r of excluded) {
+  if (r === 'all' || !ROLES.includes(r as (typeof ROLES)[number])) {
+    log.error({ exclude: r, allowed: ROLES.filter((x) => x !== 'all') }, 'unknown --exclude role')
+    process.exit(1)
+  }
+}
+const has = (r: string) => (role === 'all' || role === r) && !excluded.has(r)
 
 await bootstrapEventStore()
 
@@ -261,7 +281,10 @@ if (schedulerRedis) {
     await reconcileSheddingSchedulers()
     await reconcileK8sSchedulers()
     await reconcileApplicationSchedulers()
-    await reconcileTelemetrySchedulers()
+    // the Go telemetry worker flushes discovery on its own timer; a schedule nobody
+    // consumes would leave one job waiting in the queue forever
+    if (excluded.has('telemetry')) await removeTelemetrySchedulers()
+    else await reconcileTelemetrySchedulers()
     await reconcileAssistantSchedulers()
     await reconcileSupportSchedulers()
     await reconcileTrackerSchedulers()
@@ -284,7 +307,7 @@ healthServer.listen(config.WORKER_HEALTH_PORT, () => {
   log.info({ port: config.WORKER_HEALTH_PORT }, 'worker healthz up')
 })
 
-log.info({ role, workers: workers.length }, 'worker up')
+log.info({ role, excluded: [...excluded], workers: workers.length }, 'worker up')
 
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
   process.on(signal, async () => {

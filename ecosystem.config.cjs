@@ -17,6 +17,10 @@ module.exports = {
     {
       name: "ibrahim-worker",
       script: "dist/worker.js",
+      // the telemetry role runs in ibrahim-telemetry-worker (Go) below. Remove this line
+      // to hand it back — and never run with it unless that process is up, or nothing
+      // consumes telemetry-ingest and the queue backs up until ingest sheds (429).
+      args: "--exclude telemetry",
       interpreter: NODE,
       env: { NODE_ENV: "production" },
       max_memory_restart: "1G",
@@ -40,6 +44,16 @@ module.exports = {
     {
       name: "ibrahim-ingest",
       script: "ibrahim-ingest-go/bin/ibrahim-ingest",
+      interpreter: "none",
+      env: { NODE_ENV: "production" },
+      max_memory_restart: "1G",
+    },
+    // Go port of the worker's telemetry role (the telemetry-ingest consumer + discovery
+    // flush; see ibrahim-ingest-go/README.md). The only writer of telemetry to
+    // Elasticsearch while ibrahim-worker carries `--exclude telemetry`. Health: :3002/healthz
+    {
+      name: "ibrahim-telemetry-worker",
+      script: "ibrahim-ingest-go/bin/ibrahim-telemetry-worker",
       interpreter: "none",
       env: { NODE_ENV: "production" },
       max_memory_restart: "1G",

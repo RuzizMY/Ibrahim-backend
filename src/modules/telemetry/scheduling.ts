@@ -21,3 +21,8 @@ export async function reconcileTelemetrySchedulers(): Promise<void> {
     },
   )
 }
+
+/** For a deployment whose discovery flush runs elsewhere (the Go telemetry worker). */
+export async function removeTelemetrySchedulers(): Promise<void> {
+  await getQueue('telemetry-discovery').removeJobScheduler(SCHEDULER_ID)
+}
