@@ -19,7 +19,7 @@ import type { AppConfig } from './schemas.js'
 export const APP_RUNTIMES = ['container', 'script', 'static', 'managed'] as const
 export type AppRuntime = (typeof APP_RUNTIMES)[number]
 
-export const SCRIPT_RECIPES = ['pm2', 'systemd', 'plain', 'python_venv', 'custom'] as const
+export const SCRIPT_RECIPES = ['pm2', 'systemd', 'plain', 'python_venv', 'java_jar', 'custom'] as const
 export type ScriptRecipe = (typeof SCRIPT_RECIPES)[number]
 
 /**
@@ -119,12 +119,22 @@ function pm2Script(input: RecipeInput): string {
   ].join('\n')
 }
 
-function systemdScript(input: RecipeInput): string {
+/** What a unit needs beyond the shared shape — only `java_jar` has anything to add. */
+interface UnitExtras {
+  preflight?: string[]
+  start?: string
+  port?: number
+  environment?: string[]
+}
+
+function systemdScript(input: RecipeInput, extras: UnitExtras = {}): string {
   const { slug, cfg } = input
   const unit = `/etc/systemd/system/${slug}.service`
   const identity = IDENTITY_KEYS.map((k) => `Environment=${k}=\${${k}:-}`).join('\n')
+  const port = cfg.port ?? extras.port ?? 3000
   return [
     dirLine(input),
+    ...(extras.preflight ?? []),
     FETCH_RELEASE,
     LINK_CURRENT,
     ...(cfg.installCommand ? [`cd "$dir/current" && ${cfg.installCommand}`] : []),
@@ -137,9 +147,10 @@ function systemdScript(input: RecipeInput): string {
     ``,
     `[Service]`,
     `WorkingDirectory=$dir/current`,
-    `ExecStart=/bin/sh -lc ${shq(startOf(cfg))}`,
+    `ExecStart=/bin/sh -lc ${shq(extras.start ?? startOf(cfg))}`,
     `Restart=always`,
-    `Environment=PORT=${cfg.port ?? 3000}`,
+    `Environment=PORT=${port}`,
+    ...(extras.environment ?? []).map((pair) => `Environment=${pair.replace('{port}', String(port))}`),
     identity,
     ``,
     `[Install]`,
@@ -149,6 +160,44 @@ function systemdScript(input: RecipeInput): string {
     `sudo systemctl enable --now ${shq(`${slug}.service`)}`,
     `sudo systemctl restart ${shq(`${slug}.service`)}`,
   ].join('\n')
+}
+
+/**
+ * A jar under systemd. It is the systemd recipe with the three things a JVM
+ * needs that a Node process does not:
+ *
+ *  - the port under the names the frameworks read. Neither Spring Boot nor
+ *    Quarkus looks at `PORT`, so without these the process listens on its own
+ *    default while the platform probes the configured one.
+ *  - `exec`, so the unit's main process is the JVM and not the shell that
+ *    started it — a stop is then a SIGTERM the application can shut down on.
+ *  - a check that there is a `java` at all, before anything is unpacked: this
+ *    runtime installs nothing on the host, and "java: not found" in a unit's
+ *    journal is a worse place to learn that than the deploy log.
+ */
+function javaJarScript(input: RecipeInput): string {
+  const start = (input.cfg.startCommand ?? '').trim() || 'java -jar target/*.jar'
+  return systemdScript(input, {
+    preflight: [
+      'if ! command -v java >/dev/null 2>&1; then',
+      '  echo "java is not installed on this host — install a JRE matching the version the build used" >&2',
+      '  exit 1',
+      'fi',
+    ],
+    start: /^java\s/.test(start) ? `exec ${start}` : start,
+    port: 8080,
+    environment: ['SERVER_PORT={port}', 'QUARKUS_HTTP_PORT={port}', 'QUARKUS_HTTP_HOST=0.0.0.0'],
+  })
+}
+
+/**
+ * The recipe a config means when it names none. pm2 is the default and stays
+ * it; a start command that is plainly a JVM gets the recipe that sets a JVM up,
+ * because pm2 on a Java host is a Node install nobody asked for.
+ */
+export function recipeOf(cfg: AppConfig): ScriptRecipe {
+  if (cfg.scriptRecipe) return cfg.scriptRecipe
+  return /^\s*java\s/.test(cfg.startCommand ?? '') ? 'java_jar' : 'pm2'
 }
 
 function plainScript(input: RecipeInput): string {
@@ -210,6 +259,8 @@ export function scriptDeployScript(recipe: ScriptRecipe, input: RecipeInput): st
       return systemdScript(input)
     case 'python_venv':
       return pythonVenvScript(input)
+    case 'java_jar':
+      return javaJarScript(input)
     case 'plain':
       return plainScript(input)
     case 'custom':
@@ -245,5 +296,6 @@ export const RECIPE_COPY: Record<ScriptRecipe, { title: string; summary: string 
   systemd: { title: 'systemd', summary: 'Write a unit and restart it. Needs sudo.' },
   plain: { title: 'Plain process', summary: 'Kill the old pid, start the new one, log to a file.' },
   python_venv: { title: 'Python venv', summary: 'Create a venv, install requirements, then run it.' },
+  java_jar: { title: 'Java (jar)', summary: 'Run the jar under systemd on the host’s own JRE. Needs sudo and Java installed.' },
   custom: { title: 'Write it myself', summary: 'Your shell script, run on the host after each build.' },
 }

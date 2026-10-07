@@ -293,14 +293,50 @@ export const NATIVE_GUARD = [
   `RUN node -e "${NATIVE_CHECK_JS}"`,
 ].join('\n')
 
+/**
+ * A JDK major out of whatever was written down, for an image tag. Unlike Node's
+ * there is no range syntax to defend against, only `1.8` meaning 8 and a patch
+ * version nobody tags an image with.
+ */
+const DEFAULT_JAVA_MAJOR = 21
+export function javaMajor(version?: string | null): string {
+  const parts = /\d[\d.]*/.exec(version ?? '')?.[0].split('.')
+  const major = parts ? Number(parts[0] === '1' && parts[1] ? parts[1] : parts[0]) : NaN
+  return String(Number.isInteger(major) && major >= 8 && major < 100 ? major : DEFAULT_JAVA_MAJOR)
+}
+
+/**
+ * What a Java image has to carry, read off the start command.
+ *
+ * The job workspace holds the whole checkout plus everything the build wrote —
+ * sources, test classes, the build tool's own directories. The process needs
+ * the one path it was told to run: a jar, or Quarkus's `quarkus-app/` folder,
+ * whose `quarkus-run.jar` loads its libraries from beside itself. Each is copied
+ * to the same relative path, so the start command is true in both places.
+ *
+ * Anything this cannot read plainly — a compound command, `-cp`, a path outside
+ * the application — gets null and the whole workspace, which is larger and never wrong.
+ */
+function javaCopyLines(start: string, sub: string): string[] | null {
+  if (!/^java\s/.test(start) || /[;&|<>$`'"\\]/.test(start)) return null
+  const jar = /\s-jar\s+(\S+)/.exec(start)?.[1]?.replace(/^\.\//, '')
+  if (!jar || jar.startsWith('/') || jar.split('/').includes('..')) return null
+  const from = (path: string): string => (sub ? `${sub}/${path}` : path)
+  const dir = jar.includes('/') ? jar.slice(0, jar.lastIndexOf('/')) : ''
+  if (dir && jar.endsWith('/quarkus-run.jar')) return [`COPY ${from(dir)} ${dir}`]
+  return [`COPY ${from(jar)} ${dir ? `${dir}/` : './'}`]
+}
+
+/** `version` is the language runtime's: Node's for a node stack, the JDK's for java. */
 export function generateDockerfile(
   language: string | null,
   cfg: AppConfig,
-  nodeVersion?: string | null,
+  version?: string | null,
   rootDir = '',
 ): string {
-  const port = cfg.port ?? 3000
-  const start = cfg.startCommand?.trim() || 'npm start'
+  const java = language === 'java'
+  const port = cfg.port ?? (java ? 8080 : 3000)
+  const start = cfg.startCommand?.trim() || (java ? 'java -jar target/*.jar' : 'npm start')
   // The build context is the whole checkout, so an application in a subfolder
   // copies everything and then steps into its own folder. Copying the folder
   // alone would drop what a workspace package links to: pnpm's node_modules are
@@ -320,11 +356,27 @@ export function generateDockerfile(
     case 'go':
       return ['FROM debian:bookworm-slim', 'WORKDIR /app', ...copy, `EXPOSE ${port}`, `CMD ${start}`].join('\n')
     case 'java':
-      return ['FROM eclipse-temurin:21-jre', 'WORKDIR /app', ...copy, `EXPOSE ${port}`, `CMD ${start}`].join('\n')
+      return [
+        `FROM eclipse-temurin:${javaMajor(version)}-jre`,
+        'WORKDIR /app',
+        ...(javaCopyLines(start, sub) ?? copy),
+        // a JVM left to itself takes a quarter of the container's memory for its
+        // heap and leaves the rest unused; set at deploy time, this is overridden
+        'ENV JAVA_TOOL_OPTIONS=-XX:MaxRAMPercentage=75.0',
+        // Neither framework reads `PORT`. Spring Boot and Quarkus each have their
+        // own name for it, and an environment variable outranks the application's
+        // properties file — so the process listens where the platform will look,
+        // whatever the repository wrote down. Each ignores the other's variable.
+        `ENV SERVER_PORT=${port} QUARKUS_HTTP_PORT=${port} QUARKUS_HTTP_HOST=0.0.0.0`,
+        `EXPOSE ${port}`,
+        // shell form, so the `*.jar` glob expands; `exec`, so the JVM is PID 1 and
+        // a stop reaches it as SIGTERM instead of dying with the shell ten seconds later
+        `CMD ${/^java\s/.test(start) ? `exec ${start}` : start}`,
+      ].join('\n')
     case 'static':
       return ['FROM nginx:alpine', `COPY ${sub || '.'} /usr/share/nginx/html`, 'EXPOSE 80'].join('\n')
     default: {
-      const major = nodeMajor(nodeVersion)
+      const major = nodeMajor(version)
       return [`FROM node:${major}-slim`, 'WORKDIR /app', ...copy, NATIVE_GUARD, `EXPOSE ${port}`, `CMD ${start}`].join(
         '\n',
       )
@@ -332,9 +384,30 @@ export function generateDockerfile(
   }
 }
 
-/** `runsOn` for the build job — only affects shell steps, never the produced image. */
-export function runnerImageFor(language: string | null, nodeVersion?: string | null): string {
+/**
+ * `runsOn` for the build job — only affects shell steps, never the produced image.
+ *
+ * `commands` are what the job will run. Java reads them because a JDK image
+ * carries no build tool: a wrapper (`./mvnw`, `./gradlew`) downloads its own and
+ * needs only the JDK, while a bare `mvn` or `gradle` needs an image that has one.
+ */
+export function runnerImageFor(
+  language: string | null,
+  nodeVersion?: string | null,
+  commands: (string | null | undefined)[] = [],
+  javaVersion?: string | null,
+): string {
   if (language === 'python') return 'python-3.12'
+  if (language === 'java') {
+    const text = commands.filter(Boolean).join('\n')
+    const major = javaMajor(javaVersion)
+    // the JDK that compiles is the one the image will run on; an alias where
+    // one exists, else the image itself
+    const pick = (alias: string, image: string): string => (['17', '21'].includes(major) ? `${alias}-${major}` : image)
+    if (/(?:^|[\s;&|(])mvn\s/m.test(text)) return pick('maven', `maven:3.9-eclipse-temurin-${major}`)
+    if (/(?:^|[\s;&|(])gradle\s/m.test(text)) return pick('gradle', `gradle:8-jdk${major}`)
+    return pick('java', `eclipse-temurin:${major}-jdk`)
+  }
   if (language === 'node' || language === null) {
     const major = nodeMajor(nodeVersion)
     // a native addon is compiled for the Node that installed it, so the job
@@ -347,6 +420,21 @@ export function runnerImageFor(language: string | null, nodeVersion?: string | n
 // ---- shared step fragments -------------------------------------------------------------
 
 const cdPrefix = (rootDir: string): string => (rootDir ? `cd ${rootDir} && ` : '')
+
+const runsOnFor = (input: TemplateInput): string =>
+  runnerImageFor(
+    input.detected.language ?? null,
+    input.config.nodeVersion ?? input.detected.nodeVersion,
+    [input.config.installCommand, input.config.buildCommand, input.detected.testCommand],
+    javaVersionFor(input),
+  )
+
+const javaVersionFor = (input: TemplateInput): string | null =>
+  input.config.javaVersion ?? input.detected.javaVersion ?? null
+
+/** Only a node repository has an `npm run lint` to ask for. */
+const isNodeStack = (input: TemplateInput): boolean =>
+  !input.detected.language || ['node', 'javascript', 'typescript'].includes(input.detected.language)
 
 const trimSlashes = (path: string): string => path.replace(/^\/+|\/+$/g, '')
 
@@ -468,7 +556,7 @@ function buildSteps(input: TemplateInput, opts: { withTests: boolean; scanImage?
         run: `cat > Dockerfile <<'IBRAHIM_EOF'\n${generateDockerfile(
           detected.language ?? null,
           cfg,
-          cfg.nodeVersion ?? detected.nodeVersion,
+          detected.language === 'java' ? javaVersionFor(input) : (cfg.nodeVersion ?? detected.nodeVersion),
           input.rootDir,
         )}\nIBRAHIM_EOF`,
       })
@@ -558,16 +646,26 @@ function reportPathFor(input: TemplateInput): string {
   return candidates.map((c) => `${root}${c}`).join(',')
 }
 
-/** PLAN_11 §19 — probe the environment that was just deployed. */
-function smokeTestSteps(baseUrl: string, label: string): PipelineStepDef[] {
+/**
+ * PLAN_11 §19 — probe the environment that was just deployed.
+ *
+ * `healthPath` is a health endpoint the application is KNOWN to serve — the
+ * reviewed config's, or one detection found the extension for. With one, it is
+ * what gets waited on and asserted; an API has no home page, and asking a
+ * Spring Boot or Quarkus service for `/` reports a 404 on a healthy release.
+ * Without one the guesses stay what they always were.
+ */
+function smokeTestSteps(baseUrl: string, label: string, healthPath?: string | null): PipelineStepDef[] {
   return [
     {
       uses: 'http-test',
       name: `Smoke test ${label}`,
       with: {
         baseUrl,
-        waitFor: { path: '/health', timeoutSeconds: 180, intervalSeconds: 5 },
-        requests: [{ name: 'Home page responds', method: 'GET', path: '/', expectStatus: [200, 301, 302] }],
+        waitFor: { path: healthPath || '/health', timeoutSeconds: 180, intervalSeconds: 5 },
+        requests: healthPath
+          ? [{ name: 'Health endpoint responds', method: 'GET', path: healthPath, expectStatus: [200] }]
+          : [{ name: 'Home page responds', method: 'GET', path: '/', expectStatus: [200, 301, 302] }],
         retries: 2,
         retryDelaySeconds: 5,
       },
@@ -592,7 +690,7 @@ export function buildSimplePipeline(input: TemplateInput): GeneratedPipeline {
       {
         id: 'build',
         name: 'Build and deploy',
-        runsOn: runnerImageFor(input.detected.language ?? null, input.config.nodeVersion ?? input.detected.nodeVersion),
+        runsOn: runsOnFor(input),
         needs: [],
         steps,
       },
@@ -602,10 +700,7 @@ export function buildSimplePipeline(input: TemplateInput): GeneratedPipeline {
 
 /** Tests get their own job so a failure is a failed TEST, not a failed build. */
 function buildAutomaticPipeline(input: TemplateInput): GeneratedPipeline {
-  const runsOn = runnerImageFor(
-    input.detected.language ?? null,
-    input.config.nodeVersion ?? input.detected.nodeVersion,
-  )
+  const runsOn = runsOnFor(input)
   return {
     triggers: { push: { branches: input.branches }, manual: true },
     jobs: [
@@ -633,10 +728,7 @@ function buildSafePipeline(input: TemplateInput): GeneratedPipeline {
 
 /** Parallel quality jobs, a staging release, then the approved production one. */
 function buildEnterprisePipeline(input: TemplateInput): GeneratedPipeline {
-  const runsOn = runnerImageFor(
-    input.detected.language ?? null,
-    input.config.nodeVersion ?? input.detected.nodeVersion,
-  )
+  const runsOn = runsOnFor(input)
   const cd = cdPrefix(input.rootDir)
   const staging = input.stagingEnvironment
 
@@ -647,13 +739,21 @@ function buildEnterprisePipeline(input: TemplateInput): GeneratedPipeline {
       name: 'Lint',
       runsOn,
       needs: [],
-      steps: [
-        { uses: 'checkout', name: 'Get the code' },
-        ...(input.config.installCommand
-          ? [{ name: 'Install dependencies', run: `${cd}${input.config.installCommand}` }]
-          : []),
-        { name: 'Lint', run: `${cd}npm run lint --if-present || echo "no lint script"` },
-      ],
+      // Off a node stack there is no lint command to assume, and `npm` is not
+      // even on the image — the job says so rather than passing on a shell
+      // fallback that reads as "linted, clean".
+      steps: isNodeStack(input)
+        ? [
+            { uses: 'checkout', name: 'Get the code' },
+            ...(input.config.installCommand
+              ? [{ name: 'Install dependencies', run: `${cd}${input.config.installCommand}` }]
+              : []),
+            { name: 'Lint', run: `${cd}npm run lint --if-present || echo "no lint script"` },
+          ]
+        : [
+            { uses: 'checkout', name: 'Get the code' },
+            { name: 'Lint', run: 'echo "no lint step configured for this stack — nothing was checked"' },
+          ],
     },
     {
       id: 'audit',
@@ -688,7 +788,9 @@ function buildEnterprisePipeline(input: TemplateInput): GeneratedPipeline {
       // PLAN_11 §19: the staging deploy and the tests against it belong to the
       // same job, so production's `needs` is "staging deployed AND verified"
       // rather than "staging deployed, and something else was also happening"
-      steps: [deployStep(staging!), ...(input.stagingUrl ? smokeTestSteps(input.stagingUrl, staging!) : [])],
+      steps: [deployStep(staging!), ...(input.stagingUrl
+          ? smokeTestSteps(input.stagingUrl, staging!, input.config.healthPath ?? input.detected.healthPath)
+          : [])],
     })
   }
   jobs.push({

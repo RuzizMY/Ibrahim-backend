@@ -158,4 +158,59 @@ describe('generated Node Dockerfile', () => {
     expect(runnerImageFor('node', '24')).toBe('node:24-bookworm')
     expect(generateDockerfile('node', {}, '24').split('\n')[0]).toBe('FROM node:24-slim')
   })
+
+  it('gives a Java build an image that has what its commands call', () => {
+    // a wrapper brings its own build tool and needs only the JDK
+    expect(runnerImageFor('java', null, ['sh ./mvnw -B package -DskipTests'])).toBe('java-21')
+    expect(runnerImageFor('java', null, ['cd api && ./gradlew bootJar'])).toBe('java-21')
+    expect(runnerImageFor('java', null, [null, 'mvn -B package'])).toBe('maven-21')
+    expect(runnerImageFor('java', null, ['cd api && gradle --no-daemon build'])).toBe('gradle-21')
+    expect(runnerImageFor('java')).toBe('java-21')
+  })
+
+  it('compiles and runs on the JDK the build declares', () => {
+    expect(runnerImageFor('java', null, ['sh ./mvnw -B package'], '17')).toBe('java-17')
+    expect(runnerImageFor('java', null, ['mvn -B package'], '17')).toBe('maven-17')
+    // no alias for it, so the image itself — `1.8` is how 8 was written
+    expect(runnerImageFor('java', null, ['mvn -B package'], '1.8')).toBe('maven:3.9-eclipse-temurin-8')
+    expect(runnerImageFor('java', null, ['gradle build'], '11')).toBe('gradle:8-jdk11')
+    expect(runnerImageFor('java', null, ['sh ./gradlew build'], '25')).toBe('eclipse-temurin:25-jdk')
+    expect(generateDockerfile('java', {}, '17').split('\n')[0]).toBe('FROM eclipse-temurin:17-jre')
+    expect(generateDockerfile('java', {}, '21.0.2').split('\n')[0]).toBe('FROM eclipse-temurin:21-jre')
+    expect(generateDockerfile('java', {}, 'nonsense').split('\n')[0]).toBe('FROM eclipse-temurin:21-jre')
+  })
+
+  it('ships a Java image the jar and not the checkout', () => {
+    const lines = (start: string, root = '') => generateDockerfile('java', { startCommand: start }, null, root).split('\n')
+    // Spring Boot: the one jar, at the path the start command names
+    expect(lines('java -jar target/*.jar')).toContain('COPY target/*.jar target/')
+    expect(lines('java -jar target/*.jar')).not.toContain('COPY . .')
+    // Quarkus: the folder, because quarkus-run.jar loads its libraries from beside it
+    expect(lines('java -jar target/quarkus-app/quarkus-run.jar')).toContain('COPY target/quarkus-app target/quarkus-app')
+    expect(lines('java -Xmx512m -jar build/libs/*.jar')).toContain('COPY build/libs/*.jar build/libs/')
+    expect(lines('java -jar app.jar')).toContain('COPY app.jar ./')
+    // an application in a subfolder: read from there, laid out the same
+    const sub = lines('java -jar target/*.jar', 'services/orders')
+    expect(sub).toContain('COPY services/orders/target/*.jar target/')
+    expect(sub).not.toContain('WORKDIR /app/services/orders')
+    // anything it cannot read plainly keeps the whole workspace
+    for (const start of ['cd app && java -jar x.jar', 'java -cp "lib/*" com.acme.Main', 'java -jar ../x.jar', 'java -jar /opt/x.jar']) {
+      expect(lines(start)).toContain('COPY . .')
+    }
+  })
+
+  it('makes a Java image listen on the configured port under either framework', () => {
+    const file = generateDockerfile('java', { startCommand: 'java -jar target/*.jar', port: 9090 }, null)
+    expect(file).toContain('FROM eclipse-temurin:21-jre')
+    expect(file).toContain('ENV SERVER_PORT=9090 QUARKUS_HTTP_PORT=9090 QUARKUS_HTTP_HOST=0.0.0.0')
+    expect(file).toContain('EXPOSE 9090')
+    // the JVM is PID 1, so a stop reaches it
+    expect(file.split('\n').at(-1)).toBe('CMD exec java -jar target/*.jar')
+    // 3000 is a Node default, not a Java one
+    expect(generateDockerfile('java', {}, null)).toContain('EXPOSE 8080')
+    // a compound command is left alone: `exec cd …` is not a thing
+    expect(generateDockerfile('java', { startCommand: 'cd app && java -jar x.jar' }, null).split('\n').at(-1)).toBe(
+      'CMD cd app && java -jar x.jar',
+    )
+  })
 })

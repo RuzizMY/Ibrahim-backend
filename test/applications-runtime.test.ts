@@ -123,6 +123,30 @@ describe('deploy config follows the runtime', () => {
     expect(script).toContain('--strip-components=1')
   })
 
+  it('runs a jar under systemd with the port under the names a JVM framework reads', () => {
+    const java = { startCommand: 'java -jar target/*.jar', port: 9090, runtime: 'script' as const }
+    // no recipe named: a start command that is plainly a JVM does not get pm2
+    const out = deployConfigFor('ssh', app, 'reg/ws/shop', java, 'shop')
+    expect(out.scriptRecipe).toBe('java_jar')
+    const script = String(out.deployScript)
+    expect(script).not.toContain('pm2')
+    expect(script).toContain('command -v java')
+    // the JVM is the unit's main process, and the glob still expands
+    expect(script).toContain("ExecStart=/bin/sh -lc 'exec java -jar target/*.jar'")
+    expect(script).toContain('Environment=SERVER_PORT=9090')
+    expect(script).toContain('Environment=QUARKUS_HTTP_PORT=9090')
+    expect(script).toContain('IBRAHIM_ARTIFACT_URL')
+    // 8080, not Node's 3000, when the config names no port
+    const bare = deployConfigFor('ssh', app, 'reg/ws/shop', { startCommand: 'java -jar app.jar', runtime: 'script' }, 'shop')
+    expect(bare.port).toBe(8080)
+    expect(String(bare.deployScript)).toContain('Environment=SERVER_PORT=8080')
+    // a recipe somebody chose is theirs, and everything else still defaults to pm2
+    expect(deployConfigFor('ssh', app, 'r', { ...java, scriptRecipe: 'pm2' }, 'shop').scriptRecipe).toBe('pm2')
+    expect(deployConfigFor('ssh', app, 'r', { ...cfg, runtime: 'script' }, 'shop').scriptRecipe).toBe('pm2')
+    // the plain systemd recipe is byte-for-byte what it was
+    expect(scriptDeployScript('systemd', { slug: 'shop', cfg })).not.toContain('SERVER_PORT')
+  })
+
   it('generates nothing for `custom` — an unrequested script is one the operator must read before deleting', () => {
     expect(scriptDeployScript('custom', { slug: 'shop', cfg })).toBe('')
     const out = deployConfigFor('ssh', app, 'reg/ws/shop', { ...cfg, runtime: 'script', scriptRecipe: 'custom' }, 'shop')

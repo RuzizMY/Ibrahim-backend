@@ -71,6 +71,37 @@ describe('simple mode (§15)', () => {
     )
   })
 
+  it('reads a JVM build and boot the way it reads a Node one', () => {
+    const cause = (ctx: Parameters<typeof simplify>[1], ...text: string[]) => simplify(lines(...text), ctx).cause
+    const building = { status: 'failed', phase: 'building' }
+    expect(cause(building, '[ERROR] COMPILATION ERROR :', '[ERROR] /src/App.java:[12,5] cannot find symbol')).toBe(
+      'java_compile_failed',
+    )
+    expect(cause(building, "Execution failed for task ':api:compileJava'.")).toBe('java_compile_failed')
+    expect(cause(building, '[ERROR] Fatal error compiling: error: release version 21 not supported')).toBe(
+      'java_version_mismatch',
+    )
+    expect(cause(building, 'sh: 1: mvn: not found')).toBe('build_tool_missing')
+    expect(cause(building, 'sh: 1: ./mvnw: Permission denied')).toBe('build_tool_missing')
+    expect(cause(building, 'Could not resolve all files for configuration :runtimeClasspath')).toBe(
+      'java_dependency_resolve_failed',
+    )
+    expect(cause({ status: 'failed', phase: 'testing' }, '[ERROR] Tests run: 12, Failures: 1, Errors: 0, Skipped: 0')).toBe(
+      'java_test_failed',
+    )
+    // a green suite prints the same line with zeroes and must not read as a failure
+    expect(cause({ status: 'failed', phase: 'testing' }, '[INFO] Tests run: 12, Failures: 0, Errors: 0, Skipped: 0')).toBeNull()
+    const deployed = { status: 'failed', source: 'deployment' as const }
+    expect(cause(deployed, 'no main manifest attribute, in target/orders-1.0.jar')).toBe('java_jar_not_runnable')
+    expect(cause(deployed, 'Exception in thread "main" java.lang.OutOfMemoryError: Java heap space')).toBe(
+      'java_heap_exhausted',
+    )
+    // out of heap in the BUILD is the job's limit — doubling the service's would fix nothing
+    expect(cause({ ...building, source: 'pipeline' }, 'java.lang.OutOfMemoryError: Java heap space')).not.toBe(
+      'java_heap_exhausted',
+    )
+  })
+
   it('prefers the specific cause when a generic one also matches', () => {
     // "no space left on device" during a build would also match nothing else,
     // but the registry line below must not steal it

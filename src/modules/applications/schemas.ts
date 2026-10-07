@@ -31,6 +31,8 @@ export const detectedSchema = z
     rootDir: z.string().optional(),
     dockerfilePath: z.string().nullable().optional(),
     nodeVersion: z.string().nullable().optional(),
+    javaVersion: z.string().nullable().optional(),
+    healthPath: z.string().nullable().optional(),
     monorepo: z.boolean().optional(),
     monorepoPackages: z.array(z.string()).optional(),
     monorepoNote: z.string().nullable().optional(),
@@ -92,6 +94,15 @@ export const appConfigSchema = z
       .nullable()
       .optional(),
     nodeVersion: z.string().max(32).nullable().optional(),
+    /** a JDK major (`17`, `21`); absent follows detection */
+    javaVersion: z.string().max(32).nullable().optional(),
+    /** where the application answers "are you up"; absent follows detection */
+    healthPath: z
+      .string()
+      .max(500)
+      .regex(/^\/[^\s]*$/, 'must be a path starting with /')
+      .nullable()
+      .optional(),
     /** which A7 template generates this app's pipeline definition */
     template: z.enum(['simple', 'automatic', 'safe', 'enterprise']).optional(),
     /**

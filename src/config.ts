@@ -131,6 +131,14 @@ const envSchema = z.object({
    * nobody asked for; the vulnerability database inside it still updates.
    */
   PIPELINE_SCANNER_IMAGE: z.string().default('aquasec/trivy:0.58.1'),
+  /**
+   * Build-tool downloads kept between runs: one named docker volume per project,
+   * `<prefix>-<projectId>`. Without it a Maven or Gradle job re-downloads every
+   * dependency on every job, inside the job timeout. Nothing evicts these — a
+   * host short on disk removes the volumes, and the next run refills them.
+   */
+  PIPELINE_DEP_CACHE: envFlag(true),
+  PIPELINE_DEP_CACHE_VOLUME_PREFIX: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/).default('ibrahim-deps'),
   /** named docker volume for the vuln DB — a download per host, not per build */
   PIPELINE_SCAN_CACHE_VOLUME: z.string().default('ibrahim-scan-cache'),
   PIPELINE_SCAN_TIMEOUT_SECONDS: z.coerce.number().int().min(30).max(3600).default(600),

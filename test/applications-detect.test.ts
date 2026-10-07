@@ -83,6 +83,28 @@ const REPOS: Record<string, Record<string, string>> = {
     'frontend/package.json': NEXT_PKG,
     'docs/index.md': 'docs',
   },
+  'acme/boot': {
+    'pom.xml':
+      '<project><parent><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-parent</artifactId></parent><artifactId>orders</artifactId><properties><java.version>17</java.version></properties></project>',
+    mvnw: '#!/bin/sh\n',
+  },
+  'acme/quarkus': {
+    // the Spring compatibility extension must not make this a Spring Boot app
+    'build.gradle.kts': 'plugins { id("io.quarkus") }\njava { sourceCompatibility = JavaVersion.VERSION_1_8 }\ndependencies { implementation("io.quarkus:quarkus-spring-boot-properties") }\n',
+  },
+  'acme/reactor': {
+    'pom.xml':
+      '<project><properties><java.version>17</java.version></properties><modules><module>libs/common</module><module>services</module></modules></project>',
+    mvnw: '#!/bin/sh\n',
+    'services/orders/pom.xml':
+      '<project><parent><artifactId>root</artifactId></parent><dependencies><artifactId>spring-boot-starter-web</artifactId><artifactId>spring-boot-starter-actuator</artifactId></dependencies></project>',
+    // a folder with a pom the root does not list is its own build
+    'tools/cli/pom.xml': '<project><artifactId>cli</artifactId></project>',
+  },
+  'acme/plain-java': {
+    'pom.xml': '<project><artifactId>lib</artifactId><properties><maven.compiler.release>${jdk}</maven.compiler.release></properties></project>',
+    '.sdkmanrc': 'java=21.0.2-tem\n',
+  },
   'acme/mystery': {},
 }
 
@@ -182,6 +204,7 @@ describe('detection', () => {
     expect(d.testCommand).toBe('pnpm test')
     expect(d.port).toBe(3000)
     expect(d.nodeVersion).toBe('20.11.0')
+    expect(d.javaVersion).toBeNull()
     expect(d.needsReview).toBe(false)
     expect(d.confidence).toBeGreaterThan(0.8)
     expect(d.evidence).toContain('dependency next')
@@ -199,6 +222,65 @@ describe('detection', () => {
     expect(d.port).toBe(9100)
     expect(d.dockerfilePath).toBe('Dockerfile')
     expect(d.packageManager).toBeNull()
+  })
+
+  it('detects Spring Boot on Maven and builds through the committed wrapper', async () => {
+    const res = await detect({ repo: 'acme/boot' })
+    expect(res.statusCode, res.body).toBe(200)
+    const d = res.json()
+    expect(d.framework).toBe('spring-boot-maven')
+    expect(d.language).toBe('java')
+    expect(d.kind).toBe('api')
+    expect(d.buildCommand).toBe('sh ./mvnw -B package -DskipTests')
+    expect(d.testCommand).toBe('sh ./mvnw -B test')
+    // the jar's name is the pom's business — never a file that does not exist
+    expect(d.startCommand).toBe('java -jar target/*.jar')
+    expect(d.port).toBe(8080)
+    expect(d.packageManager).toBeNull()
+    expect(d.needsReview).toBe(false)
+    expect(d.evidence).toContain('pom.xml → spring-boot')
+    expect(d.javaVersion).toBe('17')
+  })
+
+  it('detects Quarkus on Gradle, with no wrapper to lean on', async () => {
+    const res = await detect({ repo: 'acme/quarkus' })
+    expect(res.statusCode, res.body).toBe(200)
+    const d = res.json()
+    expect(d.framework).toBe('quarkus-gradle')
+    expect(d.stack).not.toContain('spring-boot-gradle')
+    expect(d.buildCommand).toBe('gradle --no-daemon build -x test')
+    expect(d.testCommand).toBe('gradle --no-daemon test')
+    expect(d.startCommand).toBe('java -jar build/quarkus-app/quarkus-run.jar')
+    expect(d.javaVersion).toBe('8')
+    // no health extension in the manifest, so no endpoint is claimed
+    expect(d.healthPath).toBeNull()
+    expect(d.port).toBe(8080)
+  })
+
+  it('builds a Maven module from the reactor root, with what it depends on', async () => {
+    const d = (await detect({ repo: 'acme/reactor', rootDir: 'services/orders' })).json()
+    expect(d.framework).toBe('spring-boot-maven')
+    // every command runs from the module folder, so the root is two levels up
+    expect(d.buildCommand).toBe('sh ../../mvnw -f ../../pom.xml -pl services/orders -am -B package -DskipTests')
+    expect(d.testCommand).toBe('sh ../../mvnw -f ../../pom.xml -pl services/orders -am -B test')
+    // the jar still lands beside the module
+    expect(d.startCommand).toBe('java -jar target/*.jar')
+    // inherited from the parent pom
+    expect(d.javaVersion).toBe('17')
+    // the actuator is in the manifest, so its endpoint is known rather than guessed
+    expect(d.healthPath).toBe('/actuator/health')
+    expect(d.evidence).toContain('pom.xml (repository root) → module services/orders')
+
+    const alone = (await detect({ repo: 'acme/reactor', rootDir: 'tools/cli' })).json()
+    expect(alone.buildCommand).toBe('mvn -B package -DskipTests')
+  })
+
+  it('still answers for a Maven repo that is neither', async () => {
+    const d = (await detect({ repo: 'acme/plain-java' })).json()
+    expect(d.framework).toBe('maven')
+    expect(d.buildCommand).toBe('mvn -B package -DskipTests')
+    // the pom only points at a property, so the answer comes from .sdkmanrc
+    expect(d.javaVersion).toBe('21')
   })
 
   it('refuses to guess which app a monorepo is', async () => {

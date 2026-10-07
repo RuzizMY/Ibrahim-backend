@@ -76,6 +76,7 @@ import {
   RUNTIME_COPY,
   SCRIPT_RECIPES,
   runtimeOf,
+  recipeOf,
   scriptDeployScript,
   staticDeployScript,
 } from './recipes.js'
@@ -317,7 +318,12 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
     const runtime = runtimeOf(cfg)
     const input = { slug: body.slug, cfg, installDir: cfg.installDir ?? undefined }
     if (runtime === 'static') return { script: staticDeployScript({ ...input, webRoot: cfg.webRoot ?? undefined }) }
-    if (runtime === 'script') return { script: scriptDeployScript(cfg.scriptRecipe ?? 'pm2', input) }
+    // `recipe` is the one this config MEANS — named, or the default its start
+    // command implies — so a screen can show the choice without re-deriving it
+    if (runtime === 'script') {
+      const recipe = recipeOf(cfg)
+      return { script: scriptDeployScript(recipe, input), recipe }
+    }
     return { script: '' }
   })
 

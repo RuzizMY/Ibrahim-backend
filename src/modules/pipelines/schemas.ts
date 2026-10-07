@@ -13,6 +13,7 @@ export const BUILTIN_STEPS = [
   'checkout',
   'setup-node',
   'setup-python',
+  'setup-java',
   'install',
   'test',
   'build',

@@ -47,6 +47,11 @@ export function resolveImage(runsOn: string): string {
     'python-3.13': 'python:3.13-bookworm',
     'java-17': 'eclipse-temurin:17-jdk',
     'java-21': 'eclipse-temurin:21-jdk',
+    // a JDK alone has no build tool — these are for a repository without a wrapper
+    'maven-17': 'maven:3.9-eclipse-temurin-17',
+    'maven-21': 'maven:3.9-eclipse-temurin-21',
+    'gradle-17': 'gradle:8-jdk17',
+    'gradle-21': 'gradle:8-jdk21',
     'go-1.22': 'golang:1.22-bookworm',
     'go-1.23': 'golang:1.23-bookworm',
     rust: 'rust:1-bookworm',
@@ -55,6 +60,38 @@ export function resolveImage(runsOn: string): string {
   if (aliases[runsOn]) return aliases[runsOn]
   if (runsOn.includes(':') || runsOn.includes('/')) return runsOn
   return config.PIPELINE_DEFAULT_IMAGE
+}
+
+/** Where a project's dependency cache is mounted in a job container. */
+export const DEP_CACHE_DIR = '/ibrahim-cache'
+
+/**
+ * A project's build-tool cache: the mount, and the environment that points each
+ * tool at it.
+ *
+ * Tools are aimed at the mount by environment rather than by mounting over
+ * their home directories, because those differ per image (`gradle:*` keeps its
+ * home under `/home/gradle` and symlinks root's to it) and a job may name any
+ * image at all. A variable nothing reads costs nothing.
+ *
+ * One volume per PROJECT, never shared wider: a cache is something a build can
+ * write into and a later build executes from. For the same reason a
+ * pull-request run gets none — code nobody has reviewed must not be able to
+ * leave a jar behind for the next release build to pick up.
+ */
+export function dependencyCache(projectId: string, trigger: string): { binds: string[]; env: string[] } {
+  if (!config.PIPELINE_DEP_CACHE || trigger === 'pr') return { binds: [], env: [] }
+  return {
+    binds: [`${config.PIPELINE_DEP_CACHE_VOLUME_PREFIX}-${projectId}:${DEP_CACHE_DIR}`],
+    env: [
+      // the local repository, for `mvn` and `./mvnw` alike
+      `MAVEN_OPTS=-Dmaven.repo.local=${DEP_CACHE_DIR}/m2/repository`,
+      // where `./mvnw` unpacks the Maven it downloads
+      `MAVEN_USER_HOME=${DEP_CACHE_DIR}/m2`,
+      // dependencies AND the distribution `./gradlew` downloads
+      `GRADLE_USER_HOME=${DEP_CACHE_DIR}/gradle`,
+    ],
+  }
 }
 
 export async function ensureImage(image: string): Promise<void> {

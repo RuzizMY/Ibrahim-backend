@@ -3,11 +3,13 @@ import {
   CORE_PROBE_FILES,
   DOCKERFILE_CANDIDATES,
   EXTRA_PROBE_FILES,
+  JAVA_VERSION_FILES,
   LOCKFILES,
   MONOREPO_MARKERS,
   NODE_VERSION_FILES,
   REVIEW_THRESHOLD,
   STACK_RULES,
+  manifestMatches,
   type StackRule,
 } from './detect.rules.js'
 import type { AppKind } from './schemas.js'
@@ -48,6 +50,10 @@ export interface Detection {
    */
   dockerContext: string
   nodeVersion: string | null
+  /** the JDK major the build declares (`17`, `21`), for a java stack */
+  javaVersion: string | null
+  /** a health endpoint the manifest proves the application serves, else null */
+  healthPath: string | null
   monorepo: boolean
   /** workspace globs as written in the repo — not expanded, see `monorepoNote` */
   monorepoPackages: string[]
@@ -146,12 +152,10 @@ function matchRule(rule: StackRule, files: FileMap, deps: Set<string>): string[]
   if (rule.files?.some((f) => has(files, f))) {
     evidence.push(...rule.files.filter((f) => has(files, f)))
   }
-  if (rule.manifestContains) {
-    const text = files.get(rule.manifestContains.file);
-    const hit = text
-      ? rule.manifestContains.needles.filter((n) => text.toLowerCase().includes(n.toLowerCase()))
-      : []
-    if (hit.length > 0) evidence.push(`${rule.manifestContains.file} → ${hit.join(', ')}`)
+  for (const manifest of manifestMatches(rule)) {
+    const text = files.get(manifest.file)
+    const hit = text ? manifest.needles.filter((n) => text.toLowerCase().includes(n.toLowerCase())) : []
+    if (hit.length > 0) evidence.push(`${manifest.file} → ${hit.join(', ')}`)
   }
   return evidence.length > 0 ? evidence : null
 }
@@ -205,6 +209,44 @@ export function scriptPort(script: string | null | undefined): number | null {
   return Number.isFinite(port) && port > 0 && port < 65536 ? port : null
 }
 
+/**
+ * The JDK major a build declares, or null when it does not say.
+ *
+ * Every pattern demands a digit where the version goes, so a property reference
+ * (`<maven.compiler.release>${java.version}</maven.compiler.release>`) reads as
+ * "not here" and the next spelling is tried. `1.8` is the pre-9 way to write 8.
+ */
+const JAVA_VERSION_PATTERNS: RegExp[] = [
+  // pom.xml — Spring Boot's property, then the compiler plugin's
+  /<java\.version>\s*([\d.]+)\s*</,
+  /<maven\.compiler\.release>\s*([\d.]+)\s*</,
+  /<release>\s*([\d.]+)\s*</,
+  /<maven\.compiler\.(?:target|source)>\s*([\d.]+)\s*</,
+  // build.gradle(.kts) — a toolchain, then the older compatibility settings
+  /JavaLanguageVersion\.of\(\s*["']?([\d.]+)/,
+  /jvmToolchain\(\s*([\d.]+)/,
+  /(?:source|target)Compatibility\s*=?\s*(?:JavaVersion\.VERSION_)?["']?([\d._]+)/,
+]
+
+/** `21`, `21.0.2`, `1.8`, `temurin-21.0.2` → the major, or null when there is none. */
+function javaMajorOf(raw: string | null | undefined): string | null {
+  const parts = /\d[\d.]*/.exec((raw ?? '').replace(/_/g, '.'))?.[0].split('.')
+  if (!parts) return null
+  const major = Number(parts[0] === '1' && parts[1] ? parts[1] : parts[0])
+  return Number.isInteger(major) && major >= 8 && major < 100 ? String(major) : null
+}
+
+export function javaVersionFrom(manifests: (string | null | undefined)[]): string | null {
+  for (const text of manifests) {
+    if (!text) continue
+    for (const pattern of JAVA_VERSION_PATTERNS) {
+      const major = javaMajorOf(pattern.exec(text)?.[1])
+      if (major) return major
+    }
+  }
+  return null
+}
+
 function workspaceGlobs(pkg: PackageJson | null, pnpmWorkspace: string | null | undefined): string[] {
   const globs: string[] = []
   if (Array.isArray(pkg?.workspaces)) globs.push(...pkg.workspaces)
@@ -229,7 +271,7 @@ const IGNORED_DIRS = new Set(['node_modules', 'docs', 'doc', 'dist', 'build', 's
 /** Files whose CONTENT a rule reads; everything else only has to exist. */
 const CONTENT_FILES = new Set([
   'package.json',
-  ...STACK_RULES.flatMap((r) => (r.manifestContains ? [r.manifestContains.file] : [])),
+  ...STACK_RULES.flatMap((r) => manifestMatches(r).map((m) => m.file)),
 ])
 
 /** npm's own grammar — a name outside it never reaches a generated shell command. */
@@ -420,14 +462,43 @@ export async function detectRepo(
         'npm')
       : null
 
+  // A Maven module is built from the reactor root, not from its own folder:
+  // on its own it cannot see the siblings it depends on, which nothing has
+  // installed. `-pl <module> -am` builds it and what it needs; `-f` reaches the
+  // root pom from the module folder every generated command already `cd`s into.
+  let reactor: { up: string; wrapper: boolean } | null = null
+  if (rootDir && /^[\w./-]+$/.test(rootDir) && primary?.rule.buildCommand?.includes('{mvn}')) {
+    await fetchAll(driver, repo, ref, '', ['pom.xml', 'mvnw'], rootFiles)
+    const modules = [...(rootFiles.get('pom.xml') ?? '').matchAll(/<module>\s*([^<\s]+)\s*<\/module>/g)].map((m) =>
+      m[1]!.replace(/^\.\//, '').replace(/\/+$/, ''),
+    )
+    // a nested aggregator lists the folder above; the module is still in the reactor
+    if (modules.some((m) => rootDir === m || rootDir.startsWith(`${m}/`))) {
+      reactor = { up: '../'.repeat(rootDir.split('/').length), wrapper: has(rootFiles, 'mvnw') }
+    }
+  }
+  const maven = reactor
+    ? `${reactor.wrapper ? `sh ${reactor.up}mvnw` : 'mvn'} -f ${reactor.up}pom.xml -pl ${rootDir} -am`
+    : has(files, 'mvnw')
+      ? 'sh ./mvnw'
+      : 'mvn'
+
   // rootDir empty: say WHICH folders could be the application, instead of
   // leaving a glob for the reader to expand in their head
   const packages = !rootDir && (monorepo || !primary) ? await discoverPackages(driver, repo, ref, globs) : []
   // a Dockerfile at the root is already an answer; folders beside it are not a question
   const manyApps = monorepo || (!DOCKERFILE_CANDIDATES.some((f) => has(files, f)) && packages.some((p) => p.deployable))
 
+  // A committed wrapper pins the build tool's version, so it is what runs. It is
+  // run through `sh` because a wrapper committed from Windows has no executable
+  // bit, and "Permission denied" on line one is not a build failure worth having.
   const render = (cmd: string | null | undefined): string | null =>
-    cmd == null ? null : cmd.replace('{pm}', packageManager ?? 'npm')
+    cmd == null
+      ? null
+      : cmd
+          .replace('{pm}', packageManager ?? 'npm')
+          .replace('{mvn}', maven)
+          .replace('{gradle}', has(files, 'gradlew') ? 'sh ./gradlew' : 'gradle')
 
   const scripts = pkg?.scripts ?? {}
   // a node rule's generic "{pm} run build" is only right if that script exists
@@ -445,7 +516,7 @@ export async function detectRepo(
         ? render('{pm} run serve')
         : null
       : render(primary?.rule.startCommand)
-  const testCommand = scripts.test ? render('{pm} test') : null
+  const testCommand = scripts.test ? render('{pm} test') : render(primary?.rule.testCommand)
 
   // `Dockerfile` came back with the core probe; the other spellings cost a round
   // of calls, so they are asked for only when it is absent
@@ -461,7 +532,33 @@ export async function detectRepo(
     rootPkg?.engines?.node ??
     null
 
+  let javaVersion: string | null = null
+  if (primary?.rule.language === 'java') {
+    // a module usually inherits its version from the parent pom
+    javaVersion = javaVersionFrom([
+      files.get('pom.xml'),
+      files.get('build.gradle'),
+      files.get('build.gradle.kts'),
+      reactor ? rootFiles.get('pom.xml') : null,
+    ])
+    if (!javaVersion) {
+      await fetchAll(driver, repo, ref, rootDir, JAVA_VERSION_FILES, files)
+      // `.java-version` is the bare version; `.sdkmanrc` is `java=21.0.2-tem`
+      javaVersion =
+        javaMajorOf(files.get('.java-version')) ??
+        javaMajorOf(/^\s*java\s*=\s*(\S+)/m.exec(files.get('.sdkmanrc') ?? '')?.[1])
+    }
+  }
+
+  const health = primary?.rule.health
+  const healthPath =
+    health &&
+    manifestMatches(primary!.rule).some((m) => health.needles.some((n) => (files.get(m.file) ?? '').includes(n)))
+      ? health.path
+      : null
+
   const evidence = [...(primary?.evidence ?? [])]
+  if (reactor) evidence.push(`pom.xml (repository root) → module ${rootDir}`)
   if (dockerfileName) evidence.push(dockerfileName)
   // only when the detected start command RUNS that script — a rule that starts
   // the app some other way never reads the flag
@@ -503,6 +600,8 @@ export async function detectRepo(
     dockerfilePath,
     dockerContext,
     nodeVersion,
+    javaVersion,
+    healthPath,
     monorepo: manyApps,
     monorepoPackages: globs,
     monorepoNote: manyApps

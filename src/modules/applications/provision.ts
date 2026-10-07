@@ -26,6 +26,7 @@ import {
   runtimeOf,
   runtimeSupportedBy,
   type AppRuntime,
+  recipeOf,
   scriptDeployScript,
   staticDeployScript,
   type ScriptRecipe,
@@ -111,10 +112,11 @@ export function deployConfigFor(
   // static files are the same driver with a different script.
   const runtime = runtimeOf(cfg)
   if (runtime === 'script') {
-    const recipe = (cfg.scriptRecipe ?? 'pm2') as ScriptRecipe
+    const recipe = recipeOf(cfg)
     const stored = typeof cfg.deployScript === 'string' ? cfg.deployScript.trim() : ''
     return {
-      port,
+      // the port the unit is told to listen on when the config names none
+      port: cfg.port ?? (recipe === 'java_jar' ? 8080 : port),
       runtime,
       scriptRecipe: recipe,
       // `custom` generates nothing — the operator's script IS the answer, and a
@@ -514,7 +516,7 @@ async function reconcileRuntimeConfig(
   const want = runtimeOf(cfg)
   // absent reads as `container` — every service written before PLAN_13
   const have = runtimeOf(deployConfig)
-  const recipe = (cfg.scriptRecipe ?? 'pm2') as ScriptRecipe
+  const recipe = recipeOf(cfg)
   if (have === want && deployConfig.scriptRecipe === (want === 'script' ? recipe : undefined)) return
 
   const target = await loadTarget(app.workspaceId, service.targetId).catch(() => null)

@@ -19,7 +19,14 @@ import { baselineSummary, gateVerdict, resolveTest, runAndWait, runDigest } from
 import { notifyUser, publishRealtimeEvent } from '../../realtime/hub.js'
 import { vault } from '../../lib/vault.js'
 import { recordArtifact, uploadArtifact } from './artifacts.js'
-import { docker, ensureImage, followDockerStream, resolveImage, stripTarPrefix } from './dockerhost.js'
+import {
+  dependencyCache,
+  docker,
+  ensureImage,
+  followDockerStream,
+  resolveImage,
+  stripTarPrefix,
+} from './dockerhost.js'
 import { parseHttpTestConfig, runHttpChecks, waitForHealthy } from './httptest.js'
 import { describeSummary } from './junit.js'
 import { noServices, startJobServices, type RunningServices } from './jobservices.js'
@@ -245,25 +252,43 @@ function phaseForStep(uses: string | undefined): AppEventPhase {
   return 'building'
 }
 
+/**
+ * A JVM build's command for `goal`, by what the workspace holds: the wrapper
+ * when one is committed (through `sh` — one committed from Windows has no
+ * executable bit), else the tool itself. Ends the `if` chain it is spliced into.
+ */
+const jvmBranches = (maven: string, gradle: string): string =>
+  `elif [ -f mvnw ]; then sh ./mvnw -B ${maven}; ` +
+  `elif [ -f pom.xml ]; then mvn -B ${maven}; ` +
+  `elif [ -f gradlew ]; then sh ./gradlew --no-daemon ${gradle}; ` +
+  `elif [ -f build.gradle ] || [ -f build.gradle.kts ]; then gradle --no-daemon ${gradle}; `
+
 /** Built-in step → shell script (§12.3). */
-function builtinScript(step: PipelineStep): string {
+export function builtinScript(step: PipelineStep): string {
   const w = (step.with ?? {}) as Record<string, unknown>
   switch (step.uses) {
     case 'setup-node':
       return 'node --version && npm --version'
     case 'setup-python':
       return 'python --version 2>/dev/null || python3 --version'
+    case 'setup-java':
+      return 'java -version'
     case 'install':
       return (
         'if [ -f package-lock.json ]; then npm ci; ' +
         'elif [ -f package.json ]; then npm install; ' +
         'elif [ -f requirements.txt ]; then pip install -r requirements.txt; ' +
+        // Maven and Gradle resolve as part of the build; there is no separate install
         'else echo "nothing to install"; fi'
       )
+    // npm stays the answer for a workspace that is recognisably nothing else,
+    // which is what these two did before they knew about any other stack
     case 'test':
-      return typeof w.command === 'string' ? w.command : 'npm test'
+      if (typeof w.command === 'string') return w.command
+      return `if [ -f package.json ]; then npm test; ${jvmBranches('test', 'test')}else npm test; fi`
     case 'build':
-      return typeof w.command === 'string' ? w.command : 'npm run build'
+      if (typeof w.command === 'string') return w.command
+      return `if [ -f package.json ]; then npm run build; ${jvmBranches('package -DskipTests', 'build -x test')}else npm run build; fi`
     default:
       return step.run ?? ''
   }
@@ -736,7 +761,9 @@ async function runJob(ctx: JobContext, jobDef: PipelineJob, state: JobState): Pr
     return
   }
 
-  const env = Object.entries(ctx.secrets).map(([k, v]) => `${k}=${v}`)
+  // ahead of the secrets, so a project that sets its own MAVEN_OPTS keeps it
+  const cache = dependencyCache(ctx.project.id, ctx.run.trigger)
+  const env = [...cache.env, ...Object.entries(ctx.secrets).map(([k, v]) => `${k}=${v}`)]
   env.push(`CI=true`, `IBRAHIM_RUN_ID=${ctx.run.id}`, `IBRAHIM_SHA=${ctx.ref}`, `IBRAHIM_BRANCH=${ctx.branch ?? ''}`)
 
   const labels = { 'ibrahim.pipeline-run': ctx.run.id, 'ibrahim.job': jobDef.id }
@@ -767,7 +794,11 @@ async function runJob(ctx: JobContext, jobDef: PipelineJob, state: JobState): Pr
 
   // PLAN_11 R1 §16 — cpu/memory/disk limits, clamped against the host ceiling
   const resources = clampJobResources(jobDef.resources, (line) => logger.write(jobDef.id, '', 'system', `job ${jobDef.id}: ${line}`))
-  const baseHostConfig = { AutoRemove: false, ...(services.networkName ? { NetworkMode: services.networkName } : {}) }
+  const baseHostConfig = {
+    AutoRemove: false,
+    ...(cache.binds.length > 0 ? { Binds: cache.binds } : {}),
+    ...(services.networkName ? { NetworkMode: services.networkName } : {}),
+  }
   const createArgs = {
     Image: image,
     Cmd: ['tail', '-f', '/dev/null'], // idle keeper — steps run via exec

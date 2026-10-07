@@ -8,9 +8,18 @@ import type { AppKind } from './schemas.js'
  * table; `detect.ts` only decides which rows match and how sure it is.
  *
  * Commands are written with a `{pm}` placeholder for node rules, substituted with
- * the package manager found in the lockfile. Nothing here is executed by this
+ * the package manager found in the lockfile, and `{mvn}` / `{gradle}` for java
+ * rules, substituted with the repository's wrapper when it commits one. Nothing here is executed by this
  * module — A2 renders these into the shipped pipeline runner's step definitions.
  */
+
+export interface ManifestMatch {
+  file: string
+  needles: string[]
+}
+
+export const manifestMatches = (rule: StackRule): ManifestMatch[] =>
+  rule.manifestContains ? [rule.manifestContains].flat() : []
 
 export interface StackRule {
   /** stable id — also what lands in `projects.framework`, so keep the shipped spellings */
@@ -22,11 +31,22 @@ export interface StackRule {
   files?: string[]
   /** any of these package.json dependencies (prod or dev) */
   deps?: string[]
-  /** any of these strings appearing in a python/php/ruby manifest, case-insensitive */
-  manifestContains?: { file: string; needles: string[] }
+  /**
+   * any of these strings appearing in a manifest, case-insensitive. A list when the
+   * same build tool spells its manifest two ways (`build.gradle`, `build.gradle.kts`).
+   */
+  manifestContains?: ManifestMatch | ManifestMatch[]
   installCommand?: string | null
   buildCommand?: string | null
   startCommand?: string | null
+  /** node rules leave this out — theirs is read off `package.json` scripts */
+  testCommand?: string | null
+  /**
+   * A health endpoint the framework serves ONLY when an extension is installed.
+   * Reported when one of the needles is in a manifest the rule reads, and not
+   * otherwise: a path that 404s is a smoke test that fails a healthy release.
+   */
+  health?: { needles: string[]; path: string }
   port?: number
   /** higher wins when several rules match — framework beats runtime beats fallback */
   weight: number
@@ -269,6 +289,83 @@ export const STACK_RULES: StackRule[] = [
     weight: 80,
     confidence: 0.85,
   },
+  // ---- java ------------------------------------------------------------------------
+  // One row per framework PER build tool: the build command and where the jar
+  // lands are the build tool's, so a shared row would have to guess one of them.
+  // Quarkus outranks Spring Boot because a Quarkus app using the Spring
+  // compatibility extensions names `quarkus-spring-boot-properties` in its
+  // manifest, and it is still a Quarkus app.
+  {
+    id: 'quarkus-maven',
+    label: 'Quarkus (Maven)',
+    kind: 'api',
+    language: 'java',
+    manifestContains: { file: 'pom.xml', needles: ['io.quarkus', 'quarkus-maven-plugin'] },
+    installCommand: null,
+    buildCommand: '{mvn} -B package -DskipTests',
+    // the fast-jar layout: a fixed name, with its libraries in the folder beside it
+    startCommand: 'java -jar target/quarkus-app/quarkus-run.jar',
+    testCommand: '{mvn} -B test',
+    health: { needles: ['quarkus-smallrye-health'], path: '/q/health/ready' },
+    port: 8080,
+    weight: 92,
+    confidence: 0.9,
+  },
+  {
+    id: 'quarkus-gradle',
+    label: 'Quarkus (Gradle)',
+    kind: 'api',
+    language: 'java',
+    manifestContains: [
+      { file: 'build.gradle', needles: ['io.quarkus'] },
+      { file: 'build.gradle.kts', needles: ['io.quarkus'] },
+    ],
+    installCommand: null,
+    buildCommand: '{gradle} --no-daemon build -x test',
+    startCommand: 'java -jar build/quarkus-app/quarkus-run.jar',
+    testCommand: '{gradle} --no-daemon test',
+    health: { needles: ['quarkus-smallrye-health'], path: '/q/health/ready' },
+    port: 8080,
+    weight: 92,
+    confidence: 0.9,
+  },
+  {
+    id: 'spring-boot-maven',
+    label: 'Spring Boot (Maven)',
+    kind: 'api',
+    language: 'java',
+    manifestContains: { file: 'pom.xml', needles: ['spring-boot'] },
+    installCommand: null,
+    buildCommand: '{mvn} -B package -DskipTests',
+    // the jar is named `<artifactId>-<version>.jar`, which only the pom knows;
+    // the repackage leaves the thin one as `.jar.original`, so the glob is one file
+    startCommand: 'java -jar target/*.jar',
+    testCommand: '{mvn} -B test',
+    health: { needles: ['spring-boot-starter-actuator'], path: '/actuator/health' },
+    port: 8080,
+    weight: 90,
+    confidence: 0.9,
+  },
+  {
+    id: 'spring-boot-gradle',
+    label: 'Spring Boot (Gradle)',
+    kind: 'api',
+    language: 'java',
+    manifestContains: [
+      { file: 'build.gradle', needles: ['org.springframework.boot'] },
+      { file: 'build.gradle.kts', needles: ['org.springframework.boot'] },
+    ],
+    installCommand: null,
+    // `bootJar` and not `build`: `build` also writes `<name>-plain.jar` beside the
+    // runnable one, and then `build/libs/*.jar` is two files
+    buildCommand: '{gradle} --no-daemon bootJar',
+    startCommand: 'java -jar build/libs/*.jar',
+    testCommand: '{gradle} --no-daemon test',
+    health: { needles: ['spring-boot-starter-actuator'], path: '/actuator/health' },
+    port: 8080,
+    weight: 90,
+    confidence: 0.9,
+  },
   {
     id: 'maven',
     label: 'Java (Maven)',
@@ -276,11 +373,13 @@ export const STACK_RULES: StackRule[] = [
     language: 'java',
     files: ['pom.xml'],
     installCommand: null,
-    buildCommand: 'mvn -B package -DskipTests',
-    startCommand: 'java -jar target/app.jar',
+    buildCommand: '{mvn} -B package -DskipTests',
+    startCommand: 'java -jar target/*.jar',
+    testCommand: '{mvn} -B test',
     port: 8080,
     weight: 80,
-    confidence: 0.8,
+    // a plain Maven build need not produce a runnable jar at all
+    confidence: 0.7,
   },
   {
     id: 'gradle',
@@ -289,11 +388,12 @@ export const STACK_RULES: StackRule[] = [
     language: 'java',
     files: ['build.gradle', 'build.gradle.kts'],
     installCommand: null,
-    buildCommand: './gradlew build -x test',
-    startCommand: 'java -jar build/libs/app.jar',
+    buildCommand: '{gradle} --no-daemon build -x test',
+    startCommand: 'java -jar build/libs/*.jar',
+    testCommand: '{gradle} --no-daemon test',
     port: 8080,
     weight: 80,
-    confidence: 0.8,
+    confidence: 0.7,
   },
   {
     id: 'php',
@@ -352,6 +452,8 @@ export const CORE_PROBE_FILES = [
   'pom.xml',
   'build.gradle',
   'build.gradle.kts',
+  'mvnw',
+  'gradlew',
   'composer.json',
   'Gemfile',
   'config.ru',
@@ -397,6 +499,9 @@ export const DOCKERFILE_CANDIDATES = [
 ] as const
 
 export const NODE_VERSION_FILES = ['.nvmrc', '.node-version'] as const
+
+/** Read only for a java stack, and only after the build manifest had nothing to say. */
+export const JAVA_VERSION_FILES = ['.java-version', '.sdkmanrc'] as const
 
 /** Below this the wizard asks instead of prefilling (§8, call 7). */
 export const REVIEW_THRESHOLD = 0.6

@@ -104,6 +104,39 @@ describe('pipeline templates (§11)', () => {
     expect(environment.requiresApproval).toBe(true)
   })
 
+  it('a Java app builds on a JDK image and is never asked for an npm lint', () => {
+    const java = {
+      ...input,
+      config: { buildCommand: 'mvn -B package -DskipTests', startCommand: 'java -jar target/quarkus-app/quarkus-run.jar', port: 8080 },
+      detected: { language: 'java', framework: 'quarkus-maven', testCommand: 'mvn -B test' },
+    } as typeof input
+    const { definition } = generatePipeline('enterprise', java)
+    // no wrapper in the commands, so the image has to bring Maven itself
+    expect(new Set(definition.jobs.map((j) => j.runsOn))).toEqual(new Set(['maven-21']))
+    const runs = definition.jobs.flatMap((j) => j.steps).map((s) => s.run ?? '')
+    expect(runs.some((r) => r.includes('npm'))).toBe(false)
+    expect(runs).toContain('mvn -B test')
+    expect(runs.find((r) => r.includes('IBRAHIM_EOF'))).toContain('CMD exec java -jar target/quarkus-app/quarkus-run.jar')
+  })
+
+  it('smoke-tests the health endpoint an application is known to serve', () => {
+    const staged = { ...input, stagingEnvironment: 'staging', stagingUrl: 'https://staging.example.test' }
+    const probe = (over: Partial<typeof input>) =>
+      generatePipeline('enterprise', { ...staged, ...over })
+        .definition.jobs.find((j) => j.id === 'release-staging')!
+        .steps.find((s) => s.uses === 'http-test')!.with as { waitFor: { path: string }; requests: { path: string }[] }
+
+    const known = probe({ detected: { ...input.detected, healthPath: '/q/health/ready' } })
+    expect(known.waitFor.path).toBe('/q/health/ready')
+    // an API has no home page — the health endpoint is what gets asserted
+    expect(known.requests.map((r) => r.path)).toEqual(['/q/health/ready'])
+    // the reviewed config outranks detection
+    expect(probe({ config: { ...input.config, healthPath: '/ready' } }).waitFor.path).toBe('/ready')
+    // nothing known: exactly what it always was
+    expect(probe({}).waitFor.path).toBe('/health')
+    expect(probe({}).requests.map((r) => r.path)).toEqual(['/'])
+  })
+
   it('a repo with a Dockerfile is not rebuilt inside the job container', () => {
     const { definition } = generatePipeline('simple', {
       ...input,

@@ -294,6 +294,141 @@ export const BUILTIN_FAILURE_RULES: FailureRuleDef[] = [
     autofix: null,
   },
 
+  // ---- jvm ---------------------------------------------------------------------------
+  // New causes rather than wider patterns on the rules above: those are seeded
+  // into `app_failure_rules`, and a seeded row outlives an edit to this file.
+  {
+    cause: 'java_heap_exhausted',
+    // above `oom_killed`, whose `MemoryError` also matches this line: the fix is
+    // the same, but nothing killed the container — the JVM ran out inside it
+    priority: 91,
+    confidence: 90,
+    matcher: {
+      pattern: String.raw`java\.lang\.OutOfMemoryError(?::\s*([^\n]+))?|GC overhead limit exceeded`,
+      flags: '',
+      // a build that runs out of heap is the job's limit, which this fix does not touch
+      sources: ['deployment', 'k8s'],
+    },
+    copy: {
+      what: 'The application ran out of Java heap memory.',
+      why: 'The JVM sizes its heap from the memory the container is allowed. The application needed more than that share, so it failed with an OutOfMemoryError.',
+      fixText: 'Raise the memory limit for this application — the heap grows with it — or reduce what it holds in memory.',
+      simple: 'The application ran out of memory.',
+    },
+    autofix: { action: 'raise_memory', target: 'service', params: { factor: 2 }, label: 'Double the memory limit', needs: ['confirmation'] },
+  },
+  {
+    cause: 'java_version_mismatch',
+    priority: 82,
+    confidence: 90,
+    matcher: {
+      pattern:
+        String.raw`Unsupported class file major version (\d+)` +
+        String.raw`|invalid (?:source|target) release:?\s*([\d.]+)` +
+        String.raw`|release version ([\d.]+) not supported` +
+        String.raw`|UnsupportedClassVersionError` +
+        String.raw`|compiled by a more recent version of the Java Runtime`,
+      flags: '',
+    },
+    copy: {
+      what: 'The code and the Java version it was built or run with do not match.',
+      why: 'The project targets one Java release and the build or runtime image carries another, so the compiler or the JVM refused it.',
+      fixText: 'Set the Java version for this application to the one the project declares, then run the pipeline again.',
+      simple: 'The application needs a different Java version than the one it was given.',
+    },
+    autofix: null,
+  },
+  {
+    cause: 'build_tool_missing',
+    priority: 81,
+    confidence: 90,
+    matcher: {
+      pattern: String.raw`(?:^|[\s:])((?:\./)?(?:mvnw?|gradlew?)): (?:command )?not found|(?:\./)?(mvnw|gradlew): (?:No such file or directory|Permission denied)`,
+      flags: 'm',
+      phases: ['building', 'testing', 'packaging'],
+    },
+    copy: {
+      what: 'The build command "$1" could not be run.',
+      why: 'The build image has a JDK but no "$1", or the repository’s wrapper script is missing or not executable.',
+      fixText: 'Commit the Maven or Gradle wrapper and call it as "sh ./mvnw" or "sh ./gradlew", or run the job on a maven or gradle image.',
+      simple: 'The build stopped: the build tool is not available.',
+    },
+    autofix: null,
+  },
+  {
+    cause: 'java_compile_failed',
+    priority: 79,
+    confidence: 90,
+    matcher: {
+      pattern:
+        String.raw`COMPILATION ERROR|Compilation failed; see the compiler error output|error: cannot find symbol` +
+        String.raw`|Execution failed for task ':(?:[\w-]+:)*compile\w*'`,
+      flags: '',
+      phases: ['building', 'testing', 'packaging'],
+    },
+    copy: {
+      what: 'The code did not compile.',
+      why: 'The Java compiler rejected the source, so the build stopped before anything was packaged.',
+      fixText: 'Read the first compiler error in the log below, fix it in the repository and push again.',
+      simple: 'The build stopped: the code does not compile.',
+    },
+    autofix: null,
+  },
+  {
+    cause: 'java_dependency_resolve_failed',
+    priority: 78,
+    confidence: 85,
+    matcher: {
+      pattern:
+        String.raw`Could not resolve all (?:files|dependencies|artifacts)|Could not transfer artifact ([^\s]+)` +
+        String.raw`|Non-resolvable parent POM|Could not find artifact ([^\s]+)`,
+      flags: '',
+      phases: ['building', 'testing'],
+    },
+    copy: {
+      what: 'A dependency of the project could not be downloaded.',
+      why: 'Maven or Gradle could not find or reach an artifact — a wrong version, a private repository with no credentials, or a module of this repository that was not built first.',
+      fixText: 'Check the artifact named in the log below. For a private repository, add its credentials as pipeline secrets.',
+      simple: 'The application’s dependencies could not be downloaded.',
+    },
+    autofix: { action: 'retry', target: 'deployment', label: 'Try again', needs: [] },
+  },
+  {
+    cause: 'java_test_failed',
+    priority: 77,
+    confidence: 85,
+    matcher: {
+      pattern:
+        String.raw`There are test failures|Tests run: \d+, Failures: [1-9]|Tests run: \d+, Failures: \d+, Errors: [1-9]` +
+        String.raw`|\d+ tests? completed, \d+ failed|Execution failed for task ':(?:[\w-]+:)*test'`,
+      flags: '',
+      phases: ['testing', 'building'],
+    },
+    copy: {
+      what: 'The tests failed, so nothing was deployed.',
+      why: 'The pipeline runs the project’s tests before building an image. A failing test stops the deploy on purpose — the running version is untouched.',
+      fixText: 'Fix the failing test in the repository and push again.',
+      simple: 'The tests failed, so this version was not deployed.',
+    },
+    autofix: null,
+  },
+  {
+    cause: 'java_jar_not_runnable',
+    priority: 75,
+    confidence: 90,
+    matcher: {
+      pattern: String.raw`no main manifest attribute|Unable to access jarfile ([^\n]+)|Could not find or load main class ([^\s]+)`,
+      flags: '',
+    },
+    copy: {
+      what: 'The start command points at a jar that cannot be run.',
+      why: 'The jar is missing, or it is a plain library jar with no entry point — the build did not produce the runnable one the start command names.',
+      fixText: 'Check the start command against what the build writes: Spring Boot leaves one jar in target/ or build/libs/, Quarkus runs target/quarkus-app/quarkus-run.jar.',
+      simple: 'The application could not start: its jar file is missing or not runnable.',
+    },
+    autofix: null,
+  },
+
   // ---- runtime ----------------------------------------------------------------------
   {
     cause: 'crash_on_boot',
