@@ -1,0 +1,238 @@
+// Package config reads the same environment the TypeScript service does
+// (`src/config.ts`) — same names, same defaults, same bounds — so one `.env` drives
+// both and a setting cannot mean two things depending on which process read it.
+// Only the keys the ingest process uses are here.
+package config
+
+import (
+	"bufio"
+	"fmt"
+	"os"
+	"regexp"
+	"strconv"
+	"strings"
+)
+
+type Config struct {
+	NodeEnv  string
+	Host     string // resolved bind interface
+	LogLevel string
+
+	DatabaseURL       string
+	DBPoolMax         int
+	DBPoolIdleTimeout int // seconds
+	RedisURL          string
+	ESURL             string
+
+	IngestPort        int
+	IngestGRPCEnabled bool
+	IngestGRPCPort    int
+	IngestGRPCTLSCert string
+	IngestGRPCTLSKey  string
+
+	// BullMQ key prefix. `bull` is BullMQ's default and what the Node worker listens
+	// on; anything else is for a test that must not feed a real worker.
+	BullMQPrefix string
+
+	QueueMax         int
+	BatchMaxDocs     int
+	BodyMaxBytes     int
+	MaxSkewMs        int64
+	EnforceLimits    bool
+	DefaultBytesDay  int64
+	DefaultRecordsPS int64
+	DefaultBytesPS   int64
+	DefaultSeriesDay int64
+	RateBurstSeconds int64
+	MaxAttributes    int
+	MaxAttributeSize int
+	CardMaxMetrics   int
+	LimitsCacheMs    int64
+	LogRetentionTier []string
+}
+
+// LoadDotEnv mirrors `process.loadEnvFile()` as config.ts calls it: skipped under
+// test and when DATABASE_URL is already exported, a missing file is not an error, and
+// a variable already in the environment always wins over the file.
+func LoadDotEnv() {
+	if os.Getenv("NODE_ENV") == "test" || os.Getenv("DATABASE_URL") != "" {
+		return
+	}
+	path := os.Getenv("ENV_FILE")
+	if path == "" {
+		path = ".env"
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	for sc.Scan() {
+		key, value, ok := parseEnvLine(sc.Text())
+		if !ok {
+			continue
+		}
+		if _, set := os.LookupEnv(key); !set {
+			os.Setenv(key, value)
+		}
+	}
+}
+
+func parseEnvLine(line string) (key, value string, ok bool) {
+	line = strings.TrimSpace(line)
+	if line == "" || line[0] == '#' {
+		return "", "", false
+	}
+	line = strings.TrimSpace(strings.TrimPrefix(line, "export "))
+	eq := strings.IndexByte(line, '=')
+	if eq <= 0 {
+		return "", "", false
+	}
+	key = strings.TrimSpace(line[:eq])
+	value = strings.TrimSpace(line[eq+1:])
+	if len(value) >= 2 && (value[0] == '"' || value[0] == '\'' || value[0] == '`') {
+		quote := value[0]
+		if end := strings.IndexByte(value[1:], quote); end >= 0 {
+			value = value[1 : end+1]
+			if quote == '"' {
+				value = strings.ReplaceAll(value, `\n`, "\n")
+			}
+			return key, value, true
+		}
+	}
+	// an unquoted value ends at an inline comment
+	if hash := strings.Index(value, " #"); hash >= 0 {
+		value = strings.TrimSpace(value[:hash])
+	}
+	return key, value, true
+}
+
+var flagOn = regexp.MustCompile(`(?i)^(1|true|yes|on)$`)
+
+type loader struct{ errs []string }
+
+func (l *loader) str(key, fallback string) string {
+	if v, ok := os.LookupEnv(key); ok {
+		return v
+	}
+	return fallback
+}
+
+// flag is config.ts's `envFlag`: unset or blank means the fallback.
+func (l *loader) flag(key string, fallback bool) bool {
+	v := os.Getenv(key)
+	if v == "" {
+		return fallback
+	}
+	return flagOn.MatchString(v)
+}
+
+func (l *loader) int(key string, fallback, min, max int64) int64 {
+	raw, ok := os.LookupEnv(key)
+	if !ok {
+		return fallback
+	}
+	// z.coerce.number() is Number(raw): a blank string is 0
+	var n int64
+	if s := strings.TrimSpace(raw); s != "" {
+		f, err := strconv.ParseFloat(s, 64)
+		if err != nil || f != float64(int64(f)) {
+			l.errs = append(l.errs, fmt.Sprintf("%s: expected an integer, got %q", key, raw))
+			return fallback
+		}
+		n = int64(f)
+	}
+	if n < min || n > max {
+		l.errs = append(l.errs, fmt.Sprintf("%s: %d is outside %d..%d", key, n, min, max))
+		return fallback
+	}
+	return n
+}
+
+const noMax = int64(1) << 62
+
+var retentionRE = regexp.MustCompile(`^\d+(d|h|m|s)$`)
+
+func Load() (*Config, error) {
+	l := &loader{}
+	c := &Config{
+		NodeEnv:           l.str("NODE_ENV", "development"),
+		LogLevel:          l.str("LOG_LEVEL", "info"),
+		DatabaseURL:       l.str("DATABASE_URL", "postgres://localhost:5432/ibrahim"),
+		DBPoolMax:         int(l.int("DB_POOL_MAX", 4, 1, noMax)),
+		DBPoolIdleTimeout: int(l.int("DB_POOL_IDLE_TIMEOUT", 20, 1, noMax)),
+		RedisURL:          l.str("REDIS_URL", "redis://localhost:6379"),
+		ESURL:             l.str("ES_URL", "http://localhost:9200"),
+		IngestPort:        int(l.int("INGEST_PORT", 4318, 0, 65535)),
+		IngestGRPCEnabled: l.flag("INGEST_GRPC_ENABLED", true),
+		IngestGRPCPort:    int(l.int("INGEST_GRPC_PORT", 4317, 0, 65535)),
+		IngestGRPCTLSCert: os.Getenv("INGEST_GRPC_TLS_CERT"),
+		IngestGRPCTLSKey:  os.Getenv("INGEST_GRPC_TLS_KEY"),
+		BullMQPrefix:      l.str("BULLMQ_PREFIX", "bull"),
+		QueueMax:          int(l.int("TELEMETRY_QUEUE_MAX", 50_000, 100, noMax)),
+		BatchMaxDocs:      int(l.int("TELEMETRY_BATCH_MAX_DOCS", 5_000, 100, noMax)),
+		BodyMaxBytes:      int(l.int("TELEMETRY_BODY_MAX_BYTES", 16*1024*1024, 1024, noMax)),
+		MaxSkewMs:         l.int("TELEMETRY_MAX_SKEW_MS", 24*3600_000, 60_000, noMax),
+		EnforceLimits:     l.flag("TELEMETRY_ENFORCE_LIMITS", false),
+		DefaultBytesDay:   l.int("TELEMETRY_DEFAULT_BYTES_PER_DAY", 10*1024*1024*1024, 0, noMax),
+		DefaultRecordsPS:  l.int("TELEMETRY_DEFAULT_RECORDS_PER_SECOND", 20_000, 0, noMax),
+		DefaultBytesPS:    l.int("TELEMETRY_DEFAULT_BYTES_PER_SECOND", 32*1024*1024, 0, noMax),
+		DefaultSeriesDay:  l.int("TELEMETRY_DEFAULT_METRIC_SERIES_PER_DAY", 100_000, 0, noMax),
+		RateBurstSeconds:  l.int("TELEMETRY_RATE_BURST_SECONDS", 10, 1, 3600),
+		MaxAttributes:     int(l.int("TELEMETRY_MAX_ATTRIBUTES", 128, 8, noMax)),
+		MaxAttributeSize:  int(l.int("TELEMETRY_MAX_ATTRIBUTE_BYTES", 8*1024, 64, noMax)),
+		CardMaxMetrics:    int(l.int("TELEMETRY_CARDINALITY_MAX_METRICS", 2_000, 10, noMax)),
+		LimitsCacheMs:     l.int("TELEMETRY_LIMITS_CACHE_MS", 30_000, 0, noMax),
+	}
+
+	switch c.NodeEnv {
+	case "development", "test", "production":
+	default:
+		l.errs = append(l.errs, fmt.Sprintf("NODE_ENV: %q is not development, test or production", c.NodeEnv))
+	}
+
+	// HOST unset means loopback in dev and 0.0.0.0 in production (config.ts `bindHost`)
+	if host, ok := os.LookupEnv("HOST"); ok {
+		c.Host = host
+	} else if c.NodeEnv == "production" {
+		c.Host = "0.0.0.0"
+	} else {
+		c.Host = "127.0.0.1"
+	}
+
+	// `events/retention.ts` configuredLogTiers(): trimmed, blanks dropped, de-duplicated
+	seen := map[string]bool{}
+	for _, tier := range strings.Split(l.str("TELEMETRY_LOG_RETENTION_TIERS", "7d,30d,90d"), ",") {
+		tier = strings.TrimSpace(tier)
+		if tier == "" {
+			continue
+		}
+		if !retentionRE.MatchString(tier) {
+			l.errs = append(l.errs, "TELEMETRY_LOG_RETENTION_TIERS: tiers are ES durations, e.g. 7d,30d,90d")
+			break
+		}
+		if !seen[tier] {
+			seen[tier] = true
+			c.LogRetentionTier = append(c.LogRetentionTier, tier)
+		}
+	}
+
+	if (c.IngestGRPCTLSCert == "") != (c.IngestGRPCTLSKey == "") {
+		l.errs = append(l.errs, "INGEST_GRPC_TLS_CERT and INGEST_GRPC_TLS_KEY must be set together")
+	}
+	if len(l.errs) > 0 {
+		return nil, fmt.Errorf("invalid environment:\n  %s", strings.Join(l.errs, "\n  "))
+	}
+	return c, nil
+}
+
+func (c *Config) HasLogTier(tier string) bool {
+	for _, t := range c.LogRetentionTier {
+		if t == tier {
+			return true
+		}
+	}
+	return false
+}
