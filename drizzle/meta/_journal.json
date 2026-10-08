@@ -547,6 +547,34 @@
       "when": 1789506000000,
       "tag": "0077_app_stack_installs",
       "breakpoints": true
+    },
+    {
+      "idx": 78,
+      "version": "7",
+      "when": 1789592400000,
+      "tag": "0078_ai_native_pentest",
+      "breakpoints": true
+    },
+    {
+      "idx": 79,
+      "version": "7",
+      "when": 1789678800000,
+      "tag": "0079_pentest_finding_case",
+      "breakpoints": true
+    },
+    {
+      "idx": 80,
+      "version": "7",
+      "when": 1789765200000,
+      "tag": "0080_pentest_active",
+      "breakpoints": true
+    },
+    {
+      "idx": 81,
+      "version": "7",
+      "when": 1789851600000,
+      "tag": "0081_pentest_finding_ai",
+      "breakpoints": true
     }
   ]
 }

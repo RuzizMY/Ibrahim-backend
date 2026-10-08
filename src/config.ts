@@ -217,6 +217,15 @@ const envSchema = z.object({
     .transform((v) => v === 'true'),
   /** runs one workspace may have in flight at once */
   LOADTEST_MAX_CONCURRENT_RUNS: z.coerce.number().int().min(1).default(2),
+  // BURPSUITE Phase 4 — safe active security checks. These bound a run from the platform's
+  // side; a target's own rate limit (requests per second) is set on the target.
+  /** security runs one workspace may have in flight at once */
+  PENTEST_MAX_CONCURRENT_RUNS: z.coerce.number().int().min(1).default(2),
+  /** requests one run may send in total, whatever its plan holds */
+  PENTEST_MAX_REQUESTS_PER_RUN: z.coerce.number().int().min(1).max(1000).default(100),
+  /** endpoints one run asks "do you answer without credentials" */
+  PENTEST_MAX_AUTH_PROBES: z.coerce.number().int().min(0).max(200).default(25),
+  PENTEST_REQUEST_TIMEOUT_MS: z.coerce.number().int().min(500).max(60_000).default(10_000),
   /** §23 per-panel data timeout — one slow source 504s its own panel only */
   PANEL_TIMEOUT_MS: z.coerce.number().int().min(100).default(10_000),
   /** §16 model provider proxies — overridable so tests can point drivers at mock servers */

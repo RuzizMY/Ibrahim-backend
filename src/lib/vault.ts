@@ -105,6 +105,8 @@ export type SecretOwnerType =
   /** K6_TESTING L0 — a load test's secret variables, and a runner's TLS / ssh credential */
   | 'load_test'
   | 'load_test_runner'
+  /** BURPSUITE Phase 1 — the credential a security target's test requests authenticate with */
+  | 'pentest_target'
   /** workspace-scoped platform keys — e.g. the agent command signing keypair (PLAN_2 §2.2) */
   | 'workspace'
   /** PLAN_12 D4 §18 — an embed's HMAC signing key; the host mints tokens with it */

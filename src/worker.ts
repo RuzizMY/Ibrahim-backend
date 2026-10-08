@@ -50,6 +50,7 @@ import { tickAgentRollouts } from './modules/infra/rollouts.js'
 import { closeAgentEvents } from './modules/infra/agent-events.js'
 import { reconcilePipelineSchedulers } from './modules/pipelines/scheduling.js'
 import { processLoadTestRun } from './modules/loadtests/runner.js'
+import { processPentestRun } from './modules/pentest/active-runner.js'
 import { closeRemediationEngine } from './modules/remediation/engine.js'
 import { processRemediationRun } from './modules/remediation/runner.js'
 import { reconcileRemediationSchedulers } from './modules/remediation/scheduling.js'
@@ -194,6 +195,9 @@ if (has('pipeline')) {
   // K6_TESTING L0: load generators are Docker containers too, so they ride the
   // role that already has a Docker host. A job holds its slot for the whole test.
   workers.push(createWorker('loadtest-runs', processLoadTestRun, { concurrency: 4 }))
+  // BURPSUITE Phase 4: active security runs ride the same role and queue machinery as load
+  // tests — both are "this deployment sends traffic at a target somebody approved".
+  workers.push(createWorker('pentest-runs', processPentestRun, { concurrency: 2 }))
 }
 if (has('deploy')) {
   // plan 10: deploy driver runner — health monitoring can hold a slot for the

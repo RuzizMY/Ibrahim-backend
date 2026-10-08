@@ -26,6 +26,7 @@ import { ASSISTANT_INFRA_TOOLS } from './tools.infra.js'
 import { ASSISTANT_K8S_TOOLS } from './tools.k8s.js'
 import { ASSISTANT_LIBRARY_TOOLS } from './tools.library.js'
 import { ASSISTANT_LOADTEST_TOOLS } from './tools.loadtests.js'
+import { ASSISTANT_SECURITY_TOOLS } from './tools.security.js'
 import { ASSISTANT_METRIC_TOOLS } from './tools.metrics.js'
 import { ASSISTANT_PIPELINE_TOOLS } from './tools.pipelines.js'
 import { ASSISTANT_PLATFORM_TOOLS } from './tools.platform.js'
@@ -1335,6 +1336,7 @@ export const ASSISTANT_TOOLS: AssistantTool<never>[] = [
   ...ASSISTANT_INFRA_TOOLS,
   ...ASSISTANT_PIPELINE_TOOLS,
   ...ASSISTANT_LOADTEST_TOOLS,
+  ...ASSISTANT_SECURITY_TOOLS,
   ...ASSISTANT_CLOUD_TOOLS,
   ...ASSISTANT_EVENT_TOOLS,
   ...ASSISTANT_TELEMETRY_TOOLS,

@@ -28,6 +28,7 @@ import { loadModel, promoteModelStage, setModelApiEnabled } from '../models/serv
 import type { AssistantTool, ToolCitation, ToolContext } from './tools.js'
 import { actionRedis } from './action-redis.js'
 import { ASSISTANT_OPS_ACTION_TOOLS } from './actions.ops.js'
+import { ASSISTANT_SECURITY_ACTION_TOOLS } from './actions.security.js'
 import { resolveDataset } from './tools.analytics.js'
 import { createSkill } from './skills.js'
 
@@ -998,6 +999,7 @@ export const ASSISTANT_ACTION_TOOLS: AssistantActionTool<never>[] = [
   createTrackerRecordTool,
   linkTrackerRecordTool,
   ...ASSISTANT_OPS_ACTION_TOOLS,
+  ...ASSISTANT_SECURITY_ACTION_TOOLS,
 ] as unknown as AssistantActionTool<never>[]
 
 const ACTIONS_BY_NAME = new Map(ASSISTANT_ACTION_TOOLS.map((tool) => [tool.name, tool]))

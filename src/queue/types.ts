@@ -46,6 +46,8 @@ export interface QueuePayloads {
   'pipeline-jobs': { meta: JobMeta; runId: string; projectId: string }
   /** K6_TESTING L0 — one job per performance test run; the job holds its slot for the whole test */
   'loadtest-runs': { meta: JobMeta; runId: string }
+  /** BURPSUITE Phase 4 — one job per active security run; probes are sequential inside it */
+  'pentest-runs': { meta: JobMeta; runId: string }
   deployments: { meta: JobMeta; deploymentId: string }
   'app-installs': { meta: JobMeta; installId: string }
   /**
@@ -193,6 +195,7 @@ export const QUEUE_NAMES: QueueName[] = [
   'alert-evals',
   'pipeline-jobs',
   'loadtest-runs',
+  'pentest-runs',
   'deployments',
   'app-installs',
   'fineract-streams',

@@ -30,6 +30,7 @@ import { overviewRoutes } from './overview/routes.js'
 import { pageRoutes } from './pages/routes.js'
 import { pageTemplateRoutes } from './pages/template-routes.js'
 import { pageDatabaseRoutes } from './page-databases/routes.js'
+import { pentestRoutes } from './pentest/routes.js'
 import { pipelineRoutes } from './pipelines/routes.js'
 import { staticAssetRoutes } from './pipelines/asset-routes.js'
 import { queryProxyRoutes } from './query-proxy/routes.js'
@@ -100,6 +101,8 @@ export const apiModules: RoutePlugin[] = [
   trackerRoutes,
   // K6_TESTING L0 — performance tests, runs and load generator hosts
   loadTestRoutes,
+  // BURPSUITE Phase 1 — security targets, passive runs and findings under /security
+  pentestRoutes,
 ]
 
 export const rootModules: RoutePlugin[] = [
