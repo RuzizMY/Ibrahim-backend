@@ -1,3 +1,4 @@
+import { createHash, randomBytes } from 'node:crypto'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import type { FastifyInstance, InjectOptions } from 'fastify'
 import { buildApp } from '../src/app.js'
@@ -123,6 +124,91 @@ describe('remote MCP endpoint', () => {
     expect(res.statusCode).toBe(200)
     const names = new Set(res.json().result.tools.map((tool: { name: string }) => tool.name))
     expect(names.has('listModels')).toBe(true)
+  })
+
+  it('issues OAuth access tokens for ChatGPT-style MCP clients', async () => {
+    const verifier = randomBytes(32).toString('base64url')
+    const challenge = createHash('sha256').update(verifier).digest('base64url')
+    const redirectUri = 'http://localhost:9999/callback'
+    const authorize = await app.inject(
+      asActor(owner, {
+        method: 'POST',
+        url: '/oauth/authorize',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        payload: new URLSearchParams({
+          response_type: 'code',
+          client_id: 'ibrahim-mcp-dev',
+          redirect_uri: redirectUri,
+          state: 'state-1',
+          scope: 'read:* write:assistant',
+          code_challenge: challenge,
+          code_challenge_method: 'S256',
+          resource: 'http://localhost:3000/api/v1/mcp',
+          workspace_id: owner.workspaceId,
+          consent: 'approve',
+        }).toString(),
+      }),
+    )
+    expect(authorize.statusCode).toBe(302)
+    const location = new URL(authorize.headers.location as string)
+    expect(location.origin + location.pathname).toBe(redirectUri)
+    expect(location.searchParams.get('state')).toBe('state-1')
+    const code = location.searchParams.get('code')
+    expect(code).toEqual(expect.any(String))
+
+    const token = await app.inject({
+      method: 'POST',
+      url: '/oauth/token',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      payload: new URLSearchParams({
+        grant_type: 'authorization_code',
+        client_id: 'ibrahim-mcp-dev',
+        client_secret: 'dev-mcp-secret-change-me',
+        redirect_uri: redirectUri,
+        code: code!,
+        code_verifier: verifier,
+      }).toString(),
+    })
+    expect(token.statusCode).toBe(200)
+    const accessToken = token.json().access_token
+    expect(accessToken).toMatch(/^ibr_/)
+
+    const tools = await app.inject({
+      method: 'POST',
+      url: '/api/v1/mcp',
+      headers: { authorization: `Bearer ${accessToken}` },
+      payload: { jsonrpc: '2.0', id: 'oauth-tools', method: 'tools/list', params: {} },
+    })
+    expect(tools.statusCode).toBe(200)
+    expect(tools.json().result.tools.length).toBeGreaterThan(0)
+  })
+
+  it('allows ChatGPT callback-id redirect URLs without pre-registering every one', async () => {
+    const verifier = randomBytes(32).toString('base64url')
+    const challenge = createHash('sha256').update(verifier).digest('base64url')
+    const redirectUri = 'https://chatgpt.com/connector/oauth/callback_abc123'
+    const authorize = await app.inject(
+      asActor(owner, {
+        method: 'POST',
+        url: '/oauth/authorize',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        payload: new URLSearchParams({
+          response_type: 'code',
+          client_id: 'ibrahim-mcp-dev',
+          redirect_uri: redirectUri,
+          state: 'state-2',
+          scope: 'read:*',
+          code_challenge: challenge,
+          code_challenge_method: 'S256',
+          workspace_id: owner.workspaceId,
+          consent: 'approve',
+        }).toString(),
+      }),
+    )
+    expect(authorize.statusCode).toBe(302)
+    const location = new URL(authorize.headers.location as string)
+    expect(location.origin + location.pathname).toBe(redirectUri)
+    expect(location.searchParams.get('code')).toEqual(expect.any(String))
   })
 
   it('calls a platform tool and returns MCP text content', async () => {

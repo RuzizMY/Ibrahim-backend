@@ -9,6 +9,7 @@ import { applicationRoutes } from './applications/routes.js'
 import { appsRoutes } from './apps/routes.js'
 import { assistantRoutes } from './assistant/routes.js'
 import { mcpRoutes } from './mcp/routes.js'
+import { mcpOAuthRoutes } from './mcp/oauth-routes.js'
 import { endpointRuntimeRoutes } from './api-builder/runtime.js'
 import { mockRuntimeRoutes } from './api-builder/mock-runtime.js'
 import { apiTokenRoutes } from './api-tokens/routes.js'
@@ -109,6 +110,7 @@ export const apiModules: RoutePlugin[] = [
 
 export const rootModules: RoutePlugin[] = [
   healthRoutes,
+  mcpOAuthRoutes,
   sharedDashboardRoutes,
   embedDashboardRoutes,
   endpointRuntimeRoutes,

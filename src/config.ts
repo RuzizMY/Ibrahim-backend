@@ -676,6 +676,17 @@ const envSchema = z.object({
   ALLOW_REGISTRATION: envFlag(true),
   /** Gate `/api/v1/openapi.json` behind auth in production (the schema names every route). */
   PUBLIC_OPENAPI: envFlag(false),
+  /**
+   * Remote MCP OAuth bridge for ChatGPT-style plugin clients. These are a
+   * predefined OAuth client; set them in production to the values shown by the
+   * connector UI. Redirect URIs are comma-separated exact matches.
+   */
+  MCP_OAUTH_CLIENT_ID: z.string().default('ibrahim-mcp-dev'),
+  MCP_OAUTH_CLIENT_SECRET: z.string().default('dev-mcp-secret-change-me'),
+  MCP_OAUTH_REDIRECT_URIS: z
+    .string()
+    .default('http://localhost:9999/callback,https://chatgpt.com/connector_platform_oauth_redirect')
+    .transform((s) => s.split(',').map((o) => o.trim()).filter(Boolean)),
   OIDC_GOOGLE_CLIENT_ID: z.string().optional(),
   OIDC_GOOGLE_CLIENT_SECRET: z.string().optional(),
   OIDC_GITHUB_CLIENT_ID: z.string().optional(),
