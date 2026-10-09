@@ -2,10 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { loadCase, userName } from '../support/service.js'
 import { loadTracker } from '../trackers/registry.js'
 import { createRecord as createTrackerRecord, linkRecord as linkTrackerRecord } from '../trackers/service.js'
-import { and, eq } from 'drizzle-orm'
 import { z } from 'zod'
-import { db } from '../../db/index.js'
-import { dataSources } from '../../db/schema.js'
 import { AppError, errors } from '../../lib/errors.js'
 import { enforceDashboardInvariants } from '../analytics/ai.js'
 import { CHART_TYPES, modelPanelSchema } from '../analytics/schemas.js'
@@ -27,6 +24,11 @@ import { modelStageSchema } from '../models/schemas.js'
 import { loadModel, promoteModelStage, setModelApiEnabled } from '../models/service.js'
 import type { AssistantTool, ToolCitation, ToolContext } from './tools.js'
 import { actionRedis } from './action-redis.js'
+import {
+  ASSISTANT_API_BUILDER_ACTION_TOOLS,
+  ASSISTANT_API_BUILDER_DRAFT_TOOLS,
+  resolveSqlSource,
+} from './actions.api-builder.js'
 import { ASSISTANT_OPS_ACTION_TOOLS } from './actions.ops.js'
 import { ASSISTANT_SECURITY_ACTION_TOOLS } from './actions.security.js'
 import { resolveDataset } from './tools.analytics.js'
@@ -705,8 +707,6 @@ const createDashboardTool: AssistantActionTool<z.infer<typeof draftDashboardInpu
 
 // ---- datasets (SQL, approval required) ------------------------------------------
 
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
-
 const createDatasetInput = z.object({
   label: z.string().min(1).max(255),
   /** the model names a connection; `prepare` resolves it */
@@ -720,24 +720,6 @@ const createDatasetInput = z.object({
   dialect: z.enum(['postgresql', 'mysql']).optional(),
 })
 type CreateDatasetInput = z.infer<typeof createDatasetInput>
-
-async function resolveSqlSource(ctx: ToolContext, ref: string) {
-  const [byName] = await db
-    .select()
-    .from(dataSources)
-    .where(and(eq(dataSources.name, ref), eq(dataSources.workspaceId, ctx.workspaceId)))
-    .limit(1)
-  const source = byName ?? (UUID_RE.test(ref) ? await loadSource(ctx.workspaceId, ref) : null)
-  if (!source) throw errors.notFound('data source', ref)
-  const dialect = sqlDialectOf(source.type)
-  if (!dialect) {
-    throw errors.badRequest(
-      'wrong_source_type',
-      `"${source.name}" is a ${source.type} connection; createDataset takes a SQL (PostgreSQL / MySQL) connection`,
-    )
-  }
-  return { source, dialect }
-}
 
 /**
  * The model's SQL becomes a dataset — the one place in the assistant where a
@@ -772,7 +754,7 @@ const createDatasetTool: AssistantActionTool<CreateDatasetInput> = {
     ['label', 'source', 'query'],
   ),
   async prepare(ctx, input) {
-    const { source, dialect } = await resolveSqlSource(ctx, input.source)
+    const { source, dialect } = await resolveSqlSource(ctx, input.source, 'createDataset')
     const query = assertReadOnlySql(input.query, dialect)
     return { ...input, query, sourceId: source.id, sourceName: source.name, dialect }
   },
@@ -985,6 +967,7 @@ export const ASSISTANT_DRAFT_TOOLS: AssistantTool<never>[] = [
   draftWorkflow,
   generateWorkflowTool,
   draftSkill,
+  ...ASSISTANT_API_BUILDER_DRAFT_TOOLS,
 ] as unknown as AssistantTool<never>[]
 
 /** Effective writes: proposed in a turn, executed only by an approval. */
@@ -1000,6 +983,7 @@ export const ASSISTANT_ACTION_TOOLS: AssistantActionTool<never>[] = [
   linkTrackerRecordTool,
   ...ASSISTANT_OPS_ACTION_TOOLS,
   ...ASSISTANT_SECURITY_ACTION_TOOLS,
+  ...ASSISTANT_API_BUILDER_ACTION_TOOLS,
 ] as unknown as AssistantActionTool<never>[]
 
 const ACTIONS_BY_NAME = new Map(ASSISTANT_ACTION_TOOLS.map((tool) => [tool.name, tool]))

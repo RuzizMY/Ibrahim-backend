@@ -1,0 +1,88 @@
+import { pathToFileURL } from 'node:url'
+import Fastify, { type FastifyInstance } from 'fastify'
+import { serializerCompiler, validatorCompiler } from 'fastify-type-provider-zod'
+import type { Redis } from 'ioredis'
+import { bindHost, config, isTest } from './config.js'
+import { closeDb, pingDb } from './db/index.js'
+import { newId } from './lib/ids.js'
+import { closeAllPools } from './modules/data-sources/pools.js'
+import { runtimeModules } from './modules/index.js'
+import { registerErrorHandler } from './plugins/error-handler.js'
+import { registerWorkspaceScope } from './plugins/workspace.js'
+import { createRedis } from './redis.js'
+
+/**
+ * IBRAHIM_RUNTIME Phase 1 — the public data plane entrypoint.
+ *
+ * `/x/*` (deployed SQL endpoints) and `/m/*` (mock servers) are called by other
+ * people's clients at volumes we do not control. Same codebase as the API, a
+ * *separate process* — the decision PLAN_7 made for ingest: a flood, a slow customer
+ * database or a large result set costs this process's event loop and nothing else,
+ * and it scales independently because it already is independent.
+ *
+ * Notably absent: cookies, sessions, rate-limit plugin, swagger, the realtime hub and
+ * the module registry. The runtimes authenticate per endpoint (or not at all, for
+ * mocks) and never read a session, so none of that is loaded here.
+ *
+ * The same routes are ALSO registered on the API process while `RUNTIME_INLINE` is on.
+ */
+export interface BuildRuntimeAppOptions {
+  redis?: Redis
+}
+
+export async function buildRuntimeApp(opts: BuildRuntimeAppOptions = {}): Promise<FastifyInstance> {
+  const app = Fastify({
+    logger: isTest ? false : { level: config.LOG_LEVEL },
+    genReqId: () => newId(),
+  })
+
+  const redis = opts.redis ?? createRedis('runtime')
+  app.decorate('redis', redis)
+  app.addHook('onClose', async () => {
+    if (!opts.redis) redis.disconnect()
+  })
+
+  app.setValidatorCompiler(validatorCompiler)
+  app.setSerializerCompiler(serializerCompiler)
+  registerErrorHandler(app)
+  // `/x/*` resolves its workspace from X-Workspace-Id before the host subdomain
+  registerWorkspaceScope(app)
+
+  for (const plugin of runtimeModules) await app.register(plugin)
+
+  app.get('/healthz', async () => ({ ok: true }))
+  // Redis is reported, not required: rate limiting and the redis cache both fail open
+  app.get('/readyz', async (_req, reply) => {
+    const [dbOk, redisOk] = await Promise.all([
+      pingDb(),
+      redis
+        .ping()
+        .then(() => true)
+        .catch(() => false),
+    ])
+    return reply.status(dbOk ? 200 : 503).send({ ready: dbOk, checks: { db: dbOk, redis: redisOk } })
+  })
+
+  return app
+}
+
+async function main(): Promise<void> {
+  const app = await buildRuntimeApp()
+  await app.listen({ port: config.RUNTIME_PORT, host: bindHost })
+  app.log.info(`ibrahim runtime listening on ${bindHost}:${config.RUNTIME_PORT}`)
+
+  for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+    process.on(signal, async () => {
+      app.log.info({ signal }, 'runtime shutting down')
+      await app.close()
+      await closeAllPools()
+      await closeDb()
+      process.exit(0)
+    })
+  }
+}
+
+// Importing this file (tests) must never bind a port.
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  await main()
+}

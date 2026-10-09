@@ -1,5 +1,5 @@
 import { and, eq } from 'drizzle-orm'
-import { config } from '../../config.js'
+import { runtimePublicUrl } from '../../config.js'
 import { db } from '../../db/index.js'
 import { apiCollections, apiEnvironments, deployedEndpoints, mockServers, workspaces } from '../../db/schema.js'
 import { errors } from '../../lib/errors.js'
@@ -289,9 +289,9 @@ export async function workspaceSlug(workspaceId: string): Promise<string | null>
   return row?.slug ?? null
 }
 
-/** Public URL: workspace-subdomain of PUBLIC_URL (§15.2 `https://<workspace>.ibrahim.app/x/...`). */
+/** Public URL: workspace-subdomain of the runtime origin (§15.2 `https://<workspace>.ibrahim.app/x/...`). */
 export function endpointUrl(slug: string | null, path: string): string {
-  const base = new URL(config.PUBLIC_URL)
+  const base = new URL(runtimePublicUrl())
   if (slug) base.hostname = `${slug}.${base.hostname}`
   base.pathname = path
   return base.toString()
@@ -340,9 +340,9 @@ export const serializeEnvironment = (row: ApiEnvironmentRow) => ({
   updatedAt: row.updatedAt,
 })
 
-/** Public serving root `${PUBLIC_URL}/m/<slug>` (§15.5). */
+/** Public serving root `<runtime origin>/m/<slug>` (§15.5). */
 export function mockBaseUrl(slug: string): string {
-  const base = new URL(config.PUBLIC_URL)
+  const base = new URL(runtimePublicUrl())
   base.pathname = `/m/${slug}`
   return base.toString().replace(/\/$/, '')
 }

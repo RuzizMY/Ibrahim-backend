@@ -59,6 +59,24 @@ async function createTelegramSource(slug: string): Promise<string> {
   return res.json().id
 }
 
+async function createWhatsAppSource(slug: string): Promise<string> {
+  const res = await app.inject(
+    asOwner({
+      method: 'POST',
+      url: '/api/v1/data-sources',
+      payload: {
+        slug,
+        name: slug,
+        type: 'whatsapp',
+        config: {},
+        secrets: { accessToken: 'wa-token', phoneNumberId: '123456', appSecret: 'app-secret' },
+      },
+    }),
+  )
+  expect(res.statusCode).toBe(201)
+  return res.json().id
+}
+
 beforeAll(async () => {
   app = await buildApp()
   await app.ready()
@@ -459,6 +477,61 @@ describe('support channels — outbound reply validation', () => {
     )
     expect(res.statusCode).toBe(400)
     expect(res.json().error.code).toBe('invalid_channel_use')
+  })
+
+  it('read-only whatsapp channels ingest inbound messages but block outbound sends', async () => {
+    const sourceId = await createWhatsAppSource(`sc-wa-read-${run}`)
+    const channel = await app.inject(
+      asOwner({
+        method: 'POST',
+        url: '/api/v1/support/channels',
+        payload: {
+          name: 'WhatsApp read only',
+          kind: 'whatsapp',
+          sourceId,
+          config: { readOnly: 'true', verifyToken: 'verify-me' },
+        },
+      }),
+    )
+    expect(channel.statusCode, channel.body).toBe(201)
+    const token = channel.json().webhookUrl.split('/hooks/support/')[1]
+
+    const inbound = await app.inject({
+      method: 'POST',
+      url: `/api/v1/hooks/support/${token}`,
+      payload: {
+        entry: [
+          {
+            changes: [
+              {
+                value: {
+                  contacts: [{ profile: { name: 'Nora' }, wa_id: '60123456789' }],
+                  messages: [{ id: 'wamid.readonly.1', from: '60123456789', type: 'text', text: { body: 'Need help' } }],
+                },
+              },
+            ],
+          },
+        ],
+      },
+    })
+    expect(inbound.statusCode, inbound.body).toBe(202)
+    expect(inbound.json().caseId).toBeTruthy()
+
+    const reply = await app.inject(
+      asOwner({
+        method: 'POST',
+        url: `/api/v1/support/cases/${inbound.json().caseId}/messages`,
+        payload: { body: 'We received this', direction: 'outbound', channelId: channel.json().id },
+      }),
+    )
+    expect(reply.statusCode).toBe(400)
+    expect(reply.json().error.code).toBe('channel_read_only')
+
+    const testSend = await app.inject(
+      asOwner({ method: 'POST', url: `/api/v1/support/channels/${channel.json().id}/test`, payload: { message: 'ping' } }),
+    )
+    expect(testSend.statusCode).toBe(400)
+    expect(testSend.json().error.code).toBe('channel_read_only')
   })
 })
 

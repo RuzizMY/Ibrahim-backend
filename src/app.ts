@@ -16,7 +16,7 @@ import { RealtimeHub } from './realtime/hub.js'
 import { setupTerminalWebSocket } from './modules/infra/terminal.js'
 import { setupK8sExecWebSocket } from './modules/k8s/exec.js'
 import { setupAgentWebSocket } from './modules/infra/agent-ws.js'
-import { apiModules, rootModules } from './modules/index.js'
+import { apiModules, rootModules, runtimeModules } from './modules/index.js'
 import { telemetryIngestRoutes } from './modules/telemetry/ingest-routes.js'
 
 declare module 'fastify' {
@@ -98,6 +98,9 @@ export async function buildApp(opts: BuildAppOptions = {}): Promise<FastifyInsta
   )
 
   for (const plugin of rootModules) await app.register(plugin)
+  // IBRAHIM_RUNTIME Phase 1: `/x/*` and `/m/*` normally run as their own process
+  // (src/runtime.ts). Inline until the proxy is cut over, so a deploy never drops them.
+  if (config.RUNTIME_INLINE) for (const plugin of runtimeModules) await app.register(plugin)
   // PLAN_7 T0: the ingest routes normally run as their own process (src/ingest.ts).
   // Inline registration keeps dev and test to one server; production leaves it off so
   // a telemetry flood cannot cost the CRUD API its event loop (D5).

@@ -13,6 +13,7 @@ import { vault } from '../../lib/vault.js'
 import { loadSource } from '../data-sources/service.js'
 import { SQL_SOURCE_TYPES, sqlDialectOf } from '../data-sources/registry.js'
 import { queryProxy } from '../query-proxy/service.js'
+import { checkSource, deployEndpoint, isUniqueViolation, pathConflict, prepareAuth } from './deploy.js'
 import { importPostman } from './postman.js'
 import { VAULT_AUTH_KEY } from './endpoint-auth.js'
 import {
@@ -28,7 +29,6 @@ import {
   shareCollectionSchema,
   type ApiRequestItem,
   type EndpointAuth,
-  type EndpointAuthInput,
   type EndpointSource,
   type HttpMethod,
   type ItemAuth,
@@ -46,7 +46,6 @@ import {
   serializeEndpoint,
   splitSecrets,
   substituteVars,
-  validateSource,
   workspaceSlug,
   type CollectionShare,
   type DeployedEndpointRow,
@@ -58,44 +57,6 @@ const listQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(MAX_LIMIT).default(DEFAULT_LIMIT),
   cursor: z.string().optional(),
 })
-
-const isUniqueViolation = (err: unknown): boolean =>
-  typeof err === 'object' && err !== null && (err as { code?: string }).code === '23505'
-
-const pathConflict = () =>
-  errors.conflict('path_taken', 'An endpoint with this method and path already exists in the workspace')
-
-/**
- * jwt secret material never lands in the row: it moves to the vault and the
- * stored auth carries only `secretRef` (§15.2). Returns the storable auth and
- * the secret to vault (if any).
- */
-function prepareAuth(input: EndpointAuthInput, existing?: EndpointAuth): { auth: EndpointAuth; secret: string | null } {
-  if (input.mode === 'jwt') {
-    const { secret, ...rest } = input
-    if (input.algorithm === 'HS256' && !secret && !(existing?.mode === 'jwt' && existing.secretRef)) {
-      throw errors.badRequest('missing_secret', 'HS256 requires a shared secret')
-    }
-    if (input.algorithm !== 'HS256' && !secret && !input.jwksUrl && !(existing?.mode === 'jwt' && existing.secretRef)) {
-      throw errors.badRequest('missing_secret', `${input.algorithm} requires a PEM public key (secret) or a jwksUrl`)
-    }
-    const keepRef = !secret && existing?.mode === 'jwt' ? existing.secretRef : undefined
-    return {
-      auth: { ...rest, secretRef: secret ? VAULT_AUTH_KEY : keepRef },
-      secret: secret ?? null,
-    }
-  }
-  return { auth: { ...input }, secret: null }
-}
-
-/** Validate the SQL source: bound `:param` placeholders only, existing pg/mysql datasource. */
-async function checkSource(workspaceId: string, source: EndpointSource, path: string): Promise<void> {
-  validateSource(source, path)
-  const row = await loadSource(workspaceId, source.datasourceId)
-  if (!sqlDialectOf(row.type)) {
-    throw errors.badRequest('wrong_source_type', `Deployed endpoints require a ${SQL_SOURCE_TYPES.join(', ')} source`)
-  }
-}
 
 /** term/terms on both `field` and `field.keyword` — unmapped variants simply never match. */
 const exactFilter = (field: string, value: string): Record<string, unknown> => ({
@@ -514,45 +475,10 @@ export async function apiBuilderRoutes(app: FastifyInstance): Promise<void> {
 
   app.post('/endpoints', { preHandler: write }, async (req, reply) => {
     const body = deployEndpointSchema.parse(req.body)
-    const path = normalizePath(body.path)
-    await checkSource(req.workspaceId!, body.source, path)
-    const { auth, secret } = prepareAuth(body.auth)
+    const row = await deployEndpoint({ workspaceId: req.workspaceId!, userId: req.auth!.userId }, body)
 
-    let row: DeployedEndpointRow | undefined
-    try {
-      ;[row] = await db
-        .insert(deployedEndpoints)
-        .values({
-          workspaceId: req.workspaceId!,
-          requestRef: body.requestId ? { requestId: body.requestId } : null,
-          path,
-          method: body.method,
-          source: body.source,
-          auth,
-          cache: body.cache,
-          cors: body.cors,
-          environment: body.environment,
-          status: 'deploying',
-          rateLimitRps: body.rateLimitRps,
-          createdBy: req.auth!.userId,
-        })
-        .returning()
-    } catch (err) {
-      if (isUniqueViolation(err)) throw pathConflict()
-      throw err
-    }
-    if (!row) throw errors.internal('endpoint insert failed')
-    if (secret) await vault.put(req.workspaceId!, 'endpoint', row.id, VAULT_AUTH_KEY, secret)
-
-    // config validated + secrets stored → live (not-deployed → deploying → deployed)
-    const [deployed] = await db
-      .update(deployedEndpoints)
-      .set({ status: 'deployed' })
-      .where(eq(deployedEndpoints.id, row.id))
-      .returning()
-
-    await audit(req, 'endpoint.deploy', 'deployed_endpoint', row.id, { path, method: body.method })
-    return reply.status(201).send(serializeEndpoint(deployed!, await workspaceSlug(req.workspaceId!)))
+    await audit(req, 'endpoint.deploy', 'deployed_endpoint', row.id, { path: row.path, method: row.method })
+    return reply.status(201).send(serializeEndpoint(row, await workspaceSlug(req.workspaceId!)))
   })
 
   app.get('/endpoints', { preHandler: read }, async (req) => {

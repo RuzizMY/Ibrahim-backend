@@ -66,7 +66,7 @@ import { supportPortalRoutes } from './portal-routes.js'
 import { assertSupportModel, loadSupportSettings, serializeSupportSettings } from './settings.js'
 import { SIGNING_SECRET_KEY } from './webhook-verify.js'
 import { vault } from '../../lib/vault.js'
-import { deliverReply, loadChannel } from './channels.js'
+import { deliverReply, isChannelReadOnly, loadChannel } from './channels.js'
 import { caseEventPayload, fireSupportWorkflows } from './workflow-triggers.js'
 import {
   type CaseRow,
@@ -1074,6 +1074,9 @@ export async function supportRoutes(app: FastifyInstance): Promise<void> {
     const { id } = req.params as { id: string }
     const body = testChannelSchema.parse(req.body ?? {})
     const channel = await loadChannel(req.workspaceId!, id)
+    if (isChannelReadOnly(channel)) {
+      throw errors.badRequest('channel_read_only', `Channel "${channel.name}" is read-only`)
+    }
     if (!channel.sourceId) {
       throw errors.badRequest('channel_not_configured', 'Channel has no connector to send through')
     }

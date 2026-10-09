@@ -477,6 +477,21 @@ export async function loadChannel(workspaceId: string, id: string): Promise<Chan
   return row
 }
 
+function channelConfigFlag(channel: ChannelRow, key: string): string {
+  return String((channel.config as Record<string, unknown>)[key] ?? '').trim().toLowerCase()
+}
+
+export function isChannelReadOnly(channel: ChannelRow): boolean {
+  const readOnly = channelConfigFlag(channel, 'readOnly')
+  const inboundOnly = channelConfigFlag(channel, 'inboundOnly')
+  const outboundEnabled = channelConfigFlag(channel, 'outboundEnabled')
+  return (
+    ['1', 'true', 'yes', 'on'].includes(readOnly)
+    || ['1', 'true', 'yes', 'on'].includes(inboundOnly)
+    || ['0', 'false', 'no', 'off'].includes(outboundEnabled)
+  )
+}
+
 /**
  * Deliver an agent reply through the channel's connector. Resolves the target
  * from the case's conversation on that channel; email falls back to the
@@ -494,6 +509,9 @@ export async function deliverReply(
   // covered by one edit. A commit reference is never the customer's to read.
   const text = stripCommitTokens(rawText)
   if (!channel.enabled) throw errors.badRequest('channel_disabled', `Channel "${channel.name}" is disabled`)
+  if (isChannelReadOnly(channel)) {
+    throw errors.badRequest('channel_read_only', `Channel "${channel.name}" is read-only`)
+  }
   if (!channel.sourceId) {
     throw errors.badRequest('channel_not_configured', `Channel "${channel.name}" has no connector for outbound delivery`)
   }

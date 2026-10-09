@@ -25,6 +25,17 @@ module.exports = {
       env: { NODE_ENV: "production" },
       max_memory_restart: "1G",
     },
+    // IBRAHIM_RUNTIME Phase 1: the public data plane — deployed endpoints (/x/*) and
+    // mock servers (/m/*) on RUNTIME_PORT (default 3004). The API serves both too while
+    // RUNTIME_INLINE is on (the default), so this process takes no traffic until the
+    // reverse proxy sends /x/* and /m/* here. Only then set RUNTIME_INLINE=0.
+    {
+      name: "ibrahim-runtime",
+      script: "dist/runtime.js",
+      interpreter: NODE,
+      env: { NODE_ENV: "production" },
+      max_memory_restart: "1G",
+    },
     // {
     //   // PLAN_7 telemetry ingest (Fluent Bit / OTLP) on INGEST_PORT (default 4318).
     //   // With INGEST_INLINE=1 the API serves ingest itself and this process is optional.

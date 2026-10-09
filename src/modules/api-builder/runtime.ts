@@ -9,6 +9,7 @@ import { SQL_SOURCE_TYPES, sqlDialectOf, type SqlSourceDialect } from '../data-s
 import { queryProxy } from '../query-proxy/service.js'
 import { cacheGet, cacheKey, cacheSet } from './cache.js'
 import { verifyEndpointAuth } from './endpoint-auth.js'
+import { enforceFixedWindow } from './rate-limit.js'
 import { bodyFields, bodyText, registerRuntimeBodyParsers } from './request-body.js'
 import type { EndpointCache, EndpointCors, EndpointSource } from './schemas.js'
 import { bindQuery, coerceBodyParam, coerceParam, matchPath, sourceStatements, type DeployedEndpointRow } from './service.js'
@@ -114,20 +115,9 @@ function recordMetric(endpoint: DeployedEndpointRow, status: number, durationMs:
     .catch(() => {})
 }
 
-/** Fixed 1s window in redis — per-endpoint, default 100 rps (§15.2, §22.8). */
-async function enforceRateLimit(app: FastifyInstance, endpoint: DeployedEndpointRow): Promise<void> {
-  const windowKey = `xrl:${endpoint.id}:${Math.floor(Date.now() / 1000)}`
-  let count: number
-  try {
-    count = await app.redis.incr(windowKey)
-    if (count === 1) await app.redis.expire(windowKey, 2)
-  } catch {
-    return // redis down: fail open, availability over throttling
-  }
-  if (count > endpoint.rateLimitRps) {
-    throw new AppError('rate_limited', 'Rate limit exceeded for this endpoint', 429)
-  }
-}
+/** Per-endpoint, default 100 rps (§15.2, §22.8). */
+const enforceRateLimit = (app: FastifyInstance, endpoint: DeployedEndpointRow): Promise<void> =>
+  enforceFixedWindow(app.redis, `xrl:${endpoint.id}`, endpoint.rateLimitRps, 'Rate limit exceeded for this endpoint')
 
 function singleValueQuery(raw: unknown): Record<string, string> {
   const out: Record<string, string> = {}

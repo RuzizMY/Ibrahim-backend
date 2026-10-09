@@ -613,6 +613,25 @@ const envSchema = z.object({
   TELEMETRY_COLLECTOR_STATE_DIR_WINDOWS: z.string().default('C:/ProgramData/ibrahim/collector-state'),
   LOG_LEVEL: z.string().default('info'),
   PUBLIC_URL: z.string().default('http://localhost:3000'),
+  // ---- IBRAHIM_RUNTIME Phase 1: public data plane (`/x/*`, `/m/*`) -------------------
+  /**
+   * Serve the public runtimes from the API process as well. On by default everywhere —
+   * unlike INGEST_INLINE — because turning it off before the proxy routes `/x/*` and
+   * `/m/*` to `src/runtime.ts` would drop every customer endpoint on a routine deploy.
+   * Production sets it to 0 as the last step of the cutover (IBRAHIM_RUNTIME.md §5).
+   */
+  RUNTIME_INLINE: envFlag(true),
+  /** port the standalone runtime entrypoint binds */
+  RUNTIME_PORT: z.coerce.number().default(3004),
+  /**
+   * Public origin of the runtime. Blank = PUBLIC_URL, which is correct while the API
+   * serves the runtimes itself. A split deployment points this at a separate
+   * registrable domain so user-authored responses never share an origin with the
+   * session cookie.
+   */
+  RUNTIME_PUBLIC_URL: z.string().default(''),
+  /** requests per second per mock server (fixed 1s window); 0 disables the limit */
+  MOCK_RATE_LIMIT_RPS: z.coerce.number().int().min(0).max(100_000).default(50),
   /**
    * PLAN_10 Phase 8 — the browser diagnostics door. `bodyLimit` is the hard stop
    * Fastify enforces before the payload is ever parsed; the schema's own caps
@@ -745,6 +764,21 @@ export const telemetryIngestGrpcUrl = (): string | null => {
     return null
   }
 }
+
+/** Origin the public runtimes (`/x/*`, `/m/*`) are reached on — see RUNTIME_PUBLIC_URL. */
+export const runtimePublicUrl = (): string => config.RUNTIME_PUBLIC_URL || config.PUBLIC_URL
+
+/**
+ * True while the runtimes answer on the API's own hostname. User-authored mock
+ * responses are then sandboxed, because that origin is where the session lives.
+ */
+export const runtimeSharesApiHost = ((): boolean => {
+  try {
+    return new URL(runtimePublicUrl()).hostname === new URL(config.PUBLIC_URL).hostname
+  } catch {
+    return true
+  }
+})()
 
 /** The web app's origin, no trailing slash — for links a person opens (see WEB_URL). */
 export const webUrl = (): string => (config.WEB_URL || config.PORTAL_URL).replace(/\/$/, '')

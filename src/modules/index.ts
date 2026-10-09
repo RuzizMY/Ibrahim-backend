@@ -113,8 +113,12 @@ export const rootModules: RoutePlugin[] = [
   mcpOAuthRoutes,
   sharedDashboardRoutes,
   embedDashboardRoutes,
-  endpointRuntimeRoutes,
-  mockRuntimeRoutes,
   // PLAN_11 R6 §30 — per-release static assets, served to browsers at the root
   staticAssetRoutes,
 ]
+
+/**
+ * IBRAHIM_RUNTIME Phase 1 — the public data plane. Served by `src/runtime.ts`, and by
+ * the API process too while RUNTIME_INLINE is on.
+ */
+export const runtimeModules: RoutePlugin[] = [endpointRuntimeRoutes, mockRuntimeRoutes]

@@ -235,21 +235,26 @@ export const patchEnvironmentSchema = z.object({
 
 /**
  * §15.5 — what a mock route ACCEPTS. Declaring inputs does two things: the
- * response body may echo them (`{{query.x}}`, `{{body.user.id}}`), and with
- * `validate` on, a request missing a required one gets a 400 instead of the
- * canned answer. Every field defaults, so a route stored before this existed
+ * response body and headers may echo them (`{{query.x}}`, `{{body.user.id}}`,
+ * `{{cookie.sid}}`), and with `validate` on, a request that does not match the
+ * declaration gets a 4xx instead of the canned answer. Every field defaults, so a route stored before this existed
  * parses unchanged and behaves exactly as it did.
  */
 export const mockParamSchema = z.object({
   name: z.string().min(1).max(200),
-  in: z.enum(['query', 'path', 'header']),
+  in: z.enum(['query', 'path', 'header', 'cookie']),
+  /** Checked only with `validate` on; these all arrive as text, so `number` accepts `"42"`. */
+  type: z.enum(['string', 'number', 'integer', 'boolean']).default('string'),
   required: z.boolean().default(false),
   example: z.string().max(2_000).default(''),
 })
 export type MockParam = z.infer<typeof mockParamSchema>
 
 export const mockBodyFieldSchema = z.object({
+  /** A dotted path into a JSON body (`user.address.city`), or a form field name. */
   name: z.string().min(1).max(200),
+  /** `array` / `object` are JSON-only; `file` is a multipart file part. */
+  type: z.enum(['string', 'number', 'integer', 'boolean', 'array', 'object', 'file']).default('string'),
   required: z.boolean().default(false),
   example: z.string().max(2_000).default(''),
 })
@@ -258,12 +263,21 @@ export const mockRequestSchema = z.object({
   params: z.array(mockParamSchema).max(50).default([]),
   /** How the caller is expected to send a body. `none` = the route ignores it. */
   bodyType: z.enum(['none', 'json', 'form-data', 'x-www-form-urlencoded', 'raw', 'xml']).default('none'),
-  /** form-data / x-www-form-urlencoded: the fields the route expects. */
+  /** json / form-data / x-www-form-urlencoded: the fields the route expects. */
   fields: z.array(mockBodyFieldSchema).max(50).default([]),
   /** json / raw / xml: an example payload, used by the editor's preview. */
   example: z.string().max(100_000).default(''),
-  /** Refuse (400) a request missing a required declared input, rather than answering anyway. */
+  /**
+   * Hold the request to what is declared, rather than answering anyway: 400 for a
+   * missing required input or one of the wrong type.
+   */
   validate: z.boolean().default(false),
+  /**
+   * With `validate`: also 415 a body sent as a content type other than `bodyType`.
+   * Off by default — a route's named fields resolve from JSON, form-data and
+   * urlencoded alike, and most mocks want to answer all three.
+   */
+  strictContentType: z.boolean().default(false),
 })
 export type MockRequest = z.infer<typeof mockRequestSchema>
 

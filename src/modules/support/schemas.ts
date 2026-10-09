@@ -206,7 +206,7 @@ export const createChannelSchema = z.object({
   kind: z.enum(CHANNEL_KINDS),
   sourceId: z.string().uuid().nullish(),
   enabled: z.boolean().default(true),
-  /** non-secret knobs only — secrets live on the connector in the vault */
+  /** non-secret knobs only — secrets live on the connector in the vault; readOnly/inboundOnly block outbound sends */
   config: z.record(z.string().max(2000)).default({}),
 })
 

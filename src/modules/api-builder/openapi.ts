@@ -120,6 +120,23 @@ function convertPath(path: string): string {
   return path.replace(/\{([^}]+)\}/g, (_m, name: string) => `:${name.replace(/[^a-zA-Z0-9_]/g, '_')}`)
 }
 
+/** The JSON-schema type of a declared input, as the mock validates it (`$ref`s followed). */
+function declaredType(doc: OpenApiDoc, schema: unknown, depth = 0): MockRequest['fields'][number]['type'] {
+  if (depth > MAX_DEPTH || !schema || typeof schema !== 'object') return 'string'
+  const s = schema as Record<string, unknown>
+  if (typeof s.$ref === 'string') return declaredType(doc, resolveRef(doc, s.$ref), depth + 1)
+  if (s.type === 'file' || (s.type === 'string' && s.format === 'binary')) return 'file'
+  if (s.type === 'integer' || s.type === 'number' || s.type === 'boolean' || s.type === 'array') return s.type
+  if (s.type === 'object' || s.properties) return 'object'
+  return 'string'
+}
+
+/** Params travel as text, so only the scalar types mean anything for them. */
+function paramType(doc: OpenApiDoc, schema: unknown): MockRequest['params'][number]['type'] {
+  const type = declaredType(doc, schema)
+  return type === 'number' || type === 'integer' || type === 'boolean' ? type : 'string'
+}
+
 /** Map a request content type to the body kind the mock editor shows. */
 function requestBodyKind(contentType: string): MockRequest['bodyType'] {
   if (contentType.includes('json')) return 'json'
@@ -134,7 +151,7 @@ function requestBodyKind(contentType: string): MockRequest['bodyType'] {
  * spells a body as a `body` parameter; OpenAPI 3 gives it its own object.
  */
 function requestFromOperation(doc: OpenApiDoc, pathItem: Record<string, unknown>, operation: Record<string, unknown>): MockRequest {
-  const request: MockRequest = { params: [], bodyType: 'none', fields: [], example: '', validate: false }
+  const request: MockRequest = { params: [], bodyType: 'none', fields: [], example: '', validate: false, strictContentType: false }
   const declared = [
     ...(Array.isArray(pathItem.parameters) ? pathItem.parameters : []),
     ...(Array.isArray(operation.parameters) ? operation.parameters : []),
@@ -146,12 +163,13 @@ function requestFromOperation(doc: OpenApiDoc, pathItem: Record<string, unknown>
       : raw) as Record<string, unknown> | undefined
     if (!p || typeof p.name !== 'string') continue
     const where = p.in
-    if (where === 'query' || where === 'path' || where === 'header') {
+    if (where === 'query' || where === 'path' || where === 'header' || where === 'cookie') {
       if (request.params.length >= 50) break
       const example = exampleFromSchema(doc, p.schema ?? p, 0)
       request.params.push({
         name: p.name,
         in: where,
+        type: paramType(doc, p.schema ?? p),
         required: p.required === true,
         example: example == null ? '' : String(typeof example === 'object' ? JSON.stringify(example) : example),
       })
@@ -161,7 +179,7 @@ function requestFromOperation(doc: OpenApiDoc, pathItem: Record<string, unknown>
       request.example = serializeBody('json', exampleFromSchema(doc, p.schema, 0))
     } else if (where === 'formData') {
       request.bodyType = 'form-data'
-      if (request.fields.length < 50) request.fields.push({ name: p.name, required: p.required === true, example: '' })
+      if (request.fields.length < 50) request.fields.push({ name: p.name, type: declaredType(doc, p), required: p.required === true, example: '' })
     }
   }
 
@@ -175,9 +193,18 @@ function requestFromOperation(doc: OpenApiDoc, pathItem: Record<string, unknown>
       const example = mediaExample(doc, media)
       if (request.bodyType === 'form-data' || request.bodyType === 'x-www-form-urlencoded') {
         const obj = example && typeof example === 'object' ? (example as Record<string, unknown>) : {}
+        const rawSchema = media.schema as { $ref?: string } | undefined
+        const schema = (typeof rawSchema?.$ref === 'string' ? resolveRef(doc, rawSchema.$ref) : rawSchema) as
+          | { properties?: Record<string, unknown>; required?: unknown }
+          | undefined
+        const required = new Set(Array.isArray(schema?.required) ? (schema.required as string[]) : [])
         request.fields = Object.keys(obj)
           .slice(0, 50)
-          .map((name) => ({ name, required: false, example: String(obj[name] ?? '') }))
+          .map((name) => {
+            const type = declaredType(doc, schema?.properties?.[name])
+            // a file part's example is its format name ("binary"), not a value worth showing
+            return { name, type, required: required.has(name), example: type === 'file' ? '' : String(obj[name] ?? '') }
+          })
       } else {
         request.example = serializeBody(request.bodyType === 'json' ? 'json' : 'text', example)
       }

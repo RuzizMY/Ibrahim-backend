@@ -12,6 +12,7 @@
     "build:fast": "esbuild \"src/**/*.ts\" --outdir=dist --outbase=src --format=esm --platform=node --target=es2022 --sourcemap --log-level=warning && node -e \"require('node:fs').cpSync('src/modules/telemetry/proto','dist/modules/telemetry/proto',{recursive:true})\"",
     "start:prod": "concurrently -k -n api,worker -c cyan,magenta \"node dist/server.js\" \"node dist/worker.js\"",
     "ingest": "tsx --tsconfig tsconfig.runtime.json src/ingest.ts",
+    "runtime": "tsx --tsconfig tsconfig.runtime.json src/runtime.ts",
     "worker": "tsx --tsconfig tsconfig.runtime.json src/worker.ts",
     "worker:watch": "tsx watch --tsconfig tsconfig.runtime.json src/worker.ts",
     "typecheck": "tsc --noEmit",
