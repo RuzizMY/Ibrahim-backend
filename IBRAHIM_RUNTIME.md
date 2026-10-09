@@ -76,7 +76,7 @@ Split the **control plane** from the **data plane**. The data plane gets its own
 
 ### Process
 - [src/runtime.ts](src/runtime.ts) — `buildRuntimeApp()` and the entrypoint. Serves `/x/*`, `/m/*`, `/healthz`, `/readyz` on `RUNTIME_PORT`.
-- `runtimeModules` in [src/modules/index.ts](src/modules/index.ts) holds the two route plugins. The API registers them only while `RUNTIME_INLINE` is on ([src/app.ts](src/app.ts)).
+- `runtimeModules` in [src/modules/runtime-modules.ts](src/modules/runtime-modules.ts) holds the two route plugins. It lives outside [src/modules/index.ts](src/modules/index.ts) so the runtime process does not load every feature module. The API registers them only while `RUNTIME_INLINE` is on ([src/app.ts](src/app.ts)).
 - pm2 app `ibrahim-runtime` in [ecosystem.config.cjs](ecosystem.config.cjs); `npm run runtime` for a local standalone run.
 
 ### Configuration

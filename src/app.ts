@@ -16,7 +16,8 @@ import { RealtimeHub } from './realtime/hub.js'
 import { setupTerminalWebSocket } from './modules/infra/terminal.js'
 import { setupK8sExecWebSocket } from './modules/k8s/exec.js'
 import { setupAgentWebSocket } from './modules/infra/agent-ws.js'
-import { apiModules, rootModules, runtimeModules } from './modules/index.js'
+import { apiModules, rootModules } from './modules/index.js'
+import { runtimeModules } from './modules/runtime-modules.js'
 import { telemetryIngestRoutes } from './modules/telemetry/ingest-routes.js'
 
 declare module 'fastify' {
