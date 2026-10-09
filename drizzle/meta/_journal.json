@@ -575,6 +575,20 @@
       "when": 1789851600000,
       "tag": "0081_pentest_finding_ai",
       "breakpoints": true
+    },
+    {
+      "idx": 82,
+      "version": "7",
+      "when": 1789938000000,
+      "tag": "0082_pentest_exchanges",
+      "breakpoints": true
+    },
+    {
+      "idx": 83,
+      "version": "7",
+      "when": 1790024400000,
+      "tag": "0083_pentest_continuous",
+      "breakpoints": true
     }
   ]
 }

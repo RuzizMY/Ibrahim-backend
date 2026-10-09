@@ -3,6 +3,7 @@ import { writeAudit } from '../../lib/audit.js'
 import { errors } from '../../lib/errors.js'
 import { requireMemberRole } from '../../plugins/auth.js'
 import { startActiveRun } from '../pentest/active-runner.js'
+import { plannedRequests } from '../pentest/scanners.js'
 import { executePassiveRun } from '../pentest/runner.js'
 import { assertApproved, planForTarget } from '../pentest/service.js'
 import type { AssistantActionTool } from './actions.js'
@@ -145,7 +146,7 @@ const startActiveSecurityRunTool: AssistantActionTool<RunInput> = {
       throw errors.forbidden(`${target.name} is a production target. An active run against production is started by a person on the Security page, not from a conversation.`)
     }
     const plan = await planForTarget(target, 'safe_active')
-    const requests = plan.checks.filter((c) => c.requiresActive && c.runnable).length
+    const requests = plannedRequests(plan.checks)
     if (requests === 0) throw errors.badRequest('nothing_to_send', `No check of ${target.name} sends a request within its scope — a passive run covers it`)
     return { ...input, targetId: target.id, targetName: target.name, baseUrl: target.baseUrl, environment: target.environment, checks: plan.checks.length, requests }
   },

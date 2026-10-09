@@ -31,6 +31,8 @@ export const BUILTIN_STEPS = [
   'publish-static',
   // K6_TESTING L3 — run a saved performance test and fail the job on its verdict
   'load-test',
+  // BURPSUITE Phase 7 — scan an approved security target and fail the job on the gate's verdict
+  'security-gate',
 ] as const
 
 /**
@@ -96,6 +98,9 @@ export const stepSchema = z
   // for — the rule a run's own queue job follows, held here too
   .refine((s) => !(s.uses === 'load-test' && (s.retry?.attempts ?? 1) > 1), {
     message: 'a `load-test` step cannot be retried — every attempt would generate the load again',
+  })
+  .refine((s) => !(s.uses === 'security-gate' && (s.retry?.attempts ?? 1) > 1), {
+    message: 'a `security-gate` step cannot be retried — an active gate would send its requests again, and a verdict does not change by asking twice',
   })
   .refine((s) => !((s.continueOnError || s.always) && isGatingScan(s)), {
     message: 'a `scan` step that gates cannot be marked `always` or `continueOnError` — set `with.failOn: "none"` for an advisory scan',

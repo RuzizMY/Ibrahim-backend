@@ -51,6 +51,7 @@ import { closeAgentEvents } from './modules/infra/agent-events.js'
 import { reconcilePipelineSchedulers } from './modules/pipelines/scheduling.js'
 import { processLoadTestRun } from './modules/loadtests/runner.js'
 import { processPentestRun } from './modules/pentest/active-runner.js'
+import { reconcilePentestSchedulers, sweepSchedules } from './modules/pentest/schedules.js'
 import { closeRemediationEngine } from './modules/remediation/engine.js'
 import { processRemediationRun } from './modules/remediation/runner.js'
 import { reconcileRemediationSchedulers } from './modules/remediation/scheduling.js'
@@ -198,6 +199,9 @@ if (has('pipeline')) {
   // BURPSUITE Phase 4: active security runs ride the same role and queue machinery as load
   // tests — both are "this deployment sends traffic at a target somebody approved".
   workers.push(createWorker('pentest-runs', processPentestRun, { concurrency: 2 }))
+  // BURPSUITE Phase 7: scheduled scans. One tick starts everything that is due; it sits beside
+  // the runner because a scan it starts with nobody to run it would only queue forever.
+  workers.push(createWorker('pentest-schedules', async () => sweepSchedules(), { concurrency: 1 }))
 }
 if (has('deploy')) {
   // plan 10: deploy driver runner — health monitoring can hold a slot for the
@@ -279,6 +283,7 @@ if (schedulerRedis) {
     await reconcileBackfills()
     await reconcileAlertSchedulers()
     await reconcilePipelineSchedulers()
+    await reconcilePentestSchedulers()
     await reconcileScrapeSchedulers()
     await reconcileInfraSchedulers()
     await reconcileRemediationSchedulers()

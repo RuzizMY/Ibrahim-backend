@@ -48,6 +48,8 @@ export interface QueuePayloads {
   'loadtest-runs': { meta: JobMeta; runId: string }
   /** BURPSUITE Phase 4 — one job per active security run; probes are sequential inside it */
   'pentest-runs': { meta: JobMeta; runId: string }
+  /** BURPSUITE Phase 7 — one tick IS the sweep: every scheduled scan that is due is started by it */
+  'pentest-schedules': { meta: JobMeta }
   deployments: { meta: JobMeta; deploymentId: string }
   'app-installs': { meta: JobMeta; installId: string }
   /**
@@ -196,6 +198,7 @@ export const QUEUE_NAMES: QueueName[] = [
   'pipeline-jobs',
   'loadtest-runs',
   'pentest-runs',
+  'pentest-schedules',
   'deployments',
   'app-installs',
   'fineract-streams',

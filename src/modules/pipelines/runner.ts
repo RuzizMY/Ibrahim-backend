@@ -16,6 +16,8 @@ import { esClient } from '../../events/index.js'
 import type { QueuePayloads } from '../../queue/types.js'
 import { createRedis } from '../../redis.js'
 import { baselineSummary, gateVerdict, resolveTest, runAndWait, runDigest } from '../loadtests/automation.js'
+import { gatePolicySchema, startGate, waitForGate, type GateResult } from '../pentest/gates.js'
+import { resolveSecurityTarget } from '../pentest/service.js'
 import { notifyUser, publishRealtimeEvent } from '../../realtime/hub.js'
 import { vault } from '../../lib/vault.js'
 import { recordArtifact, uploadArtifact } from './artifacts.js'
@@ -228,6 +230,8 @@ type StepState = {
   tolerated?: boolean
   /** K6_TESTING L3 — set by `load-test`: the run it started and how that run went */
   loadTest?: { runId: string; number: number; status: string; requests: number | null; p95Ms: number | null; errorRate: number | null; vusMax: number | null }
+  /** BURPSUITE Phase 7 — set by `security-gate`: the verdict and the run behind it */
+  securityGate?: { gateId: string; runId: string | null; status: string; blocking: number; considered: number }
   /** PLAN_11 R2 §12 — set by `scan` */
   scan?: { kind: string; critical: number; high: number; medium: number; low: number; unknown: number }
 }
@@ -244,7 +248,7 @@ const nowIso = (): string => new Date().toISOString()
 
 /** PLAN_6 §33 phase a builtin step belongs to — anything else is still "building". */
 function phaseForStep(uses: string | undefined): AppEventPhase {
-  if (uses === 'test' || uses === 'test-report' || uses === 'scan' || uses === 'load-test') return 'testing'
+  if (uses === 'test' || uses === 'test-report' || uses === 'scan' || uses === 'load-test' || uses === 'security-gate') return 'testing'
   if (uses === 'http-test') return 'health_check'
   if (uses === 'docker-build' || uses === 'docker-push' || uses === 'upload-artifact' || uses === 'publish-static')
     return 'packaging'
@@ -953,6 +957,7 @@ const HOST_SIDE_STEPS = new Set([
   'scan',
   'publish-static',
   'load-test',
+  'security-gate',
 ])
 const runsInShell = (step: PipelineStep): boolean => step.uses === undefined || !HOST_SIDE_STEPS.has(step.uses)
 
@@ -1484,6 +1489,47 @@ async function runStep(
       logger.write(jobDef.id, stepId, verdict.ok ? 'stdout' : 'stderr', verdict.reason)
       state.exitCode = verdict.ok ? 0 : 1
       return verdict.ok
+    }
+
+    /**
+     * BURPSUITE Phase 7 — a security target as a gate. As with `load-test`,
+     * nothing is decided here: the step names a target somebody approved and a
+     * policy, and the run goes through the door a person's does. A gate that
+     * sends requests says so in the definition (`confirmActive`), where a
+     * reviewer of the pipeline reads it.
+     */
+    case 'security-gate': {
+      const w = (stepDef.with ?? {}) as Record<string, unknown>
+      const ref = typeof w.target === 'string' ? w.target.trim() : ''
+      if (!ref) throw new Error('security-gate: `with.target` is required — the name or id of a security target')
+      const target = await resolveSecurityTarget(ctx.project.workspaceId, ref)
+      const policy = gatePolicySchema.parse({ mode: w.mode, failOn: w.failOn, newOnly: w.newOnly, failOnRegression: w.failOnRegression, failOnSpecRegression: w.failOnSpecRegression })
+      logger.write(jobDef.id, stepId, 'system', `security gate on "${target.name}" (${policy.mode === 'safe_active' ? 'active' : 'passive'}, fails on ${policy.failOn})`)
+      const started = await startGate({
+        target,
+        userId: ctx.project.createdBy ?? null,
+        policy,
+        trigger: 'pipeline',
+        ref: ctx.branch ?? undefined,
+        confirmActive: w.confirmActive === true,
+        confirmProduction: w.confirmProduction === true,
+      })
+      // a step timeout only stops this step waiting; the run it started is bounded by its own limits
+      const gate =
+        (await waitForGate(started.id, {
+          timeoutMs: stepDef.timeoutSeconds ? stepDef.timeoutSeconds * 1000 - 5_000 : 15 * 60_000,
+          shouldStop: () => ctx.isCanceled(),
+        })) ?? started
+      const result = gate.result as GateResult | null
+      state.securityGate = { gateId: gate.id, runId: gate.runId, status: gate.status, blocking: result?.blocking.length ?? 0, considered: result?.considered ?? 0 }
+      const ok = gate.status === 'passed'
+      for (const reason of result?.reasons ?? [`The gate was still ${gate.status} when this step stopped waiting.`]) logger.write(jobDef.id, stepId, ok ? 'stdout' : 'stderr', reason)
+      for (const blocker of (result?.blocking ?? []).slice(0, 20)) {
+        logger.write(jobDef.id, stepId, 'stderr', `  ${blocker.severity.padEnd(8)} ${blocker.method ?? ''} ${blocker.path ?? '(whole target)'} — ${blocker.title}${blocker.why === 'regression' ? ' [regression]' : ''}`)
+      }
+      logger.write(jobDef.id, stepId, 'stdout', `gate ${gate.status} — /security/gates?gate=${gate.id}`)
+      state.exitCode = ok ? 0 : 1
+      return ok
     }
 
     case 'deploy': {

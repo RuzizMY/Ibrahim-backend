@@ -62,6 +62,12 @@ export interface StackOption {
   max?: number
   /** which targets ask this question; absent means both */
   targets?: readonly StackTarget[]
+  /**
+   * Read once, when the data volume is first initialised. Changing it on a
+   * running install would rewrite `.env` and change nothing, so a reconfigure
+   * refuses it rather than appearing to work.
+   */
+  initOnly?: boolean
 }
 
 const DOCKER_ONLY = ['docker'] as const
@@ -678,7 +684,7 @@ const postgres: StackDef = {
   options: [
     { key: 'postgresTag', env: 'POSTGRES_TAG', label: 'PostgreSQL version', type: 'tag', default: '16' },
     { key: 'port', env: 'POSTGRES_PORT', label: 'Port', type: 'port', default: 5432, targets: DOCKER_ONLY },
-    { key: 'database', env: 'POSTGRES_DB', label: 'Database name', type: 'name', default: 'app' },
+    { key: 'database', env: 'POSTGRES_DB', label: 'Database name', type: 'name', default: 'app', initOnly: true },
     storageGi('Storage (GiB)'),
     storageClass,
     expose,
@@ -870,7 +876,7 @@ const debeziumServer: StackDef = {
   nextSteps: [
     'The source database must be reachable from here and prepared for CDC (PostgreSQL: wal_level=logical and a user with REPLICATION; MySQL: binlog_format=ROW).',
     'A wrong setting does not fail the install — the container starts and exits. Check its status, then its logs.',
-    'To change the configuration, remove this install keeping its data and install again: the position survives on the volume.',
+    'To change the configuration later, use Edit configuration on the install: the file is replaced in place and the position survives on the volume. Removing and installing again starts a NEW volume, and with it a new snapshot.',
   ],
   // only the one file is mounted: the image keeps libraries of its own in config/
   compose: (_values, project) =>
@@ -1011,7 +1017,7 @@ export const serializeStack = (stack: StackDef) => ({
   minMemoryMb: stack.minMemoryMb,
   // production first: the order a picker should offer them in
   targets: stackTargets(stack),
-  options: stack.options.map(({ key, label, type, default: def, help, min, max, targets }) => ({
+  options: stack.options.map(({ key, label, type, default: def, help, min, max, targets, initOnly }) => ({
     key,
     label,
     type,
@@ -1020,6 +1026,7 @@ export const serializeStack = (stack: StackDef) => ({
     min: min ?? null,
     max: max ?? null,
     targets: targets ?? STACK_TARGETS,
+    initOnly: initOnly ?? false,
   })),
   secrets: stack.secrets.map((s) => s.label),
   // the template is a starting point with placeholders in it, never anyone's real file
@@ -1108,8 +1115,11 @@ export function parseStackOptions(stack: StackDef, input: unknown, target: Stack
  * The operator's files, checked for the things that are certainly mistakes: a
  * stack that needs one and got none, a template nobody filled in, something far
  * too large to be configuration. What the file SAYS is the stack's business.
+ *
+ * `partial` is a reconfigure: a file that was not sent stays as it is on the
+ * target, because the platform never kept a copy to send back.
  */
-export function parseStackFiles(stack: StackDef, input: unknown): Record<string, string> {
+export function parseStackFiles(stack: StackDef, input: unknown, opts: { partial?: boolean } = {}): Record<string, string> {
   const wanted = stack.files ?? []
   const given = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>
   const unknown = Object.keys(given).find((key) => !wanted.some((f) => f.key === key))
@@ -1117,6 +1127,7 @@ export function parseStackFiles(stack: StackDef, input: unknown): Record<string,
   const out: Record<string, string> = {}
   for (const file of wanted) {
     const content = given[file.key]
+    if (opts.partial && (content === undefined || (typeof content === 'string' && !content.trim()))) continue
     if (typeof content !== 'string' || !content.trim()) {
       throw errors.badRequest('stack_file_required', `${stack.name} needs its ${file.label} — it cannot start without one`)
     }
@@ -1153,6 +1164,11 @@ export interface StackFile {
   untrusted?: boolean
 }
 
+const optionEnvLines = (stack: StackDef, values: StackValues): string[] =>
+  stack.options
+    .filter((option) => optionAppliesTo(option, 'docker'))
+    .map((option) => `${option.env}=${envValue(option, values[option.key]!)}`)
+
 /** Compose file + `.env`. Secrets live only in `.env` (0600), never in compose. */
 export function stackFiles(
   stack: StackDef,
@@ -1161,12 +1177,7 @@ export function stackFiles(
   project: string,
   inputs: Record<string, string> = {},
 ): StackFile[] {
-  const env = [
-    ...stack.options
-      .filter((option) => optionAppliesTo(option, 'docker'))
-      .map((option) => `${option.env}=${envValue(option, values[option.key]!)}`),
-    ...stack.secrets.map((s) => `${s.env}=${secrets[s.env] ?? ''}`),
-  ].join('\n')
+  const env = [...optionEnvLines(stack, values), ...stack.secrets.map((s) => `${s.env}=${secrets[s.env] ?? ''}`)].join('\n')
   return [
     { path: 'docker-compose.yml', content: stack.compose(values, project), mode: '644' },
     { path: '.env', content: `${env}\n`, mode: '600' },
@@ -1231,18 +1242,9 @@ export const stackDir = (project: string): string => {
   return `${STACK_ROOT}/${project}`
 }
 
-/**
- * Bash body for `run-script`. Returns in seconds: `pull && up` is started
- * detached, because the command sweep settles anything still dispatched ~90s
- * after issue and a first image pull takes longer than that. Progress is then
- * read back with `stackStatusScript`.
- *
- * The heredocs are QUOTED, so `${VAR}` in a compose file reaches the disk as
- * written and is resolved by compose from `.env`, not by this shell.
- */
-export function stackInstallScript(stack: StackDef, files: StackFile[], project: string): string {
-  const dir = stackDir(project)
-  const writes = files
+/** Shell that writes each file under `$DIR`, with its mode and owner. */
+function fileWrites(files: StackFile[]): string {
+  return files
     .map((f) => {
       const target = `"$DIR/${f.path}"`
       const dir = f.path.includes('/') ? `mkdir -p "$DIR/${f.path.slice(0, f.path.lastIndexOf('/'))}"\n` : ''
@@ -1260,6 +1262,20 @@ ${f.content}${HEREDOC}
 chmod ${f.mode} ${target}${owner}`
     })
     .join('\n')
+}
+
+/**
+ * Bash body for `run-script`. Returns in seconds: `pull && up` is started
+ * detached, because the command sweep settles anything still dispatched ~90s
+ * after issue and a first image pull takes longer than that. Progress is then
+ * read back with `stackStatusScript`.
+ *
+ * The heredocs are QUOTED, so `${VAR}` in a compose file reaches the disk as
+ * written and is resolved by compose from `.env`, not by this shell.
+ */
+export function stackInstallScript(stack: StackDef, files: StackFile[], project: string): string {
+  const dir = stackDir(project)
+  const writes = fileWrites(files)
   return `set -euo pipefail
 DIR=${dir}
 command -v docker >/dev/null 2>&1 || { echo "docker is not installed on this host — install Docker Engine first" >&2; exit 20; }
@@ -1274,6 +1290,64 @@ command -v setsid >/dev/null 2>&1 && launcher="setsid"
 $launcher nohup sh -c 'docker compose pull && docker compose up -d' > "$DIR/deploy.log" 2>&1 < /dev/null &
 ips=$(hostname -I 2>/dev/null | tr -s ' ' ' ' | sed 's/ *$//' || true)
 echo "${STACK_RESULT_MARKER}{\\"dir\\":\\"$DIR\\",\\"ips\\":\\"$ips\\"}"
+`
+}
+
+/**
+ * Change an install IN PLACE: same directory, same compose project, and so the
+ * same named volumes. That is the whole point — a second install gets a new
+ * project name and an empty volume, which for a CDC engine means reading the
+ * table again from the beginning.
+ *
+ * Generated passwords are not known here (they were shown once and live only
+ * in the host's `.env`), so the new `.env` is the option lines from this call
+ * plus the secret lines the host already has, and a host that lost one is
+ * refused before anything is rewritten. Only the operator files that were sent
+ * are replaced. Nothing is pulled unless an image is missing: a configuration
+ * change must not be a quiet upgrade of a floating tag.
+ */
+export function stackReconfigureScript(
+  stack: StackDef,
+  values: StackValues,
+  project: string,
+  inputs: Record<string, string> = {},
+): string {
+  const dir = stackDir(project)
+  const writes = fileWrites([
+    { path: 'docker-compose.yml', content: stack.compose(values, project), mode: '644' },
+    ...(stack.files ?? [])
+      .filter((file) => inputs[file.key] !== undefined)
+      .map((file) => ({ path: file.path, content: inputs[file.key]!, mode: file.mode, owner: file.owner, untrusted: true })),
+  ])
+  const kept = stack.secrets.map((s) => s.env)
+  const keepCheck = kept
+    .map(
+      (key) =>
+        `grep -q '^${key}=.' "$DIR/.env" || { echo "${key} is missing from $DIR/.env — restore it there before changing this install" >&2; exit 31; }`,
+    )
+    .join('\n')
+  // compose does not see a bind-mounted file's CONTENT change, so a replaced file needs the containers recreated
+  const up = `docker compose up -d --remove-orphans${Object.keys(inputs).length > 0 ? ' --force-recreate' : ''}`
+  return `set -euo pipefail
+DIR=${dir}
+[ -f "$DIR/.env" ] || { echo "stack directory $DIR is not on this host — there is nothing to reconfigure" >&2; exit 30; }
+command -v docker >/dev/null 2>&1 || { echo "docker is not installed on this host" >&2; exit 20; }
+docker compose version >/dev/null 2>&1 || { echo "the docker compose plugin is missing — install docker-compose-plugin" >&2; exit 21; }
+${keepCheck}
+( umask 077
+  { cat <<'${HEREDOC}'
+${optionEnvLines(stack, values).join('\n')}
+${HEREDOC}
+${kept.length > 0 ? `    grep -E '^(${kept.join('|')})=' "$DIR/.env" || true\n` : ''}  } > "$DIR/.env.next"
+)
+${writes}
+mv "$DIR/.env.next" "$DIR/.env"
+chmod 600 "$DIR/.env"
+cd "$DIR"
+launcher=""
+command -v setsid >/dev/null 2>&1 && launcher="setsid"
+$launcher nohup sh -c '${up}' > "$DIR/deploy.log" 2>&1 < /dev/null &
+echo "${STACK_RESULT_MARKER}{\\"dir\\":\\"$DIR\\"}"
 `
 }
 

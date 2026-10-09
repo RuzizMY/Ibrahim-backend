@@ -1,3 +1,7 @@
+import { execFileSync } from 'node:child_process'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import type { FastifyInstance, InjectOptions } from 'fastify'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { buildApp } from '../src/app.js'
@@ -16,6 +20,7 @@ import {
   expectedPods,
   stackFiles,
   stackInstallScript,
+  stackReconfigureScript,
   stackK8sEndpoints,
   stackManifest,
   stackServicesFromPods,
@@ -355,6 +360,84 @@ describe('scripts', () => {
   })
 })
 
+describe('reconfigure', () => {
+  const server = getStack('debezium-server')
+  const postgres = getStack('postgres')
+
+  it('stays in the install directory — a new one would be a new volume and a new snapshot', () => {
+    const script = stackReconfigureScript(server, parseStackOptions(server, {}), 'debezium-server-abc123', {
+      config: 'debezium.sink.type=http\n',
+    })
+    expect(script).toContain('DIR=/opt/ibrahim/stacks/debezium-server-abc123')
+    expect(script).toContain('name: ibrahim-debezium-server-abc123')
+    // refuses a host that never had this install rather than creating one beside it
+    expect(script).toMatch(/\[ -f "\$DIR\/\.env" \] \|\| \{[^}]*exit 30/)
+    expect(() => stackReconfigureScript(server, parseStackOptions(server, {}), '../../etc')).toThrow()
+  })
+
+  it('recreates the containers only when a file was replaced, and never pulls a floating tag again', () => {
+    const values = parseStackOptions(server, { port: 9000 })
+    const withFile = stackReconfigureScript(server, values, 'debezium-server-abc123', { config: 'a=b\n' })
+    const optionsOnly = stackReconfigureScript(server, values, 'debezium-server-abc123')
+    expect(withFile).toContain("'docker compose up -d --remove-orphans --force-recreate'")
+    expect(optionsOnly).toContain("'docker compose up -d --remove-orphans'")
+    expect(withFile).not.toContain('docker compose pull')
+    // a file that was not sent is not rewritten: the platform has no copy to write
+    expect(optionsOnly).not.toContain('base64 -d')
+    expect(withFile).toContain('base64 -d > "$DIR/config/application.properties"')
+    expect(optionsOnly).toContain('HEALTH_PORT=9000')
+  })
+
+  it('keeps an operator file out of the script as text, exactly as an install does', () => {
+    const hostile = "x=1\nIBRAHIM_STACK_EOF\n'; rm -rf / #\n"
+    const script = stackReconfigureScript(server, parseStackOptions(server, {}), 'debezium-server-abc123', { config: hostile })
+    expect(script).not.toContain('rm -rf /')
+    expect(script).toContain(Buffer.from(hostile, 'utf8').toString('base64'))
+  })
+
+  it('takes a partial set of files, but still refuses an unfilled or unknown one', () => {
+    expect(parseStackFiles(server, {}, { partial: true })).toEqual({})
+    expect(parseStackFiles(server, { config: '  ' }, { partial: true })).toEqual({})
+    expect(parseStackFiles(server, { config: 'a=b' }, { partial: true })).toEqual({ config: 'a=b\n' })
+    expect(() => parseStackFiles(server, { config: 'host=CHANGE_ME' }, { partial: true })).toThrow(/CHANGE_ME/)
+    expect(() => parseStackFiles(server, { other: 'x' }, { partial: true })).toThrow()
+  })
+
+  it('rewrites the options and keeps the password the host already has', () => {
+    const root = mkdtempSync(join(tmpdir(), 'ibrahim-stack-'))
+    const dir = join(root, 'postgres-abc123')
+    const bin = join(root, 'bin')
+    mkdirSync(dir)
+    mkdirSync(bin)
+    // stands in for the daemon: records what compose was asked to do
+    writeFileSync(join(bin, 'docker'), `#!/bin/sh\necho "$@" >> "${root}/docker.calls"\n`)
+    chmodSync(join(bin, 'docker'), 0o755)
+    writeFileSync(join(dir, '.env'), 'POSTGRES_TAG=16\nPOSTGRES_PORT=5432\nPOSTGRES_DB=app\nBIND_ADDR=127.0.0.1\nPOSTGRES_PASSWORD=kept-secret\n')
+
+    const values = parseStackOptions(postgres, { postgresTag: '17', port: 6000, expose: true })
+    const script = stackReconfigureScript(postgres, values, 'postgres-abc123').replace(
+      'DIR=/opt/ibrahim/stacks/postgres-abc123',
+      `DIR=${dir}`,
+    )
+    const run = (): string =>
+      execFileSync('bash', ['-c', script], { env: { ...process.env, PATH: `${bin}:${process.env.PATH}` }, encoding: 'utf8' })
+    run()
+    expect(readFileSync(join(dir, '.env'), 'utf8')).toBe(
+      'POSTGRES_TAG=17\nPOSTGRES_PORT=6000\nPOSTGRES_DB=app\nBIND_ADDR=0.0.0.0\nPOSTGRES_PASSWORD=kept-secret\n',
+    )
+    expect(readFileSync(join(dir, 'docker-compose.yml'), 'utf8')).toContain('name: ibrahim-postgres-abc123')
+
+    // a host whose .env lost the password is refused before anything is rewritten
+    writeFileSync(join(dir, '.env'), 'POSTGRES_TAG=17\n')
+    expect(run).toThrow(/POSTGRES_PASSWORD is missing/)
+    expect(readFileSync(join(dir, '.env'), 'utf8')).toBe('POSTGRES_TAG=17\n')
+  })
+
+  it('marks the one option a running install cannot change', () => {
+    expect(postgres.options.filter((o) => o.initOnly).map((o) => o.key)).toEqual(['database'])
+  })
+})
+
 describe('status', () => {
   const wrap = (body: string, log = ''): string => `${STACK_STATUS_BEGIN}\n${body}\n${STACK_STATUS_END}\n${log}`
   const row = (Service: string, State: string, Health = '') => JSON.stringify({ Service, State, Health, Status: 'x' })
@@ -488,6 +571,17 @@ describe('stack routes', () => {
       asOwner({ method: 'POST', url: '/api/v1/apps/stacks/redis/deploy', payload: { clusterId: id } }),
     )
     expect(unknownCluster.statusCode, unknownCluster.body).toBe(404)
+  })
+
+  it('answers 404 for reconfiguring an install this workspace does not have', async () => {
+    const res = await app.inject(
+      asOwner({
+        method: 'POST',
+        url: '/api/v1/apps/stacks/installs/00000000-0000-4000-8000-0000000000aa/reconfigure',
+        payload: { options: { port: 9000 } },
+      }),
+    )
+    expect(res.statusCode, res.body).toBe(404)
   })
 
   it('refuses to install on a node this workspace does not have, and records nothing', async () => {

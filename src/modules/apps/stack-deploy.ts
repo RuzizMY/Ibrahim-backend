@@ -15,12 +15,14 @@ import {
   generateStackSecrets,
   getStack,
   newStackName,
+  optionAppliesTo,
   parseStackFiles,
   parseStackOptions,
   parseStackStatus,
   stackEndpoints,
   stackFiles,
   stackInstallScript,
+  stackReconfigureScript,
   stackK8sEndpoints,
   stackRemoveScript,
   stackStatusScript,
@@ -83,6 +85,15 @@ export type StackDeployInput = z.infer<typeof stackDeploySchema>
 export const targetOf = (input: { clusterId?: string }): StackTarget => (input.clusterId ? 'kubernetes' : 'docker')
 
 export const stackActionSchema = z.object({ approvedBy: z.string().uuid().optional() }).default({})
+
+export const stackReconfigureSchema = z.object({
+  /** only the options that change; the rest keep the value the install has */
+  options: z.record(z.unknown()).default({}),
+  /** only the files that change; one left out stays as it is on the host */
+  files: z.record(z.string().max(256 * 1024)).default({}),
+  approvedBy: z.string().uuid().optional(),
+})
+export type StackReconfigureInput = z.infer<typeof stackReconfigureSchema>
 
 export const stackRemoveSchema = z
   .object({
@@ -338,6 +349,98 @@ export async function deployStack(args: {
     .returning()
   if (!install) throw errors.internal('stack install insert failed')
   return { install, commandId: run.commandId, secrets, warnings }
+}
+
+export interface StackReconfigureResult {
+  install: StackInstallRow
+  commandId: string
+  /** option keys whose value moved */
+  changed: string[]
+  /** keys of the operator files that were replaced — never their content */
+  replacedFiles: string[]
+  warnings: string[]
+}
+
+/**
+ * Change a running install where it stands: new option values, a replaced
+ * configuration file, or both, written into the SAME directory and compose
+ * project so the volumes — the data, a CDC engine's position — are the ones it
+ * already has.
+ *
+ * Docker only. On a cluster the stack's objects are edited through the cluster
+ * screens, which already preview and diff; a second path here would be a second
+ * opinion on the same objects.
+ */
+export async function reconfigureStack(args: {
+  redis: Redis
+  workspaceId: string
+  userId: string
+  ip?: string
+  install: StackInstallRow
+  input: StackReconfigureInput
+}): Promise<StackReconfigureResult> {
+  const { install, input } = args
+  const stack = getStack(install.stackId)
+  if (install.target !== 'docker') {
+    const file = stack.files?.[0]
+    throw errors.badRequest(
+      'stack_reconfigure_unsupported',
+      file
+        ? `On a cluster, replace the ${file.k8sSecret} Secret in the ${install.name} namespace and restart ${file.k8sWorkload}`
+        : `On a cluster, edit this stack's objects in the ${install.name} namespace from the Kubernetes screens`,
+    )
+  }
+
+  const asked = stack.options.filter((option) => optionAppliesTo(option, 'docker'))
+  const stored = install.options as StackValues
+  // an option the catalog dropped since this install must not make every later edit a 400
+  const current = Object.fromEntries(asked.filter((o) => stored[o.key] !== undefined).map((o) => [o.key, stored[o.key]!]))
+  let values = parseStackOptions(stack, { ...current, ...input.options }, 'docker')
+  const files = parseStackFiles(stack, input.files, { partial: true })
+
+  const fixed = asked.find((o) => o.initOnly && current[o.key] !== undefined && values[o.key] !== current[o.key])
+  if (fixed) {
+    throw errors.badRequest(
+      'stack_option_fixed',
+      `${fixed.label} is read once, when the data is first created — changing it here would change nothing. Install a new ${stack.name} for a different one.`,
+    )
+  }
+  if (values.expose && values.advertisedHost === 'localhost' && install.host) {
+    values = { ...values, advertisedHost: install.host }
+  }
+  const changed = asked.filter((o) => values[o.key] !== current[o.key]).map((o) => o.key)
+  const replacedFiles = Object.keys(files)
+  if (changed.length === 0 && replacedFiles.length === 0) {
+    throw errors.badRequest('stack_reconfigure_empty', 'Nothing was changed')
+  }
+
+  const run = await runOnNode(
+    {
+      redis: args.redis,
+      workspaceId: args.workspaceId,
+      userId: args.userId,
+      ip: args.ip,
+      nodeId: install.nodeId!,
+      script: stackReconfigureScript(stack, values, install.name, files),
+      waitSeconds: INSTALL_WAIT_SECONDS,
+      approvedBy: input.approvedBy,
+    },
+    'stack_reconfigure_failed',
+  )
+
+  // the containers are being recreated: the last reading describes the old ones
+  const [updated] = await db
+    .update(appStackInstalls)
+    .set({ options: values, status: 'installing', error: null, commandId: run.commandId })
+    .where(eq(appStackInstalls.id, install.id))
+    .returning()
+  return {
+    install: updated ?? install,
+    commandId: run.commandId,
+    changed,
+    replacedFiles,
+    warnings: changed.length > 0 ? stackWarnings(stack, values) : [],
+  }
 }
 
 /**

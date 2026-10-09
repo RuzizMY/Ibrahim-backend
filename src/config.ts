@@ -226,6 +226,14 @@ const envSchema = z.object({
   /** endpoints one run asks "do you answer without credentials" */
   PENTEST_MAX_AUTH_PROBES: z.coerce.number().int().min(0).max(200).default(25),
   PENTEST_REQUEST_TIMEOUT_MS: z.coerce.number().int().min(500).max(60_000).default(10_000),
+  /** the closest together a scheduled security scan may fire */
+  PENTEST_SCHEDULE_MIN_INTERVAL_MINUTES: z.coerce.number().int().min(1).max(10_080).default(60),
+  /** scheduled scans one workspace may hold */
+  PENTEST_MAX_SCHEDULES: z.coerce.number().int().min(1).max(1000).default(50),
+  /** how often the sweep looks for scheduled scans that are due */
+  PENTEST_SCHEDULE_SWEEP_MS: z.coerce.number().int().min(5_000).default(60_000),
+  /** captured and replayed exchanges kept per security target; the oldest go first */
+  PENTEST_MAX_EXCHANGES_PER_TARGET: z.coerce.number().int().min(10).max(50_000).default(2000),
   /** §23 per-panel data timeout — one slow source 504s its own panel only */
   PANEL_TIMEOUT_MS: z.coerce.number().int().min(100).default(10_000),
   /** §16 model provider proxies — overridable so tests can point drivers at mock servers */

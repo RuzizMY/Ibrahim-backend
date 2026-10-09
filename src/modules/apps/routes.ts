@@ -28,11 +28,13 @@ import {
   deployStack,
   listStackInstalls,
   loadStackInstall,
+  reconfigureStack,
   refreshStackInstall,
   removeStack,
   serializeStackInstall,
   stackActionSchema,
   stackDeploySchema,
+  stackReconfigureSchema,
   stackRemoveSchema,
 } from './stack-deploy.js'
 import {
@@ -456,6 +458,52 @@ export async function appsRoutes(app: FastifyInstance): Promise<void> {
       approvedBy: body.approvedBy,
     })
     return serializeStackInstall(fresh)
+  })
+
+  /**
+   * Change an install in place — option values, its configuration file, or
+   * both — keeping the directory, the compose project and so the volumes.
+   * Docker only; a cluster's objects are edited through the cluster screens.
+   */
+  app.post('/apps/stacks/installs/:id/reconfigure', { preHandler: write }, async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const input = stackReconfigureSchema.parse(req.body ?? {})
+    const install = await loadStackInstall(req.workspaceId!, id)
+    await requireTargetScope(req, install.target === 'kubernetes' ? 'kubernetes' : 'docker')
+    const result = await reconfigureStack({
+      redis: app.redis,
+      workspaceId: req.workspaceId!,
+      userId: req.auth!.userId,
+      ip: req.ip,
+      install,
+      input,
+    })
+    await writeAudit({
+      workspaceId: req.workspaceId!,
+      actorId: req.auth!.userId,
+      action: 'stack.reconfigure',
+      resourceType: 'stack_install',
+      resourceId: install.id,
+      // which file was replaced, never what it says: it holds credentials
+      metadata: {
+        stackId: install.stackId,
+        target: install.target,
+        nodeId: install.nodeId,
+        name: install.name,
+        commandId: result.commandId,
+        changed: result.changed,
+        options: result.install.options,
+        replacedFiles: result.replacedFiles,
+      },
+      ip: req.ip,
+    })
+    return reply.status(202).send({
+      install: serializeStackInstall(result.install),
+      commandId: result.commandId,
+      changed: result.changed,
+      replacedFiles: result.replacedFiles,
+      warnings: result.warnings,
+    })
   })
 
   /**
