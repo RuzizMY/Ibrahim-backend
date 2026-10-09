@@ -156,7 +156,7 @@ registerDependentCheck(async (workspaceId, sourceId) => {
       const tasks = (r.tasks ?? []) as TaskSpec[]
       const taskUses = tasks.some((t) => {
         const run = t.run
-        if (run.kind === 'query' || run.kind === 'sql_transform') return run.sourceId === sourceId
+        if (run.kind === 'query' || run.kind === 'sql_transform' || run.kind === 'sql_exec') return run.sourceId === sourceId
         if (run.kind === 'action') return 'sourceId' in run.action && run.action.sourceId === sourceId
         return false
       })

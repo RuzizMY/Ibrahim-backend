@@ -7,6 +7,7 @@ import { runModelTask } from './model.js'
 import { runQueryTask } from './query.js'
 import { runScriptTask } from './script.js'
 import { runSensorTask } from './sensor.js'
+import { runSqlExecTask } from './sql-exec.js'
 import { runSqlTransformTask } from './sql-transform.js'
 import { runSparkTask } from './spark.js'
 import { runSubworkflowTask } from './subworkflow.js'
@@ -89,6 +90,7 @@ export const TASK_KINDS: TaskKind[] = [
   'query',
   'saved-search',
   'sql_transform',
+  'sql_exec',
   'container',
   'spark',
   'action',
@@ -111,6 +113,8 @@ export function runTask(ctx: TaskContext): Promise<TaskResult> {
       return runScriptTask(ctx)
     case 'sql_transform':
       return runSqlTransformTask(ctx)
+    case 'sql_exec':
+      return runSqlExecTask(ctx)
     case 'container':
       // W5: a container has no in-process implementation — the executor that
       // routed here is the one that runs images, and it never calls runTask

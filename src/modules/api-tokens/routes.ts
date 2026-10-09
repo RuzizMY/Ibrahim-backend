@@ -43,6 +43,16 @@ const createSchema = z.object({
   expiresAt: z.string().datetime().optional(),
 })
 
+// the secret itself is never editable — a leaked token is revoked, not renamed
+const updateSchema = z
+  .object({
+    name: z.string().min(1).max(120).optional(),
+    scopes: z.array(z.enum(TOKEN_SCOPES)).min(1).optional(),
+  })
+  .refine((body) => body.name !== undefined || body.scopes !== undefined, {
+    message: 'Provide name or scopes',
+  })
+
 const tokenMeta = {
   id: apiTokens.id,
   name: apiTokens.name,
@@ -97,6 +107,39 @@ export async function apiTokenRoutes(app: FastifyInstance): Promise<void> {
     })
     // plaintext shown exactly once (§4.1)
     return reply.status(201).send({ ...row, token })
+  })
+
+  app.patch('/api-tokens/:id', { preHandler: guard }, async (req) => {
+    const { id } = req.params as { id: string }
+    const body = updateSchema.parse(req.body)
+    const active = and(
+      eq(apiTokens.id, id),
+      eq(apiTokens.workspaceId, req.workspaceId!),
+      isNull(apiTokens.revokedAt),
+    )
+    const [before] = await db.select({ name: apiTokens.name, scopes: apiTokens.scopes }).from(apiTokens).where(active)
+    if (!before) throw errors.notFound('api token', id)
+    // scopes are read from this row on every request, so the change applies to the
+    // token's next call — nothing is cached and the plaintext stays the same
+    const [row] = await db
+      .update(apiTokens)
+      .set({
+        ...(body.name !== undefined ? { name: body.name } : {}),
+        ...(body.scopes !== undefined ? { scopes: [...new Set(body.scopes)] } : {}),
+      })
+      .where(active)
+      .returning(tokenMeta)
+    if (!row) throw errors.notFound('api token', id)
+    await writeAudit({
+      workspaceId: req.workspaceId!,
+      actorId: req.auth!.userId,
+      action: 'token.update',
+      resourceType: 'api_token',
+      resourceId: row.id,
+      metadata: { name: row.name, previousName: before.name, scopes: row.scopes, previousScopes: before.scopes },
+      ip: req.ip,
+    })
+    return row
   })
 
   app.delete('/api-tokens/:id', { preHandler: guard }, async (req, reply) => {

@@ -8,6 +8,7 @@ import {
   type WorkflowTransform,
 } from './schemas.js'
 import type { WorkflowRow } from './service.js'
+import { sqlExecIssues } from './sql-exec.js'
 
 /**
  * WORKFLOW_DAG W1 — the compiler.
@@ -191,6 +192,12 @@ export function validateDag(tasks: TaskSpec[], opts: { selfWorkflowId?: string }
       }
     } else if (task.run.kind === 'script' && task.run.code.trim().length === 0) {
       issues.push({ taskId: task.id, message: `task "${task.id}" has no code` })
+    }
+
+    if (task.run.kind === 'sql_exec') {
+      for (const issue of sqlExecIssues(task.run.sql)) {
+        issues.push({ taskId: task.id, message: `task "${task.id}": ${issue}` })
+      }
     }
 
     if (task.executor?.kind === 'node' && task.run.kind !== 'script') {

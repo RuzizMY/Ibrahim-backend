@@ -247,6 +247,62 @@ describe('API tokens (§4.1/4.3)', () => {
     expect(wrong.statusCode).toBe(403)
   })
 
+  it('editing scopes applies to the same token on its next call', async () => {
+    const edited = await app.inject(
+      asUser(owner, {
+        method: 'PATCH',
+        url: `/api/v1/api-tokens/${tokenId}`,
+        headers: { 'x-workspace-id': owner.workspaceId },
+        payload: { name: 'ci-renamed', scopes: ['run:pipelines'] },
+      }),
+    )
+    expect(edited.statusCode).toBe(200)
+    expect(edited.json()).toMatchObject({ id: tokenId, name: 'ci-renamed', scopes: ['run:pipelines'] })
+    expect(edited.json().token).toBeUndefined()
+
+    const lost = await app.inject({
+      method: 'GET',
+      url: '/scoped/alerts',
+      headers: { authorization: `Bearer ${plaintext}` },
+    })
+    expect(lost.statusCode).toBe(403)
+    const gained = await app.inject({
+      method: 'GET',
+      url: '/scoped/pipelines',
+      headers: { authorization: `Bearer ${plaintext}` },
+    })
+    expect(gained.statusCode).toBe(200)
+
+    const unknown = await app.inject(
+      asUser(owner, {
+        method: 'PATCH',
+        url: `/api/v1/api-tokens/${tokenId}`,
+        headers: { 'x-workspace-id': owner.workspaceId },
+        payload: { scopes: ['admin:everything'] },
+      }),
+    )
+    expect(unknown.statusCode).toBe(400)
+
+    // a token cannot widen itself — management stays session-only
+    const self = await app.inject({
+      method: 'PATCH',
+      url: `/api/v1/api-tokens/${tokenId}`,
+      headers: { authorization: `Bearer ${plaintext}`, 'x-workspace-id': owner.workspaceId },
+      payload: { scopes: ['read:*'] },
+    })
+    expect(self.statusCode).toBe(403)
+
+    const restored = await app.inject(
+      asUser(owner, {
+        method: 'PATCH',
+        url: `/api/v1/api-tokens/${tokenId}`,
+        headers: { 'x-workspace-id': owner.workspaceId },
+        payload: { scopes: ['read:alerts'] },
+      }),
+    )
+    expect(restored.statusCode).toBe(200)
+  })
+
   it('revoked token → 401', async () => {
     const revoked = await app.inject(
       asUser(owner, {

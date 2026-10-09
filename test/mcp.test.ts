@@ -3,6 +3,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import type { FastifyInstance, InjectOptions } from 'fastify'
 import { buildApp } from '../src/app.js'
 import { closeDb } from '../src/db/index.js'
+import { ALL_TOOLS, ASSISTANT_TOOLS } from '../src/modules/assistant/tools.js'
 
 let app: FastifyInstance
 const run = Date.now()
@@ -32,6 +33,28 @@ const asActor = (actor: Actor, opts: InjectOptions): InjectOptions => ({
 
 let owner: Actor
 let apiToken: string
+
+/** Every page of `tools/list`, as the sorted names a client would end up holding. */
+async function listAllToolNames(headers: Record<string, string>): Promise<string[]> {
+  const names: string[] = []
+  let cursor: string | undefined
+  for (let i = 0; i < 20; i++) {
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/mcp',
+      headers,
+      payload: { jsonrpc: '2.0', id: 'all', method: 'tools/list', params: cursor ? { cursor } : {} },
+    })
+    expect(res.statusCode).toBe(200)
+    const result = res.json().result
+    for (const tool of result.tools) names.push(tool.name)
+    cursor = result.nextCursor
+    if (!cursor) break
+  }
+  return names.sort()
+}
+
+const sortedNames = (tools: Array<{ name: string }>): string[] => tools.map((tool) => tool.name).sort()
 
 beforeAll(async () => {
   app = await buildApp()
@@ -131,6 +154,27 @@ describe('remote MCP endpoint', () => {
     }
     expect(names.has('listModels')).toBe(true)
     expect(names.has('createDashboard')).toBe(true)
+  })
+
+  it('exposes every tool the assistant registry holds, with nothing missing or extra', async () => {
+    const session = await listAllToolNames({ cookie: owner.cookie, 'x-workspace-id': owner.workspaceId })
+    expect(session).toEqual(sortedNames(ALL_TOOLS))
+
+    const token = await listAllToolNames({ authorization: `Bearer ${apiToken}` })
+    expect(token).toEqual(sortedNames(ALL_TOOLS))
+  })
+
+  it('offers a token without write:assistant the read tools only', async () => {
+    const created = await app.inject(
+      asActor(owner, {
+        method: 'POST',
+        url: '/api/v1/api-tokens',
+        payload: { name: 'mcp-read-token', scopes: ['read:*'] },
+      }),
+    )
+    expect(created.statusCode).toBe(201)
+    const names = await listAllToolNames({ authorization: `Bearer ${created.json().token}` })
+    expect(names).toEqual(sortedNames(ASSISTANT_TOOLS))
   })
 
   it('can infer workspace from a bearer API token', async () => {

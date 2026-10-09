@@ -1,5 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
-import type { FastifyInstance } from 'fastify'
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import { and, eq } from 'drizzle-orm'
 import { config, webUrl } from '../../config.js'
 import { db } from '../../db/index.js'
@@ -17,6 +17,15 @@ const origin = () => config.PUBLIC_URL.replace(/\/$/, '')
 const mcpResource = () => `${origin()}/api/v1/mcp`
 const authServer = () => origin()
 const metadataUrl = () => `${origin()}/.well-known/oauth-protected-resource`
+const publicPathPrefix = () => {
+  try {
+    const path = new URL(origin()).pathname.replace(/\/$/, '')
+    return path === '/' ? '' : path
+  } catch {
+    return ''
+  }
+}
+const publicPath = (path: string) => `${publicPathPrefix()}${path}`
 
 const oauthError = (error: string, description: string, statusCode = 400) => ({
   error,
@@ -117,7 +126,7 @@ function approvePage(args: {
     <p>Allow this connector to use Ibrahim assistant tools in <strong>${args.workspaceName}</strong>.</p>
     <p>Requested scopes: <code>${args.scope}</code></p>
     <p>Write tools create approval requests. They do not change anything until approved in Ibrahim.</p>
-    <form method="post" action="/oauth/authorize">${hidden}<button type="submit" style="padding: 8px 14px;">Allow</button></form>
+    <form method="post" action="${publicPath('/oauth/authorize')}">${hidden}<button type="submit" style="padding: 8px 14px;">Allow</button></form>
   </body>
 </html>`
 }
@@ -146,12 +155,18 @@ export async function mcpOAuthRoutes(app: FastifyInstance): Promise<void> {
     authorization_response_iss_parameter_supported: true,
   })
 
-  app.get('/.well-known/oauth-protected-resource', protectedResourceMetadata)
-  app.get('/.well-known/oauth-protected-resource/api/v1/mcp', protectedResourceMetadata)
-  app.get('/.well-known/oauth-authorization-server', authorizationServerMetadata)
-  app.get('/.well-known/openid-configuration', authorizationServerMetadata)
+  const get = (path: string, handler: () => Promise<Record<string, unknown>>) => {
+    app.get(path, handler)
+    const prefixed = publicPath(path)
+    if (prefixed !== path) app.get(prefixed, handler)
+  }
 
-  app.get('/oauth/authorize', async (req, reply) => {
+  get('/.well-known/oauth-protected-resource', protectedResourceMetadata)
+  get('/.well-known/oauth-protected-resource/api/v1/mcp', protectedResourceMetadata)
+  get('/.well-known/oauth-authorization-server', authorizationServerMetadata)
+  get('/.well-known/openid-configuration', authorizationServerMetadata)
+
+  const authorizeGet = async (req: FastifyRequest, reply: FastifyReply) => {
     const query = req.query as Record<string, string | undefined>
     const redirectUri = query.redirect_uri ?? ''
     const state = query.state ?? null
@@ -183,9 +198,11 @@ export async function mcpOAuthRoutes(app: FastifyInstance): Promise<void> {
         workspaceName: workspace.name,
       }),
     )
-  })
+  }
+  app.get('/oauth/authorize', authorizeGet)
+  if (publicPath('/oauth/authorize') !== '/oauth/authorize') app.get(publicPath('/oauth/authorize'), authorizeGet)
 
-  app.post('/oauth/authorize', async (req, reply) => {
+  const authorizePost = async (req: FastifyRequest, reply: FastifyReply) => {
     if (!req.auth) throw errors.unauthorized()
     const body = req.body as Record<string, string | undefined>
     const redirectUri = body.redirect_uri ?? ''
@@ -220,9 +237,11 @@ export async function mcpOAuthRoutes(app: FastifyInstance): Promise<void> {
     url.searchParams.set('iss', authServer())
     if (state) url.searchParams.set('state', state)
     return reply.redirect(url.toString())
-  })
+  }
+  app.post('/oauth/authorize', authorizePost)
+  if (publicPath('/oauth/authorize') !== '/oauth/authorize') app.post(publicPath('/oauth/authorize'), authorizePost)
 
-  app.post('/oauth/token', async (req, reply) => {
+  const tokenPost = async (req: FastifyRequest, reply: FastifyReply) => {
     const params = form(req.body)
     const auth = req.headers.authorization
     let clientId = params.get('client_id') ?? ''
@@ -285,5 +304,7 @@ export async function mcpOAuthRoutes(app: FastifyInstance): Promise<void> {
       expires_in: 30 * 24 * 3600,
       scope: stored.scope.join(' '),
     }
-  })
+  }
+  app.post('/oauth/token', tokenPost)
+  if (publicPath('/oauth/token') !== '/oauth/token') app.post(publicPath('/oauth/token'), tokenPost)
 }

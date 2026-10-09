@@ -435,6 +435,16 @@ export const taskRunSchema = z.discriminatedUnion('kind', [
       ])
       .default({ type: 'dataset', batchRows: 5000, maxRows: 50_000_000 }),
   }),
+  /**
+   * The write `sql_transform` refuses: one INSERT / UPDATE / DELETE, with every
+   * `{{path}}` bound as a parameter (`sql-exec.ts`). Authoring one needs admin,
+   * the same rule as a `table` materialization.
+   */
+  z.object({
+    kind: z.literal('sql_exec'),
+    sourceId: z.string().uuid(),
+    sql: z.string().min(1).max(20_000),
+  }),
   z.object({
     /**
      * PLAN_8 / WORKFLOW_DAG_2 — distributed processing. Ibrahim submits and

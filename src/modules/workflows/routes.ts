@@ -148,7 +148,16 @@ const workspaceRunsQuerySchema = z.object({
 
 const runStripQuerySchema = z.object({ limit: z.coerce.number().int().min(1).max(50).default(30) })
 
-const runBodySchema = z.object({ dryRun: z.boolean().optional() }).default({})
+/** `input` is what the Run dialog collected — it reaches every task as `ctx.input.<name>`. */
+const runBodySchema = z
+  .object({
+    dryRun: z.boolean().optional(),
+    input: z
+      .record(z.string().max(64), z.union([z.string().max(10_000), z.number(), z.boolean(), z.null()]))
+      .refine((v) => Object.keys(v).length <= 50, 'at most 50 inputs')
+      .optional(),
+  })
+  .default({})
 
 /** W1 — resume. `fromTaskId` absent means "everything that did not succeed". */
 const retryBodySchema = z
@@ -896,7 +905,11 @@ export async function workflowRoutes(app: FastifyInstance): Promise<void> {
     const body = runBodySchema.parse(req.body ?? {})
     const workflow = await loadWorkflow(req.workspaceId!, id)
     const dryRun = body.dryRun ?? workflow.dryRunDefault
-    const { runId, status } = await enqueueWorkflowRun(app.redis, workflow, { trigger: 'manual', dryRun })
+    const { runId, status } = await enqueueWorkflowRun(app.redis, workflow, {
+      trigger: 'manual',
+      dryRun,
+      ...(body.input ? { ctx: { input: body.input } } : {}),
+    })
     return reply.status(202).send({ runId, status })
   })
 

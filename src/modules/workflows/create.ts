@@ -104,7 +104,9 @@ export async function validateRefs(
     if (task.run.kind === 'saved-search') await loadSavedSearch(workspaceId, task.run.savedSearchId)
     if (task.run.kind === 'action') await validateActionRef(workspaceId, task.run.action)
     // W3: a sql_transform reads (and possibly writes) a SQL connection
-    if (task.run.kind === 'sql_transform') await validateQueryRef(workspaceId, 'sql', task.run.sourceId)
+    if (task.run.kind === 'sql_transform' || task.run.kind === 'sql_exec') {
+      await validateQueryRef(workspaceId, 'sql', task.run.sourceId)
+    }
   }
 
   // W4: a pool a task names must exist. Checked on write so a missing pool is a
@@ -148,13 +150,13 @@ export async function assertMaterializePermission(
   tasks: TaskSpec[] | null,
 ): Promise<void> {
   const writes = (tasks ?? []).filter(
-    (t) => t.run.kind === 'sql_transform' && t.run.materialize.type === 'table',
+    (t) => t.run.kind === 'sql_exec' || (t.run.kind === 'sql_transform' && t.run.materialize.type === 'table'),
   )
   if (writes.length === 0) return
   const role = await getMemberRole(req.workspaceId!, req.auth!.userId)
   if (role !== 'admin' && role !== 'owner') {
     throw errors.forbidden(
-      `Task "${writes[0]!.id}" writes a table back to a data source — that needs the admin role`,
+      `Task "${writes[0]!.id}" writes to a data source — that needs the admin role`,
     )
   }
 }

@@ -148,6 +148,9 @@ run kinds:
       # rows = upstream output (list); ctx.tasks.<id> = each upstream's output
       result = [r for r in rows if r["status"] == "failed"]}
   {kind: sql_transform, sourceId: <sql data source id>, sql: "select ...", materialize: {type: dataset}}
+      # SELECT only — never an INSERT/UPDATE/DELETE
+  {kind: sql_exec, sourceId: <sql data source id>, sql: "update t set name = {{ctx.input.name}} where id = {{ctx.input.id}}"}
+      # one INSERT/UPDATE/DELETE; write each {{reference}} BARE, never inside quotes — it is bound, not pasted
   {kind: model, prompt: "...", system: "...", input: {message: "{{ctx.message}}"}, responseFormat: json|text}
       # modelId omitted = workspace default; the answer becomes the task output
   {kind: sensor, check: {type: http, url: ...} | {type: query, sourceId, query, minRows}, pokeSeconds: 60, timeoutSeconds: 3600}
@@ -286,6 +289,9 @@ export function checkGenerationPolicy(
     }
     if (task.run.kind === 'sql_transform' && task.run.materialize.type === 'table') {
       warnings.push(`${task.id} writes table "${task.run.materialize.table}" back to the database — review it, and saving it needs the admin role`)
+    }
+    if (task.run.kind === 'sql_exec') {
+      warnings.push(`${task.id} changes rows in the database — review the statement, and saving it needs the admin role`)
     }
     if (task.pool && !catalog.pools.includes(task.pool)) {
       issues.push(`${task.id}: pool "${task.pool}" does not exist — remove it or use one of the listed pools`)
