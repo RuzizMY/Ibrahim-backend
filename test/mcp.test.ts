@@ -54,6 +54,25 @@ afterAll(async () => {
 })
 
 describe('remote MCP endpoint', () => {
+  it('advertises OAuth metadata with S256 PKCE support', async () => {
+    const authz = await app.inject({ method: 'GET', url: '/.well-known/oauth-authorization-server' })
+    expect(authz.statusCode).toBe(200)
+    expect(authz.json()).toMatchObject({
+      issuer: 'http://localhost:3000',
+      authorization_endpoint: 'http://localhost:3000/oauth/authorize',
+      token_endpoint: 'http://localhost:3000/oauth/token',
+      code_challenge_methods_supported: ['S256'],
+    })
+
+    const oidc = await app.inject({ method: 'GET', url: '/.well-known/openid-configuration' })
+    expect(oidc.statusCode).toBe(200)
+    expect(oidc.json().code_challenge_methods_supported).toContain('S256')
+
+    const resource = await app.inject({ method: 'GET', url: '/.well-known/oauth-protected-resource/api/v1/mcp' })
+    expect(resource.statusCode).toBe(200)
+    expect(resource.json().authorization_servers).toContain('http://localhost:3000')
+  })
+
   it('requires normal workspace authentication', async () => {
     const res = await app.inject({
       method: 'POST',

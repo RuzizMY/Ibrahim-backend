@@ -127,14 +127,14 @@ export async function mcpOAuthRoutes(app: FastifyInstance): Promise<void> {
     done(null, Object.fromEntries(new URLSearchParams(body as string)))
   })
 
-  app.get('/.well-known/oauth-protected-resource', async () => ({
+  const protectedResourceMetadata = async () => ({
     resource: mcpResource(),
     authorization_servers: [authServer()],
     scopes_supported: OAUTH_SCOPES,
     resource_documentation: `${webUrl()}/docs#mcp-connections`,
-  }))
+  })
 
-  app.get('/.well-known/oauth-authorization-server', async () => ({
+  const authorizationServerMetadata = async () => ({
     issuer: authServer(),
     authorization_endpoint: `${origin()}/oauth/authorize`,
     token_endpoint: `${origin()}/oauth/token`,
@@ -144,7 +144,12 @@ export async function mcpOAuthRoutes(app: FastifyInstance): Promise<void> {
     scopes_supported: OAUTH_SCOPES,
     token_endpoint_auth_methods_supported: ['client_secret_post', 'client_secret_basic'],
     authorization_response_iss_parameter_supported: true,
-  }))
+  })
+
+  app.get('/.well-known/oauth-protected-resource', protectedResourceMetadata)
+  app.get('/.well-known/oauth-protected-resource/api/v1/mcp', protectedResourceMetadata)
+  app.get('/.well-known/oauth-authorization-server', authorizationServerMetadata)
+  app.get('/.well-known/openid-configuration', authorizationServerMetadata)
 
   app.get('/oauth/authorize', async (req, reply) => {
     const query = req.query as Record<string, string | undefined>
