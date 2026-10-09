@@ -37,10 +37,12 @@ import { requestHttp, type HttpProxyRequest, type HttpProxyResponse } from './ht
 import {
   aggregateMongo,
   findMongo,
+  scanMongo,
   updateMongo,
   type MongoAggregateRequest,
   type MongoFindRequest,
   type MongoResult,
+  type MongoScanRequest,
   type MongoUpdateRequest,
   type MongoUpdateResult,
 } from './mongo.js'
@@ -264,6 +266,11 @@ export const queryProxy = {
     async aggregate(workspaceId: string, sourceId: string, req: MongoAggregateRequest): Promise<MongoResult> {
       const { source, secrets } = await load(workspaceId, sourceId, ['mongodb'])
       return run(() => aggregateMongo(source, secrets, req))
+    },
+    /** server-side callers only — `maxRows` is the caller's ceiling, not a client field */
+    async scan(workspaceId: string, sourceId: string, req: MongoScanRequest): Promise<MongoResult> {
+      const { source, secrets } = await load(workspaceId, sourceId, ['mongodb'])
+      return run(() => scanMongo(source, secrets, req))
     },
     async update(workspaceId: string, sourceId: string, req: MongoUpdateRequest): Promise<MongoUpdateResult> {
       const { source, secrets } = await load(workspaceId, sourceId, ['mongodb'])

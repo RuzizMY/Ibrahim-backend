@@ -91,6 +91,13 @@ export const supportCases = dbSchema.table(
     channel: text('channel').notNull().default('manual'),
     customerId: uuid('customer_id'),
     contactId: uuid('contact_id'),
+    /**
+     * The reporter's id in the EMBEDDER's system, stamped only when a widget's
+     * identity signature verified it. This is what the widget's "my requests"
+     * list filters by — an unverified `user.id` never lands here, because a
+     * value anybody can type must not decide whose cases somebody reads.
+     */
+    reporterExternalId: text('reporter_external_id'),
     /** outward links into existing Ibrahim modules — referenced, never duplicated */
     applicationId: uuid('application_id'),
     serviceId: uuid('service_id'),
@@ -120,6 +127,9 @@ export const supportCases = dbSchema.table(
     index('support_cases_ws_status_idx').on(t.workspaceId, t.status),
     index('support_cases_ws_assignee_idx').on(t.workspaceId, t.assigneeId),
     index('support_cases_ws_customer_idx').on(t.workspaceId, t.customerId),
+    index('support_cases_ws_reporter_idx')
+      .on(t.workspaceId, t.reporterExternalId, t.createdAt)
+      .where(sql`${t.reporterExternalId} is not null`),
   ],
 )
 
@@ -461,3 +471,27 @@ export const supportSettings = dbSchema.table('support_settings', {
   createdAt: createdAt(),
   updatedAt: updatedAt(),
 })
+
+/**
+ * A configured browser widget: the floating button's "my requests" list and its
+ * suggestions (a labelled form that starts one workflow). The identity signing
+ * secret lives in the vault under (support_widget, id) — the row's id IS the
+ * reference, the dashboard-embed precedent.
+ */
+export const supportWidgets = dbSchema.table(
+  'support_widgets',
+  {
+    id: id(),
+    workspaceId: uuid('workspace_id').notNull(),
+    name: text('name').notNull(),
+    /** pins the widget to one application: reports and the case list are scoped to it */
+    applicationId: uuid('application_id'),
+    enabled: boolean('enabled').notNull().default(true),
+    /** [{ id, label, description, workflowId, fields: [{ name, label, type, required, options, placeholder }] }] */
+    suggestions: jsonb('suggestions').notNull().default([]),
+    createdBy: uuid('created_by'),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (t) => [index('support_widgets_ws_created_idx').on(t.workspaceId, t.createdAt)],
+)

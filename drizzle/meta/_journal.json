@@ -589,6 +589,20 @@
       "when": 1790024400000,
       "tag": "0083_pentest_continuous",
       "breakpoints": true
+    },
+    {
+      "idx": 84,
+      "version": "7",
+      "when": 1790110800000,
+      "tag": "0084_support_widgets",
+      "breakpoints": true
+    },
+    {
+      "idx": 85,
+      "version": "7",
+      "when": 1790197200000,
+      "tag": "0085_dataset_join_full",
+      "breakpoints": true
     }
   ]
 }

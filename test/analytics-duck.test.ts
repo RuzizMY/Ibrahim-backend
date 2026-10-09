@@ -242,6 +242,78 @@ describe('what the broker answers that rows.ts refused', () => {
   })
 })
 
+describe('reconciling two systems with a full join', () => {
+  // Mongo's conversations against the MySQL rows they were meant to sync to.
+  const mongo = [
+    { _id: 'a1', title: 'Refund request' },
+    { _id: 'a2', title: 'Login issue' },
+    { _id: 'a3', title: 'Billing' },
+  ]
+  const mysql = [
+    { conversation_id: 'a1', title: 'Refund request' },
+    { conversation_id: 'a2', title: 'Login problem' },
+    { conversation_id: 'z9', title: 'Orphan' },
+  ]
+  const joins = [{ alias: '_j0', on: [{ left: '_id', right: 'conversation_id' }], kind: 'full' }] as unknown as FieldCatalog['joins']
+  const reconciled = [
+    field({ key: '_id' }),
+    field({ key: 'title' }),
+    field({ key: 'id', derived: false, expression: 'COALESCE(_id, _j0.conversation_id)' }),
+    field({ key: 'synced_title', derived: false, expression: '_j0."title"' }),
+    field({
+      key: 'drift',
+      derived: false,
+      expression:
+        "CASE WHEN _j0.conversation_id IS NULL THEN 'missing_in_mysql' WHEN _id IS NULL THEN 'missing_in_mongo' WHEN title <> _j0.title THEN 'mismatch' ELSE 'in_sync' END",
+    }),
+  ]
+
+  it('keeps the unmatched rows of both sides and names what is wrong with each', async () => {
+    const result = await run(
+      plan(
+        {
+          dimensions: [{ field: 'id' }, { field: 'drift' }, { field: 'title' }, { field: 'synced_title' }],
+          filters: [{ field: 'drift', operator: 'not_equals', value: 'in_sync' }],
+          orderBy: [{ key: 'id', direction: 'asc' }],
+        },
+        reconciled,
+        joins,
+      ),
+      mongo,
+      [{ alias: '_j0', rows: mysql }],
+    )
+    expect(result.sql).toContain('FULL JOIN "_j0"')
+    expect(result.rows).toEqual([
+      { id: 'a2', drift: 'mismatch', title: 'Login issue', synced_title: 'Login problem' },
+      { id: 'a3', drift: 'missing_in_mysql', title: 'Billing', synced_title: null },
+      { id: 'z9', drift: 'missing_in_mongo', title: null, synced_title: 'Orphan' },
+    ])
+  })
+
+  it('counts the drift per kind — the number an alert or a KPI panel reads', async () => {
+    const result = await run(
+      plan({ dimensions: [{ field: 'drift' }], metrics: [{ field: 'id', agg: 'count' }], orderBy: [{ key: 'drift', direction: 'asc' }] }, reconciled, joins),
+      mongo,
+      [{ alias: '_j0', rows: mysql }],
+    )
+    expect(result.rows).toEqual([
+      { drift: 'in_sync', id: 1 },
+      { drift: 'mismatch', id: 1 },
+      { drift: 'missing_in_mongo', id: 1 },
+      { drift: 'missing_in_mysql', id: 1 },
+    ])
+  })
+
+  it('still reports the other side as missing when one side is empty', async () => {
+    const result = await run(
+      plan({ dimensions: [{ field: 'id' }, { field: 'drift' }], orderBy: [{ key: 'id', direction: 'asc' }] }, reconciled, joins),
+      [],
+      [{ alias: '_j0', rows: mysql }],
+    )
+    expect(result.rows.map((r) => r.drift)).toEqual(['missing_in_mongo', 'missing_in_mongo', 'missing_in_mongo'])
+  })
+})
+
 describe('what stays refused', () => {
   it('never lets a caller value into the statement — every value is a parameter', () => {
     const compiled = compileDuck(
@@ -305,6 +377,15 @@ describe('splitting a plan by source', () => {
     expect(needsBroker(p, 'elasticsearch', new Map([['_j0', connection('t', 'src-1')]]))).toBe(true)
     const f = plan({ dimensions: [{ field: 'a' }] }, [field({ key: 'a' })], [], file('p'))
     expect(needsBroker(f, null, new Map())).toBe(true)
+  })
+
+  it('sends a document source and every full join to the broker, whatever they sit on', () => {
+    const mongo = plan({ dimensions: [{ field: 'a' }] }, [field({ key: 'a' })], [], connection('p', 'src-1'))
+    expect(needsBroker(mongo, 'mongodb', new Map())).toBe(true)
+    expect(needsBroker(mongo, 'bearer', new Map())).toBe(true)
+    const full = [{ ...joins[0]!, kind: 'full' }] as unknown as FieldCatalog['joins']
+    const p = plan({ dimensions: [{ field: 'a' }] }, [field({ key: 'a' })], full, connection('p', 'src-1'))
+    expect(needsBroker(p, 'postgresql', new Map([['_j0', connection('t', 'src-1')]]))).toBe(true)
   })
 
   it('pushes only the filters a side can answer down into it, bound', () => {

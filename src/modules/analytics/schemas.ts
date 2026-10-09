@@ -126,7 +126,8 @@ export const createJoinSchema = z.object({
   alias: z
     .string()
     .regex(/^_j[0-9]{1,2}$/, 'alias must be _j0.._j99 — the compiler owns this namespace'),
-  kind: z.enum(['inner', 'left']).default('left'),
+  /** `full` keeps the unmatched rows of BOTH sides — what a reconciliation reads; always answered by the broker */
+  kind: z.enum(['inner', 'left', 'full']).default('left'),
   on: z
     .array(
       z.object({

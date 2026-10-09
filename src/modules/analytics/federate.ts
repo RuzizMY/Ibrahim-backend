@@ -3,6 +3,7 @@ import { errors } from '../../lib/errors.js'
 import { loadSource } from '../data-sources/service.js'
 import { SQL_SOURCE_DIALECTS, SQL_SOURCE_TYPES } from '../data-sources/registry.js'
 import { interpolateEs, interpolateSql, normalizeVariables, type VariableValue } from '../datasets/interpolate.js'
+import { DOCUMENT_SOURCE_TYPES, readDocumentRows } from '../datasets/documents.js'
 import { loadFileRows } from '../datasets/source.js'
 import { datasetSourceOf, loadDataset, parseEsDatasetQuery, type DatasetRow } from '../datasets/service.js'
 import type { EsSearchRequest } from '../query-proxy/es.js'
@@ -136,19 +137,36 @@ async function materialize(
     return { alias, rows, origin: `elasticsearch · ${rows.length.toLocaleString()} hits`, pushed: 0 }
   }
 
-  throw errors.badRequest('wrong_source_type', `Analytics queries require a ${[...SQL_SOURCE_TYPES, 'elasticsearch'].join(', ')} source`)
+  if (DOCUMENT_SOURCE_TYPES.includes(connection.type)) {
+    // No pushdown: there is no statement to push into. The window belongs in
+    // the dataset's own query (`{ "$date": "now-3d" }`), and the plan's filters
+    // are applied over the rows in the broker like any other side's.
+    const read = await readDocumentRows(workspaceId, connection, dataset.query, variables, { maxRows: limit, now: opts.now })
+    if (read.truncated) tooLarge(alias, dataset.label, limit)
+    return { alias, rows: read.rows, origin: `${connection.type} · ${read.rows.length.toLocaleString()} rows`, pushed: 0 }
+  }
+
+  throw errors.badRequest(
+    'wrong_source_type',
+    `Analytics queries require a ${[...SQL_SOURCE_TYPES, 'elasticsearch', ...DOCUMENT_SOURCE_TYPES].join(', ')} source`,
+  )
 }
 
 /**
  * Does this plan need the broker? True when the primary is not a connection at
- * all, or when any join reaches a dataset a single statement cannot reach —
- * another source, a file, or anything at all when the primary is
- * Elasticsearch, which has no JOIN.
+ * all, when it is a document source (MongoDB, an HTTP API) that no compiler
+ * here targets, or when any join reaches a dataset a single statement cannot
+ * reach — another source, a file, or anything at all when the primary is
+ * Elasticsearch, which has no JOIN. A `full` join always does: MySQL has no
+ * FULL JOIN, and one rule for both dialects beats a statement that compiles on
+ * one of them.
  */
 export function needsBroker(plan: QueryPlan, primaryType: string | null, targets: Map<string, DatasetRow>): boolean {
   const source = datasetSourceOf(plan.dataset)
   if (source.kind !== 'connection') return true
+  if (primaryType !== null && DOCUMENT_SOURCE_TYPES.includes(primaryType)) return true
   if (plan.joins.length === 0) return false
+  if (plan.joins.some((join) => join.kind === 'full')) return true
   if (primaryType === 'elasticsearch') return true
   for (const join of plan.joins) {
     const target = targets.get(join.alias)
@@ -177,8 +195,14 @@ export async function runFederated(
   opts: FederateOptions = {},
 ): Promise<FederatedResult> {
   const started = Date.now()
+  // Under a FULL join the primary's filters cannot travel down. A row the
+  // source withheld is a row the join then reports as missing from the primary
+  // — `id IS NULL` pushed into the source would make every row on the other
+  // side look unmatched, which is exactly the answer a reconciliation asks for
+  // and exactly wrong. The broker applies every filter after the join instead.
+  const pushdown = !plan.joins.some((join) => join.kind === 'full')
   const sides = await Promise.all([
-    materialize(workspaceId, '_ds', plan.dataset, plan, { ...opts, pushdown: true }),
+    materialize(workspaceId, '_ds', plan.dataset, plan, { ...opts, pushdown }),
     ...plan.joins.map((join) => {
       const target = targets.get(join.alias)
       if (!target) throw errors.internal(`join ${join.alias} was planned without its target`)

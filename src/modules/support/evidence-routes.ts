@@ -23,6 +23,7 @@ import {
 } from './service.js'
 import { redactDeep, redactString } from './redact.js'
 import { caseEventPayload, fireSupportWorkflows } from './workflow-triggers.js'
+import { loadWidget, widgetUserVerified } from './widgets.js'
 
 /**
  * PLAN_10 Phase 2 — evidence store + the browser-SDK ingest door.
@@ -36,7 +37,7 @@ import { caseEventPayload, fireSupportWorkflows } from './workflow-triggers.js'
 
 export const INGEST_SUPPORT_SCOPE = 'ingest:support'
 
-async function authSupportIngest(req: FastifyRequest): Promise<{ workspaceId: string }> {
+export async function authSupportIngest(req: FastifyRequest): Promise<{ workspaceId: string }> {
   const bearer = req.headers.authorization
   const token = bearer?.startsWith('Bearer ') ? bearer.slice('Bearer '.length) : null
   if (!token || !token.startsWith(TOKEN_PREFIX)) throw errors.unauthorized('Ingest credential required')
@@ -54,6 +55,26 @@ async function authSupportIngest(req: FastifyRequest): Promise<{ workspaceId: st
   return { workspaceId: row.workspaceId }
 }
 
+/**
+ * Route options every SDK door shares. Phase 8: the size cap is enforced before
+ * the body is parsed, and the rate limit is keyed on the ingest token rather
+ * than the IP — a page behind a CDN presents one address for every visitor, so
+ * an IP bucket would either throttle a whole tenant or nobody.
+ */
+export const ingestRouteOptions = () => ({
+  bodyLimit: config.SUPPORT_DIAGNOSTIC_MAX_BYTES,
+  config: {
+    rateLimit: {
+      max: config.SUPPORT_DIAGNOSTIC_RATE_LIMIT,
+      timeWindow: '1 minute',
+      keyGenerator: (req: { headers: Record<string, unknown>; ip: string }) => {
+        const bearer = typeof req.headers.authorization === 'string' ? req.headers.authorization : ''
+        return bearer ? `supdiag:${createHash('sha256').update(bearer).digest('hex').slice(0, 32)}` : `supdiag:${req.ip}`
+      },
+    },
+  },
+})
+
 /** data URL → { buffer, contentType, ext } — refuses anything that is not an image. */
 function parseScreenshot(dataUrl: string): { buffer: Buffer; contentType: string; ext: string } | null {
   const match = /^data:image\/(png|jpeg|webp);base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl)
@@ -69,7 +90,7 @@ function caseTitleFrom(report: BrowserReport): string {
   return url ? `Problem report on ${redactString(url).slice(0, 120)}` : 'Browser problem report'
 }
 
-async function matchOrCreateCustomer(
+export async function matchOrCreateCustomer(
   workspaceId: string,
   user: BrowserReport['user'],
 ): Promise<string | null> {
@@ -180,23 +201,7 @@ export async function supportEvidenceRoutes(app: FastifyInstance): Promise<void>
    */
   app.post(
     '/support/diagnostics/browser',
-    {
-      // Phase 8: the size cap is enforced before the body is parsed, and the rate
-      // limit is keyed on the ingest token rather than the IP — a page behind a
-      // CDN presents one address for every visitor, so an IP bucket would either
-      // throttle a whole tenant or nobody
-      bodyLimit: config.SUPPORT_DIAGNOSTIC_MAX_BYTES,
-      config: {
-        rateLimit: {
-          max: config.SUPPORT_DIAGNOSTIC_RATE_LIMIT,
-          timeWindow: '1 minute',
-          keyGenerator: (req: { headers: Record<string, unknown>; ip: string }) => {
-            const bearer = typeof req.headers.authorization === 'string' ? req.headers.authorization : ''
-            return bearer ? `supdiag:${createHash('sha256').update(bearer).digest('hex').slice(0, 32)}` : `supdiag:${req.ip}`
-          },
-        },
-      },
-    },
+    ingestRouteOptions(),
     async (req, reply) => {
     const { workspaceId } = await authSupportIngest(req)
     const report = browserReportSchema.parse(req.body)
@@ -213,6 +218,21 @@ export async function supportEvidenceRoutes(app: FastifyInstance): Promise<void>
     }
 
     const customerId = await matchOrCreateCustomer(workspaceId, report.user)
+
+    // A widget report names its widget. The reporter id is stamped only when the
+    // widget's secret verified it — and a signature that does not verify costs
+    // the report nothing: it is still filed, it just is not on anybody's list.
+    let widgetId: string | null = null
+    let widgetApplicationId: string | null = null
+    let reporterExternalId: string | null = null
+    if (report.widgetId) {
+      const widget = await loadWidget(workspaceId, report.widgetId).catch(() => null)
+      if (widget?.enabled) {
+        widgetId = widget.id
+        widgetApplicationId = widget.applicationId
+        if (await widgetUserVerified(widget, report.user.id, report.userHash)) reporterExternalId = report.user.id!
+      }
+    }
 
     // append to the case the SDK named, if it exists in this workspace — else open one
     let caseRow: typeof supportCases.$inferSelect | null = null
@@ -242,7 +262,9 @@ export async function supportEvidenceRoutes(app: FastifyInstance): Promise<void>
           severity: 'medium',
           channel: 'browser_sdk',
           customerId,
-          applicationId: report.applicationId ?? null,
+          reporterExternalId,
+          applicationId: widgetApplicationId ?? report.applicationId ?? null,
+          ...(widgetId ? { metadata: { widget: { widgetId } } } : {}),
           slaPolicyId: policy?.id ?? null,
           ...dues,
         })

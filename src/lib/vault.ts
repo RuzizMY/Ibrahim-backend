@@ -111,6 +111,8 @@ export type SecretOwnerType =
   | 'workspace'
   /** PLAN_12 D4 §18 — an embed's HMAC signing key; the host mints tokens with it */
   | 'dashboard_embed'
+  /** a support widget's identity signing secret — the embedder's server HMACs its user id with it */
+  | 'support_widget'
   /**
    * Deployment-wide keys that belong to no workspace — the agent release signing key
    * (DATADOG_IMPLT_2 O5). Stored under the nil workspace/owner id.

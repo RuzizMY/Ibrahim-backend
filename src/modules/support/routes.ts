@@ -57,6 +57,7 @@ import {
   type ChannelKind,
 } from './schemas.js'
 import { supportEvidenceRoutes } from './evidence-routes.js'
+import { supportWidgetRoutes } from './widget-routes.js'
 import { supportChannelWebhookRoutes } from './channel-webhooks.js'
 import { notifyTrackers } from '../trackers/outbound.js'
 import { supportAiRoutes } from './ai-routes.js'
@@ -215,6 +216,8 @@ function cursorConds<T extends { createdAt: any; id: any }>(table: T, cursor: st
 export async function supportRoutes(app: FastifyInstance): Promise<void> {
   // Phase 2 — evidence store + browser diagnostics ingest (same scope, same plugin)
   await supportEvidenceRoutes(app)
+  // widgets — the SDK's "my requests" list and its workflow suggestions
+  await supportWidgetRoutes(app)
   // Phase 3 — provider webhook doors (token-in-path auth, no session).
   // Phase 8: registered as a plugin, not called inline — it installs a raw-buffer
   // content-type parser for HMAC verification, and that must not escape into the

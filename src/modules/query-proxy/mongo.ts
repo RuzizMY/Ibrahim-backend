@@ -92,6 +92,48 @@ export async function aggregateMongo(source: Source, secrets: Secrets, req: Mong
 }
 
 /**
+ * A bounded read for a SERVER-side caller — a dataset run, or a side of a
+ * federated join — which may need more than a client is allowed to page
+ * through. `maxRows` is therefore the caller's ceiling, never a request field,
+ * and one document past it is fetched so `truncated` is an observation.
+ */
+export interface MongoScanRequest {
+  collection: string
+  filter?: Document
+  projection?: Document
+  sort?: Record<string, unknown>
+  /** when present the read is an aggregation and the three above are ignored */
+  pipeline?: Document[]
+  maxRows: number
+}
+
+export async function scanMongo(source: Source, secrets: Secrets, req: MongoScanRequest): Promise<MongoResult> {
+  const cap = Math.max(1, Math.floor(req.maxRows))
+  const collection = mongoDb(source, secrets).collection(req.collection)
+  const started = Date.now()
+  let items: Document[]
+  if (req.pipeline) {
+    const forbidden = findForbiddenStage(req.pipeline)
+    if (forbidden) {
+      throw errors.badRequest('forbidden_stage', `Aggregation stage ${forbidden} is not allowed through the proxy`)
+    }
+    items = await collection.aggregate([...req.pipeline, { $limit: cap + 1 }], { maxTimeMS: TIMEOUT_CAP_MS }).toArray()
+  } else {
+    items = await collection
+      .find(req.filter ?? {}, {
+        projection: req.projection,
+        sort: req.sort as Sort | undefined,
+        limit: cap + 1,
+        maxTimeMS: TIMEOUT_CAP_MS,
+      })
+      .toArray()
+  }
+  const truncated = items.length > cap
+  const page = truncated ? items.slice(0, cap) : items
+  return { items: page, count: page.length, truncated, elapsedMs: Date.now() - started }
+}
+
+/**
  * Single-document update (§6.3) — Compass-style inline edit. `set`/`unset` are
  * built into `$set`/`$unset` server-side; raw update operators are never accepted
  * from the client, so `$rename`, `$out`-in-pipeline, etc. are unreachable here.

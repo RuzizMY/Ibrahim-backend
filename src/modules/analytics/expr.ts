@@ -296,10 +296,16 @@ export function validateExpression(raw: string, opts: { allowedAliases?: string[
  * every unqualified column bound to `table`. A calculated field written as
  * `revenue - cost` compiles to `_ds."revenue" - _ds."cost"`, which stays correct
  * once a join puts a second `revenue` in scope.
+ *
+ * `has`, when given, is asked whether a table really carries a column; one it
+ * does not is emitted as `NULL`. The broker passes it, because a side read out
+ * of a file or a document store has only the columns its rows had — and a side
+ * that came back EMPTY has none, which is the case a reconciliation most needs
+ * answered rather than refused.
  */
 export function qualifyExpression(
   raw: string,
-  opts: { table: string; quote: (identifier: string) => string },
+  opts: { table: string; quote: (identifier: string) => string; has?: (table: string, column: string) => boolean },
 ): string {
   const tokens = tokenize(raw)
   const parts: string[] = []
@@ -308,12 +314,14 @@ export function qualifyExpression(
     const token = tokens[i]!
     if (token.type === 'alias') {
       const column = tokens[i + 2]
-      parts.push(`${token.value}.${opts.quote(column!.value)}`)
+      const known = opts.has ? opts.has(token.value, column!.value) : true
+      parts.push(known ? `${token.value}.${opts.quote(column!.value)}` : 'NULL')
       i += 2
       continue
     }
     if (token.type === 'ident') {
-      parts.push(`${opts.table}.${opts.quote(token.value)}`)
+      const known = opts.has ? opts.has(opts.table, token.value) : true
+      parts.push(known ? `${opts.table}.${opts.quote(token.value)}` : 'NULL')
       continue
     }
     if (token.type === 'func') {

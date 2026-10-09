@@ -220,6 +220,9 @@ export const browserReportSchema = z.object({
   description: z.string().max(50_000).default(''),
   applicationId: z.string().uuid().nullish(),
   caseId: z.string().uuid().nullish(),
+  /** a configured widget, and the embedder-signed proof of `user.id` — see widgets.ts */
+  widgetId: z.string().uuid().nullish(),
+  userHash: z.string().max(128).nullish(),
   user: z
     .object({
       id: z.string().max(200).optional(),

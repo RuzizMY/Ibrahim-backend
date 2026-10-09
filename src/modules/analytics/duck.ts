@@ -279,7 +279,12 @@ function baseExpression(field: ResolvedField, schema: Schema): string {
   // Re-validated here as everywhere else: the plan already did, but this text
   // is about to be inlined and the check is cheap.
   validateExpression(field.expression, { allowedAliases: [...schema.keys()].filter((alias) => alias !== PRIMARY) })
-  return qualifyExpression(field.expression, { table: PRIMARY, quote: quotePg })
+  return qualifyExpression(field.expression, {
+    table: PRIMARY,
+    quote: quotePg,
+    // the same rule as the plain column above, for a column inside an expression
+    has: (table, column) => schema.get(table)?.has(column) ?? false,
+  })
 }
 
 /** The expression read AS A TIME, whatever the column was stored as. */
@@ -444,7 +449,7 @@ export function compileDuck(plan: QueryPlan, schema: Schema, opts: DuckOptions =
         return joinKey(schema.get(PRIMARY)?.get(pair.left) ?? null, left, target.get(pair.right) ?? null, right)
       })
       .join(' AND ')
-    const kind = join.kind === 'inner' ? 'INNER JOIN' : 'LEFT JOIN'
+    const kind = join.kind === 'inner' ? 'INNER JOIN' : join.kind === 'full' ? 'FULL JOIN' : 'LEFT JOIN'
     fromParts.push(`${kind} ${quotePg(join.alias)} ON ${on || 'FALSE'}`)
   }
 

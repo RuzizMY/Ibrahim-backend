@@ -160,6 +160,8 @@ export function compileSql(plan: QueryPlan, dialect: SqlDialect, opts: CompileOp
     const on = (join.on as Array<{ left: string; right: string }>)
       .map((pair) => `${DATASET_ALIAS}.${quote(pair.left)} = ${join.alias}.${quote(pair.right)}`)
       .join(' AND ')
+    // `needsBroker` sends every full join to DuckDB — MySQL cannot write one.
+    if (join.kind === 'full') throw errors.internal(`full join ${join.alias} escaped the broker dispatch`)
     const kind = join.kind === 'inner' ? 'INNER JOIN' : 'LEFT JOIN'
     fromParts.push(`${kind} (${inline(targetQuery)}) AS ${join.alias} ON ${on}`)
   }

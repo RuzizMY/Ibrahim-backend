@@ -3,8 +3,8 @@ import type { Redis } from 'ioredis'
 import { emitEvent, esClient } from '../../events/index.js'
 import { errors } from '../../lib/errors.js'
 import { loadSource } from '../data-sources/service.js'
-import { SQL_SOURCE_DIALECTS, SQL_SOURCE_TYPES } from '../data-sources/registry.js'
-import { datasetSourceOf, type DatasetRow } from '../datasets/service.js'
+import { SQL_SOURCE_DIALECTS } from '../data-sources/registry.js'
+import { TABULAR_SOURCE_TYPES, datasetSourceOf, type DatasetRow } from '../datasets/service.js'
 import { queryProxy } from '../query-proxy/service.js'
 import { compileEs, flattenEs } from './es.js'
 import { explainFederated, loadJoinTargets, needsBroker, runFederated } from './federate.js'
@@ -254,7 +254,7 @@ export async function runAnalyticsQuery(
     } else {
       throw errors.badRequest(
         'wrong_source_type',
-        `Analytics queries require a ${[...SQL_SOURCE_TYPES, 'elasticsearch'].join(', ')} source`,
+        `Analytics queries require a ${TABULAR_SOURCE_TYPES.join(', ')} source`,
       )
     }
 

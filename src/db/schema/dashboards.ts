@@ -189,7 +189,7 @@ export const semanticTypeEnum = dbSchema.enum('semantic_type', [
   'id',
 ])
 
-export const datasetJoinKindEnum = dbSchema.enum('dataset_join_kind', ['inner', 'left'])
+export const datasetJoinKindEnum = dbSchema.enum('dataset_join_kind', ['inner', 'left', 'full'])
 
 export const semanticFields = dbSchema.table(
   'semantic_fields',

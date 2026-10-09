@@ -9,8 +9,10 @@ import { loadSource } from '../data-sources/service.js'
 import { SQL_SOURCE_TYPES, sqlDialectOf } from '../data-sources/registry.js'
 import type { EsSearchRequest } from '../query-proxy/es.js'
 import { queryProxy } from '../query-proxy/service.js'
+import { MAX_ROWS_CAP } from '../query-proxy/sql.js'
 import { writeAudit } from '../../lib/audit.js'
 import { requireMemberRole } from '../../plugins/auth.js'
+import { DOCUMENT_SOURCE_TYPES, deriveDocumentFields, readDocumentRows } from './documents.js'
 import { parseObjectUri } from './objects.js'
 import { applyTimeRange, loadFileRows } from './source.js'
 import { loadUpload } from './uploads.js'
@@ -27,7 +29,7 @@ import type { DataTimeRange, DatasetCache, DatasetField, DatasetSource } from '.
 export type DatasetRow = typeof datasets.$inferSelect
 
 /** Source kinds a dataset/custom viz query can run against (§10.2). */
-export const TABULAR_SOURCE_TYPES = [...SQL_SOURCE_TYPES, 'elasticsearch']
+export const TABULAR_SOURCE_TYPES = [...SQL_SOURCE_TYPES, 'elasticsearch', ...DOCUMENT_SOURCE_TYPES]
 
 export const PREVIEW_MAX_ROWS = 100
 
@@ -131,6 +133,17 @@ export async function runTabularQuery(
       rows,
       elapsedMs: res.took ?? Date.now() - started,
     }
+  }
+
+  if (DOCUMENT_SOURCE_TYPES.includes(source.type)) {
+    // The proxy's own ceiling, as the SQL branch above gets from `execute`.
+    // The broker reads these sources with its larger one (`analytics/federate.ts`).
+    const read = await readDocumentRows(workspaceId, source, query, vars, { maxRows: opts.maxRows ?? MAX_ROWS_CAP })
+    const fields = deriveDocumentFields(read.rows)
+    // Neither source takes a range the way Elasticsearch does, so it is applied
+    // over the rows, as it is for a file — never dropped.
+    const data = opts.timeRange ? applyTimeRange({ fields, rows: read.rows }, opts.timeRange) : { fields, rows: read.rows }
+    return { fields, rows: data.rows, elapsedMs: read.elapsedMs }
   }
 
   throw errors.badRequest('wrong_source_type', `Datasets require a ${TABULAR_SOURCE_TYPES.join(', ')} source`)
