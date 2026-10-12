@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { JAVA_DISTRIBUTIONS } from './java.js'
 import { APP_RUNTIMES, SCRIPT_RECIPES } from './recipes.js'
 import { drainSchema } from '../deployments/schemas.js'
 
@@ -32,6 +33,7 @@ export const detectedSchema = z
     dockerfilePath: z.string().nullable().optional(),
     nodeVersion: z.string().nullable().optional(),
     javaVersion: z.string().nullable().optional(),
+    pythonVersion: z.string().nullable().optional(),
     healthPath: z.string().nullable().optional(),
     monorepo: z.boolean().optional(),
     monorepoPackages: z.array(z.string()).optional(),
@@ -119,6 +121,10 @@ export const appConfigSchema = z
     nodeVersion: z.string().max(32).nullable().optional(),
     /** a JDK major (`17`, `21`); absent follows detection */
     javaVersion: z.string().max(32).nullable().optional(),
+    /** whose JDK build the generated image runs on; absent reads as `temurin` */
+    javaDistribution: z.enum(JAVA_DISTRIBUTIONS).nullable().optional(),
+    /** a Python minor (`3.11`, `3.13`); absent follows detection */
+    pythonVersion: z.string().max(32).nullable().optional(),
     /** where the application answers "are you up"; absent follows detection */
     healthPath: z
       .string()

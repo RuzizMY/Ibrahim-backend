@@ -12,6 +12,16 @@ import {
   manifestMatches,
   type StackRule,
 } from './detect.rules.js'
+import { JAVA_BUILD_TOOLS, javaFamilyOf, javaToolOf, type JavaBuildOption, type JavaBuildTool } from './java.js'
+import {
+  PYTHON_ENTRY_FILES,
+  PYTHON_LOCK_FILES,
+  PYTHON_VERSION_FILES,
+  pythonEntry,
+  pythonInstallCommand,
+  pythonPackageManager,
+  pythonVersionFrom,
+} from './python.js'
 import type { AppKind } from './schemas.js'
 
 /**
@@ -52,6 +62,12 @@ export interface Detection {
   nodeVersion: string | null
   /** the JDK major the build declares (`17`, `21`), for a java stack */
   javaVersion: string | null
+  /** the build tool the detected commands use, for a java stack */
+  javaBuildTool: JavaBuildTool | null
+  /** the same framework's commands per build tool, so a reader can switch — empty off java */
+  javaBuildOptions: JavaBuildOption[]
+  /** the interpreter the repository declares (`3.11`), for a python stack */
+  pythonVersion: string | null
   /** a health endpoint the manifest proves the application serves, else null */
   healthPath: string | null
   monorepo: boolean
@@ -453,14 +469,26 @@ export async function detectRepo(
           ? 'lerna'
           : null
 
+  // A python repository names its installer with a lock or a manifest section,
+  // pins its interpreter in one of four files, and keeps its application object
+  // in a module only the source can name. One more round of calls, python only.
+  const python = primary?.rule.language === 'python'
+  if (python) {
+    await fetchAll(driver, repo, ref, rootDir, [...PYTHON_LOCK_FILES, ...PYTHON_VERSION_FILES, ...PYTHON_ENTRY_FILES], files)
+  }
+  const pythonManager = python ? pythonPackageManager(files) : null
+  const pythonStart = python ? pythonEntry(primary!.rule.id, files, primary!.rule.port ?? 8000) : null
+
   const packageManager =
-    primary?.rule.language === 'node'
-      ? (LOCKFILES.find((l) => has(files, l.file))?.packageManager ??
-        (inWorkspace ? LOCKFILES.find((l) => has(rootFiles, l.file))?.packageManager : undefined) ??
-        pkg?.packageManager?.split('@')[0] ??
-        (inWorkspace ? rootPkg?.packageManager?.split('@')[0] : undefined) ??
-        'npm')
-      : null
+    python
+      ? pythonManager
+      : primary?.rule.language === 'node'
+        ? (LOCKFILES.find((l) => has(files, l.file))?.packageManager ??
+          (inWorkspace ? LOCKFILES.find((l) => has(rootFiles, l.file))?.packageManager : undefined) ??
+          pkg?.packageManager?.split('@')[0] ??
+          (inWorkspace ? rootPkg?.packageManager?.split('@')[0] : undefined) ??
+          'npm')
+        : null
 
   // A Maven module is built from the reactor root, not from its own folder:
   // on its own it cannot see the siblings it depends on, which nothing has
@@ -515,7 +543,7 @@ export async function detectRepo(
       ? scripts.serve
         ? render('{pm} run serve')
         : null
-      : render(primary?.rule.startCommand)
+      : (pythonStart?.startCommand ?? render(primary?.rule.startCommand))
   const testCommand = scripts.test ? render('{pm} test') : render(primary?.rule.testCommand)
 
   // `Dockerfile` came back with the core probe; the other spellings cost a round
@@ -550,6 +578,31 @@ export async function detectRepo(
     }
   }
 
+  const pythonVersion = python ? pythonVersionFrom(files) : null
+
+  // The detected framework, spelled for each build tool. A repository carrying
+  // both manifests, or one we read wrong, is corrected by picking the other —
+  // which is three commands changing together, not one field.
+  const javaBuildOptions: JavaBuildOption[] =
+    primary?.rule.language === 'java'
+      ? JAVA_BUILD_TOOLS.flatMap((tool) => {
+          const family = javaFamilyOf(primary.rule.id)
+          const rule = STACK_RULES.find((r) => r.id === (family ? `${family}-${tool}` : tool))
+          if (!rule) return []
+          return [
+            {
+              tool,
+              framework: rule.id,
+              label: rule.label,
+              buildCommand: render(rule.buildCommand),
+              startCommand: render(rule.startCommand),
+              testCommand: render(rule.testCommand),
+              present: tool === 'maven' ? has(files, 'pom.xml') : has(files, 'build.gradle') || has(files, 'build.gradle.kts'),
+            },
+          ]
+        })
+      : []
+
   const health = primary?.rule.health
   const healthPath =
     health &&
@@ -559,6 +612,8 @@ export async function detectRepo(
 
   const evidence = [...(primary?.evidence ?? [])]
   if (reactor) evidence.push(`pom.xml (repository root) → module ${rootDir}`)
+  if (pythonStart) evidence.push(pythonStart.evidence)
+  if (python) evidence.push(...PYTHON_LOCK_FILES.filter((f) => has(files, f)))
   if (dockerfileName) evidence.push(dockerfileName)
   // only when the detected start command RUNS that script — a rule that starts
   // the app some other way never reads the flag
@@ -591,7 +646,7 @@ export async function detectRepo(
     language: primary?.rule.language ?? (dockerfilePath ? 'docker' : null),
     kind,
     packageManager,
-    installCommand: render(primary?.rule.installCommand),
+    installCommand: python ? pythonInstallCommand(pythonManager, files) : render(primary?.rule.installCommand),
     buildCommand,
     startCommand,
     testCommand,
@@ -601,6 +656,9 @@ export async function detectRepo(
     dockerContext,
     nodeVersion,
     javaVersion,
+    javaBuildTool: primary?.rule.language === 'java' ? javaToolOf(primary.rule.id) : null,
+    javaBuildOptions,
+    pythonVersion,
     healthPath,
     monorepo: manyApps,
     monorepoPackages: globs,

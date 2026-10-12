@@ -429,6 +429,121 @@ export const BUILTIN_FAILURE_RULES: FailureRuleDef[] = [
     autofix: null,
   },
 
+  // ---- python ------------------------------------------------------------------------
+  // Above `dependency_install_failed` and `crash_on_boot`, which match the same
+  // lines with a sentence that does not say what to change.
+  {
+    cause: 'python_version_mismatch',
+    priority: 83,
+    confidence: 90,
+    matcher: {
+      pattern:
+        String.raw`requires a different Python: ([\d.]+) not in ['"]?([^'"\n]+)` +
+        String.raw`|versions that require a different python version` +
+        String.raw`|Python version \(?([\d.]+)\)? is not (?:supported|allowed) by the project` +
+        String.raw`|No interpreter found for Python ([^\n]+)`,
+      flags: 'i',
+    },
+    copy: {
+      what: 'The project needs a different Python version than the one it was built with.',
+      why: 'The project or one of its packages declares the Python versions it supports, and the build image carries one outside that range, so the installer refused.',
+      fixText: 'Set the Python version for this application to one the project supports, then run the pipeline again.',
+      simple: 'The application needs a different Python version than the one it was given.',
+    },
+    autofix: null,
+  },
+  {
+    cause: 'python_install_misconfigured',
+    priority: 82,
+    confidence: 90,
+    matcher: {
+      pattern:
+        String.raw`Could not open requirements file: [^\n]*['"]([^'"\n]+)['"]` +
+        String.raw`|does not appear to be a Python project` +
+        String.raw`|Poetry could not find a pyproject\.toml` +
+        String.raw`|Pipfile\.lock[^\n]*out of date` +
+        String.raw`|No file/folder found for package ([^\s]+)`,
+      flags: 'i',
+      phases: ['building', 'testing', 'packaging', 'deploying'],
+    },
+    copy: {
+      what: 'The install command does not match how this project declares its dependencies.',
+      why: 'The command asked the installer for a file or a layout this repository does not have — a requirements file that is not there, a lock that is out of date, or a project that is not an installable package.',
+      fixText: 'Change the install command to the one this project uses (pip with a requirements file, Poetry, uv or Pipenv), or detect the repository again so it is read from the files.',
+      simple: 'The dependencies could not be installed: the install command does not fit this project.',
+    },
+    autofix: null,
+  },
+  {
+    cause: 'python_host_pip_refused',
+    priority: 82,
+    confidence: 95,
+    matcher: {
+      pattern: String.raw`externally-managed-environment`,
+      flags: '',
+    },
+    copy: {
+      what: 'The host refused to install Python packages into its own Python.',
+      why: 'Current Debian and Ubuntu protect the system Python: pip may only install into a virtual environment, and this deploy tried to install outside one.',
+      fixText: 'Change how the process is supervised to "Python venv", which installs into an environment of the application’s own.',
+      simple: 'The server would not install the application’s Python packages.',
+    },
+    autofix: null,
+  },
+  {
+    cause: 'python_server_missing',
+    priority: 80,
+    confidence: 90,
+    matcher: {
+      pattern:
+        String.raw`(?:^|[\s:])(uvicorn|gunicorn|hypercorn|daphne|celery|streamlit|flask|python3?): (?:command )?not found` +
+        String.raw`|No module named ['"]?(uvicorn|gunicorn|hypercorn|daphne)\b`,
+      flags: 'm',
+    },
+    copy: {
+      what: 'The start command runs "$1", which is not installed.',
+      why: 'The start command names a program the image or the host does not have. A server such as uvicorn or gunicorn is a dependency like any other and has to be in the project’s own list.',
+      fixText: 'Add "$1" to the project’s dependencies, or change the start command to a program the project installs.',
+      simple: 'The application could not start: "$1" is not installed.',
+    },
+    autofix: null,
+  },
+  {
+    cause: 'python_app_not_found',
+    priority: 79,
+    confidence: 90,
+    matcher: {
+      pattern:
+        String.raw`Error loading ASGI app\. (?:Could not import module "([^"\n]+)"|Attribute "[^"\n]+" not found in module "([^"\n]+)")` +
+        String.raw`|Failed to find attribute '[^'\n]+' in '([^'\n]+)'` +
+        String.raw`|Failed to find application object[^\n]*`,
+      flags: '',
+    },
+    copy: {
+      what: 'The start command points at "$1", which does not hold the application.',
+      why: 'The server was told to load the application from a module or a variable name that this project does not have, so it stopped before serving anything.',
+      fixText: 'Change the start command to name the file and variable that create the application — for "app = FastAPI()" in main.py that is "main:app".',
+      simple: 'The application could not start: the start command names the wrong file.',
+    },
+    autofix: null,
+  },
+  {
+    cause: 'python_module_missing',
+    priority: 76,
+    confidence: 85,
+    matcher: {
+      pattern: String.raw`ModuleNotFoundError: No module named ['"]?([^'"\n]+)|ImportError: No module named ['"]?([^'"\n]+)`,
+      flags: '',
+    },
+    copy: {
+      what: 'The Python module "$1" could not be imported.',
+      why: 'Either a package the code imports is not in the project’s dependency list, so it was never installed, or the start command names a module that is not in this project.',
+      fixText: 'Add the missing package to the project’s dependencies, or correct the module name in the start command.',
+      simple: 'The application could not start: a Python module it needs is missing.',
+    },
+    autofix: null,
+  },
+
   // ---- runtime ----------------------------------------------------------------------
   {
     cause: 'crash_on_boot',

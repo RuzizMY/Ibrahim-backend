@@ -1,3 +1,4 @@
+import { isPythonStart, pythonVersionOf } from './python.js'
 import type { AppConfig } from './schemas.js'
 
 /**
@@ -208,11 +209,14 @@ function javaJarScript(input: RecipeInput): string {
 /**
  * The recipe a config means when it names none. pm2 is the default and stays
  * it; a start command that is plainly a JVM gets the recipe that sets a JVM up,
- * because pm2 on a Java host is a Node install nobody asked for.
+ * because pm2 on a Java host is a Node install nobody asked for. A Python one
+ * gets the venv for a harder reason: the pm2 recipe installs with the host's own
+ * pip, which a current Debian or Ubuntu refuses outright (PEP 668).
  */
 export function recipeOf(cfg: AppConfig): ScriptRecipe {
   if (cfg.scriptRecipe) return cfg.scriptRecipe
-  return /^\s*java\s/.test(cfg.startCommand ?? '') ? 'java_jar' : 'pm2'
+  if (/^\s*java\s/.test(cfg.startCommand ?? '')) return 'java_jar'
+  return isPythonStart(cfg.startCommand) ? 'python_venv' : 'pm2'
 }
 
 function plainScript(input: RecipeInput): string {
@@ -231,18 +235,45 @@ function plainScript(input: RecipeInput): string {
   ].join('\n')
 }
 
+/**
+ * A venv per application, rebuilt in place on every deploy.
+ *
+ *  - the interpreter is the version the application asked for when the host has
+ *    it (`python3.11`), else the host's `python3` — said out loud, because a
+ *    different minor is the first thing to rule out when an import fails.
+ *  - the venv is activated INSIDE the command that starts the process. The
+ *    start runs under a login shell, and `/etc/profile` on Debian resets `PATH`
+ *    unconditionally: activated outside, `uvicorn` is simply not found.
+ *  - a process this application ran under pm2 before is removed first. That is
+ *    what the default recipe used to be for a Python start command, and two
+ *    processes on one port is a deploy that "succeeded" and serves the old code.
+ */
 function pythonVenvScript(input: RecipeInput): string {
-  const { cfg } = input
+  const { cfg, slug } = input
+  const dir = input.installDir ?? `/opt/ibrahim/${slug}`
+  const wanted = pythonVersionOf(cfg.pythonVersion)
+  const start = (cfg.startCommand ?? 'python main.py').trim()
   return [
     dirLine(input),
+    wanted
+      ? `py="$(command -v python${wanted} || command -v python3 || true)"`
+      : 'py="$(command -v python3 || true)"',
+    'if [ -z "$py" ]; then',
+    '  echo "python3 is not installed on this host — install Python and its venv module (python3-venv)" >&2',
+    '  exit 1',
+    'fi',
+    ...(wanted
+      ? [`case "$py" in *python${wanted}) ;; *) echo "python${wanted} is not on this host — using $("$py" --version 2>&1)" >&2 ;; esac`]
+      : []),
     FETCH_RELEASE,
     LINK_CURRENT,
     'cd "$dir/current"',
-    'python3 -m venv "$dir/venv"',
+    '"$py" -m venv "$dir/venv"',
     '. "$dir/venv/bin/activate"',
-    cfg.installCommand ?? 'pip install -r requirements.txt',
+    cfg.installCommand ?? 'if [ -f requirements.txt ]; then pip install -r requirements.txt; fi',
+    `if command -v pm2 >/dev/null 2>&1; then pm2 delete ${shq(slug)} >/dev/null 2>&1 || true; fi`,
     'if [ -f "$dir/app.pid" ]; then kill "$(cat "$dir/app.pid")" 2>/dev/null || true; sleep 2; fi',
-    `PORT="${cfg.port ?? 3000}" setsid /bin/sh -lc ${shq(startOf(cfg))} >> "$dir/app.log" 2>&1 &`,
+    `PORT="${cfg.port ?? 8000}" PYTHONUNBUFFERED=1 setsid /bin/sh -lc ${shq(`. ${shq(`${dir}/venv/bin/activate`)} && ${start}`)} >> "$dir/app.log" 2>&1 &`,
     'echo $! > "$dir/app.pid"',
   ].join('\n')
 }
@@ -310,7 +341,7 @@ export const RECIPE_COPY: Record<ScriptRecipe, { title: string; summary: string 
   pm2: { title: 'pm2', summary: 'Reload under pm2, saved so it survives a reboot.' },
   systemd: { title: 'systemd', summary: 'Write a unit and restart it. Needs sudo.' },
   plain: { title: 'Plain process', summary: 'Kill the old pid, start the new one, log to a file.' },
-  python_venv: { title: 'Python venv', summary: 'Create a venv, install requirements, then run it.' },
+  python_venv: { title: 'Python venv', summary: 'Create a venv on the host, install the dependencies into it, then run it. Needs Python installed.' },
   java_jar: { title: 'Java (jar)', summary: 'Run the jar under systemd on the host’s own JRE. Needs sudo and Java installed.' },
   custom: { title: 'Write it myself', summary: 'Your shell script, run on the host after each build.' },
 }

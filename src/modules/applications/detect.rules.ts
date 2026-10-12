@@ -209,12 +209,19 @@ export const STACK_RULES: StackRule[] = [
   },
 
   // ---- python ------------------------------------------------------------------------
+  // The install and start commands here are the fallback. For a python stack
+  // `detect.ts` replaces both with what the repository says: the installer its
+  // lock or manifest names, and the module that holds the application object.
   {
     id: 'fastapi',
     label: 'FastAPI',
     kind: 'api',
     language: 'python',
-    manifestContains: { file: 'requirements.txt', needles: ['fastapi'] },
+    manifestContains: [
+      { file: 'requirements.txt', needles: ['fastapi'] },
+      { file: 'pyproject.toml', needles: ['fastapi'] },
+      { file: 'Pipfile', needles: ['fastapi'] },
+    ],
     installCommand: 'pip install -r requirements.txt',
     buildCommand: null,
     startCommand: 'uvicorn main:app --host 0.0.0.0 --port 8000',
@@ -240,7 +247,11 @@ export const STACK_RULES: StackRule[] = [
     label: 'Flask',
     kind: 'api',
     language: 'python',
-    manifestContains: { file: 'requirements.txt', needles: ['flask'] },
+    manifestContains: [
+      { file: 'requirements.txt', needles: ['flask'] },
+      { file: 'pyproject.toml', needles: ['flask'] },
+      { file: 'Pipfile', needles: ['flask'] },
+    ],
     installCommand: 'pip install -r requirements.txt',
     buildCommand: null,
     startCommand: 'gunicorn --bind 0.0.0.0:5000 app:app',

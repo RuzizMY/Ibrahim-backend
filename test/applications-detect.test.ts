@@ -221,7 +221,8 @@ describe('detection', () => {
     // EXPOSE 9100 beats FastAPI's 8000 default — the image says so
     expect(d.port).toBe(9100)
     expect(d.dockerfilePath).toBe('Dockerfile')
-    expect(d.packageManager).toBeNull()
+    // a requirements file names its installer
+    expect(d.packageManager).toBe('pip')
   })
 
   it('detects Spring Boot on Maven and builds through the committed wrapper', async () => {

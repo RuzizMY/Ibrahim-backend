@@ -1,6 +1,8 @@
 import { errors } from '../../lib/errors.js'
 import type { AppConfig, AppDetected } from './schemas.js'
 import type { AppRuntime } from './recipes.js'
+import { javaRuntimeImage } from './java.js'
+import { pythonMinor } from './python.js'
 
 /**
  * PLAN_6 A7 — the four pipeline templates (§11).
@@ -327,7 +329,7 @@ function javaCopyLines(start: string, sub: string): string[] | null {
   return [`COPY ${from(jar)} ${dir ? `${dir}/` : './'}`]
 }
 
-/** `version` is the language runtime's: Node's for a node stack, the JDK's for java. */
+/** `version` is the language runtime's: Node's for a node stack, the JDK's for java, the interpreter's for python. */
 export function generateDockerfile(
   language: string | null,
   cfg: AppConfig,
@@ -335,8 +337,10 @@ export function generateDockerfile(
   rootDir = '',
 ): string {
   const java = language === 'java'
-  const port = cfg.port ?? (java ? 8080 : 3000)
-  const start = cfg.startCommand?.trim() || (java ? 'java -jar target/*.jar' : 'npm start')
+  const python = language === 'python'
+  const port = cfg.port ?? (java ? 8080 : python ? 8000 : 3000)
+  const start =
+    cfg.startCommand?.trim() || (java ? 'java -jar target/*.jar' : python ? 'python main.py' : 'npm start')
   // The build context is the whole checkout, so an application in a subfolder
   // copies everything and then steps into its own folder. Copying the folder
   // alone would drop what a workspace package links to: pnpm's node_modules are
@@ -344,20 +348,33 @@ export function generateDockerfile(
   const sub = rootDir.replace(/^\/+|\/+$/g, '')
   const copy = sub ? ['COPY . .', `WORKDIR /app/${sub}`] : ['COPY . .']
   switch (language) {
-    case 'python':
+    case 'python': {
+      // The reviewed install command, as written: it is the one place that knows
+      // whether this is pip, Poetry, uv or Pipenv. It is NOT allowed to fail —
+      // an image built without its dependencies passes the build and crashes on
+      // the first import, which is the same failure reported an hour later.
+      // With no command at all, a requirements file is installed when there is
+      // one, so a standard-library application still builds.
+      const install =
+        cfg.installCommand?.trim().replace(/\s*\n\s*/g, ' && ') ||
+        'if [ -f requirements.txt ]; then pip install -r requirements.txt; fi'
       return [
-        'FROM python:3.12-slim',
+        `FROM python:${pythonMinor(version)}-slim`,
+        // unbuffered, or a crash loses the lines that explain it; no pip cache,
+        // because nothing will ever read it again in this layer
+        'ENV PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1',
         'WORKDIR /app',
         ...copy,
-        'RUN pip install --no-cache-dir -r requirements.txt || true',
+        `RUN ${install}`,
         `EXPOSE ${port}`,
         `CMD ${start}`,
       ].join('\n')
+    }
     case 'go':
       return ['FROM debian:bookworm-slim', 'WORKDIR /app', ...copy, `EXPOSE ${port}`, `CMD ${start}`].join('\n')
     case 'java':
       return [
-        `FROM eclipse-temurin:${javaMajor(version)}-jre`,
+        `FROM ${javaRuntimeImage(cfg.javaDistribution, javaMajor(version))}`,
         'WORKDIR /app',
         ...(javaCopyLines(start, sub) ?? copy),
         // a JVM left to itself takes a quarter of the container's memory for its
@@ -396,8 +413,13 @@ export function runnerImageFor(
   nodeVersion?: string | null,
   commands: (string | null | undefined)[] = [],
   javaVersion?: string | null,
+  pythonVersion?: string | null,
 ): string {
-  if (language === 'python') return 'python-3.12'
+  if (language === 'python') {
+    const version = pythonMinor(pythonVersion)
+    // the interpreter that runs the tests is the one the image will carry
+    return ['3.11', '3.12', '3.13'].includes(version) ? `python-${version}` : `python:${version}-bookworm`
+  }
   if (language === 'java') {
     const text = commands.filter(Boolean).join('\n')
     const major = javaMajor(javaVersion)
@@ -405,7 +427,8 @@ export function runnerImageFor(
     // one exists, else the image itself
     const pick = (alias: string, image: string): string => (['17', '21'].includes(major) ? `${alias}-${major}` : image)
     if (/(?:^|[\s;&|(])mvn\s/m.test(text)) return pick('maven', `maven:3.9-eclipse-temurin-${major}`)
-    if (/(?:^|[\s;&|(])gradle\s/m.test(text)) return pick('gradle', `gradle:8-jdk${major}`)
+    // Gradle 8 never ran on Java 25 and its image has no such tag
+    if (/(?:^|[\s;&|(])gradle\s/m.test(text)) return pick('gradle', `gradle:${Number(major) >= 25 ? 9 : 8}-jdk${major}`)
     return pick('java', `eclipse-temurin:${major}-jdk`)
   }
   if (language === 'node' || language === null) {
@@ -427,7 +450,11 @@ const runsOnFor = (input: TemplateInput): string =>
     input.config.nodeVersion ?? input.detected.nodeVersion,
     [input.config.installCommand, input.config.buildCommand, input.detected.testCommand],
     javaVersionFor(input),
+    pythonVersionFor(input),
   )
+
+const pythonVersionFor = (input: TemplateInput): string | null =>
+  input.config.pythonVersion ?? input.detected.pythonVersion ?? null
 
 const javaVersionFor = (input: TemplateInput): string | null =>
   input.config.javaVersion ?? input.detected.javaVersion ?? null
@@ -556,7 +583,11 @@ function buildSteps(input: TemplateInput, opts: { withTests: boolean; scanImage?
         run: `cat > Dockerfile <<'IBRAHIM_EOF'\n${generateDockerfile(
           detected.language ?? null,
           cfg,
-          detected.language === 'java' ? javaVersionFor(input) : (cfg.nodeVersion ?? detected.nodeVersion),
+          detected.language === 'java'
+            ? javaVersionFor(input)
+            : detected.language === 'python'
+              ? pythonVersionFor(input)
+              : (cfg.nodeVersion ?? detected.nodeVersion),
           input.rootDir,
         )}\nIBRAHIM_EOF`,
       })
