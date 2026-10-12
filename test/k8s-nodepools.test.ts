@@ -136,6 +136,25 @@ describe('derivePools', () => {
     expect(view.pools[0]!.findings.map((f) => f.code)).not.toContain('underutilized')
   })
 
+  it('each node carries the pods the counts came from, with the status the pod map colours by', () => {
+    const view = derivePools(
+      facts({
+        nodes: ok([node('a'), node('b')]),
+        pods: ok([pod('a', 1, 1, { name: 'web', status: 'CrashLoopBackOff' }), pod('a', 1, 1, { name: 'db' })]),
+      }),
+    )
+    const nodes = view.pools.flatMap((p) => p.nodes)
+    const a = nodes.find((n) => n.name === 'a')!
+    expect(a.pods.items).toHaveLength(a.pods.count!)
+    expect(a.pods.items!.map((p) => p.status)).toEqual(['CrashLoopBackOff', 'Unknown'])
+    expect(nodes.find((n) => n.name === 'b')!.pods.items).toEqual([])
+  })
+
+  it('pods unreadable: the pod list is null, not an empty (healthy-looking) one', () => {
+    const view = derivePools(facts({ pods: failed('pods is forbidden') }))
+    expect(view.pools.flatMap((p) => p.nodes).every((n) => n.pods.items === null)).toBe(true)
+  })
+
   it('nodes unreadable: no pools, and the reason is named', () => {
     const view = derivePools(facts({ nodes: failed('nodes is forbidden') }))
     expect(view.pools).toEqual([])

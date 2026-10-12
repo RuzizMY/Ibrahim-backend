@@ -1,4 +1,5 @@
 import { apisFor, type ClusterRow } from './client.js'
+import { podStatus } from './reader.js'
 import type { Read } from './setup.js'
 
 /**
@@ -88,6 +89,13 @@ export interface NodeFact {
   createdAt: string | null
 }
 
+/** One scheduled, unfinished pod as the per-node pod map draws it. */
+export interface PodCell {
+  namespace: string
+  name: string
+  status: string
+}
+
 export interface PodFact {
   namespace: string
   name: string
@@ -98,6 +106,8 @@ export interface PodFact {
   owner: string | null
   /** a static pod mirrored by the kubelet — it has no controller and is not lost on drain */
   mirror: boolean
+  /** the reader's status word (`Running`, `CrashLoopBackOff`, …) — what the pod map colours by */
+  status?: string
 }
 
 export interface PdbFact {
@@ -199,6 +209,7 @@ export async function gatherPoolFacts(cluster: ClusterRow): Promise<PoolFacts> {
             memRequest: req.memory,
             owner: owner?.kind ?? null,
             mirror: Boolean(p.metadata?.annotations?.['kubernetes.io/config.mirror']),
+            status: podStatus(p),
           }
         })
     }),
@@ -293,7 +304,8 @@ export interface NodeRow {
   kubeletVersion: string
   cpu: Measure
   memory: Measure
-  pods: { count: number | null; capacity: number }
+  /** `items` is the same read `count` came from — null when the pod list was not read */
+  pods: { count: number | null; capacity: number; items: PodCell[] | null }
   taints: TaintFact[]
   labels: Record<string, string>
   createdAt: string | null
@@ -484,13 +496,14 @@ export function derivePools(facts: PoolFacts): NodePoolsView {
     return { version, pools: [], unread, metrics, podsTruncated: facts.podsTruncated }
   }
 
-  const podsByNode = new Map<string, { cpu: number; memory: number; count: number }>()
+  const podsByNode = new Map<string, { cpu: number; memory: number; count: number; items: PodCell[] }>()
   if (facts.pods.ok) {
     for (const p of facts.pods.value) {
-      const cur = podsByNode.get(p.node) ?? { cpu: 0, memory: 0, count: 0 }
+      const cur = podsByNode.get(p.node) ?? { cpu: 0, memory: 0, count: 0, items: [] }
       cur.cpu += p.cpuRequest
       cur.memory += p.memRequest
       cur.count += 1
+      cur.items.push({ namespace: p.namespace, name: p.name, status: p.status ?? 'Unknown' })
       podsByNode.set(p.node, cur)
     }
   }
@@ -500,7 +513,7 @@ export function derivePools(facts: PoolFacts): NodePoolsView {
   const grouped = new Map<string, { name: string; source: PoolSource; nodes: NodeRow[] }>()
   for (const n of facts.nodes.value) {
     const pool = poolOf(n.labels)
-    const req = podsByNode.get(n.name) ?? { cpu: 0, memory: 0, count: 0 }
+    const req = podsByNode.get(n.name) ?? { cpu: 0, memory: 0, count: 0, items: [] }
     const used = usageByNode.get(n.name)
     const row: NodeRow = {
       name: n.name,
@@ -513,7 +526,7 @@ export function derivePools(facts: PoolFacts): NodePoolsView {
       kubeletVersion: n.kubeletVersion,
       cpu: { allocatable: n.cpuAllocatable, requested: podsRead ? req.cpu : null, used: used ? used.cpu : null },
       memory: { allocatable: n.memAllocatable, requested: podsRead ? req.memory : null, used: used ? used.memory : null },
-      pods: { count: podsRead ? req.count : null, capacity: n.podCapacity },
+      pods: { count: podsRead ? req.count : null, capacity: n.podCapacity, items: podsRead ? req.items : null },
       taints: n.taints,
       labels: n.labels,
       createdAt: n.createdAt,

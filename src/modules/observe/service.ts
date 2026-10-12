@@ -145,6 +145,12 @@ export interface SummaryResult {
   cpuPct: number
   memPct: number
   errorBudget: ErrorBudget
+  /**
+   * The buckets `uptime` was counted from, oldest first — only on request, because
+   * the assistant's tools read this result and have no use for twenty rows. Time
+   * before the service existed is not in it: that was never scraped, not downtime.
+   */
+  uptimeBuckets?: Array<{ time: string; up: boolean }>
 }
 
 const round = (n: number, dp = 4): number => {
@@ -170,7 +176,11 @@ interface SummaryAggs {
 /** SLO thresholds a service is judged against when its own row carries none. */
 const FALLBACK_SLO: SloConfig = { p95LatencyMs: 500, errorRatePct: 1, uptimePct: 99.9 }
 
-export async function getSummary(row: MonitoredServiceRow, range: RangeKey): Promise<SummaryResult> {
+export async function getSummary(
+  row: MonitoredServiceRow,
+  range: RangeKey,
+  opts: { buckets?: boolean } = {},
+): Promise<SummaryResult> {
   // the column is NOT NULL, but a row written before the shape settled can still
   // hold something `computeStatus` would dereference into a TypeError — and a
   // summary that throws takes down every caller of it, the assistant included
@@ -269,6 +279,13 @@ export async function getSummary(row: MonitoredServiceRow, range: RangeKey): Pro
     cpuPct: round(cpuPct ?? 0),
     memPct: round(memPct ?? 0),
     errorBudget: errorBudget(errorRate, slo),
+    ...(opts.buckets
+      ? {
+          uptimeBuckets: uptimeBuckets
+            .filter((b): b is typeof b & { key: number } => typeof b.key === 'number')
+            .map((b) => ({ time: new Date(b.key).toISOString(), up: (b.reqs?.doc_count ?? 0) > 0 })),
+        }
+      : {}),
   }
 }
 

@@ -281,7 +281,7 @@ export async function observeRoutes(app: FastifyInstance): Promise<void> {
     const { id } = req.params as { id: string }
     const query = summaryQuerySchema.parse(req.query)
     const row = await loadService(req.workspaceId!, id)
-    return { range: query.range, ...(await getSummary(row, query.range)) }
+    return { range: query.range, ...(await getSummary(row, query.range, { buckets: true })) }
   })
 
   /** Batch read for a user-built dashboard — one request per render, not one per panel. */

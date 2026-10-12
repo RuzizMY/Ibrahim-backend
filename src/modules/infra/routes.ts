@@ -117,6 +117,8 @@ const listQuerySchema = z.object({
   cursor: z.string().optional(),
 })
 
+const CONTAINER_STATE_LIMIT = 60
+
 const serialize = (row: InfraNodeRow) => ({
   id: row.id,
   workspaceId: row.workspaceId,
@@ -134,6 +136,15 @@ const serialize = (row: InfraNodeRow) => ({
   runningContainerCount: Array.isArray(row.containers)
     ? (row.containers as ContainerStat[]).filter((c) => String(c?.status ?? '').toLowerCase().startsWith('running')).length
     : 0,
+  // name + status only: enough to draw one cell per container on the fleet list
+  // without shipping every node's full stats in a list response
+  containerStates: Array.isArray(row.containers)
+    ? (row.containers as ContainerStat[]).slice(0, CONTAINER_STATE_LIMIT).map((c) => ({
+        name: String(c?.name ?? ''),
+        status: String(c?.status ?? ''),
+        ...(c?.health ? { health: c.health } : {}),
+      }))
+    : [],
   host: (row.host as HostReport | null) ?? null,
   createdBy: row.createdBy,
   createdAt: row.createdAt,
