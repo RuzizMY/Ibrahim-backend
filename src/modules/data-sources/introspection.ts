@@ -1,5 +1,6 @@
 import type { RowDataPacket } from 'mysql2/promise'
 import type { Config, Secrets } from './drivers.js'
+import { describeEngineTable, listEngineTables } from './engines.js'
 import { getPool } from './pools.js'
 
 /** Schema introspection (§5.3) — feeds sidebar tree, SQL Discover, app installer. */
@@ -82,6 +83,8 @@ export async function listSqlSchemas(source: Source, secrets: Secrets): Promise<
       [MYSQL_SYSTEM_SCHEMAS],
     )
     rows = result as Array<{ schema: string; table: string }>
+  } else if (pool.kind === 'readonly_sql') {
+    rows = await listEngineTables(pool.client)
   } else {
     throw new Error('not a sql source')
   }
@@ -160,6 +163,11 @@ export async function describeSqlTable(
         constraints,
       ),
     }
+  }
+
+  if (pool.kind === 'readonly_sql') {
+    const { columns, constraints } = await describeEngineTable(pool.client, schema, table)
+    return { columns: mergeColumns(columns, constraints) }
   }
 
   throw new Error('not a sql source')

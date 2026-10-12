@@ -5,6 +5,7 @@ import { db } from '../../db/index.js'
 import { sqlScripts } from '../../db/schema/sql-scripts.js'
 import { errors } from '../../lib/errors.js'
 import { DEFAULT_LIMIT, MAX_LIMIT, decodeCursor, encodeCursor } from '../../lib/pagination.js'
+import { isSqlConsoleType, SQL_CONSOLE_TYPES } from '../data-sources/registry.js'
 import { loadSource } from '../data-sources/service.js'
 import { isDuplicateName, loadSqlScript, type SqlScriptRow } from './service.js'
 
@@ -33,11 +34,11 @@ const listQuerySchema = z.object({
   cursor: z.string().optional(),
 })
 
-/** A SQL source only — the console cannot run a script against Elasticsearch. */
+/** A source the SQL console can run against — a script is no use against Elasticsearch. */
 async function requireSqlSource(workspaceId: string, sourceId: string): Promise<void> {
   const source = await loadSource(workspaceId, sourceId)
-  if (source.type !== 'postgresql' && source.type !== 'mysql') {
-    throw errors.badRequest('wrong_source_type', 'SQL scripts require a postgresql or mysql source')
+  if (!isSqlConsoleType(source.type)) {
+    throw errors.badRequest('wrong_source_type', `SQL scripts require a ${SQL_CONSOLE_TYPES.join(', ')} source`)
   }
 }
 

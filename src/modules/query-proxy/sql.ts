@@ -2,6 +2,7 @@ import type { Connection as MysqlCoreConnection } from 'mysql2'
 import type { FieldPacket, PoolConnection, ResultSetHeader } from 'mysql2/promise'
 import { errors } from '../../lib/errors.js'
 import type { Config, Secrets } from '../data-sources/drivers.js'
+import { assertSelect } from '../data-sources/engines.js'
 import { getPool } from '../data-sources/pools.js'
 
 /**
@@ -49,7 +50,7 @@ function sqlPool(source: Source, secrets: Secrets) {
   return pool
 }
 
-function prepareQuery(req: SqlExecuteRequest): { wrapped: string; limit: number; timeoutMs: number } {
+function prepareQuery(req: SqlExecuteRequest): { query: string; wrapped: string; limit: number; timeoutMs: number } {
   const query = req.query.trim().replace(/;+\s*$/, '')
   if (query.length === 0) throw errors.badRequest('empty_query', 'query is required')
   if (query.includes(';')) {
@@ -58,7 +59,7 @@ function prepareQuery(req: SqlExecuteRequest): { wrapped: string; limit: number;
   const limit = Math.min(Math.max(1, req.maxRows ?? DEFAULT_MAX_ROWS), MAX_ROWS_CAP)
   const timeoutMs = Math.min(Math.max(1, req.timeoutMs ?? TIMEOUT_CAP_MS), TIMEOUT_CAP_MS)
   // LIMIT wrap (§6.2): fetch one extra row to detect truncation
-  return { wrapped: `SELECT * FROM (${query}) AS _proxy_q LIMIT ${limit + 1}`, limit, timeoutMs }
+  return { query, wrapped: `SELECT * FROM (${query}) AS _proxy_q LIMIT ${limit + 1}`, limit, timeoutMs }
 }
 
 // common pg type OIDs → readable names; anything else reports the raw OID
@@ -78,10 +79,20 @@ const MYSQL_TYPES: Record<number, string> = {
 }
 
 export async function executeSql(source: Source, secrets: Secrets, req: SqlExecuteRequest): Promise<SqlResult> {
-  const pool = sqlPool(source, secrets)
-  const { wrapped, limit, timeoutMs } = prepareQuery(req)
+  const anyPool = getPool(source.id, source.type, source.config, secrets)
+  const { query, wrapped, limit, timeoutMs } = prepareQuery(req)
   const params = req.params ?? []
   const started = Date.now()
+
+  // SQL Server, Oracle, Firebird: the statement goes through as written and the
+  // driver bounds the rows — see `engines.ts` for why none of them is wrapped.
+  if (anyPool.kind === 'readonly_sql') {
+    assertSelect(query)
+    const { columns, rows } = await anyPool.client.select(query, params, { maxRows: limit + 1, timeoutMs })
+    return finishResult(columns, rows, limit, started)
+  }
+
+  const pool = sqlPool(source, secrets)
 
   if (pool.kind === 'postgresql') {
     const { columns, rows } = await pool.client.begin('read only', async (tx) => {

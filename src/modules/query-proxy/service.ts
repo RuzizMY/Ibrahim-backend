@@ -1,7 +1,7 @@
 import { AppError, errors } from '../../lib/errors.js'
 import { listEsIndices, type EsIndexInfo } from '../data-sources/introspection.js'
 import { loadSource, loadSourceSecrets, type DataSourceRow } from '../data-sources/service.js'
-import { SQL_SOURCE_TYPES } from '../data-sources/registry.js'
+import { SQL_CONSOLE_TYPES, SQL_SOURCE_TYPES } from '../data-sources/registry.js'
 import type { Config, Secrets } from '../data-sources/drivers.js'
 import {
   consoleEs,
@@ -195,7 +195,8 @@ export const queryProxy = {
   },
   sql: {
     async execute(workspaceId: string, sourceId: string, req: SqlExecuteRequest): Promise<SqlResult> {
-      const { source, secrets } = await load(workspaceId, sourceId, SQL_SOURCE_TYPES)
+      // the one SQL call the read-only engines answer; everything below compiles Postgres or MySQL
+      const { source, secrets } = await load(workspaceId, sourceId, SQL_CONSOLE_TYPES)
       return run(() => executeSql(source, secrets, req))
     },
     async mutate(workspaceId: string, sourceId: string, statements: MutateStatement[]): Promise<MutateResult> {

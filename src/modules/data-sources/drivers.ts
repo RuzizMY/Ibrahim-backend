@@ -2,6 +2,8 @@ import { Client as EsClient } from '@elastic/elasticsearch'
 import { createConnection as createMysqlConnection, createPool as createMysqlPool, type Pool as MysqlPool } from 'mysql2/promise'
 import { MongoClient } from 'mongodb'
 import postgres from 'postgres'
+import { pingEngine } from './engines.js'
+import { READONLY_SQL_ENGINES } from './registry.js'
 
 /**
  * Per-type connection drivers (§5.2): ping for test/health, client factories
@@ -320,7 +322,9 @@ async function pingByType(type: string, config: Config, secrets: Secrets, ctx: P
         await client.close()
       }
     }
-    case 'postgresql': {
+    case 'postgresql':
+    case 'cockroachdb':
+    case 'timescaledb': {
       const sql = buildPgClient(config, secrets, 1)
       try {
         await sql`SELECT 1`
@@ -346,7 +350,8 @@ async function pingByType(type: string, config: Config, secrets: Secrets, ctx: P
         await sql.end({ timeout: 1 })
       }
     }
-    case 'mysql': {
+    case 'mysql':
+    case 'mariadb': {
       const conn = await createMysqlConnection({
         host: config.host,
         port: Number(config.port ?? 3306),
@@ -362,6 +367,12 @@ async function pingByType(type: string, config: Config, secrets: Secrets, ctx: P
       } finally {
         await conn.end()
       }
+    }
+    case 'mssql':
+    case 'oracle':
+    case 'firebird':
+    case 'sql_account': {
+      return pingEngine(READONLY_SQL_ENGINES[type]!, config, secrets)
     }
     case 'mongodb': {
       const client = buildMongoClient(config, secrets, 1)

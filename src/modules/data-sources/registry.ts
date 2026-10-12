@@ -48,6 +48,41 @@ const jsonObjectStr = (name: string) =>
       }
     }, `${name} must be a JSON object`)
 
+/** shared by `postgresql` and the connectors that speak its wire protocol */
+const pgWireConfig = (port: string, sslMode: 'prefer' | 'require') =>
+  z
+    .object({
+      host: z.string().min(1),
+      port: portStr(port),
+      database: z.string().min(1),
+      username: z.string().min(1),
+      sslMode: z.enum(['disable', 'allow', 'prefer', 'require', 'verify-full']).default(sslMode),
+    })
+    .strict()
+
+/** shared by `mysql` and the connectors that speak its wire protocol */
+const mysqlWireConfig = z
+  .object({
+    host: z.string().min(1),
+    port: portStr('3306'),
+    database: z.string().min(1),
+    username: z.string().min(1),
+    ssl: boolStr('false'),
+  })
+  .strict()
+
+/** Firebird, and SQL Account which is a Firebird database under another name */
+const firebirdConfig = z
+  .object({
+    host: z.string().min(1),
+    port: portStr('3050'),
+    /** a path on the SERVER (`C:\\eStream\\SQLAccounting\\DB\\ACC-0001.FDB`) or an alias from its databases.conf */
+    database: z.string().min(1),
+    username: str('SYSDBA'),
+    charset: str('UTF8'),
+  })
+  .strict()
+
 export const CONNECTOR_REGISTRY: Record<string, ConnectorSpec> = {
   elasticsearch: {
     category: 'data',
@@ -64,29 +99,85 @@ export const CONNECTOR_REGISTRY: Record<string, ConnectorSpec> = {
   },
   postgresql: {
     category: 'data',
-    config: z
-      .object({
-        host: z.string().min(1),
-        port: portStr('5432'),
-        database: z.string().min(1),
-        username: z.string().min(1),
-        sslMode: z.enum(['disable', 'allow', 'prefer', 'require', 'verify-full']).default('prefer'),
-      })
-      .strict(),
+    config: pgWireConfig('5432', 'prefer'),
     secretKeys: ['password'],
     hasDriver: true,
   },
   mysql: {
     category: 'data',
+    config: mysqlWireConfig,
+    secretKeys: ['password'],
+    hasDriver: true,
+  },
+  /**
+   * Wire-compatible engines. Each is a name and a default port over a driver
+   * that already exists — the pool reports the base kind and `SQL_SOURCE_DIALECTS`
+   * maps the dialect, so nothing downstream learns a new type.
+   */
+  mariadb: {
+    category: 'data',
+    config: mysqlWireConfig,
+    secretKeys: ['password'],
+    hasDriver: true,
+  },
+  cockroachdb: {
+    category: 'data',
+    config: pgWireConfig('26257', 'require'),
+    secretKeys: ['password'],
+    hasDriver: true,
+  },
+  timescaledb: {
+    category: 'data',
+    config: pgWireConfig('5432', 'prefer'),
+    secretKeys: ['password'],
+    hasDriver: true,
+  },
+  /**
+   * Engines with a SQL of their own. They are queried read-only and
+   * introspected (`READONLY_SQL_ENGINES`), but are NOT in `SQL_SOURCE_DIALECTS`:
+   * every compiler behind that map — datasets, analytics, the API builder, the
+   * app installer — writes Postgres or MySQL, and none of them is true here.
+   */
+  mssql: {
+    category: 'data',
     config: z
       .object({
         host: z.string().min(1),
-        port: portStr('3306'),
+        port: portStr('1433'),
         database: z.string().min(1),
         username: z.string().min(1),
-        ssl: boolStr('false'),
+        encrypt: boolStr('true'),
+        /** a self-signed certificate — the default on an on-premises SQL Server */
+        trustServerCertificate: boolStr('false'),
       })
       .strict(),
+    secretKeys: ['password'],
+    hasDriver: true,
+  },
+  oracle: {
+    category: 'data',
+    config: z
+      .object({
+        host: z.string().min(1),
+        port: portStr('1521'),
+        /** the service name (`ORCLPDB1`, `FREEPDB1`), not a SID */
+        serviceName: z.string().min(1),
+        username: z.string().min(1),
+      })
+      .strict(),
+    secretKeys: ['password'],
+    hasDriver: true,
+  },
+  firebird: {
+    category: 'data',
+    config: firebirdConfig,
+    secretKeys: ['password'],
+    hasDriver: true,
+  },
+  /** SQL Account (E Stream) keeps each company in a Firebird `.FDB` file. */
+  sql_account: {
+    category: 'data',
+    config: firebirdConfig,
     secretKeys: ['password'],
     hasDriver: true,
   },
@@ -406,6 +497,9 @@ export const SQL_SOURCE_DIALECTS: Record<string, 'postgresql' | 'mysql'> = {
   postgresql: 'postgresql',
   mysql: 'mysql',
   supabase: 'postgresql',
+  mariadb: 'mysql',
+  cockroachdb: 'postgresql',
+  timescaledb: 'postgresql',
 }
 
 export type SqlSourceDialect = 'postgresql' | 'mysql'
@@ -415,4 +509,25 @@ export const SQL_SOURCE_TYPES: string[] = Object.keys(SQL_SOURCE_DIALECTS)
 /** The dialect to compile for, or null when the type is not a SQL source at all. */
 export function sqlDialectOf(type: string): SqlSourceDialect | null {
   return SQL_SOURCE_DIALECTS[type] ?? null
+}
+
+/**
+ * Connector types queried through `engines.ts`: read-only statements and schema
+ * introspection, in the engine's own SQL. Kept apart from `SQL_SOURCE_DIALECTS`
+ * so "can run a SELECT" never reads as "the platform can compile SQL for it".
+ */
+export type ReadonlySqlEngine = 'mssql' | 'oracle' | 'firebird'
+
+export const READONLY_SQL_ENGINES: Record<string, ReadonlySqlEngine> = {
+  mssql: 'mssql',
+  oracle: 'oracle',
+  firebird: 'firebird',
+  sql_account: 'firebird',
+}
+
+/** Everything a SQL console can be pointed at — a statement in, rows out. */
+export const SQL_CONSOLE_TYPES: string[] = [...SQL_SOURCE_TYPES, ...Object.keys(READONLY_SQL_ENGINES)]
+
+export function isSqlConsoleType(type: string): boolean {
+  return SQL_CONSOLE_TYPES.includes(type)
 }

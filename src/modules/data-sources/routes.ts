@@ -12,7 +12,7 @@ import { pingConnector, type Config as DriverConfig } from './drivers.js'
 import { removeHealthSchedule, upsertHealthSchedule } from './health.js'
 import { describeSqlTable, listEsIndices, listMongoCollections, listSqlSchemas } from './introspection.js'
 import { invalidatePool } from './pools.js'
-import { CONNECTOR_TYPES, connectorSpec, SQL_SOURCE_TYPES, sqlDialectOf } from './registry.js'
+import { CONNECTOR_TYPES, connectorSpec, isSqlConsoleType, SQL_CONSOLE_TYPES } from './registry.js'
 import { canSend, parseRecipients, sendNotification } from './senders.js'
 import {
   applySecretWrites,
@@ -286,7 +286,7 @@ export async function dataSourceRoutes(app: FastifyInstance): Promise<void> {
   app.get('/data-sources/:id/sql/schemas', { preHandler: read }, async (req) => {
     const { id } = req.params as { id: string }
     const row = await loadSource(req.workspaceId!, id)
-    if (!sqlDialectOf(row.type)) throw wrongType(SQL_SOURCE_TYPES.join(', '))
+    if (!isSqlConsoleType(row.type)) throw wrongType(SQL_CONSOLE_TYPES.join(', '))
     const secrets = await loadSourceSecrets(id)
     try {
       return { items: await listSqlSchemas({ id, type: row.type, config: row.config as DriverConfig }, secrets) }
@@ -298,7 +298,7 @@ export async function dataSourceRoutes(app: FastifyInstance): Promise<void> {
   app.get('/data-sources/:id/sql/tables/:schema/:table', { preHandler: read }, async (req) => {
     const { id, schema, table } = req.params as { id: string; schema: string; table: string }
     const row = await loadSource(req.workspaceId!, id)
-    if (!sqlDialectOf(row.type)) throw wrongType(SQL_SOURCE_TYPES.join(', '))
+    if (!isSqlConsoleType(row.type)) throw wrongType(SQL_CONSOLE_TYPES.join(', '))
     const secrets = await loadSourceSecrets(id)
     try {
       return describeSqlTable({ id, type: row.type, config: row.config as DriverConfig }, secrets, schema, table)

@@ -4,6 +4,8 @@ import type { Pool as MysqlPool } from 'mysql2/promise'
 import type { MongoClient } from 'mongodb'
 import type postgres from 'postgres'
 import { buildEsClient, buildMongoClient, buildMysqlPool, buildPgClient, buildSupabaseClient, type Config, type Secrets } from './drivers.js'
+import { buildEngineClient, type EngineClient } from './engines.js'
+import { READONLY_SQL_ENGINES } from './registry.js'
 
 /**
  * Per-source lazy connection pools keyed by source id, invalidated when the
@@ -18,6 +20,8 @@ type PoolClient =
   | { kind: 'postgresql'; client: postgres.Sql }
   | { kind: 'mysql'; client: MysqlPool }
   | { kind: 'mongodb'; client: MongoClient }
+  /** SQL Server, Oracle, Firebird — one read-only shape, see `engines.ts` */
+  | { kind: 'readonly_sql'; client: EngineClient }
 
 interface PoolEntry {
   hash: string
@@ -34,6 +38,7 @@ async function closePool(pool: PoolClient): Promise<void> {
     if (pool.kind === 'postgresql') await pool.client.end({ timeout: 5 })
     else if (pool.kind === 'mysql') await pool.client.end()
     else if (pool.kind === 'mongodb') await pool.client.close()
+    else if (pool.kind === 'readonly_sql') await pool.client.close()
     else await pool.client.close()
   } catch {
     // eviction is best-effort
@@ -52,6 +57,8 @@ export function getPool(sourceId: string, type: string, config: Config, secrets:
       pool = { kind: 'elasticsearch', client: buildEsClient(config, secrets) }
       break
     case 'postgresql':
+    case 'cockroachdb':
+    case 'timescaledb':
       pool = { kind: 'postgresql', client: buildPgClient(config, secrets, POOL_MAX) }
       break
     // Supabase is Postgres: the pool reports `postgresql`, so every kind-based
@@ -61,13 +68,17 @@ export function getPool(sourceId: string, type: string, config: Config, secrets:
       pool = { kind: 'postgresql', client: buildSupabaseClient(config, secrets, POOL_MAX) }
       break
     case 'mysql':
+    case 'mariadb':
       pool = { kind: 'mysql', client: buildMysqlPool(config, secrets, POOL_MAX) }
       break
     case 'mongodb':
       pool = { kind: 'mongodb', client: buildMongoClient(config, secrets, POOL_MAX) }
       break
-    default:
-      throw new Error(`Connector type "${type}" has no pooled client`)
+    default: {
+      const engine = READONLY_SQL_ENGINES[type]
+      if (!engine) throw new Error(`Connector type "${type}" has no pooled client`)
+      pool = { kind: 'readonly_sql', client: buildEngineClient(engine, config, secrets, POOL_MAX) }
+    }
   }
   pools.set(sourceId, { hash, pool })
   return pool
