@@ -83,6 +83,9 @@ async function main(): Promise<void> {
 }
 
 // Importing this file (tests) must never bind a port.
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+// Under pm2, argv[1] is pm2's ProcessContainerFork.js and the real script is in
+// pm_exec_path — without it main() never runs, the process exits 0 and pm2 respawns it forever.
+const entry = process.env.pm_exec_path ?? process.argv[1]
+if (entry && import.meta.url === pathToFileURL(entry).href) {
   await main()
 }
