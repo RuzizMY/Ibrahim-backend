@@ -4,6 +4,7 @@ import {
   AppsV1Api,
   CoreV1Api,
   CustomObjectsApi,
+  DiscoveryV1Api,
   NetworkingV1Api,
   type V1Ingress,
   type V1Service,
@@ -130,6 +131,8 @@ export interface DomainView {
   /** where the record must point: ingress hostname or load-balancer IP */
   target: string
   routing: Record<string, unknown>
+  /** DNS → Ingress → Service → App as of the last check; empty until there has been one */
+  steps: RouteStep[]
   acmeState: DomainExtRow['acmeState']
   certExpiresAt: string | null
   lastCheckAt: string | null
@@ -154,6 +157,7 @@ const view = (row: DomainRow, ext: DomainExtRow): DomainView => ({
   record: ext.provider === 'manual' ? ((row.verificationRecord as DnsRecord | null) ?? null) : null,
   target: ext.target,
   routing: (ext.routing ?? {}) as Record<string, unknown>,
+  steps: stepsOf(ext.routing),
   acmeState: ext.acmeState,
   certExpiresAt: ext.certExpiresAt,
   lastCheckAt: ext.lastCheckAt,
@@ -614,6 +618,169 @@ async function syncRouting(ctx: AppDeployContext, routes: AppRoute[]): Promise<{
   }
 }
 
+// ---- the hops of one request -------------------------------------------------------------------
+
+/**
+ * One hop on the way from a browser to the app. `unknown` is its own answer:
+ * a hop we were not allowed to read is not a broken hop, and saying "failed"
+ * would send somebody to fix what works.
+ */
+export interface RouteStep {
+  name: 'dns' | 'ingress' | 'service' | 'app'
+  state: 'ok' | 'fail' | 'unknown'
+  message: string
+}
+
+const STEP_NAMES: ReadonlySet<string> = new Set(['dns', 'ingress', 'service', 'app'])
+
+/** Steps are kept inside `routing` (jsonb), so a row checked before they existed reads as "none yet". */
+function stepsOf(routing: unknown): RouteStep[] {
+  const steps = (routing as { steps?: unknown } | null)?.steps
+  if (!Array.isArray(steps)) return []
+  return steps.filter(
+    (s): s is RouteStep =>
+      !!s && typeof s === 'object' && STEP_NAMES.has((s as RouteStep).name) && typeof (s as RouteStep).message === 'string',
+  )
+}
+
+/** `null` = could not be read (forbidden, API unreachable); `found: false` = read, and it is not there. */
+export interface RouteFacts {
+  ingress: { name: string; found: boolean; routesHost: boolean } | null
+  service: { name: string; found: boolean; readyEndpoints: number | null } | null
+  workload: { name: string; found: boolean; ready: number; desired: number } | null
+  /** why a hop could not be read, when one could not */
+  unreadable?: string
+}
+
+/**
+ * Each hop is judged on its own facts, never on the one before it: the point
+ * is to name the broken hop, and "DNS is not there yet" says nothing about
+ * whether the pods are up.
+ */
+export function routeSteps(route: AppRoute, dns: DnsCheck, facts: RouteFacts, routingError: string | null): RouteStep[] {
+  const address = `${route.host}${route.pathPrefix}`
+  const cannot = (what: string): RouteStep['message'] =>
+    `Could not read the ${what} from the cluster${facts.unreadable ? `: ${facts.unreadable}` : ''}`
+
+  const ingress: RouteStep = routingError
+    ? { name: 'ingress', state: 'fail', message: `The route could not be written to the cluster: ${routingError}` }
+    : !facts.ingress
+      ? { name: 'ingress', state: 'unknown', message: cannot('Ingress') }
+      : !facts.ingress.found
+        ? { name: 'ingress', state: 'fail', message: `No Ingress named ${facts.ingress.name} exists, so nothing routes ${address}` }
+        : !facts.ingress.routesHost
+          ? { name: 'ingress', state: 'fail', message: `Ingress ${facts.ingress.name} has no rule for ${route.host}` }
+          : { name: 'ingress', state: 'ok', message: `Ingress ${facts.ingress.name} routes ${address}` }
+
+  const service: RouteStep = !facts.service
+    ? { name: 'service', state: 'unknown', message: cannot('Service') }
+    : !facts.service.found
+      ? { name: 'service', state: 'fail', message: `Service ${facts.service.name} does not exist` }
+      : facts.service.readyEndpoints === null
+        ? { name: 'service', state: 'unknown', message: `Service ${facts.service.name} exists, but the pods behind it could not be read` }
+        : facts.service.readyEndpoints === 0
+          ? {
+              name: 'service',
+              state: 'fail',
+              message: `Service ${facts.service.name} has no ready pod behind it — its selector matches nothing that is running and ready`,
+            }
+          : {
+              name: 'service',
+              state: 'ok',
+              message: `Service ${facts.service.name} sends to ${facts.service.readyEndpoints} ready pod${facts.service.readyEndpoints === 1 ? '' : 's'}`,
+            }
+
+  const app: RouteStep = !facts.workload
+    ? { name: 'app', state: 'unknown', message: cannot('Deployment') }
+    : !facts.workload.found
+      ? { name: 'app', state: 'fail', message: `Deployment ${facts.workload.name} does not exist. Deploy the application first` }
+      : facts.workload.ready === 0
+        ? {
+            name: 'app',
+            state: 'fail',
+            message:
+              facts.workload.desired === 0
+                ? `Deployment ${facts.workload.name} is scaled to zero`
+                : `None of ${facts.workload.desired} pod${facts.workload.desired === 1 ? ' is' : 's are'} ready. Look at the app's logs`,
+          }
+        : { name: 'app', state: 'ok', message: `${facts.workload.ready} of ${facts.workload.desired} pods ready` }
+
+  return [{ name: 'dns', state: dns.ok ? 'ok' : 'fail', message: dns.message }, ingress, service, app]
+}
+
+/** 404 is an answer ("not there"); anything else is "could not look". */
+async function readOrMissing<T>(call: () => Promise<T>, onUnreadable: (reason: string) => void): Promise<T | 'missing' | null> {
+  try {
+    return await call()
+  } catch (err) {
+    if (statusOf(err) === 404) return 'missing'
+    onUnreadable(k8sMessage(err))
+    return null
+  }
+}
+
+async function gatherRouteFacts(ctx: AppDeployContext, route: AppRoute): Promise<RouteFacts> {
+  const facts: RouteFacts = { ingress: null, service: null, workload: null }
+  const unreadable = (reason: string) => {
+    facts.unreadable ??= reason
+  }
+  let kc: Awaited<ReturnType<typeof kubeFor>>
+  try {
+    kc = await kubeFor(ctx)
+  } catch (err) {
+    unreadable((err as Error).message)
+    return facts
+  }
+  const namespace = ctx.namespace
+  const ingressName = route.pathPrefix
+    ? pathIngressName(ctx.deploymentName, route.pathPrefix, route.stripPrefix)
+    : ctx.deploymentName
+  const serviceName = ctx.deploymentName
+
+  const [ingress, service, slices, deployment] = await Promise.all([
+    readOrMissing(() => kc.makeApiClient(NetworkingV1Api).readNamespacedIngress({ name: ingressName, namespace }), unreadable),
+    readOrMissing(() => kc.makeApiClient(CoreV1Api).readNamespacedService({ name: serviceName, namespace }), unreadable),
+    readOrMissing(
+      () =>
+        kc
+          .makeApiClient(DiscoveryV1Api)
+          .listNamespacedEndpointSlice({ namespace, labelSelector: `kubernetes.io/service-name=${serviceName}` }),
+      unreadable,
+    ),
+    readOrMissing(() => kc.makeApiClient(AppsV1Api).readNamespacedDeployment({ name: ctx.deploymentName, namespace }), unreadable),
+  ])
+
+  if (ingress === 'missing') facts.ingress = { name: ingressName, found: false, routesHost: false }
+  else if (ingress) {
+    facts.ingress = {
+      name: ingressName,
+      found: true,
+      routesHost: (ingress.spec?.rules ?? []).some((r) => r.host === route.host),
+    }
+  }
+  if (service === 'missing') facts.service = { name: serviceName, found: false, readyEndpoints: null }
+  else if (service) {
+    facts.service = {
+      name: serviceName,
+      found: true,
+      readyEndpoints:
+        slices && slices !== 'missing'
+          ? slices.items.reduce((n, slice) => n + (slice.endpoints ?? []).filter((e) => e.conditions?.ready !== false).length, 0)
+          : null,
+    }
+  }
+  if (deployment === 'missing') facts.workload = { name: ctx.deploymentName, found: false, ready: 0, desired: 0 }
+  else if (deployment) {
+    facts.workload = {
+      name: ctx.deploymentName,
+      found: true,
+      ready: deployment.status?.readyReplicas ?? 0,
+      desired: deployment.spec?.replicas ?? 1,
+    }
+  }
+  return facts
+}
+
 // ---- DNS -------------------------------------------------------------------------------------
 
 const isIpv4 = (value: string): boolean => /^\d{1,3}(\.\d{1,3}){3}$/.test(value)
@@ -689,11 +856,22 @@ async function asDnsProviderError<T>(call: () => Promise<T>): Promise<T> {
   }
 }
 
+/**
+ * Whether a record we CREATE goes through Cloudflare's proxy (orange cloud).
+ *
+ * On by default — the proxy is most of why a zone is on Cloudflare — except on
+ * an `acme` target: an orange-cloud record terminates TLS at Cloudflare, and
+ * the HTTP-01 challenge cert-manager was just asked for may never arrive. The
+ * DNS screen asks before flipping it on there for the same reason (dns.ts).
+ */
+export const proxyByDefault = (targetConfig: unknown): boolean => routingFor(targetConfig).tlsMode !== 'acme'
+
 /** Idempotent: an existing record for the same name is updated, never duplicated. */
 async function publishCloudflareRecord(
   workspaceId: string,
   cloudAccountId: string,
   record: DnsRecord,
+  proxied: boolean,
 ): Promise<{ zoneId: string; recordId: string }> {
   const ref = await cloudflareRef(workspaceId, cloudAccountId)
 
@@ -706,15 +884,17 @@ async function publishCloudflareRecord(
   }
 
   return asDnsProviderError(async () => {
-    const existing = await cfFetch<{ id: string }[]>(
+    const existing = await cfFetch<{ id: string; proxied?: boolean }[]>(
       ref.ctx,
       `/zones/${zone.id}/dns_records?name=${encodeURIComponent(record.name)}&type=${record.type}`,
     )
-    // proxied=false: an orange-cloud record terminates TLS at Cloudflare, and the
-    // ACME HTTP-01 challenge we just asked cert-manager for would never arrive.
-    // The DNS screen refuses to flip this on for exactly this reason (dns.ts).
-    const body = { type: record.type, name: record.name, content: record.value, ttl: 60, proxied: false }
     const hit = existing.result?.[0]
+    // The default is for a record we create. One that is already there keeps
+    // what it has: somebody chose it (the proxy toggle on the domain card), and
+    // re-publishing because the address moved must not quietly undo that.
+    const orange = hit ? (hit.proxied ?? false) : proxied
+    // a proxied record's TTL is Cloudflare's to set: 1 means "automatic"
+    const body = { type: record.type, name: record.name, content: record.value, ttl: orange ? 1 : 60, proxied: orange }
     const result = hit
       ? await cfFetch<{ id: string }>(ref.ctx, `/zones/${zone.id}/dns_records/${hit.id}`, { method: 'PUT', body })
       : await cfFetch<{ id: string }>(ref.ctx, `/zones/${zone.id}/dns_records`, { method: 'POST', body })
@@ -929,7 +1109,12 @@ export async function addDomain(input: AddDomainInput): Promise<DomainView> {
   let lastError = routing.error ?? null
   if (input.provider === 'cloudflare' && routing.address) {
     try {
-      published = await publishCloudflareRecord(input.app.workspaceId, input.cloudAccountId!, record)
+      published = await publishCloudflareRecord(
+        input.app.workspaceId,
+        input.cloudAccountId!,
+        record,
+        proxyByDefault(ctx.target.config),
+      )
     } catch (err) {
       // the domain row stays — the user can retry or publish it by hand
       lastError = (err as Error).message
@@ -1000,7 +1185,13 @@ export async function verifyDomain(app: ApplicationRow, domainId: string): Promi
   let publishError: string | null = null
   if (ext.provider === 'cloudflare' && ext.cloudAccountId && target && (!ext.recordId || target !== ext.target)) {
     try {
-      published = await publishCloudflareRecord(app.workspaceId, ext.cloudAccountId, recordFor(row.domain, target))
+      published = await publishCloudflareRecord(
+        app.workspaceId,
+        ext.cloudAccountId,
+        recordFor(row.domain, target),
+        // no target to read means nothing says ACME is off: stay on the side that cannot break a certificate
+        ctx ? proxyByDefault(ctx.target.config) : false,
+      )
     } catch (err) {
       publishError = (err as Error).message
     }
@@ -1015,6 +1206,14 @@ export async function verifyDomain(app: ApplicationRow, domainId: string): Promi
       check = { ok: true, message: 'Proxied through Cloudflare, and the record points here', observed: check.observed }
     }
   }
+  // every hop, each on its own facts — on a target with no cluster only DNS is ours to check
+  const route = routeOf({ domain: row.domain, pathPrefix: row.pathPrefix, stripPrefix: ext.stripPrefix })
+  const steps: RouteStep[] =
+    ctx && ctx.target.type === 'kubernetes'
+      ? routeSteps(route, check, await gatherRouteFacts(ctx, route), routingError)
+      : [{ name: 'dns', state: check.ok ? 'ok' : 'fail', message: check.message }]
+  routing = { ...routing, steps }
+
   // a domain that resolved once and stopped is an error, not a fresh "pending"
   const status: DomainRow['status'] = check.ok ? 'active' : row.status === 'active' ? 'error' : 'pending'
 

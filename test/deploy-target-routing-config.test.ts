@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { config } from '../src/config.js'
-import { ingressManifest } from '../src/modules/applications/domains.js'
+import { ingressManifest, proxyByDefault } from '../src/modules/applications/domains.js'
 import type { AppDeployContext } from '../src/modules/applications/service.js'
 import { routingFor, validateRoutingConfig } from '../src/modules/deployments/routing-config.js'
 import { validateTargetInput } from '../src/modules/deployments/schemas.js'
@@ -91,6 +91,18 @@ describe('ingressManifest — each tls.mode', () => {
     expect(bare.spec).not.toHaveProperty('ingressClassName')
     expect(bare.spec).not.toHaveProperty('tls')
     expect(bare.metadata?.annotations).toEqual({})
+  })
+})
+
+describe('Cloudflare proxy on a record we create', () => {
+  it('is on, except where an ACME challenge has to get past it', () => {
+    setEnv('', '')
+    for (const mode of ['external', 'certificate', 'none']) expect(proxyByDefault({ tls: { mode } }), mode).toBe(true)
+    expect(proxyByDefault({})).toBe(true)
+    expect(proxyByDefault({ tls: { mode: 'acme', clusterIssuer: 'le' } })).toBe(false)
+    // the env issuer makes every target without its own answer an ACME target
+    setEnv('', 'env-issuer')
+    expect(proxyByDefault({})).toBe(false)
   })
 })
 
