@@ -723,6 +723,32 @@ async function publishCloudflareRecord(
   })
 }
 
+/**
+ * A proxied (orange-cloud) record never resolves to our address from outside:
+ * Cloudflare answers with its own edge IPs and hides the CNAME. Public DNS can
+ * only say "this is Cloudflare", so the record itself is asked where it sends
+ * traffic. Only for a record we published — its id is the proof it is ours.
+ */
+async function proxiedRecordPointsHere(
+  workspaceId: string,
+  binding: { cloudAccountId: string; zoneId: string; recordId: string },
+  domain: string,
+  target: string,
+): Promise<boolean> {
+  try {
+    const ref = await cloudflareRef(workspaceId, binding.cloudAccountId)
+    const record = await cfFetch<{ name: string; content: string; proxied?: boolean }>(
+      ref.ctx,
+      `/zones/${binding.zoneId}/dns_records/${binding.recordId}`,
+    )
+    const { name, content, proxied } = record.result
+    return proxied === true && normalizeDomain(name) === domain && normalizeDomain(content) === normalizeDomain(target)
+  } catch {
+    // could not ask: the public answer stands
+    return false
+  }
+}
+
 async function deleteCloudflareRecord(workspaceId: string, ext: DomainExtRow): Promise<void> {
   if (!ext.cloudAccountId || !ext.zoneId || !ext.recordId) return
   const ref = await cloudflareRef(workspaceId, ext.cloudAccountId)
@@ -980,7 +1006,15 @@ export async function verifyDomain(app: ApplicationRow, domainId: string): Promi
     }
   }
 
-  const check = await checkDns(row.domain, target)
+  let check = await checkDns(row.domain, target)
+  const zoneId = published?.zoneId ?? ext.zoneId
+  const recordId = published?.recordId ?? ext.recordId
+  if (!check.ok && check.observed.length > 0 && ext.provider === 'cloudflare' && ext.cloudAccountId && zoneId && recordId) {
+    const binding = { cloudAccountId: ext.cloudAccountId, zoneId, recordId }
+    if (await proxiedRecordPointsHere(app.workspaceId, binding, row.domain, target)) {
+      check = { ok: true, message: 'Proxied through Cloudflare, and the record points here', observed: check.observed }
+    }
+  }
   // a domain that resolved once and stopped is an error, not a fresh "pending"
   const status: DomainRow['status'] = check.ok ? 'active' : row.status === 'active' ? 'error' : 'pending'
 
