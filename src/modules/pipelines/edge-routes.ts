@@ -110,6 +110,10 @@ export async function edgeRoutes(app: FastifyInstance): Promise<void> {
     const body = createDomainSchema.parse(req.body)
     await loadProject(req.workspaceId!, id)
     const domain = body.domain.toLowerCase()
+    // the index is (domain, path_prefix) since applications can share a hostname
+    // by path; a project still takes the whole hostname or none of it
+    const [held] = await db.select({ id: domains.id }).from(domains).where(eq(domains.domain, domain)).limit(1)
+    if (held) throw errors.conflict('domain_taken', `${domain} is already registered`)
     const verificationRecord = {
       type: 'TXT',
       name: `_ibrahim.${domain}`,
@@ -125,7 +129,7 @@ export async function edgeRoutes(app: FastifyInstance): Promise<void> {
         verificationRecord,
         createdBy: req.auth!.userId,
       })
-      .onConflictDoNothing({ target: domains.domain })
+      .onConflictDoNothing({ target: [domains.domain, domains.pathPrefix] })
       .returning()
     if (!row) throw errors.conflict('domain_taken', `${domain} is already registered`)
     await audit(req, 'domain.create', 'domain', row.id, { domain })

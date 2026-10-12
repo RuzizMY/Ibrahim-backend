@@ -299,7 +299,7 @@ export async function ensureMonitoredService(
   const scrape: ScrapeConfig = live
     ? {
         type: 'http',
-        url: `https://${live.domain}`,
+        url: `https://${live.domain}${live.pathPrefix}`,
         method: 'GET',
         expectStatus: '2xx',
         timeoutMs: 10_000,

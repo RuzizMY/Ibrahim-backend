@@ -283,6 +283,8 @@ export const appDomainsExt = dbSchema.table(
     target: text('target').notNull().default(''),
     /** `{ kind: "ingress" | "manual", namespace, name, service, port }` */
     routing: jsonb('routing').notNull().default({}),
+    /** only read when the domain has a path prefix: the app is sent `/users`, not `/service-a/users` */
+    stripPrefix: boolean('strip_prefix').notNull().default(false),
     acmeState: appAcmeStateEnum('acme_state').notNull().default('none'),
     certExpiresAt: timestamp('cert_expires_at', { withTimezone: true, mode: 'string' }),
     lastCheckAt: timestamp('last_check_at', { withTimezone: true, mode: 'string' }),

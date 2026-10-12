@@ -265,7 +265,8 @@ async function domainsOnTarget(workspaceId: string, targetId: string): Promise<s
     .innerJoin(domains, eq(domains.id, appDomainsExt.domainId))
     .innerJoin(appEnvironments, eq(appEnvironments.id, appDomainsExt.environmentId))
     .where(and(eq(appDomainsExt.workspaceId, workspaceId), eq(appEnvironments.targetId, targetId)))
-  return rows.map((r) => r.domain)
+  // one hostname can carry several applications, each on its own path
+  return [...new Set(rows.map((r) => r.domain))]
 }
 
 export async function gatherFacts(cluster: ClusterRow): Promise<SetupFacts> {

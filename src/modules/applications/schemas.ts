@@ -420,7 +420,12 @@ export const APP_DOMAIN_PROVIDERS = ['manual', 'cloudflare'] as const
 
 export const createDomainSchema = z
   .object({
-    domain: z.string().min(3).max(253),
+    /** a hostname, or `host/path` — the path half is the same thing as `pathPrefix` */
+    domain: z.string().min(3).max(460),
+    /** `/service-a` — share the hostname with other applications, routed by path. Blank = the whole hostname */
+    pathPrefix: z.string().max(200).optional(),
+    /** remove the prefix before the request reaches the app. Defaults to true when there is a prefix */
+    stripPrefix: z.boolean().optional(),
     environmentId: z.string().uuid().optional(),
     /** `manual` prints the record; `cloudflare` publishes it through a cloud account */
     /** `auto` = the server looks up which connected account holds the zone, else prints the record */

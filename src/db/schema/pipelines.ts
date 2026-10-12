@@ -301,6 +301,12 @@ export const domains = dbSchema.table(
      */
     projectId: uuid('project_id'),
     domain: text('domain').notNull(),
+    /**
+     * `''` = the whole hostname. Otherwise `/service-a`: several applications
+     * share one hostname and the first path segment(s) decide which one answers.
+     * Lives here, not on `app_domains_ext`, because it is half of what is unique.
+     */
+    pathPrefix: text('path_prefix').notNull().default(''),
     branch: text('branch').notNull().default('main'),
     status: domainStatusEnum('status').notNull().default('pending'),
     sslStatus: sslStatusEnum('ssl_status').notNull().default('pending'),
@@ -313,7 +319,7 @@ export const domains = dbSchema.table(
       .defaultNow()
       .$onUpdateFn(() => new Date().toISOString()),
   },
-  (t) => [uniqueIndex('domains_domain_idx').on(t.domain), index('domains_project_idx').on(t.projectId)],
+  (t) => [uniqueIndex('domains_domain_path_idx').on(t.domain, t.pathPrefix), index('domains_project_idx').on(t.projectId)],
 )
 
 export const firewallRules = dbSchema.table(

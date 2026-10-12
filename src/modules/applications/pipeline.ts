@@ -282,7 +282,7 @@ export async function environmentUrl(app: ApplicationRow, slot: string | null | 
   if (!environment) return null
   const hosts = await listDomains(app)
   const match = hosts.find((d) => d.environmentId === environment.id && d.status === 'active')
-  return match ? `https://${match.domain}` : null
+  return match ? `https://${match.domain}${match.pathPrefix}` : null
 }
 
 export interface TemplateSwitch {

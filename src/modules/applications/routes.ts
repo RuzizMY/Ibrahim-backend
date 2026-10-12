@@ -31,7 +31,15 @@ import {
 } from './registry.js'
 import { detectRepo } from './detect.js'
 import { proposePipeline, recommendTemplate } from './generate.js'
-import { addDomain, detectDnsProvider, listDomains, loadDomain, removeDomain, verifyDomain } from './domains.js'
+import {
+  addDomain,
+  detectDnsProvider,
+  listDomains,
+  loadDomain,
+  removeDomain,
+  splitDomainInput,
+  verifyDomain,
+} from './domains.js'
 import {
   assertAppWritable,
   assertEnvironmentConfirmed,
@@ -1138,23 +1146,27 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
     const row = await loadApplication(req.workspaceId!, id)
     assertAppWritable(row)
     const environment = await resolveEnvironment(req.workspaceId!, row.id, body.environmentId)
+    const { domain, pathPrefix } = splitDomainInput(body.domain, body.pathPrefix)
 
     // `auto` is resolved here, so what is stored is always what was done
     const dns =
       body.provider === 'auto'
-        ? await detectDnsProvider(req.workspaceId!, body.domain)
+        ? await detectDnsProvider(req.workspaceId!, domain)
         : { provider: body.provider, cloudAccountId: body.cloudAccountId ?? null }
 
     const result = await addDomain({
       app: row,
       environment,
-      domain: body.domain,
+      domain,
+      pathPrefix,
+      stripPrefix: body.stripPrefix,
       provider: dns.provider,
       cloudAccountId: dns.cloudAccountId,
       actorId: req.auth!.userId,
     })
     await audit(req, 'application.domain_add', id, {
       domain: result.domain,
+      ...(result.pathPrefix ? { pathPrefix: result.pathPrefix, stripPrefix: result.stripPrefix } : {}),
       provider: result.provider,
       environment: environment.slot,
     })
@@ -1176,7 +1188,10 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
     const row = await loadApplication(req.workspaceId!, id)
     const { row: domain } = await loadDomain(row, domainId)
     await removeDomain(row, domainId)
-    await audit(req, 'application.domain_remove', id, { domain: domain.domain })
+    await audit(req, 'application.domain_remove', id, {
+      domain: domain.domain,
+      ...(domain.pathPrefix ? { pathPrefix: domain.pathPrefix } : {}),
+    })
     return reply.status(204).send()
   })
 

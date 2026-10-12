@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { promises as dns } from 'node:dns'
 import {
   AppsV1Api,
@@ -7,7 +8,7 @@ import {
   type V1Ingress,
   type V1Service,
 } from '@kubernetes/client-node'
-import { and, asc, eq, inArray } from 'drizzle-orm'
+import { and, asc, eq, inArray, ne } from 'drizzle-orm'
 import { db } from '../../db/index.js'
 import { appDomainsExt, appEnvironments, applications } from '../../db/schema/applications.js'
 import { domains } from '../../db/schema/pipelines.js'
@@ -46,6 +47,12 @@ import { resolveAppTarget, type AppDeployContext, type ApplicationRow, type AppE
  *
  * The shipped `domains` table stays the record of the hostname; `app_domains_ext`
  * carries everything above it, 1:1.
+ *
+ * **Shared hostnames.** A domain may carry a path prefix: `api.example.com` +
+ * `/service-a` for one application, `/service-b` for the next. Each row is still
+ * one application's; what is unique is the pair. Whole-hostname domains keep
+ * the one Ingress they always had; every distinct prefix gets an Ingress of its
+ * own, because stripping the prefix is per-Ingress on both controllers we know.
  */
 
 export type DomainRow = typeof domains.$inferSelect
@@ -62,6 +69,36 @@ export function assertValidDomain(domain: string): void {
   }
 }
 
+/** One or more `/segment`s of URL-safe characters: nothing a controller could read as a pattern. */
+const PATH_PREFIX_RE = /^(\/[A-Za-z0-9._~-]+)+$/
+
+/** `''` is the whole hostname. `service-a/`, `/service-a` and `/service-a/` are all `/service-a`. */
+export function normalizePathPrefix(input: string | null | undefined): string {
+  const trimmed = (input ?? '').trim().replace(/\/+$/, '')
+  if (!trimmed) return ''
+  return trimmed.startsWith('/') ? trimmed : `/${trimmed}`
+}
+
+export function assertValidPathPrefix(prefix: string): void {
+  if (!prefix) return
+  const dots = prefix.split('/').some((segment) => segment === '.' || segment === '..')
+  if (prefix.length > 200 || dots || !PATH_PREFIX_RE.test(prefix)) {
+    throw errors.badRequest(
+      'invalid_path_prefix',
+      `"${prefix}" is not a usable path: write it like /service-a, with letters, digits, ".", "_", "~" and "-" only`,
+    )
+  }
+}
+
+/** `api.example.com/service-a` typed into the domain box means the same as filling both. */
+export function splitDomainInput(domain: string, pathPrefix?: string | null): { domain: string; pathPrefix: string } {
+  const raw = domain.trim()
+  const slash = raw.indexOf('/')
+  const host = slash === -1 ? raw : raw.slice(0, slash)
+  const typed = slash === -1 ? '' : raw.slice(slash)
+  return { domain: normalizeDomain(host), pathPrefix: normalizePathPrefix(pathPrefix?.trim() ? pathPrefix : typed) }
+}
+
 export interface DnsRecord {
   type: 'CNAME' | 'A'
   name: string
@@ -73,6 +110,9 @@ export interface DomainView {
   appId: string
   environmentId: string | null
   domain: string
+  /** `''` = the whole hostname; otherwise the path this application answers on */
+  pathPrefix: string
+  stripPrefix: boolean
   status: DomainRow['status']
   sslStatus: DomainRow['sslStatus']
   provider: DomainExtRow['provider']
@@ -102,6 +142,8 @@ const view = (row: DomainRow, ext: DomainExtRow): DomainView => ({
   appId: ext.appId,
   environmentId: ext.environmentId,
   domain: row.domain,
+  pathPrefix: row.pathPrefix,
+  stripPrefix: ext.stripPrefix,
   status: row.status,
   sslStatus: row.sslStatus,
   provider: ext.provider,
@@ -127,7 +169,7 @@ export async function listDomains(app: ApplicationRow): Promise<DomainView[]> {
     .from(appDomainsExt)
     .innerJoin(domains, eq(domains.id, appDomainsExt.domainId))
     .where(and(eq(appDomainsExt.appId, app.id), eq(appDomainsExt.workspaceId, app.workspaceId)))
-    .orderBy(asc(domains.domain))
+    .orderBy(asc(domains.domain), asc(domains.pathPrefix))
   return rows.map((r) => view(r.domain, r.ext))
 }
 
@@ -150,6 +192,20 @@ export async function loadDomain(app: ApplicationRow, domainId: string): Promise
 
 // ---- routing (Service + Ingress) -------------------------------------------------------------
 
+/** One thing the cluster must answer for an app: a hostname, optionally narrowed to a path. */
+export interface AppRoute {
+  host: string
+  /** `''` = the whole hostname */
+  pathPrefix: string
+  stripPrefix: boolean
+}
+
+export const routeOf = (d: Pick<DomainView, 'domain' | 'pathPrefix' | 'stripPrefix'>): AppRoute => ({
+  host: d.domain,
+  pathPrefix: d.pathPrefix,
+  stripPrefix: d.pathPrefix ? d.stripPrefix : false,
+})
+
 export interface RoutingResult {
   kind: 'ingress' | 'manual'
   namespace?: string
@@ -167,6 +223,16 @@ const kubeFor = async (ctx: AppDeployContext) =>
   kubeClientFor(ctx.target, (await vault.getAll('deployment', ctx.target.id)) as TargetSecrets)
 
 export const tlsSecretFor = (name: string): string => `${name}-tls`
+
+/**
+ * The certificate of a hostname applications share by path. Named after the
+ * HOST, so ten applications in one namespace ask for one certificate between
+ * them: ten Secrets named after ten apps would be ten identical orders, and
+ * Let's Encrypt stops issuing the same name set after five in a week.
+ * ingress-shim creates the Certificate for the first Ingress naming the Secret
+ * and leaves it alone for the rest.
+ */
+export const hostTlsSecretFor = (host: string): string => `${host}-tls`
 
 /**
  * The backend the Ingress points at. The deploy driver patches an existing
@@ -242,11 +308,141 @@ export function ingressManifest(ctx: AppDeployContext, hosts: string[], serviceN
   }
 }
 
+export type IngressController = 'traefik' | 'ingress-nginx' | 'other'
+
 /**
- * Create or update the Ingress carrying every hostname this app owns on this
- * target. Called with the FULL host list, never a delta: an Ingress rewritten
- * from one host would silently drop the others.
+ * Read off the IngressClass's `spec.controller`, falling back to the class name
+ * when the cluster would not list its classes. `nginx.org` (NGINX Inc.) is
+ * `other` on purpose: it does not read the community controller's annotations.
  */
+export function controllerKind(controller: string, className: string): IngressController {
+  const c = controller.toLowerCase()
+  if (c.includes('traefik')) return 'traefik'
+  if (c.includes('k8s.io/ingress-nginx')) return 'ingress-nginx'
+  if (c) return 'other'
+  const name = className.toLowerCase()
+  return name.includes('traefik') ? 'traefik' : name.includes('nginx') ? 'ingress-nginx' : 'other'
+}
+
+async function ingressControllerOf(kc: Awaited<ReturnType<typeof kubeFor>>, className: string): Promise<IngressController> {
+  const classes = await kc
+    .makeApiClient(NetworkingV1Api)
+    .listIngressClass()
+    .then((r) => r.items)
+    .catch(() => [])
+  const used = className
+    ? classes.find((c) => c.metadata?.name === className)
+    : (classes.find((c) => c.metadata?.annotations?.['ingressclass.kubernetes.io/is-default-class'] === 'true') ??
+      (classes.length === 1 ? classes[0] : undefined))
+  return controllerKind(used?.spec?.controller ?? '', className || (used?.metadata?.name ?? ''))
+}
+
+/** on every per-path Ingress, so the ones a removed domain leaves behind can be found */
+const ROUTE_OF_LABEL = 'ibrahim.io/route-of'
+
+/** Stable per (prefix, strip): the name alone says whether an Ingress is still wanted. */
+export const pathIngressName = (deploymentName: string, pathPrefix: string, stripPrefix: boolean): string =>
+  `${deploymentName}-path-${createHash('sha256').update(`${pathPrefix}\n${stripPrefix}`).digest('hex').slice(0, 8)}`
+
+export interface TraefikMiddleware {
+  apiVersion: 'traefik.io/v1alpha1'
+  kind: 'Middleware'
+  metadata: { name: string; namespace: string; labels: Record<string, string> }
+  spec: { stripPrefix: { prefixes: string[] } }
+}
+
+/**
+ * The Ingresses for an app's path-prefixed routes — one per distinct prefix.
+ *
+ * Not folded into the app's main Ingress because stripping is an annotation,
+ * and an annotation covers every rule of its Ingress: the whole-hostname
+ * domains beside it would be rewritten too.
+ *
+ * - Traefik strips with a `Middleware` the Ingress names.
+ * - ingress-nginx strips with `rewrite-target`, which needs the path as a regex
+ *   with the remainder captured. `(/|$)` keeps `/service-a` from also answering
+ *   `/service-abc`.
+ * - anything else cannot strip, and says so rather than route the app requests
+ *   it has no handler for.
+ */
+export function pathRouteManifests(
+  ctx: AppDeployContext,
+  routes: AppRoute[],
+  serviceName: string,
+  controller: IngressController,
+): { ingresses: V1Ingress[]; middlewares: TraefikMiddleware[] } {
+  const routing = routingFor(ctx.target.config)
+  const issuer = routing.tlsMode === 'acme' ? routing.clusterIssuer : ''
+  const labels = { 'app.kubernetes.io/managed-by': 'ibrahim', [ROUTE_OF_LABEL]: ctx.deploymentName }
+
+  const groups = new Map<string, { pathPrefix: string; stripPrefix: boolean; hosts: string[] }>()
+  for (const route of routes) {
+    if (!route.pathPrefix) continue
+    const name = pathIngressName(ctx.deploymentName, route.pathPrefix, route.stripPrefix)
+    const group = groups.get(name) ?? { pathPrefix: route.pathPrefix, stripPrefix: route.stripPrefix, hosts: [] }
+    if (!group.hosts.includes(route.host)) group.hosts.push(route.host)
+    groups.set(name, group)
+  }
+
+  const ingresses: V1Ingress[] = []
+  const middlewares: TraefikMiddleware[] = []
+  for (const [name, group] of groups) {
+    if (group.stripPrefix && controller === 'other') {
+      throw errors.conflict(
+        'strip_unsupported',
+        `Removing ${group.pathPrefix} before the request reaches the app needs Traefik or ingress-nginx, and this target's ingress controller is neither. Add the domain without stripping and serve the app under ${group.pathPrefix}.`,
+      )
+    }
+    const rewrite = group.stripPrefix && controller === 'ingress-nginx'
+    if (group.stripPrefix && controller === 'traefik') {
+      middlewares.push({
+        apiVersion: 'traefik.io/v1alpha1',
+        kind: 'Middleware',
+        metadata: { name, namespace: ctx.namespace, labels },
+        spec: { stripPrefix: { prefixes: [group.pathPrefix] } },
+      })
+    }
+    ingresses.push({
+      apiVersion: 'networking.k8s.io/v1',
+      kind: 'Ingress',
+      metadata: {
+        name,
+        namespace: ctx.namespace,
+        labels,
+        annotations: {
+          ...(issuer ? { 'cert-manager.io/cluster-issuer': issuer } : {}),
+          ...(group.stripPrefix && controller === 'traefik'
+            ? { 'traefik.ingress.kubernetes.io/router.middlewares': `${ctx.namespace}-${name}@kubernetescrd` }
+            : {}),
+          ...(rewrite
+            ? {
+                'nginx.ingress.kubernetes.io/use-regex': 'true',
+                'nginx.ingress.kubernetes.io/rewrite-target': '/$2',
+              }
+            : {}),
+        },
+      },
+      spec: {
+        ...(routing.ingressClass ? { ingressClassName: routing.ingressClass } : {}),
+        ...(issuer ? { tls: group.hosts.map((host) => ({ hosts: [host], secretName: hostTlsSecretFor(host) })) } : {}),
+        rules: group.hosts.map((host) => ({
+          host,
+          http: {
+            paths: [
+              {
+                path: rewrite ? `${group.pathPrefix.replace(/\./g, '\\.')}(/|$)(.*)` : group.pathPrefix,
+                pathType: rewrite ? 'ImplementationSpecific' : 'Prefix',
+                backend: { service: { name: serviceName, port: { number: ctx.port } } },
+              },
+            ],
+          },
+        })),
+      },
+    })
+  }
+  return { ingresses, middlewares }
+}
+
 /**
  * Where DNS should point. A stated address on the target wins: a load balancer
  * made outside the cluster is invisible to it, so the Ingress would report
@@ -259,7 +455,46 @@ function entryAddressOf(ctx: AppDeployContext, ingress: V1Ingress | null | undef
   return lb?.hostname ?? lb?.ip ?? ''
 }
 
-export async function ensureRouting(ctx: AppDeployContext, hosts: string[]): Promise<RoutingResult> {
+const statusOf = (err: unknown): number | undefined =>
+  (err as { code?: number; statusCode?: number }).code ?? (err as { statusCode?: number }).statusCode
+
+async function applyIngress(networking: NetworkingV1Api, body: V1Ingress): Promise<V1Ingress> {
+  const namespace = body.metadata!.namespace!
+  try {
+    return await networking.createNamespacedIngress({ namespace, body })
+  } catch (err) {
+    // only "already exists" means replace. Anything else (forbidden, a rejected
+    // spec) is the real answer, and replacing would bury it under a 404.
+    if (statusOf(err) !== 409) throw new Error(k8sMessage(err))
+    return networking.replaceNamespacedIngress({ name: body.metadata!.name!, namespace, body })
+  }
+}
+
+const MIDDLEWARES = { group: 'traefik.io', version: 'v1alpha1', plural: 'middlewares' } as const
+
+/** A name is a hash of its content, so "already exists" is "already right". */
+async function ensureMiddleware(custom: CustomObjectsApi, body: TraefikMiddleware): Promise<void> {
+  try {
+    await custom.createNamespacedCustomObject({ ...MIDDLEWARES, namespace: body.metadata.namespace, body })
+  } catch (err) {
+    const status = statusOf(err)
+    if (status === 409) return
+    if (status === 404) {
+      throw new Error(
+        "Traefik's Middleware resource is not available on this cluster (traefik.io/v1alpha1), so the path prefix cannot be stripped",
+      )
+    }
+    throw new Error(k8sMessage(err))
+  }
+}
+
+/**
+ * Create or update the Ingresses carrying everything this app answers on this
+ * target, and remove the ones nothing asks for any more. Called with the FULL
+ * route list, never a delta: an Ingress rewritten from one host would silently
+ * drop the others.
+ */
+export async function ensureRouting(ctx: AppDeployContext, routes: AppRoute[]): Promise<RoutingResult> {
   if (ctx.target.type !== 'kubernetes') {
     return {
       kind: 'manual',
@@ -268,33 +503,53 @@ export async function ensureRouting(ctx: AppDeployContext, hosts: string[]): Pro
     }
   }
   const kc = await kubeFor(ctx)
-  const serviceName = await ensureService(kc, ctx)
   const networking = kc.makeApiClient(NetworkingV1Api)
-  const body = ingressManifest(ctx, hosts, serviceName)
+  const custom = kc.makeApiClient(CustomObjectsApi)
+  const serviceName = routes.length > 0 ? await ensureService(kc, ctx) : ctx.deploymentName
+  const rootHosts = routes.filter((r) => !r.pathPrefix).map((r) => r.host)
+  const controller = routes.some((r) => r.pathPrefix && r.stripPrefix)
+    ? await ingressControllerOf(kc, routingFor(ctx.target.config).ingressClass)
+    : 'other'
+  const byPath = pathRouteManifests(ctx, routes, serviceName, controller)
 
-  let ingress: V1Ingress
-  try {
-    ingress = await networking.createNamespacedIngress({ namespace: ctx.namespace, body })
-  } catch (err) {
-    // only "already exists" means replace. Anything else (forbidden, a rejected
-    // spec) is the real answer, and replacing would bury it under a 404.
-    const code = (err as { code?: number; statusCode?: number }).code ?? (err as { statusCode?: number }).statusCode
-    if (code !== 409) throw new Error(k8sMessage(err))
-    ingress = await networking.replaceNamespacedIngress({
-      name: ctx.deploymentName,
-      namespace: ctx.namespace,
-      body,
-    })
+  const written: V1Ingress[] = []
+  if (rootHosts.length > 0) {
+    written.push(await applyIngress(networking, ingressManifest(ctx, rootHosts, serviceName)))
+  } else {
+    // the last whole-hostname domain is gone. Only an Ingress we wrote goes with
+    // it: one somebody made by hand under the app's name is not ours to remove.
+    const main = await networking
+      .readNamespacedIngress({ name: ctx.deploymentName, namespace: ctx.namespace })
+      .catch(() => null)
+    if (main?.metadata?.labels?.['app.kubernetes.io/managed-by'] === 'ibrahim') {
+      await networking.deleteNamespacedIngress({ name: ctx.deploymentName, namespace: ctx.namespace })
+    }
+  }
+  // the Middleware first: an Ingress naming one that does not exist yet is a
+  // router Traefik refuses to build
+  for (const middleware of byPath.middlewares) await ensureMiddleware(custom, middleware)
+  for (const body of byPath.ingresses) written.push(await applyIngress(networking, body))
+
+  const wanted = new Set(byPath.ingresses.map((i) => i.metadata!.name))
+  const labelled = await networking.listNamespacedIngress({
+    namespace: ctx.namespace,
+    labelSelector: `${ROUTE_OF_LABEL}=${ctx.deploymentName}`,
+  })
+  for (const stale of labelled.items) {
+    const name = stale.metadata?.name
+    if (!name || wanted.has(name)) continue
+    await networking.deleteNamespacedIngress({ name, namespace: ctx.namespace })
+    await custom.deleteNamespacedCustomObject({ ...MIDDLEWARES, namespace: ctx.namespace, name }).catch(() => undefined)
   }
 
   return {
     kind: 'ingress',
     namespace: ctx.namespace,
-    name: ctx.deploymentName,
+    name: written[0]?.metadata?.name ?? ctx.deploymentName,
     service: serviceName,
     port: ctx.port,
     // an IP takes a moment to be assigned; the check job reads it again later
-    address: entryAddressOf(ctx, ingress),
+    address: entryAddressOf(ctx, written.find((i) => i.status?.loadBalancer?.ingress?.length) ?? written[0]),
     tlsSecret: tlsSecretFor(ctx.deploymentName),
   }
 }
@@ -324,21 +579,36 @@ const k8sMessage = (err: unknown): string => {
  * loop now compares the Ingress's hosts with the ones the application owns and
  * rewrites it when they differ, and a failure is returned instead of swallowed.
  */
-async function syncRouting(ctx: AppDeployContext, hosts: string[]): Promise<{ address: string; error: string | null }> {
+async function syncRouting(ctx: AppDeployContext, routes: AppRoute[]): Promise<{ address: string; error: string | null }> {
   if (ctx.target.type !== 'kubernetes') return { address: '', error: null }
   try {
     const kc = await kubeFor(ctx)
-    const ingress = await kc
-      .makeApiClient(NetworkingV1Api)
-      .readNamespacedIngress({ name: ctx.deploymentName, namespace: ctx.namespace })
-      .catch(() => null)
-    const routed = new Set((ingress?.spec?.rules ?? []).map((r) => r.host).filter(Boolean))
-    const inSync = ingress !== null && hosts.length === routed.size && hosts.every((h) => routed.has(h))
+    const networking = kc.makeApiClient(NetworkingV1Api)
+    const [main, byPath] = await Promise.all([
+      networking.readNamespacedIngress({ name: ctx.deploymentName, namespace: ctx.namespace }).catch(() => null),
+      networking
+        .listNamespacedIngress({ namespace: ctx.namespace, labelSelector: `${ROUTE_OF_LABEL}=${ctx.deploymentName}` })
+        .then((r) => r.items)
+        .catch(() => [] as V1Ingress[]),
+    ])
+    const live = [...(main ? [main] : []), ...byPath]
+    // a per-path Ingress's name is its prefix and strip setting, so (name, host)
+    // is the whole route
+    const key = (name: string, host: string) => `${name}\u0000${host}`
+    const routed = new Set(
+      live.flatMap((i) => (i.spec?.rules ?? []).flatMap((r) => (r.host ? [key(i.metadata?.name ?? '', r.host)] : []))),
+    )
+    const owned = new Set(
+      routes.map((r) =>
+        key(r.pathPrefix ? pathIngressName(ctx.deploymentName, r.pathPrefix, r.stripPrefix) : ctx.deploymentName, r.host),
+      ),
+    )
+    const inSync = owned.size === routed.size && [...owned].every((k) => routed.has(k))
     if (!inSync) {
-      const result = await ensureRouting(ctx, hosts)
+      const result = await ensureRouting(ctx, routes)
       return { address: result.address, error: result.error ?? null }
     }
-    return { address: entryAddressOf(ctx, ingress), error: null }
+    return { address: entryAddressOf(ctx, live.find((i) => i.status?.loadBalancer?.ingress?.length) ?? live[0]), error: null }
   } catch (err) {
     return { address: '', error: k8sMessage(err) }
   }
@@ -475,7 +745,10 @@ interface CertificateStatus {
  * owns it — so a missing CRD means "no cert-manager here", which is a supported
  * state with an honest label, not an error.
  */
-export async function readCertificate(ctx: AppDeployContext): Promise<CertificateStatus> {
+export async function readCertificate(
+  ctx: AppDeployContext,
+  secretName = tlsSecretFor(ctx.deploymentName),
+): Promise<CertificateStatus> {
   if (ctx.target.type !== 'kubernetes') {
     return { state: 'unsupported', expiresAt: null, message: 'No ACME issuer is configured for this platform' }
   }
@@ -497,7 +770,8 @@ export async function readCertificate(ctx: AppDeployContext): Promise<Certificat
       version: 'v1',
       namespace: ctx.namespace,
       plural: 'certificates',
-      name: tlsSecretFor(ctx.deploymentName),
+      // ingress-shim names the Certificate after the Secret it fills
+      name: secretName,
     })) as {
       status?: { notAfter?: string; conditions?: { type: string; status: string; message?: string }[] }
     }
@@ -558,6 +832,10 @@ export interface AddDomainInput {
   app: ApplicationRow
   environment: AppEnvironmentRow
   domain: string
+  /** `/service-a` — blank takes the whole hostname */
+  pathPrefix?: string | null
+  /** defaults to true when there is a prefix: most apps serve `/users`, not `/service-a/users` */
+  stripPrefix?: boolean
   provider: DomainExtRow['provider']
   cloudAccountId?: string | null
   actorId: string | null
@@ -569,18 +847,36 @@ export interface AddDomainInput {
  * a request that blocks on it is a request that times out.
  */
 export async function addDomain(input: AddDomainInput): Promise<DomainView> {
-  const domain = normalizeDomain(input.domain)
+  const { domain, pathPrefix } = splitDomainInput(input.domain, input.pathPrefix)
   assertValidDomain(domain)
+  assertValidPathPrefix(pathPrefix)
+  const stripPrefix = pathPrefix ? (input.stripPrefix ?? true) : false
   if (input.provider === 'cloudflare' && !input.cloudAccountId) {
     throw errors.badRequest('account_required', 'Pick the Cloudflare account that owns this zone')
   }
 
-  const [taken] = await db.select({ id: domains.id }).from(domains).where(eq(domains.domain, domain)).limit(1)
-  if (taken) throw errors.conflict('domain_taken', `${domain} is already registered on this platform`)
+  // A hostname is shared by path only inside the workspace that holds it:
+  // anybody else claiming `/x` on it would be taking traffic that is not theirs.
+  const holders = await db
+    .select({ workspaceId: domains.workspaceId, pathPrefix: domains.pathPrefix })
+    .from(domains)
+    .where(eq(domains.domain, domain))
+  if (holders.some((h) => h.workspaceId !== input.app.workspaceId)) {
+    throw errors.conflict('domain_taken', `${domain} is already registered on this platform`)
+  }
+  if (holders.some((h) => h.pathPrefix === pathPrefix)) {
+    throw errors.conflict(
+      'domain_taken',
+      pathPrefix
+        ? `${domain}${pathPrefix} already belongs to an application. Pick another path.`
+        : `${domain} is already registered on this platform. To share it between applications, give each one a path.`,
+    )
+  }
 
   const ctx = await resolveAppTarget(input.app, input.environment)
   const existing = await listDomains(input.app)
-  const routing = await ensureRouting(ctx, [...existing.map((d) => d.domain), domain]).catch((err: Error) => ({
+  const routes = [...existing.map(routeOf), { host: domain, pathPrefix, stripPrefix }]
+  const routing = await ensureRouting(ctx, routes).catch((err: Error) => ({
     kind: 'manual' as const,
     address: '',
     error: err.message,
@@ -593,6 +889,7 @@ export async function addDomain(input: AddDomainInput): Promise<DomainView> {
       workspaceId: input.app.workspaceId,
       projectId: input.app.projectId,
       domain,
+      pathPrefix,
       branch: input.environment.branchPattern,
       status: 'pending',
       sslStatus: 'pending',
@@ -626,6 +923,7 @@ export async function addDomain(input: AddDomainInput): Promise<DomainView> {
       recordId: published?.recordId ?? null,
       target: routing.address,
       routing: routing as unknown as Record<string, unknown>,
+      stripPrefix,
       acmeState: 'none',
       lastError,
     })
@@ -656,8 +954,7 @@ export async function verifyDomain(app: ApplicationRow, domainId: string): Promi
       // re-assert the route, then read its address: the load balancer may only
       // have got one after the domain was added, and the Ingress may never have
       // been written at all
-      const hosts = (await listDomains(app)).map((d) => d.domain)
-      const synced = await syncRouting(ctx, hosts)
+      const synced = await syncRouting(ctx, (await listDomains(app)).map(routeOf))
       routingError = synced.error
       if (synced.address && synced.address !== target) {
         target = synced.address
@@ -687,7 +984,9 @@ export async function verifyDomain(app: ApplicationRow, domainId: string): Promi
   // a domain that resolved once and stopped is an error, not a fresh "pending"
   const status: DomainRow['status'] = check.ok ? 'active' : row.status === 'active' ? 'error' : 'pending'
 
-  if (check.ok && ctx) cert = await readCertificate(ctx)
+  if (check.ok && ctx) {
+    cert = await readCertificate(ctx, row.pathPrefix ? hostTlsSecretFor(row.domain) : tlsSecretFor(ctx.deploymentName))
+  }
 
   const sslStatus: DomainRow['sslStatus'] =
     cert.state === 'issued' ? 'issued' : cert.state === 'failed' ? 'failed' : 'pending'
@@ -734,34 +1033,33 @@ async function environmentOf(app: ApplicationRow, environmentId: string): Promis
 }
 
 /**
- * Remove a hostname: drop the record we published, take the host off the
- * Ingress, then delete the rows. A record the user wrote by hand is left alone —
+ * Remove a hostname: drop the record we published, take the route off the
+ * cluster, then delete the rows. A record the user wrote by hand is left alone —
  * we only clean up what we created.
  */
 export async function removeDomain(app: ApplicationRow, domainId: string): Promise<void> {
   const { row, ext } = await loadDomain(app, domainId)
   if (ext.provider === 'cloudflare') {
-    await deleteCloudflareRecord(app.workspaceId, ext).catch(() => undefined)
+    // the record is the hostname's, and other applications may still answer on it
+    const [shared] = await db
+      .select({ id: domains.id })
+      .from(domains)
+      .where(and(eq(domains.domain, row.domain), ne(domains.id, row.id)))
+      .limit(1)
+    if (!shared) await deleteCloudflareRecord(app.workspaceId, ext).catch(() => undefined)
   }
 
   const environment = ext.environmentId ? await environmentOf(app, ext.environmentId) : null
   if (environment) {
     const ctx = await resolveAppTarget(app, environment).catch(() => null)
     if (ctx) {
-      const remaining = (await listDomains(app)).filter((d) => d.id !== row.id).map((d) => d.domain)
-      if (remaining.length > 0) await ensureRouting(ctx, remaining).catch(() => undefined)
-      else await deleteIngress(ctx).catch(() => undefined)
+      const remaining = (await listDomains(app)).filter((d) => d.id !== row.id).map(routeOf)
+      await ensureRouting(ctx, remaining).catch(() => undefined)
     }
   }
 
   await db.delete(appDomainsExt).where(eq(appDomainsExt.id, ext.id))
   await db.delete(domains).where(eq(domains.id, row.id))
-}
-
-async function deleteIngress(ctx: AppDeployContext): Promise<void> {
-  if (ctx.target.type !== 'kubernetes') return
-  const kc = await kubeFor(ctx)
-  await kc.makeApiClient(NetworkingV1Api).deleteNamespacedIngress({ name: ctx.deploymentName, namespace: ctx.namespace })
 }
 
 // ---- the sweep ---------------------------------------------------------------------------------
