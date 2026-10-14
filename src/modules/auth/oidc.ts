@@ -266,9 +266,13 @@ export interface UpsertOidcOptions {
 /**
  * The workspace named by `AUTH_OIDC_DEFAULT_WORKSPACE`, with this user in it.
  *
- * A fresh install has no workspace yet, so the first ADMIN to sign in creates it and
- * owns it. Anyone else arriving first is refused: making a viewer the owner because
- * they happened to be early would be the token granting ownership by accident.
+ * When it does not exist yet, the person signing in creates it and owns it if EITHER
+ * their mapped role is admin, OR the deployment has no workspace at all — a fresh
+ * install, where the first person in is the one setting it up (Grafana's rule). Without
+ * the second half, a deployment with no admin role mapped could never be opened by
+ * anyone. Otherwise they are refused: on a deployment already in use, making a viewer
+ * the owner because they happened to be early would be the token granting ownership
+ * by accident.
  */
 async function joinDefaultWorkspace(
   userId: string,
@@ -306,6 +310,12 @@ async function joinDefaultWorkspace(
   return ws.id
 }
 
+/** No workspace exists at all: nobody has used this deployment yet. */
+async function isFreshInstall(): Promise<boolean> {
+  const [any] = await db.select({ id: workspaces.id }).from(workspaces).limit(1)
+  return !any
+}
+
 async function findDefaultWorkspace(slug: string): Promise<{ id: string } | null> {
   const [ws] = await db
     .select({ id: workspaces.id })
@@ -323,11 +333,14 @@ export async function upsertOidcUser(
 ): Promise<{ userId: string; workspaceId: string | null }> {
   // resolved BEFORE any write, so a refusal leaves no half-made account behind
   const ws = opts.workspace ? await findDefaultWorkspace(opts.workspace.slug) : null
-  if (opts.workspace && !ws && opts.workspace.role !== 'admin') {
-    throw ssoError(
+  if (opts.workspace && !ws && opts.workspace.role !== 'admin' && !(await isFreshInstall())) {
+    const err = ssoError(
       'sso_workspace_missing',
       `Workspace "${opts.workspace.slug}" does not exist yet — an administrator has to sign in first`,
     )
+    // logged by the callback: says which half of the rule failed, without a debugger
+    Object.assign(err, { mappedRole: opts.workspace.role, workspace: opts.workspace.slug })
+    throw err
   }
 
   const [linked] = await db
