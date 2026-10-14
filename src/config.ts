@@ -706,10 +706,68 @@ const envSchema = z.object({
     .string()
     .default('http://localhost:9999/callback,https://chatgpt.com/connector_platform_oauth_redirect')
     .transform((s) => s.split(',').map((o) => o.trim()).filter(Boolean)),
+  /**
+   * Which product this process is. `selfhosted` is one organisation running its own
+   * copy: who may sign in is their identity provider's decision (`AUTH_OIDC_*`).
+   * `cloud` is the hosted service, where strangers sign up — the only place the
+   * public Google / GitHub sign-in below belongs. Read through `isCloud`.
+   */
+  DEPLOYMENT_MODE: z.enum(['selfhosted', 'cloud']).default('selfhosted'),
+  /** Cloud only — ignored on a self-hosted deployment even when set. */
   OIDC_GOOGLE_CLIENT_ID: z.string().optional(),
   OIDC_GOOGLE_CLIENT_SECRET: z.string().optional(),
   OIDC_GITHUB_CLIENT_ID: z.string().optional(),
   OIDC_GITHUB_CLIENT_SECRET: z.string().optional(),
+  /**
+   * Single sign-on against ONE OpenID Connect provider for the whole deployment —
+   * Keycloak, Authentik, Okta, Entra, Zitadel. Everything is read from the
+   * environment so a self-hosted install is configured the way it is deployed;
+   * `modules/auth/sso.ts` is the only reader.
+   *
+   * `AUTH_OIDC_ISSUER` is normally the only address needed: the endpoints come from
+   * `<issuer>/.well-known/openid-configuration`. The four `_URL` overrides exist for
+   * a provider with no discovery document, and each one wins over discovery.
+   */
+  AUTH_OIDC_ENABLED: envFlag(false),
+  /** The label on the sign-in button. */
+  AUTH_OIDC_NAME: z.string().default('SSO'),
+  AUTH_OIDC_ISSUER: z.string().default(''),
+  AUTH_OIDC_CLIENT_ID: z.string().default(''),
+  AUTH_OIDC_CLIENT_SECRET: z.string().default(''),
+  AUTH_OIDC_SCOPES: z.string().default('openid email profile'),
+  AUTH_OIDC_AUTH_URL: z.string().default(''),
+  AUTH_OIDC_TOKEN_URL: z.string().default(''),
+  AUTH_OIDC_USERINFO_URL: z.string().default(''),
+  AUTH_OIDC_LOGOUT_URL: z.string().default(''),
+  /** Off → an account must already exist (matched by email) before SSO can open it. */
+  AUTH_OIDC_ALLOW_SIGNUP: envFlag(true),
+  /**
+   * An account is matched to, or created from, the provider's email only when the
+   * provider says that address is verified. Turn this on ONLY for a realm where no
+   * user can set their own email: with self-registration open, it lets anyone sign
+   * in as whichever existing account's address they type.
+   */
+  AUTH_OIDC_TRUST_UNVERIFIED_EMAIL: envFlag(false),
+  /**
+   * Slug of the workspace every SSO user joins. Blank = each new user gets a
+   * workspace of their own (what Google/GitHub sign-in does), and the role mapping
+   * below has no workspace to apply to.
+   */
+  AUTH_OIDC_DEFAULT_WORKSPACE: z.string().default(''),
+  /** Dot path to the roles in the token, e.g. `realm_access.roles` or `groups`. */
+  AUTH_OIDC_ROLE_CLAIM: z.string().default(''),
+  /** Comma-separated provider roles that map to each workspace role. */
+  AUTH_OIDC_ROLE_ADMIN: z.string().default(''),
+  AUTH_OIDC_ROLE_EDITOR: z.string().default(''),
+  AUTH_OIDC_ROLE_VIEWER: z.string().default(''),
+  /** The role when nothing matched. Blank = refuse the sign-in instead. */
+  AUTH_OIDC_ROLE_DEFAULT: z.enum(['', 'admin', 'editor', 'viewer']).default('viewer'),
+  /** Re-apply the mapped role on every sign-in. Off → it is set once, on joining. */
+  AUTH_OIDC_ROLE_SYNC: envFlag(true),
+  /** The login page goes straight to the provider instead of showing a form. */
+  AUTH_OIDC_AUTO_LOGIN: envFlag(false),
+  /** Off → `/auth/login` and `/auth/register` are refused; ignored while no provider is configured. */
+  AUTH_PASSWORD_LOGIN: envFlag(true),
 })
 
 export type Config = z.infer<typeof envSchema>
@@ -718,6 +776,8 @@ export const config: Config = envSchema.parse(process.env)
 
 export const isProd = config.NODE_ENV === 'production'
 export const isTest = config.NODE_ENV === 'test'
+/** The hosted service, as opposed to one organisation's own copy — see DEPLOYMENT_MODE. */
+export const isCloud = (): boolean => config.DEPLOYMENT_MODE === 'cloud'
 
 /**
  * The one set of attributes every session cookie is written with. `none` implies

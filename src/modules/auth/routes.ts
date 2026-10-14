@@ -9,8 +9,9 @@ import { slugify, newId } from '../../lib/ids.js'
 import { writeAudit } from '../../lib/audit.js'
 import { config, isTest, sessionCookieOptions } from '../../config.js'
 import { SESSION_COOKIE } from '../../plugins/auth.js'
-import { createSession, destroySession } from './sessions.js'
-import { oidcStart, oidcCallback } from './oidc.js'
+import { createSession, destroySession, getSession } from './sessions.js'
+import { configuredProviders, oidcStart, oidcCallback, passwordLoginEnabled } from './oidc.js'
+import { SSO_PROVIDER, ssoLogoutUrl, ssoSettings } from './sso.js'
 
 const credentialsSchema = z.object({
   email: z.string().email(),
@@ -55,6 +56,20 @@ export async function createWorkspaceWithOwner(name: string, ownerId: string) {
 }
 
 export async function authRoutes(app: FastifyInstance): Promise<void> {
+  /**
+   * What the login page may offer. Public and free of secrets: it is read before
+   * anybody is signed in, and says only what the page would reveal by rendering.
+   */
+  app.get('/auth/providers', async () => {
+    const passwordLogin = passwordLoginEnabled()
+    return {
+      passwordLogin,
+      registration: passwordLogin && config.ALLOW_REGISTRATION,
+      autoLogin: ssoSettings()?.autoLogin ? SSO_PROVIDER : null,
+      providers: configuredProviders(),
+    }
+  })
+
   app.post(
     '/auth/register',
     // unauthenticated and it creates a user *and* a workspace, so it is throttled per IP
@@ -64,6 +79,7 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
     { config: { rateLimit: isTest ? false : { max: 10, timeWindow: '1 hour' } } },
     async (req, reply) => {
       if (!config.ALLOW_REGISTRATION) throw errors.forbidden('Self-serve registration is disabled')
+      if (!passwordLoginEnabled()) throw errors.forbidden('Password sign-in is disabled — use single sign-on')
       const body = registerSchema.parse(req.body)
       const [existing] = await db.select({ id: users.id }).from(users).where(eq(users.email, body.email)).limit(1)
       if (existing) throw errors.conflict('email_taken', 'An account with this email already exists')
@@ -85,6 +101,7 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
     // login throttling (§4.1): per IP+email
     { config: { rateLimit: { max: 10, timeWindow: '1 minute', keyGenerator: (req: any) => `${req.ip}:${req.body?.email ?? ''}` } } },
     async (req, reply) => {
+      if (!passwordLoginEnabled()) throw errors.forbidden('Password sign-in is disabled — use single sign-on')
       const body = credentialsSchema.parse(req.body)
       const [user] = await db.select().from(users).where(eq(users.email, body.email)).limit(1)
       const valid = user?.passwordHash ? await argon2.verify(user.passwordHash, body.password) : false
@@ -107,9 +124,13 @@ export async function authRoutes(app: FastifyInstance): Promise<void> {
 
   app.post('/auth/logout', async (req, reply) => {
     const sid = req.cookies?.[SESSION_COOKIE]
+    // read before it is destroyed: an SSO session names where the provider's own
+    // session ends, and the browser has to be sent there or "Sign in" signs straight back in
+    const session = sid ? await getSession(app.redis, sid) : null
     if (sid) await destroySession(app.redis, sid)
     reply.clearCookie(SESSION_COOKIE, { path: '/' })
-    return { ok: true }
+    const redirectUrl = session?.idToken ? await ssoLogoutUrl(session.idToken) : null
+    return { ok: true, redirectUrl }
   })
 
   app.get('/auth/me', { preHandler: app.requireAuth }, async (req) => {

@@ -6,6 +6,8 @@ export interface SessionData {
   userId: string
   ip?: string
   userAgent?: string
+  /** SSO sessions only: what the provider needs to end ITS session at sign-out. */
+  idToken?: string
   createdAt: string
 }
 
