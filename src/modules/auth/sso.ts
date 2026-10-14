@@ -47,6 +47,23 @@ const list = (value: string): string[] =>
     .map((v) => v.trim())
     .filter(Boolean)
 
+/**
+ * Why SSO is off although `AUTH_OIDC_ENABLED` asks for it — the settings that are
+ * missing, by name. Empty when it is off on purpose or fully configured. Logged at
+ * boot, because the HTTP answer is one `provider_not_configured` for every case and
+ * "which line of my .env is wrong" is the question an operator actually has.
+ */
+export function ssoConfigProblems(): string[] {
+  if (!config.AUTH_OIDC_ENABLED) return []
+  const missing: string[] = []
+  if (!config.AUTH_OIDC_CLIENT_ID) missing.push('AUTH_OIDC_CLIENT_ID')
+  if (!config.AUTH_OIDC_CLIENT_SECRET) missing.push('AUTH_OIDC_CLIENT_SECRET')
+  if (!config.AUTH_OIDC_ISSUER.trim() && !(config.AUTH_OIDC_AUTH_URL.trim() && config.AUTH_OIDC_TOKEN_URL.trim())) {
+    missing.push('AUTH_OIDC_ISSUER (or both AUTH_OIDC_AUTH_URL and AUTH_OIDC_TOKEN_URL)')
+  }
+  return missing
+}
+
 /** Null while SSO is off or a required setting is missing — never a half-configured provider. */
 export function ssoSettings(): SsoSettings | null {
   if (!config.AUTH_OIDC_ENABLED) return null

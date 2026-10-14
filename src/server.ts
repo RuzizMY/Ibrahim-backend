@@ -8,6 +8,7 @@ import { bootstrapEventStore } from './events/index.js'
 import { closeTelemetryGuards } from './modules/telemetry/guards.js'
 import { startOtlpGrpcServer, type OtlpGrpcServer } from './modules/telemetry/otlp-grpc.js'
 import { closeQueues } from './queue/index.js'
+import { ssoConfigProblems, ssoSettings } from './modules/auth/sso.js'
 
 const app = await buildApp()
 
@@ -15,6 +16,11 @@ await bootstrapEventStore()
 
 await app.listen({ port: config.PORT, host: bindHost })
 app.log.info(`ibrahim api listening on ${bindHost}:${config.PORT}`)
+{
+  const missing = ssoConfigProblems()
+  if (missing.length) app.log.warn({ missing }, 'AUTH_OIDC_ENABLED is set but single sign-on is OFF: missing ' + missing.join(', '))
+  else if (ssoSettings()) app.log.info({ issuer: config.AUTH_OIDC_ISSUER || config.AUTH_OIDC_AUTH_URL }, 'single sign-on enabled')
+}
 
 // DATADOG_IMPLT_2 O1: with the ingest routes inline, the OTLP/gRPC receiver is too, so
 // dev stays one process. A port clash here (a local collector already on 4317) must not
