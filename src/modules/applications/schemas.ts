@@ -560,6 +560,8 @@ export const savePipelineSchema = z.object({
 export const changesQuerySchema = z.object({
   environmentId: z.string().uuid().optional(),
   limit: z.coerce.number().int().min(1).max(50).default(10),
+  /** list another branch's commits (the overview's branch picker); git ref charset only */
+  branch: z.string().trim().min(1).max(255).regex(/^[\w./-]+$/).optional(),
 })
 
 export const approvalDecisionSchema = z

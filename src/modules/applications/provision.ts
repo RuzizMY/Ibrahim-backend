@@ -1,4 +1,5 @@
 import { and, eq } from 'drizzle-orm'
+import { syncEnvironmentBranches } from './branch-sync.js'
 import { db } from '../../db/index.js'
 import { appEnvironments, applications } from '../../db/schema/applications.js'
 import { servicesDeploy } from '../../db/schema/deployments.js'
@@ -443,6 +444,8 @@ export async function provisionApplication(
           ],
         })
         .where(eq(projects.id, project.id))
+      // the generator knows one environment; the app may have several
+      await syncEnvironmentBranches(app)
       created = true
     }
     // push → deploy after the first run; provider unreachable must not block it
@@ -772,6 +775,9 @@ export async function deployApplication(
 ): Promise<DeployResult> {
   const provisioned = await provisionApplication(app, environment, opts.actorId)
   const target = app
+  // No branch asked for: the environment's own branch when it names one
+  // (staging → `staging`), the repository default when it is a glob.
+  const envBranch = /[*?[\]{}]/.test(environment.branchPattern) ? null : environment.branchPattern || null
 
   await emitAppEvent({
     workspaceId: app.workspaceId,
@@ -781,19 +787,28 @@ export async function deployApplication(
     phase: 'queued',
     status: 'running',
     message: `Deploy to ${environment.name} requested`,
-    data: { environment: environment.slot, branch: opts.branch ?? environment.branchPattern },
+    data: { environment: environment.slot, branch: opts.branch ?? envBranch ?? environment.branchPattern },
   })
 
   if (target.projectId) {
     const project = await loadProject(app.workspaceId, target.projectId)
     const driver = await driverForProject(project)
-    const branch = opts.branch ?? project.defaultBranch
+    let branch = opts.branch ?? envBranch ?? project.defaultBranch
     let commit: CommitRef
     if (opts.sha) {
       const c = await driver.getCommit(project.repo, opts.sha)
       commit = { sha: c.sha, shortSha: c.shortSha, message: c.message, author: c.author, authorAvatar: c.authorAvatar, branch }
     } else {
-      const [head] = await driver.listCommits(project.repo, branch, 1)
+      let [head] = await driver.listCommits(project.repo, branch, 1).catch((err) => {
+        if (opts.branch || branch === project.defaultBranch) throw err
+        return []
+      })
+      // the environment's branch was a default nobody created (`staging` on a
+      // repo with only `main`) — build the repository default, as before
+      if (!head && !opts.branch && branch !== project.defaultBranch) {
+        branch = project.defaultBranch
+        ;[head] = await driver.listCommits(project.repo, branch, 1)
+      }
       if (!head) throw errors.badRequest('empty_branch', `No commits on branch ${branch}`)
       commit = {
         sha: head.sha,
@@ -804,7 +819,9 @@ export async function deployApplication(
         branch,
       }
     }
-    const run = await enqueuePipelineRun(project, 'manual', commit)
+    // the run carries the environment the caller deployed to — the pipeline's
+    // own deploy step names the one it was provisioned for (pipelines/runner.ts → deployTargetFor)
+    const run = await enqueuePipelineRun(project, 'manual', commit, environment.slot)
     await emitAppEvent({
       workspaceId: app.workspaceId,
       appId: app.id,

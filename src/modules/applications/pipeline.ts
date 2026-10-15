@@ -1,4 +1,5 @@
 import { and, desc, eq } from 'drizzle-orm'
+import { syncEnvironmentBranches } from './branch-sync.js'
 import { db } from '../../db/index.js'
 import { appEnvironments } from '../../db/schema/applications.js'
 import { pipelineRuns, projects } from '../../db/schema/pipelines.js'
@@ -407,6 +408,8 @@ export async function applyGeneratedDefinition(
       ],
     })
     .where(and(eq(projects.id, project.id), eq(projects.workspaceId, app.workspaceId)))
+  // the generator knows one environment; the app may have several
+  await syncEnvironmentBranches(app)
   return parsed as GeneratedPipeline
 }
 
@@ -439,13 +442,21 @@ export async function latestChanges(
   app: ApplicationRow,
   environment: AppEnvironmentRow,
   limit = 10,
-): Promise<AppChange[]> {
-  if (!app.projectId) return []
+  /** a branch somebody picked to deploy — overrides the environment's own */
+  branchOverride?: string,
+): Promise<{ branch: string | null; items: AppChange[] }> {
+  if (!app.projectId) return { branch: null, items: [] }
   const project = await loadProject(app.workspaceId, app.projectId)
+  // a glob (`release/*`) names no single branch to list — the default stands in
+  const branch =
+    branchOverride ||
+    (/[*?[\]{}]/.test(environment.branchPattern) || !environment.branchPattern
+      ? project.defaultBranch
+      : environment.branchPattern)
 
   const [commits, runs] = await Promise.all([
     driverForProject(project)
-      .then((driver) => driver.listCommits(project.repo, environment.branchPattern, limit))
+      .then((driver) => driver.listCommits(project.repo, branch, limit))
       .catch(() => []),
     db
       .select()
@@ -461,7 +472,7 @@ export async function latestChanges(
     if (sha && !runBySha.has(sha)) runBySha.set(sha, run)
   }
 
-  return commits.map((commit) => {
+  const items = commits.map((commit) => {
     const run = runBySha.get(commit.sha) ?? null
     return {
       sha: commit.sha,
@@ -484,4 +495,5 @@ export async function latestChanges(
       deployed: run?.status === 'ready',
     }
   })
+  return { branch, items }
 }

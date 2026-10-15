@@ -21,7 +21,7 @@ export async function retryPipelineRun(
     throw errors.conflict('run_active', 'Run is still in progress')
   }
   const project = await loadProject(ctx.workspaceId, run.projectId)
-  const retried = await enqueuePipelineRun(project, run.trigger, run.commit as CommitRef | null)
+  const retried = await enqueuePipelineRun(project, run.trigger, run.commit as CommitRef | null, run.environment)
   await writeAudit({
     workspaceId: ctx.workspaceId,
     actorId: ctx.userId,

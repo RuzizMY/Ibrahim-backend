@@ -90,6 +90,7 @@ const serializeRun = (row: PipelineRunRow) => ({
   number: row.number,
   trigger: row.trigger,
   commit: row.commit,
+  environment: row.environment,
   status: row.status,
   jobs: row.jobs,
   startedAt: row.startedAt,

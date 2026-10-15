@@ -15,6 +15,7 @@ import { openStream } from '../realtime/routes.js'
 import { loadRelease } from '../pipelines/releases.js'
 import { hashScript } from './agent.js'
 import { rollbackDeployment } from './rollback.js'
+import { NO_SOURCE, deploymentSources, type DeploymentSource } from './source.js'
 import { deployDrivers } from './drivers.js'
 import {
   createSecretGroupSchema,
@@ -105,13 +106,16 @@ const serializeService = (row: ServiceDeployRow, target?: DeployTargetRow) => ({
   updatedAt: row.updatedAt,
 })
 
-const serializeDeployment = (row: DeploymentRow) => ({
+const serializeDeployment = (row: DeploymentRow, source: DeploymentSource = NO_SOURCE) => ({
   id: row.id,
   serviceId: row.serviceId,
   environment: row.environment,
   releaseId: row.releaseId,
   version: row.version,
   commitSha: row.commitSha,
+  branch: source.branch,
+  commitMessage: source.commitMessage,
+  runNumber: source.runNumber,
   status: row.status,
   strategy: row.strategy,
   triggeredBy: row.triggeredBy,
@@ -587,12 +591,14 @@ export async function deploymentRoutes(app: FastifyInstance): Promise<void> {
       .orderBy(desc(deployments.createdAt), desc(deployments.id))
       .limit(query.limit + 1)
     const page = toPage(rows, query.limit)
-    return { items: page.items.map(serializeDeployment), nextCursor: page.nextCursor }
+    const sources = await deploymentSources(page.items)
+    return { items: page.items.map((d) => serializeDeployment(d, sources.get(d.id))), nextCursor: page.nextCursor }
   })
 
   app.get('/deployments/:id', { preHandler: read }, async (req) => {
     const { id } = req.params as { id: string }
-    return serializeDeployment(await loadDeployment(req.workspaceId!, id))
+    const row = await loadDeployment(req.workspaceId!, id)
+    return serializeDeployment(row, (await deploymentSources([row])).get(row.id))
   })
 
   // SSE live logs (§13.2) — replays the whole buffered log by default

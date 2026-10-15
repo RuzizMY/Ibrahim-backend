@@ -1,4 +1,5 @@
 import type { FastifyInstance, preHandlerHookHandler } from 'fastify'
+import { syncEnvironmentBranches } from './branch-sync.js'
 import { and, desc, eq, ilike, isNull, lt, or, sql } from 'drizzle-orm'
 import { z } from 'zod'
 import { db } from '../../db/index.js'
@@ -137,6 +138,7 @@ import {
   type TrafficRouterConfig,
 } from './schemas.js'
 import type { TemplateInput } from './templates.js'
+import { NO_SOURCE, deploymentSources } from '../deployments/source.js'
 import {
   assertLinksInWorkspace,
   createDefaultEnvironments,
@@ -705,8 +707,9 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
       req.workspaceId!,
       rows.map((d) => d.id),
     )
+    const sources = await deploymentSources(rows)
     return {
-      items: rows.map((d) => ({ ...d, phase: phaseOf(events.get(d.id) ?? []) })),
+      items: rows.map((d) => ({ ...d, ...(sources.get(d.id) ?? NO_SOURCE), phase: phaseOf(events.get(d.id) ?? []) })),
     }
   })
 
@@ -945,6 +948,7 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
       })
       .returning()
     if (!row) throw errors.internal('app environment insert failed')
+    await syncEnvironmentBranches(appRow)
     await audit(req, 'application.environment_create', id, { environmentId: row.id, name: row.name, slot: row.slot })
     return reply.status(201).send(serializeEnvironment(row))
   })
@@ -986,13 +990,16 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
         .returning()
       row = updated ?? existing
     }
+    if (patch.slot !== undefined || patch.branchPattern !== undefined || patch.autoDeploy !== undefined) {
+      await syncEnvironmentBranches(appRow, [{ slot: existing.slot, branchPattern: existing.branchPattern }])
+    }
     await audit(req, 'application.environment_update', id, { environmentId: envId, fields: Object.keys(body) })
     return serializeEnvironment(row)
   })
 
   app.delete('/applications/:id/environments/:envId', { preHandler: write }, async (req, reply) => {
     const { id, envId } = req.params as { id: string; envId: string }
-    await loadApplication(req.workspaceId!, id)
+    const appRow = await loadApplication(req.workspaceId!, id)
     const row = await loadEnvironment(req.workspaceId!, id, envId)
     // env vars are keyed on (serviceId, slot) and shared by every environment on
     // that slot — deleting the last row for a slot would orphan them silently
@@ -1003,6 +1010,7 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
     await db
       .delete(appEnvironments)
       .where(and(eq(appEnvironments.id, envId), eq(appEnvironments.workspaceId, req.workspaceId!)))
+    await syncEnvironmentBranches(appRow, [{ slot: row.slot, branchPattern: row.branchPattern }])
     await audit(req, 'application.environment_delete', id, { environmentId: envId, name: row.name })
     return reply.status(204).send()
   })
@@ -1265,6 +1273,8 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
           requiresApproval: result.environment.requiresApproval,
         })
         .where(eq(appEnvironments.id, environment.id))
+      // after the environment write: the rules carry its autoDeploy
+      await syncEnvironmentBranches(row)
       await audit(req, 'application.template_switch', id, {
         template: body.template,
         environment: environment.slot,
@@ -1280,7 +1290,7 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
     const query = changesQuerySchema.parse(req.query ?? {})
     const row = await loadApplication(req.workspaceId!, id)
     const environment = await resolveEnvironment(req.workspaceId!, row.id, query.environmentId)
-    return { items: await latestChanges(row, environment, query.limit) }
+    return await latestChanges(row, environment, query.limit, query.branch)
   })
 
   // ---- A7 approvals -------------------------------------------------------------------------

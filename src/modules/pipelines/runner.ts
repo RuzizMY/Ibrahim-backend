@@ -538,7 +538,10 @@ async function executeRun(data: QueuePayloads['pipeline-jobs']): Promise<void> {
       signature,
       isCanceled,
       ensureRelease: () => ensureRelease(),
+      target: deployTargetFor(def, run.environment, (project.branchRules as BranchRule[] | null) ?? [], commit.branch),
+      deployedEnvironments: new Set(),
     }
+    if (ctx.target) logger.write('', '', 'system', `deploy target: ${ctx.target.environment} (chosen for this run)`)
 
     // DAG execution (§12.3): launch every job whose needs all succeeded; jobs
     // with a failed/skipped dependency are skipped. Independent jobs run in
@@ -600,11 +603,18 @@ async function executeRun(data: QueuePayloads['pipeline-jobs']): Promise<void> {
     await finish('ready', null)
 
     // §13.2 autoDeploy branch rule: run success on a matching branch triggers a
-    // deployment even without an explicit deploy step (plan 10 task 3)
+    // deployment even without an explicit deploy step (plan 10 task 3).
+    // Not when a deploy step already shipped there (one release, not two), and
+    // not to a different environment than the run was asked for — "deploy main
+    // to staging" must not also ship main to production.
     if (deployHandler && commit.branch) {
       const rules = (project.branchRules as BranchRule[] | null) ?? []
       const rule = rules.find((r) => r.autoDeploy && matchesPattern(r.pattern, commit!.branch!))
-      if (rule) {
+      if (
+        rule &&
+        !ctx.deployedEnvironments.has(rule.environment) &&
+        (!run.environment || run.environment === rule.environment)
+      ) {
         logger.write('', '', 'system', `auto-deploy → ${rule.environment} (branch rule ${rule.pattern})`)
         await deployHandler({
           workspaceId: project.workspaceId,
@@ -676,6 +686,61 @@ interface JobContext {
   isCanceled: () => Promise<boolean>
   /** PLAN_11 §22 — create-or-return this run's release (a deploy step needs one) */
   ensureRelease: () => Promise<ReleaseRow | null>
+  /** the environment this run was asked to deploy to (`run.environment`) — see `deployTargetFor` */
+  target: DeployTarget | null
+  /** environments a deploy step already shipped to in this run */
+  deployedEnvironments: Set<string>
+}
+
+/**
+ * A manual deploy names ONE environment. A generated pipeline's deploy step
+ * names the environment it was provisioned for, so without this "Deploy" on the
+ * staging row built the branch and shipped it to production.
+ *
+ * `ownStep`: some deploy step already resolves to the target (the enterprise
+ * template's staging job) — those run and every other deploy step is skipped,
+ * so asking for staging never also releases to production. Otherwise the first
+ * deploy step is redirected to the target and later ones are skipped: a target
+ * is deployed once per run, never twice.
+ */
+interface DeployTarget {
+  environment: string
+  ownStep: boolean
+  deployed: boolean
+}
+
+function stepEnvironment(stepDef: PipelineStep, rules: BranchRule[], branch: string | null): string {
+  const w = (stepDef.with ?? {}) as Record<string, unknown>
+  const matched = branch ? rules.find((rule) => matchesPattern(rule.pattern, branch)) : undefined
+  return typeof w.environment === 'string' ? w.environment : (matched?.environment ?? 'production')
+}
+
+export function deployTargetFor(
+  def: PipelineDef,
+  environment: string | null,
+  rules: BranchRule[],
+  branch: string | null,
+): DeployTarget | null {
+  if (!environment) return null
+  const ownStep = def.jobs.some((job) =>
+    job.steps.some((step) => step.uses === 'deploy' && stepEnvironment(step, rules, branch) === environment),
+  )
+  return { environment, ownStep, deployed: false }
+}
+
+/** Where this deploy step ships, or null when the run's target says to skip it. */
+export function resolveDeployEnvironment(
+  stepDef: PipelineStep,
+  rules: BranchRule[],
+  branch: string | null,
+  target: DeployTarget | null,
+): string | null {
+  const own = stepEnvironment(stepDef, rules, branch)
+  if (!target) return own
+  if (target.ownStep) return own === target.environment ? own : null
+  if (target.deployed) return null
+  target.deployed = true
+  return target.environment
 }
 
 /**
@@ -1533,10 +1598,13 @@ async function runStep(
     }
 
     case 'deploy': {
-      const w = (stepDef.with ?? {}) as Record<string, unknown>
       const rules = (ctx.project.branchRules as BranchRule[] | null) ?? []
-      const matched = ctx.branch ? rules.find((rule) => matchesPattern(rule.pattern, ctx.branch!)) : undefined
-      const environment = typeof w.environment === 'string' ? w.environment : (matched?.environment ?? 'production')
+      const environment = resolveDeployEnvironment(stepDef, rules, ctx.branch, ctx.target)
+      if (environment === null) {
+        logger.write(jobDef.id, stepId, 'system', `skipped: this run deploys to ${ctx.target!.environment} only`)
+        state.exitCode = 0
+        return true
+      }
       if (!deployHandler) {
         // plan 10 owns deployment — until it registers, the step records intent only
         logger.write(jobDef.id, stepId, 'system', `deploy → ${environment}: deployment manager not available (plan 10)`)
@@ -1563,6 +1631,7 @@ async function runStep(
         releaseId: release?.id ?? null,
         imageRef: release?.imageRef ?? ctx.images.ref,
       })
+      ctx.deployedEnvironments.add(environment)
       state.exitCode = 0
       return true
     }

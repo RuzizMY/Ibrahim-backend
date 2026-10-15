@@ -28,8 +28,9 @@ export async function enqueuePipelineRun(
   project: ProjectRow,
   trigger: PipelineTrigger,
   commit: CommitRef | null,
+  environment: string | null = null,
 ): Promise<PipelineRunRow> {
-  const run = await createRun(project, trigger, commit)
+  const run = await createRun(project, trigger, commit, environment)
   await getQueue('pipeline-jobs').add('pipeline-run', {
     meta: { workspaceId: project.workspaceId, enqueuedAt: new Date().toISOString() },
     runId: run.id,

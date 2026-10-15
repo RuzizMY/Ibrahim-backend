@@ -114,6 +114,8 @@ export const pipelineRuns = dbSchema.table(
     trigger: pipelineRunTriggerEnum('trigger').notNull(),
     /** { sha, shortSha, message, author, authorAvatar, branch } — null until resolved */
     commit: jsonb('commit'),
+    /** environment slot a manual deploy named — overrides the deploy step's own; null = definition + branch rules decide */
+    environment: text('environment'),
     status: pipelineRunStatusEnum('status').notNull().default('queued'),
     /** [{ id, name, status, startedAt, finishedAt, steps: [{ name, status, exitCode?, ... }] }] */
     jobs: jsonb('jobs').notNull().default([]),

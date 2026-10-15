@@ -2,6 +2,7 @@ import { createHmac, timingSafeEqual } from 'node:crypto'
 import type { FastifyInstance, FastifyRequest } from 'fastify'
 import { and, desc, eq, inArray, sql } from 'drizzle-orm'
 import { db } from '../../db/index.js'
+import { applications } from '../../db/schema/applications.js'
 import { gitConnections, pipelineRuns, projects } from '../../db/schema/pipelines.js'
 import { errors } from '../../lib/errors.js'
 import { matchesPattern, type BranchRule } from './schemas.js'
@@ -249,16 +250,37 @@ export async function gitWebhookRoutes(app: FastifyInstance): Promise<void> {
 
       // §12.2: push events must match a branch rule (when any are configured)
       const rules = (project.branchRules as BranchRule[] | null) ?? []
-      if (event.trigger === 'push' && rules.length > 0 && !rules.some((r) => matchesPattern(r.pattern, event.ref))) {
+      const matched = event.trigger === 'push' ? rules.find((r) => matchesPattern(r.pattern, event.ref)) : undefined
+      if (event.trigger === 'push' && rules.length > 0 && !matched) {
         return reply.status(202).send({ ignored: true, reason: `no branch rule matches ${event.ref}` })
+      }
+      // An application's rules are its environments, and "Deploy automatically
+      // on push" off means a push does nothing there — deploying it is a button.
+      // A bare project keeps the shipped meaning (autoDeploy only gates the
+      // post-run deploy; schema default false), so its pushes are unchanged.
+      if (matched && !matched.autoDeploy && (await backsAnApplication(project))) {
+        return reply
+          .status(202)
+          .send({ ignored: true, reason: `automatic deploys are off for ${matched.environment} (${event.ref})` })
       }
 
       if (event.trigger === 'pr' && project.autoCancelSuperseded) {
         await cancelSuperseded(app, project, event.ref)
       }
 
-      const run = await enqueuePipelineRun(project, event.trigger, event.commit)
+      // the matched rule says where this branch deploys — a push to `staging`
+      // must not ride a generated deploy step that names production
+      const run = await enqueuePipelineRun(project, event.trigger, event.commit, matched?.environment ?? null)
       return reply.status(202).send({ runId: run.id, number: run.number, status: run.status })
     },
   )
+}
+
+async function backsAnApplication(project: ProjectRow): Promise<boolean> {
+  const [row] = await db
+    .select({ id: applications.id })
+    .from(applications)
+    .where(and(eq(applications.projectId, project.id), eq(applications.workspaceId, project.workspaceId)))
+    .limit(1)
+  return !!row
 }

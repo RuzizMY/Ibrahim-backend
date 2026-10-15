@@ -508,8 +508,16 @@ async function runStrategy(
       return runExternalRouterCanary(ctx, logger, finish, router, hc)
     }
 
-    if (ctx.service.strategy === 'canary') {
-      const canary = (ctx.service.canary as CanaryConfig | null) ?? { steps: [{ weightPct: 100, holdMinutes: 0 }] }
+    // A gradual rollout chosen on the environment rides the shipped canary loop:
+    // the k8s driver's setTrafficWeight is already the weighted-ingress write.
+    // The environment's preset decides the steps; the service's own analysis
+    // (if any) still judges each one.
+    const ingressGradual = router?.type === 'kubernetes_ingress' && router.strategy === 'gradual'
+    if (ingressGradual || ctx.service.strategy === 'canary') {
+      const serviceCanary = ctx.service.canary as CanaryConfig | null
+      const canary: CanaryConfig = ingressGradual
+        ? { ...serviceCanary, steps: routerCanarySteps(router!) }
+        : serviceCanary ?? { steps: [{ weightPct: 100, holdMinutes: 0 }] }
       const analysis = canary.analysis ?? null
       const deployStartedAt = new Date()
       for (const [index, step] of canary.steps.entries()) {

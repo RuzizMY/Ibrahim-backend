@@ -163,6 +163,7 @@ export async function createRun(
   project: ProjectRow,
   trigger: 'push' | 'pr' | 'tag' | 'manual' | 'schedule',
   commit: CommitRef | null,
+  environment: string | null = null,
 ): Promise<PipelineRunRow> {
   const [bumped] = await db
     .update(projects)
@@ -178,6 +179,7 @@ export async function createRun(
       number: bumped.number,
       trigger,
       commit,
+      environment,
       status: 'queued',
     })
     .returning()
