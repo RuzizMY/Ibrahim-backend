@@ -60,6 +60,18 @@ describe('reading next.config', () => {
     expect(readsStandalone(`/* output: 'standalone' */ const c = {}`)).toBe(false)
     expect(readsStandalone(`const c = { output: process.env.STANDALONE ? 'standalone' : undefined }`)).toBe(false)
     expect(readsStandalone(`const c = { output: 'export' }`)).toBe(false)
+    // the shape a Sentry-wrapped config takes, with the setting explained in a comment above it
+    const sentry = [
+      'const nextConfig: NextConfig = {',
+      '  // Self-contained .next/standalone build (server.js + traced node_modules) so',
+      "  // scripts/deploy-web.sh can build locally and ship it without npm on EC2.",
+      "  output: 'standalone',",
+      "  allowedDevOrigins: ['192.168.1.14'],",
+      "  async headers() { return [{ source: '/((?!widget/form).*)', headers: [] }] },",
+      '}',
+      'export default withSentryConfig(nextConfig, { tunnelRoute: "/monitoring" })',
+    ].join('\n')
+    expect(readsStandalone(sentry)).toBe(true)
     // a URL's `//` is not a comment
     expect(readsStandalone(`const c = { assetPrefix: 'https://cdn.example.com', output: 'standalone' }`)).toBe(true)
   })

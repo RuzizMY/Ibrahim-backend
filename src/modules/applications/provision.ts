@@ -17,7 +17,7 @@ import { enqueuePipelineRun } from '../pipelines/scheduling.js'
 import { staticAssetBaseUrl } from '../pipelines/staticassets.js'
 import type { CommitRef } from '../pipelines/service.js'
 import { credentialsFor, ensurePullSecret, imageBaseForWorkspace, registryConfiguredFor } from './registry.js'
-import { nextStandaloneOf } from './nextjs.js'
+import { NEXT_CONFIG_FILES, nextStandaloneOf, readsStandalone } from './nextjs.js'
 import {
   generatePipeline,
   PIPELINE_TEMPLATES,
@@ -287,6 +287,7 @@ export async function provisionApplication(
   environment: AppEnvironmentRow,
   actorId: string | null,
 ): Promise<ProvisionResult> {
+  app = await backfillNextStandalone(app)
   const cfg = (app.config ?? {}) as AppConfig
   const runtime = runtimeOf(cfg)
   // PLAN_13 S0 — a registry is only in the path when an IMAGE is what ships. A
@@ -610,6 +611,32 @@ async function repairGeneratedDockerfile(app: ApplicationRow, cfg: AppConfig): P
     .update(projects)
     .set({ pipelineSource: { ...source, definition: { ...source.definition, jobs } } })
     .where(eq(projects.id, project.id))
+}
+
+/**
+ * nextjs.ts — an application detected before `nextStandalone` existed has no
+ * answer stored, which reads as "not standalone", so none of the standalone
+ * handling would ever reach it without somebody pressing re-detect. The
+ * question is one file read, so it is asked here, once: the answer (true OR
+ * false) is written back and the next provision skips this. A read that fails
+ * stores nothing and is asked again on the next deploy.
+ */
+async function backfillNextStandalone(app: ApplicationRow): Promise<ApplicationRow> {
+  const detected = (app.detected ?? {}) as AppDetected & { nextStandalone?: unknown }
+  if (detected.framework !== 'nextjs' || typeof detected.nextStandalone === 'boolean' || !app.projectId) return app
+  try {
+    const project = await loadProject(app.workspaceId, app.projectId)
+    const driver = await driverForProject(project)
+    const root = ((app.config ?? {}) as AppConfig).rootDir?.replace(/^\/+|\/+$/g, '') ?? ''
+    const texts = await Promise.all(
+      NEXT_CONFIG_FILES.map((file) => driver.fetchFile(project.repo, project.defaultBranch, root ? `${root}/${file}` : file)),
+    )
+    const next = { ...detected, nextStandalone: texts.some((text) => readsStandalone(text)) }
+    await db.update(applications).set({ detected: next }).where(eq(applications.id, app.id))
+    return { ...app, detected: next }
+  } catch {
+    return app
+  }
 }
 
 /**
