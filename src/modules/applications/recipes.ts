@@ -1,3 +1,4 @@
+import { STANDALONE_ENTRY } from './nextjs.js'
 import { isPythonStart, pythonVersionOf } from './python.js'
 import type { AppConfig } from './schemas.js'
 
@@ -104,6 +105,12 @@ export interface RecipeInput {
   cfg: AppConfig
   /** where releases are unpacked; one directory per app, one subdirectory per version */
   installDir?: string
+  /**
+   * The release is a Next standalone server (nextjs.ts → `nextStandaloneOf`):
+   * it carries its own traced `node_modules`, so nothing is installed on the
+   * host, and it starts through the entry point the build wrote.
+   */
+  nextStandalone?: boolean
 }
 
 const dirLine = (input: RecipeInput): string =>
@@ -113,6 +120,11 @@ const dirLine = (input: RecipeInput): string =>
 const shq = (value: string): string => `'${value.replace(/'/g, `'\\''`)}'`
 
 const startOf = (cfg: AppConfig): string => (cfg.startCommand ?? 'npm start').trim()
+
+/** What a Node recipe starts, and what it installs first — a standalone release brings its own. */
+const nodeStartOf = (input: RecipeInput): string => (input.nextStandalone ? `node ${STANDALONE_ENTRY}` : startOf(input.cfg))
+const nodeInstallOf = (input: RecipeInput): string | null | undefined =>
+  input.nextStandalone ? null : input.cfg.installCommand
 
 /** `current` is the symlink a supervisor points at, so a rollback is a relink. */
 const LINK_CURRENT = ['ln -sfn "$release" "$dir/current.new"', 'mv -Tf "$dir/current.new" "$dir/current"'].join('\n')
@@ -124,13 +136,14 @@ function pm2Script(input: RecipeInput): string {
     FETCH_RELEASE,
     LINK_CURRENT,
     'cd "$dir/current"',
-    ...(cfg.installCommand ? [`${cfg.installCommand}`] : []),
+    ...(nodeInstallOf(input) ? [`${nodeInstallOf(input)}`] : []),
     // startOrReload is the whole point: reload keeps the old workers serving
     // until the new ones are up, which is the closest a bare process gets to the
     // zero-downtime the container path gets from the orchestrator.
     `pm2 delete ${shq(slug)} >/dev/null 2>&1 || true`,
     // --update-env so the identity block the driver exported reaches the process
-    `PORT="${cfg.port ?? 3000}" pm2 start ${shq(startOf(cfg))} --name ${shq(slug)} --update-env`,
+    // a standalone entry is a file pm2 runs with node itself
+    `PORT="${cfg.port ?? 3000}" pm2 start ${shq(input.nextStandalone ? STANDALONE_ENTRY : startOf(cfg))} --name ${shq(slug)} --update-env`,
     'pm2 save',
   ].join('\n')
 }
@@ -139,12 +152,15 @@ function pm2Script(input: RecipeInput): string {
 interface UnitExtras {
   preflight?: string[]
   start?: string
+  /** what runs in the release before the unit starts; the config's install command unless said otherwise */
+  install?: string | null
   port?: number
   environment?: string[]
 }
 
-function systemdScript(input: RecipeInput, extras: UnitExtras = {}): string {
+function systemdScript(input: RecipeInput, overrides: UnitExtras = {}): string {
   const { slug, cfg } = input
+  const extras: UnitExtras = { install: nodeInstallOf(input), ...overrides }
   const unit = `/etc/systemd/system/${slug}.service`
   const identity = IDENTITY_KEYS.map((k) => `Environment=${k}=\${${k}:-}`).join('\n')
   const port = cfg.port ?? extras.port ?? 3000
@@ -153,7 +169,7 @@ function systemdScript(input: RecipeInput, extras: UnitExtras = {}): string {
     ...(extras.preflight ?? []),
     FETCH_RELEASE,
     LINK_CURRENT,
-    ...(cfg.installCommand ? [`cd "$dir/current" && ${cfg.installCommand}`] : []),
+    ...(extras.install ? [`cd "$dir/current" && ${extras.install}`] : []),
     // written every deploy so a changed start command or port actually takes
     // effect; a unit edited by hand on the box is overwritten on purpose
     `sudo tee ${unit} >/dev/null <<UNIT`,
@@ -163,7 +179,7 @@ function systemdScript(input: RecipeInput, extras: UnitExtras = {}): string {
     ``,
     `[Service]`,
     `WorkingDirectory=$dir/current`,
-    `ExecStart=/bin/sh -lc ${shq(extras.start ?? startOf(cfg))}`,
+    `ExecStart=/bin/sh -lc ${shq(extras.start ?? nodeStartOf(input))}`,
     `Restart=always`,
     `Environment=PORT=${port}`,
     ...(extras.environment ?? []).map((pair) => `Environment=${pair.replace('{port}', String(port))}`),
@@ -226,11 +242,11 @@ function plainScript(input: RecipeInput): string {
     FETCH_RELEASE,
     LINK_CURRENT,
     'cd "$dir/current"',
-    ...(cfg.installCommand ? [`${cfg.installCommand}`] : []),
+    ...(nodeInstallOf(input) ? [`${nodeInstallOf(input)}`] : []),
     // stop the previous one before starting the next: two processes on one port
     // is a deploy that "succeeded" and serves the old code
     'if [ -f "$dir/app.pid" ]; then kill "$(cat "$dir/app.pid")" 2>/dev/null || true; sleep 2; fi',
-    `PORT="${cfg.port ?? 3000}" setsid /bin/sh -lc ${shq(startOf(cfg))} >> "$dir/app.log" 2>&1 &`,
+    `PORT="${cfg.port ?? 3000}" setsid /bin/sh -lc ${shq(nodeStartOf(input))} >> "$dir/app.log" 2>&1 &`,
     'echo $! > "$dir/app.pid"',
   ].join('\n')
 }

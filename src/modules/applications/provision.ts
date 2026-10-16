@@ -17,7 +17,15 @@ import { enqueuePipelineRun } from '../pipelines/scheduling.js'
 import { staticAssetBaseUrl } from '../pipelines/staticassets.js'
 import type { CommitRef } from '../pipelines/service.js'
 import { credentialsFor, ensurePullSecret, imageBaseForWorkspace, registryConfiguredFor } from './registry.js'
-import { generatePipeline, PIPELINE_TEMPLATES, repairNodeBaseImage, type PipelineTemplate } from './templates.js'
+import { nextStandaloneOf } from './nextjs.js'
+import {
+  generatePipeline,
+  PIPELINE_TEMPLATES,
+  repairNextStandalone,
+  repairNodeBaseImage,
+  type PipelineStepDef,
+  type PipelineTemplate,
+} from './templates.js'
 import type { AppConfig, AppDetected } from './schemas.js'
 import type { ApplicationRow, AppEnvironmentRow } from './service.js'
 import { emitAppEvent } from './timeline.js'
@@ -137,7 +145,16 @@ export function deployConfigFor(
       // starting point they did not ask for is a script they must read before
       // they can delete it. An empty one fails the deploy with the driver's own
       // "requires { deployScript }", which is the honest message.
-      deployScript: recipe === 'custom' ? stored : stored || scriptDeployScript(recipe, { slug: app.slug, cfg, installDir: cfg.installDir ?? undefined }),
+      deployScript:
+        recipe === 'custom'
+          ? stored
+          : stored ||
+            scriptDeployScript(recipe, {
+              slug: app.slug,
+              cfg,
+              installDir: cfg.installDir ?? undefined,
+              nextStandalone: nextStandaloneOf(app.detected as AppDetected | null, cfg),
+            }),
     }
   }
   if (runtime === 'static') {
@@ -414,7 +431,7 @@ export async function provisionApplication(
   // keeps pushing to the old path and the cluster keeps pulling from it.
   if (needsRegistry && hasRegistry) await reconcileImageBase(app, serviceId!, imageBase)
   await reconcilePort(app, serviceId!, cfg)
-  await repairGeneratedDockerfile(app)
+  await repairGeneratedDockerfile(app, cfg)
 
   // ---- pipeline definition + webhook
   if (app.projectId) {
@@ -494,7 +511,7 @@ async function reconcileImageBase(app: ApplicationRow, serviceId: string, imageB
   }
   if (source.type !== 'visual' || !Array.isArray(source.definition?.jobs)) return
   let changed = false
-  const jobs = source.definition.jobs.map((job) => ({
+  let jobs = source.definition.jobs.map((job) => ({
     ...job,
     steps: (job.steps ?? []).map((step) => {
       if ((step.uses !== 'docker-build' && step.uses !== 'docker-push') || !ours(step.with?.tags)) return step
@@ -561,16 +578,16 @@ async function reconcilePrebuiltImage(
  * build with "invalid reference format". The definition is written once, so
  * fixing the generator alone would leave those applications broken forever.
  */
-async function repairGeneratedDockerfile(app: ApplicationRow): Promise<void> {
+async function repairGeneratedDockerfile(app: ApplicationRow, cfg: AppConfig): Promise<void> {
   if (!app.projectId) return
   const project = await loadProject(app.workspaceId, app.projectId)
   const source = project.pipelineSource as {
     type: string
-    definition?: { jobs?: { steps?: { run?: string }[] }[] }
+    definition?: { jobs?: { steps?: PipelineStepDef[] }[] }
   }
   if (source.type !== 'visual' || !Array.isArray(source.definition?.jobs)) return
   let changed = false
-  const jobs = source.definition.jobs.map((job) => ({
+  let jobs = source.definition.jobs.map((job) => ({
     ...job,
     steps: (job.steps ?? []).map((step) => {
       if (typeof step.run !== 'string') return step
@@ -580,6 +597,14 @@ async function repairGeneratedDockerfile(app: ApplicationRow): Promise<void> {
       return { ...step, run }
     }),
   }))
+  // after the base-image repair, so the Dockerfile it reads already has a plain major
+  const standalone = nextStandaloneOf(app.detected as AppDetected | null, cfg)
+    ? repairNextStandalone(jobs, { rootDir: cfg.rootDir ?? '', runtime: runtimeOf(cfg) })
+    : null
+  if (standalone) {
+    jobs = standalone
+    changed = true
+  }
   if (!changed) return
   await db
     .update(projects)
@@ -656,6 +681,7 @@ async function reconcileRuntimeConfig(
           slug: app.slug,
           cfg,
           installDir: cfg.installDir ?? undefined,
+          nextStandalone: nextStandaloneOf(app.detected as AppDetected | null, cfg),
         })
       : have === 'static'
         ? staticDeployScript({ slug: app.slug, cfg, installDir: cfg.installDir ?? undefined, webRoot: cfg.webRoot ?? undefined })

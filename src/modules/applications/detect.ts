@@ -12,6 +12,7 @@ import {
   manifestMatches,
   type StackRule,
 } from './detect.rules.js'
+import { NEXT_CONFIG_FILES, readsStandalone } from './nextjs.js'
 import { JAVA_BUILD_TOOLS, javaFamilyOf, javaToolOf, type JavaBuildOption, type JavaBuildTool } from './java.js'
 import {
   PYTHON_ENTRY_FILES,
@@ -60,6 +61,11 @@ export interface Detection {
    */
   dockerContext: string
   nodeVersion: string | null
+  /**
+   * Next.js only: `next.config.*` sets `output: 'standalone'`, so the build
+   * job assembles the standalone server and that is what runs (see nextjs.ts).
+   */
+  nextStandalone: boolean
   /** the JDK major the build declares (`17`, `21`), for a java stack */
   javaVersion: string | null
   /** the build tool the detected commands use, for a java stack */
@@ -560,6 +566,13 @@ export async function detectRepo(
     rootPkg?.engines?.node ??
     null
 
+  // the config is probed only when the stack was ambiguous; a `next`
+  // dependency alone settles the stack and leaves it unread
+  if (primary?.rule.id === 'nextjs') await fetchAll(driver, repo, ref, rootDir, NEXT_CONFIG_FILES, files)
+  const standaloneConfig =
+    primary?.rule.id === 'nextjs' ? (NEXT_CONFIG_FILES.find((f) => readsStandalone(files.get(f))) ?? null) : null
+  const nextStandalone = standaloneConfig !== null
+
   let javaVersion: string | null = null
   if (primary?.rule.language === 'java') {
     // a module usually inherits its version from the parent pom
@@ -615,6 +628,7 @@ export async function detectRepo(
   if (pythonStart) evidence.push(pythonStart.evidence)
   if (python) evidence.push(...PYTHON_LOCK_FILES.filter((f) => has(files, f)))
   if (dockerfileName) evidence.push(dockerfileName)
+  if (standaloneConfig) evidence.push(`${standaloneConfig} → output: 'standalone'`)
   // only when the detected start command RUNS that script — a rule that starts
   // the app some other way never reads the flag
   const pinnedPort =
@@ -655,6 +669,7 @@ export async function detectRepo(
     dockerfilePath,
     dockerContext,
     nodeVersion,
+    nextStandalone,
     javaVersion,
     javaBuildTool: primary?.rule.language === 'java' ? javaToolOf(primary.rule.id) : null,
     javaBuildOptions,

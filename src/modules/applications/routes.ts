@@ -31,6 +31,7 @@ import {
   testRegistry,
 } from './registry.js'
 import { detectRepo } from './detect.js'
+import { nextStandaloneOf } from './nextjs.js'
 import { proposePipeline, recommendTemplate } from './generate.js'
 import {
   addDomain,
@@ -332,7 +333,12 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
     const body = runtimeScriptSchema.parse(req.body ?? {})
     const cfg = body.config
     const runtime = runtimeOf(cfg)
-    const input = { slug: body.slug, cfg, installDir: cfg.installDir ?? undefined }
+    const input = {
+      slug: body.slug,
+      cfg,
+      installDir: cfg.installDir ?? undefined,
+      nextStandalone: nextStandaloneOf(body.detected, cfg),
+    }
     if (runtime === 'static') return { script: staticDeployScript({ ...input, webRoot: cfg.webRoot ?? undefined }) }
     // `recipe` is the one this config MEANS — named, or the default its start
     // command implies — so a screen can show the choice without re-deriving it

@@ -1,6 +1,7 @@
-import { and, desc, eq, sql } from 'drizzle-orm'
+import { and, desc, eq, inArray, sql } from 'drizzle-orm'
 import { db } from '../../db/index.js'
 import { deployments, envVars } from '../../db/schema/deployments.js'
+import { pipelineRuns } from '../../db/schema/pipelines.js'
 import { errors } from '../../lib/errors.js'
 import { vault } from '../../lib/vault.js'
 import type { AppEnvSlot } from './schemas.js'
@@ -224,13 +225,38 @@ export async function pendingRestart(
     .orderBy(desc(deployments.createdAt))
     .limit(1)
 
+  // An application with a repository deploys through a build: the Deploy
+  // button queues a pipeline run, and the `deployments` row only appears once
+  // the run reaches its deploy step. A run named for this environment that is
+  // queued, building or finished counts as the deploy — otherwise the banner
+  // keeps offering "Deploy now" for the whole build, as if the click did
+  // nothing. A run that errored or was canceled does not count: the change is
+  // still not running.
+  const [latestRun] = app.projectId
+    ? await db
+        .select({ createdAt: pipelineRuns.createdAt })
+        .from(pipelineRuns)
+        .where(
+          and(
+            eq(pipelineRuns.projectId, app.projectId),
+            eq(pipelineRuns.workspaceId, app.workspaceId),
+            eq(pipelineRuns.environment, slot),
+            inArray(pipelineRuns.status, ['queued', 'building', 'ready']),
+          ),
+        )
+        .orderBy(desc(pipelineRuns.createdAt))
+        .limit(1)
+    : []
+
   const [latestChange] = await db
     .select({ updatedAt: sql<string | null>`max(${envVars.updatedAt})` })
     .from(envVars)
     .where(and(eq(envVars.serviceId, serviceId), eq(envVars.environment, slot)))
 
   const changedAt = latestChange?.updatedAt ?? null
-  const deployedAt = latestDeploy?.createdAt ?? null
+  const deployedAt = [latestDeploy?.createdAt, latestRun?.createdAt]
+    .filter((at): at is string => !!at)
+    .reduce<string | null>((a, b) => (a && new Date(a) > new Date(b) ? a : b), null)
   // never deployed → nothing is "pending a restart", it is pending a deploy
   const isPending = Boolean(changedAt && deployedAt && new Date(changedAt) > new Date(deployedAt))
   return { pendingRestart: isPending, changedAt, deployedAt }

@@ -32,6 +32,7 @@ export const detectedSchema = z
     rootDir: z.string().optional(),
     dockerfilePath: z.string().nullable().optional(),
     nodeVersion: z.string().nullable().optional(),
+    nextStandalone: z.boolean().optional(),
     javaVersion: z.string().nullable().optional(),
     pythonVersion: z.string().nullable().optional(),
     healthPath: z.string().nullable().optional(),
@@ -595,4 +596,6 @@ export const runtimeScriptSchema = z.object({
     .max(120)
     .regex(/^[a-z0-9][a-z0-9-]*$/, 'slug must be lowercase alphanumeric with dashes'),
   config: appConfigSchema,
+  /** what detection found, when the caller has it — Next standalone changes the script */
+  detected: detectedSchema.optional(),
 })

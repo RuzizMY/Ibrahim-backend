@@ -2,6 +2,13 @@ import { errors } from '../../lib/errors.js'
 import type { AppConfig, AppDetected } from './schemas.js'
 import type { AppRuntime } from './recipes.js'
 import { javaRuntimeImage } from './java.js'
+import {
+  STANDALONE_DIR,
+  STANDALONE_ENTRY,
+  STANDALONE_STEP_NAME,
+  nextStandaloneOf,
+  standaloneStepRun,
+} from './nextjs.js'
 import { pythonMinor } from './python.js'
 
 /**
@@ -194,6 +201,67 @@ export function repairNodeBaseImage(run: string): string {
 }
 
 /**
+ * nextjs.ts — a pipeline generated before standalone was understood builds a
+ * Next app with `output: 'standalone'` and then runs `npm start` over the whole
+ * checkout. The definition is written once, so the generator alone would leave
+ * every such application on that path; this rewrites the parts WE wrote:
+ *
+ *  - the generated Node Dockerfile, only while its CMD is still a default start
+ *    (`npm start`, `next start …`) — a hand-written CMD is somebody's server;
+ *  - a host-run release's `upload-artifact`, which ships the folder instead of
+ *    the checkout;
+ *
+ * and puts the step that assembles the folder in front of either. A job that
+ * already has that step is left alone, so this runs once. Returns null when
+ * nothing changed.
+ */
+export function repairNextStandalone<J extends { steps?: PipelineStepDef[] }>(
+  jobs: J[],
+  opts: { rootDir: string; runtime: AppRuntime },
+): J[] | null {
+  let changed = false
+  const out = jobs.map((job) => {
+    const steps = job.steps ?? []
+    if (steps.some((step) => step.name === STANDALONE_STEP_NAME)) return job
+    const index = steps.findIndex((step) =>
+      opts.runtime === 'script'
+        ? step.uses === 'upload-artifact' && step.with?.name === 'release'
+        : typeof step.run === 'string' && standaloneDockerfileFor(step.run) !== null,
+    )
+    if (index < 0) return job
+    const target = steps[index]!
+    const rewritten: PipelineStepDef =
+      opts.runtime === 'script'
+        ? { ...target, with: { ...target.with, path: `/workspace/${STANDALONE_DIR}` } }
+        : { ...target, run: standaloneDockerfileFor(target.run!)! }
+    changed = true
+    return {
+      ...job,
+      steps: [
+        ...steps.slice(0, index),
+        { name: STANDALONE_STEP_NAME, run: standaloneStepRun(opts.rootDir, { forImage: opts.runtime !== 'script' }) },
+        rewritten,
+        ...steps.slice(index + 1),
+      ],
+    }
+  })
+  return changed ? out : null
+}
+
+/** The standalone version of a generated Node Dockerfile step, or null when it is not one. */
+function standaloneDockerfileFor(run: string): string | null {
+  const body = /<<'IBRAHIM_EOF'\n([\s\S]*?)\nIBRAHIM_EOF/.exec(run)?.[1]
+  if (!body) return null
+  const from = /^FROM node:(\d+)-slim$/m.exec(body)
+  const cmd = /^CMD (.+)$/m.exec(body)?.[1]
+  if (!from || !cmd || !/^COPY \. \.$/m.test(body)) return null
+  if (!nextStandaloneOf({ framework: 'nextjs', nextStandalone: true }, { startCommand: cmd })) return null
+  const port = Number(/^EXPOSE (\d+)$/m.exec(body)?.[1]) || 3000
+  const next = generateDockerfile('node', { port }, from[1], '', { nextStandalone: true })
+  return run.replace(body, () => next)
+}
+
+/**
  * docs/NATIVE_RUNTIME_GUARDRAILS.md — `node_modules` arrives from the build job
  * (`node:<n>-bookworm`) and is copied into `node:<n>-slim`, so anything native in
  * it was built for an image this one is not. Two steps, both inside the FINAL
@@ -335,6 +403,7 @@ export function generateDockerfile(
   cfg: AppConfig,
   version?: string | null,
   rootDir = '',
+  opts: { nextStandalone?: boolean } = {},
 ): string {
   const java = language === 'java'
   const python = language === 'python'
@@ -394,6 +463,19 @@ export function generateDockerfile(
       return ['FROM nginx:alpine', `COPY ${sub || '.'} /usr/share/nginx/html`, 'EXPOSE 80'].join('\n')
     default: {
       const major = nodeMajor(version)
+      // nextjs.ts — the build job already assembled the server, its traced
+      // dependencies and its assets into one folder; that folder is the image
+      if (opts.nextStandalone) {
+        return [
+          `FROM node:${major}-slim`,
+          'WORKDIR /app',
+          `COPY ${STANDALONE_DIR} ./`,
+          `ENV NODE_ENV=production PORT=${port}`,
+          NATIVE_GUARD,
+          `EXPOSE ${port}`,
+          `CMD ["node", "${STANDALONE_ENTRY}"]`,
+        ].join('\n')
+      }
       return [`FROM node:${major}-slim`, 'WORKDIR /app', ...copy, NATIVE_GUARD, `EXPOSE ${port}`, `CMD ${start}`].join(
         '\n',
       )
@@ -531,8 +613,14 @@ const STATIC_OUTPUT_DIRS: Record<string, string> = {
   angular: 'dist',
 }
 
+const standaloneFor = (input: TemplateInput): boolean =>
+  Boolean(input.config.buildCommand) && nextStandaloneOf(input.detected, input.config)
+
 function artifactPathFor(input: TemplateInput): string {
   const root = input.rootDir ? `/workspace/${input.rootDir.replace(/^\/+|\/+$/g, '')}` : '/workspace'
+  // a host-run standalone server needs its folder and nothing else — no
+  // checkout, no `npm install` on the box
+  if (input.runtime === 'script' && standaloneFor(input)) return `/workspace/${STANDALONE_DIR}`
   if ((input.runtime ?? 'container') !== 'static') return root
   const dir =
     input.config.outputDir?.trim() || STATIC_OUTPUT_DIRS[input.detected.framework ?? ''] || 'dist'
@@ -575,6 +663,11 @@ function buildSteps(input: TemplateInput, opts: { withTests: boolean; scanImage?
         with: { path: assets.path, urlPath: assets.urlPath },
       })
     }
+    // a static export has no server to assemble
+    const standalone = standaloneFor(input) && input.runtime !== 'static'
+    if (standalone) {
+      steps.push({ name: STANDALONE_STEP_NAME, run: standaloneStepRun(input.rootDir, { forImage: usesImage }) })
+    }
     if (usesImage) {
       steps.push({
         name: 'Prepare container image',
@@ -589,6 +682,7 @@ function buildSteps(input: TemplateInput, opts: { withTests: boolean; scanImage?
               ? pythonVersionFor(input)
               : (cfg.nodeVersion ?? detected.nodeVersion),
           input.rootDir,
+          { nextStandalone: standalone },
         )}\nIBRAHIM_EOF`,
       })
     }
