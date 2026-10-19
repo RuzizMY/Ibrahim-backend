@@ -1,3 +1,4 @@
+import { CronExpressionParser } from 'cron-parser'
 import { z } from 'zod'
 import { conditionSchema } from '../alerts/schemas.js'
 import { COMMAND_ACTIONS, commandParamsByAction, type CommandAction } from '../infra/protocol.js'
@@ -10,6 +11,15 @@ import { COMMAND_ACTIONS, commandParamsByAction, type CommandAction } from '../i
  */
 
 // ---- trigger ---------------------------------------------------------------------------
+
+const isValidCron = (cron: string): boolean => {
+  try {
+    CronExpressionParser.parse(cron)
+    return true
+  } catch {
+    return false
+  }
+}
 
 export const triggerSchema = z.discriminatedUnion('kind', [
   /**
@@ -29,6 +39,16 @@ export const triggerSchema = z.discriminatedUnion('kind', [
   z.object({
     kind: z.literal('metric'),
     condition: conditionSchema,
+  }),
+  /**
+   * Fires on a cron, unconditionally — routine host maintenance (nightly image prune)
+   * rather than a reaction to a breach. The guards still apply to every run.
+   */
+  z.object({
+    kind: z.literal('schedule'),
+    // refined on the field, not the object: discriminatedUnion members must stay plain objects
+    cron: z.string().min(1).max(100).refine(isValidCron, 'invalid cron expression'),
+    timezone: z.string().min(1).max(64).default('UTC'),
   }),
   /** Operator-run only — no scheduler entry, no automatic firing. */
   z.object({ kind: z.literal('manual') }),

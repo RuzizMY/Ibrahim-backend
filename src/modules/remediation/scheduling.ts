@@ -11,27 +11,32 @@ import type { PolicyRow } from './service.js'
 const log = pino({ name: 'remediation-scheduler', level: config.LOG_LEVEL })
 
 /**
- * PLAN_2 P4 — policy → BullMQ sync. Only `metric` triggers get a repeatable job;
- * `alert` policies ride the alert evaluator's fan-out and `manual` ones have no
- * schedule at all. Same DB-is-truth reconcile as alerts/workflows.
+ * PLAN_2 P4 — policy → BullMQ sync. `metric` triggers get a repeatable evaluation
+ * job and `schedule` triggers a cron one; `alert` policies ride the alert
+ * evaluator's fan-out and `manual` ones have no schedule at all. Same DB-is-truth
+ * reconcile as alerts/workflows.
  */
 
 const schedulerId = (policyId: string) => `remediation:${policyId}`
 
-const metricTrigger = (policy: PolicyRow): Extract<RemediationTrigger, { kind: 'metric' }> | null => {
+type TimedTrigger = Extract<RemediationTrigger, { kind: 'metric' | 'schedule' }>
+
+const timedTrigger = (policy: PolicyRow): TimedTrigger | null => {
   const trigger = policy.trigger as RemediationTrigger
-  return trigger.kind === 'metric' ? trigger : null
+  return trigger.kind === 'metric' || trigger.kind === 'schedule' ? trigger : null
 }
 
 export async function syncPolicySchedule(policy: PolicyRow): Promise<void> {
-  const trigger = metricTrigger(policy)
+  const trigger = timedTrigger(policy)
   if (!policy.enabled || !trigger) {
     await removePolicySchedule(policy.id)
     return
   }
   await getQueue('remediation-runs').upsertJobScheduler(
     schedulerId(policy.id),
-    { every: parseDuration(trigger.condition.evaluateEvery) },
+    trigger.kind === 'schedule'
+      ? { pattern: trigger.cron, tz: trigger.timezone }
+      : { every: parseDuration(trigger.condition.evaluateEvery) },
     {
       name: 'remediation-eval',
       data: {
@@ -49,7 +54,7 @@ export async function removePolicySchedule(policyId: string): Promise<void> {
 /** Scheduler-leader reconcile: repair repeatable evaluation jobs from the DB. */
 export async function reconcileRemediationSchedulers(): Promise<void> {
   const rows = await db.select().from(remediationPolicies)
-  const wanted = new Set(rows.filter((r) => r.enabled && metricTrigger(r)).map((r) => schedulerId(r.id)))
+  const wanted = new Set(rows.filter((r) => r.enabled && timedTrigger(r)).map((r) => schedulerId(r.id)))
   const queue = getQueue('remediation-runs')
   for (const scheduler of await queue.getJobSchedulers()) {
     if (scheduler.key.startsWith('remediation:') && !wanted.has(scheduler.key)) {
@@ -62,7 +67,7 @@ export async function reconcileRemediationSchedulers(): Promise<void> {
 
 /**
  * Fan out one policy to one node. Called by the alert evaluator, the manual-run
- * route, and the metric evaluation tick — all three go through the queue so a
+ * route, and the metric/schedule tick — all three go through the queue so a
  * long remediation never blocks the caller (an alert evaluation, or an HTTP request).
  */
 export async function enqueuePolicyRun(args: {

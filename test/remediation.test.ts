@@ -8,7 +8,7 @@ import { remediationPolicies } from '../src/db/schema/remediation.js'
 import { closeRemediationEngine, executePolicy } from '../src/modules/remediation/engine.js'
 import { windowOpenAt } from '../src/modules/remediation/service.js'
 import { loadNode } from '../src/modules/infra/service.js'
-import { closeQueues } from '../src/queue/index.js'
+import { closeQueues, getQueue } from '../src/queue/index.js'
 
 /**
  * PLAN_2 P4 acceptance. Postgres + Redis required. The agent is simulated the
@@ -146,7 +146,7 @@ beforeAll(async () => {
       method: 'PUT',
       url: `/api/v1/infra/nodes/${nodeId}/policy`,
       payload: {
-        allowedActions: ['restart-service', 'service-status', 'reboot'],
+        allowedActions: ['restart-service', 'service-status', 'reboot', 'docker-prune'],
         allowedServices: ['nginx'],
         requiresApproval: [],
       },
@@ -461,5 +461,53 @@ describe('policy API', () => {
     expect(res.statusCode, res.body).toBe(200)
     expect(res.json().items.length).toBeGreaterThan(0)
     expect(res.json().items.every((e: { nodeId: string }) => e.nodeId === nodeId)).toBe(true)
+  })
+})
+
+describe('schedule trigger', () => {
+  const prunePolicy = (cron: string) => ({
+    name: `nightly-prune-${run}-${cron.length}`,
+    dryRun: false,
+    trigger: { kind: 'schedule', cron, timezone: 'Asia/Kuala_Lumpur' },
+    target: { kind: 'node', nodeIds: [nodeId] },
+    steps: [{ type: 'command', action: 'docker-prune', params: { olderThanHours: 168 }, waitForSeconds: 10 }],
+  })
+
+  it('rejects an unparseable cron', async () => {
+    const res = await app.inject(
+      asOwner({ method: 'POST', url: '/api/v1/remediation/policies', payload: prunePolicy('not a cron') }),
+    )
+    expect(res.statusCode, res.body).toBe(400)
+  })
+
+  it('registers a cron job scheduler and drops it when disabled', async () => {
+    const id = await createPolicy(prunePolicy('0 3 * * *'))
+    const queue = getQueue('remediation-runs')
+    const scheduler = (await queue.getJobSchedulers()).find((s) => s.key === `remediation:${id}`)
+    expect(scheduler?.pattern).toBe('0 3 * * *')
+    expect(scheduler?.tz).toBe('Asia/Kuala_Lumpur')
+
+    const off = await app.inject(
+      asOwner({ method: 'PATCH', url: `/api/v1/remediation/policies/${id}`, payload: { enabled: false } }),
+    )
+    expect(off.statusCode, off.body).toBe(200)
+    expect((await queue.getJobSchedulers()).some((s) => s.key === `remediation:${id}`)).toBe(false)
+  })
+
+  it('runs docker-prune with protocol defaults filled in', async () => {
+    const id = await createPolicy(prunePolicy('30 3 * * *'))
+    const issued: AgentCommand[] = []
+    const stop = startAgent((cmd) => {
+      issued.push(cmd)
+      return { status: 'ok', exitCode: 0, stdout: 'total reclaimed: 73.7 GiB' }
+    })
+    const { policy, node } = await rows(id)
+    const execution = await executePolicy({ policy, node, trigger: { kind: 'schedule', cron: '30 3 * * *' } })
+    await stop()
+    expect(execution.status).toBe('succeeded')
+    // the queue may still hold a stray command from an earlier test — match on action
+    const prune = issued.filter((c) => c.action === 'docker-prune')
+    expect(prune).toHaveLength(1)
+    expect(prune[0]!.params).toEqual({ olderThanHours: 168, buildCache: true })
   })
 })

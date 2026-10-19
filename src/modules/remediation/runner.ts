@@ -17,8 +17,8 @@ const log = pino({ name: 'remediation-runner', level: config.LOG_LEVEL })
 /**
  * PLAN_2 P4 — queue processor. Two job shapes on one queue:
  *
- * - `{ policyId }`            → evaluation tick for a `metric` trigger; on breach
- *                               it fans out one run job per selected node.
+ * - `{ policyId }`            → tick for a `metric` trigger (fans out on breach) or
+ *                               a `schedule` trigger (fans out unconditionally).
  * - `{ policyId, nodeId }`    → execute the policy on that host.
  *
  * The processor never throws (NFR 7.3): an escaped error would retry the job and
@@ -56,8 +56,13 @@ export async function processRemediationRun(job: Pick<Job<QueuePayloads['remedia
  */
 export async function evaluatePolicyTrigger(policy: PolicyRow): Promise<void> {
   const trigger = policy.trigger as RemediationTrigger
-  if (trigger.kind !== 'metric') return
+  if (trigger.kind !== 'metric' && trigger.kind !== 'schedule') return
   if (await isActuationHalted(policy.workspaceId)) return
+
+  if (trigger.kind === 'schedule') {
+    await fanOut(policy, { kind: 'schedule', cron: trigger.cron, timezone: trigger.timezone, firedAt: new Date().toISOString() })
+    return
+  }
 
   let value: number
   try {

@@ -59,7 +59,7 @@ export const remediationPolicies = dbSchema.table(
      * operator has read a few runs and turned it off.
      */
     dryRun: boolean('dry_run').notNull().default(true),
-    /** { kind: 'alert' | 'metric' | 'manual', ... } — validated by triggerSchema */
+    /** { kind: 'alert' | 'metric' | 'schedule' | 'manual', ... } — validated by triggerSchema */
     trigger: jsonb('trigger').notNull(),
     /** { kind: 'node' | 'roleTag' | 'all', ... } — which hosts this policy may touch */
     target: jsonb('target').notNull(),

@@ -89,7 +89,7 @@ export interface QueuePayloads {
     meta: JobMeta
     policyId: string
     nodeId?: string
-    /** what set it off: { kind: 'alert' | 'metric' | 'manual', ... } */
+    /** what set it off: { kind: 'alert' | 'metric' | 'schedule' | 'manual', ... } */
     trigger?: Record<string, unknown>
     /** force shadow mode for one run even when the policy is live */
     dryRunOverride?: boolean

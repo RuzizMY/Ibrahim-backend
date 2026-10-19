@@ -24,6 +24,10 @@ export const COMMAND_ACTIONS = [
   'docker-restart',
   'docker-stop',
   'docker-start',
+  /** reclaim disk: unused images (+ build cache) older than N hours — typed, so no run-script */
+  'docker-prune',
+  /** merge json-file log rotation into /etc/docker/daemon.json, optionally restart dockerd */
+  'docker-log-config',
   'pm2-restart',
   'pm2-stop',
   'run-script',
@@ -135,6 +139,17 @@ export const commandParamsByAction = {
   'docker-restart': dockerParams,
   'docker-stop': dockerParams,
   'docker-start': dockerParams,
+  'docker-prune': z.object({
+    /** image creation age, the same clock `docker image prune --filter until=` uses */
+    olderThanHours: z.number().int().min(0).max(8760).default(168),
+    buildCache: z.boolean().default(true),
+  }),
+  'docker-log-config': z.object({
+    maxSize: z.string().regex(/^[1-9][0-9]{0,5}[kmg]$/, 'size like 50m').default('50m'),
+    maxFile: z.number().int().min(1).max(100).default(3),
+    /** restarting dockerd bounces every container on the host — opt-in */
+    restart: z.boolean().default(false),
+  }),
   'pm2-restart': pm2Params,
   'pm2-stop': pm2Params,
   'run-script': z.object({
