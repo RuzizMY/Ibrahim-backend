@@ -102,8 +102,10 @@ export function otlpReceiver(cfg: CollectorConfig, platform: TelemetryPlatform):
 export function baseProcessors(cfg: CollectorConfig, kubernetes: boolean): Record<string, unknown> {
   return {
     batch: { timeout: '5s', send_batch_size: 512, send_batch_max_size: 2048 },
-    // a runaway exporter must not take the host's memory with it
-    memory_limiter: { check_interval: '2s', limit_mib: 256, spike_limit_mib: 64 },
+    // a runaway exporter must not take the host's memory with it. Refuses data past
+    // 128 MiB (limit − spike); the agent runs the child under GOMEMLIMIT=200MiB, so the
+    // limiter's backpressure (filelog retries from its checkpoint) always comes first.
+    memory_limiter: { check_interval: '2s', limit_mib: 160, spike_limit_mib: 32 },
     ...(Object.keys(cfg.resource).length
       ? {
           [RESOURCE_PROCESSOR]: {

@@ -422,10 +422,14 @@ const envSchema = z.object({
   /** §13.3 health-check monitor: single probe timeout */
   DEPLOY_PROBE_TIMEOUT_MS: z.coerce.number().int().min(100).default(5_000),
   DEPLOY_LOG_MAX_LINES: z.coerce.number().int().default(5000),
-  /** §14.1 agent push interval (advertised to agents on register) */
-  INFRA_AGENT_INTERVAL_SECONDS: z.coerce.number().int().min(5).max(300).default(15),
-  /** §14.1 node goes `offline` when lastSeenAt is older than this (heartbeat timeout) */
-  INFRA_HEARTBEAT_TIMEOUT_MS: z.coerce.number().int().min(5000).default(45_000),
+  /**
+   * §14.1 agent push interval, advertised on register and on every socket `ready` — a
+   * connected agent follows a change without re-enrolling. Each beat lists processes and
+   * stats every container, so a shorter interval is paid on every host.
+   */
+  INFRA_AGENT_INTERVAL_SECONDS: z.coerce.number().int().min(5).max(300).default(30),
+  /** §14.1 node goes `offline` when lastSeenAt is older than this (heartbeat timeout) — keep it ≥ 3 intervals */
+  INFRA_HEARTBEAT_TIMEOUT_MS: z.coerce.number().int().min(5000).default(90_000),
   /** §14.1 SSH terminal session ticket lifetime — WS must connect within it */
   INFRA_TERMINAL_TTL_SECONDS: z.coerce.number().int().min(10).max(3600).default(120),
   /** §14.1 command channel entry TTL (commands queued in Redis for the agent poll) */

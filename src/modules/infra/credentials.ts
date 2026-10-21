@@ -87,13 +87,21 @@ export async function revokeNodeCredentials(nodeId: string): Promise<number> {
   return rows.length
 }
 
+/**
+ * `mode: 'string'` columns read back in Postgres text form ("2026-07-28 18:05:17.713+08"),
+ * which Go's RFC 3339 parser rejects — the agent then never saw its credential as due
+ * and every one lapsed at the TTL. Anything an agent parses goes out as ISO 8601.
+ */
+export const isoTimestamp = (value: string): string => new Date(value).toISOString()
+const isoOrNull = (value: string | null): string | null => (value ? isoTimestamp(value) : null)
+
 export const serializeCredential = (row: NodeCredentialRow) => ({
   id: row.id,
   nodeId: row.nodeId,
-  issuedAt: row.issuedAt,
-  expiresAt: row.expiresAt,
-  revokedAt: row.revokedAt,
-  lastUsedAt: row.lastUsedAt,
+  issuedAt: isoTimestamp(row.issuedAt),
+  expiresAt: isoTimestamp(row.expiresAt),
+  revokedAt: isoOrNull(row.revokedAt),
+  lastUsedAt: isoOrNull(row.lastUsedAt),
 })
 
 // ---- handshake ------------------------------------------------------------------------
@@ -177,13 +185,19 @@ export const selftestMessage = (nodeId: string, ts: string): string => `ibrahim-
 
 const SELFTEST_SKEW_MS = 120_000
 
-export type SelftestFailure = 'stale' | 'no_credential' | 'credential_expired' | 'bad_signature'
+export type SelftestFailure = 'stale' | 'no_credential' | 'bad_signature'
 
 /**
  * The check a freshly downloaded agent binary runs before it may replace the one that works:
  * the state file's token authenticated the request, and this proves the private key beside it
  * still matches the node's live credential. Read-only and harmless to replay, so a timestamp
  * window is enough — it spends no nonce the running agent's socket handshake might need.
+ *
+ * An EXPIRED (but unrevoked) credential passes. The question here is "is this the node's key",
+ * not "may it open a socket", and expiry is no barrier to the agent token in any case —
+ * POST /infra/agent/credential replaces the credential on the token alone. Refusing it made
+ * every host whose credential had lapsed impossible to upgrade, including onto the build that
+ * renews it; the upgraded agent rotates on its first heartbeat. Revoked keys still fail.
  */
 export async function verifySelftestProof(
   nodeId: string,
@@ -193,7 +207,6 @@ export async function verifySelftestProof(
   if (Math.abs(Date.now() - Date.parse(ts)) > SELFTEST_SKEW_MS) return { ok: false, reason: 'stale' }
   const credential = await activeCredential(nodeId)
   if (!credential) return { ok: false, reason: 'no_credential' }
-  if (Date.parse(credential.expiresAt) < Date.now()) return { ok: false, reason: 'credential_expired' }
   try {
     const ok = edVerify(
       null,

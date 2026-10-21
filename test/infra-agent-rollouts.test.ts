@@ -4,7 +4,7 @@ import type { FastifyInstance, InjectOptions } from 'fastify'
 import { eq } from 'drizzle-orm'
 import { buildApp } from '../src/app.js'
 import { closeDb, db } from '../src/db/index.js'
-import { agentRolloutNodes, agentRollouts } from '../src/db/schema/infra.js'
+import { agentRolloutNodes, agentRollouts, infraNodeCredentials } from '../src/db/schema/infra.js'
 import { canonicalJson, payloadOf, verifyCommand, type CommandEnvelope } from '../src/modules/infra/protocol.js'
 import {
   compareVersions,
@@ -271,6 +271,23 @@ describe('agent surface', () => {
     )
     expect(stale.statusCode).toBe(409)
     expect(stale.json().error.code).toBe('selftest_stale')
+  })
+
+  it('selftest passes on an expired credential, so a lapsed host can still be upgraded', async () => {
+    const node = nodes[0]!
+    const [cred] = await db.select().from(infraNodeCredentials).where(eq(infraNodeCredentials.nodeId, node.id)).limit(1)
+    await db
+      .update(infraNodeCredentials)
+      .set({ expiresAt: new Date(Date.now() - 3600_000).toISOString() })
+      .where(eq(infraNodeCredentials.id, cred!.id))
+    try {
+      const ts = new Date().toISOString()
+      const sig = edSign(null, Buffer.from(selftestMessage(node.id, ts)), node.privateKey).toString('base64url')
+      const res = await app.inject(asAgent(node, { method: 'POST', url: '/api/v1/infra/agent/selftest', payload: { ts, signature: sig } }))
+      expect(res.statusCode, res.body).toBe(200)
+    } finally {
+      await db.update(infraNodeCredentials).set({ expiresAt: cred!.expiresAt }).where(eq(infraNodeCredentials.id, cred!.id))
+    }
   })
 
   it('agent-upgrade cannot be issued as an ordinary command', async () => {

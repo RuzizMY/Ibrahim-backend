@@ -5,7 +5,7 @@ import { WebSocket, WebSocketServer } from 'ws'
 import { config } from '../../config.js'
 import { createRedis } from '../../redis.js'
 import { publishRealtimeEvent } from '../../realtime/hub.js'
-import { issueNonce, verifyHandshake } from './credentials.js'
+import { isoTimestamp, issueNonce, verifyHandshake } from './credentials.js'
 import { recordCommandResult } from './command-service.js'
 import { PRESENCE_KEY, PUSH_CHANNEL, loadLogRequest } from './commands.js'
 import { TERM_NODE_KEY, TERM_OUT_CHANNEL } from './terminal.js'
@@ -217,7 +217,7 @@ export function setupAgentWebSocket(app: FastifyInstance): void {
             type: 'ready',
             nodeId: node.id,
             intervalSeconds: config.INFRA_AGENT_INTERVAL_SECONDS,
-            credentialExpiresAt: result.credential?.expiresAt,
+            credentialExpiresAt: result.credential ? isoTimestamp(result.credential.expiresAt) : undefined,
           }),
         )
         return

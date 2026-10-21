@@ -238,6 +238,8 @@ describe('agent WSS handshake', () => {
       payload: { publicKey: fresh.publicKey },
     })
     expect(res.statusCode, res.body).toBe(200)
+    // RFC 3339, not Postgres text: the Go agent parses this to decide when to rotate next
+    expect(res.json().expiresAt).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/)
 
     // the old key stops working immediately...
     const stale = open(agentToken, privateKey)

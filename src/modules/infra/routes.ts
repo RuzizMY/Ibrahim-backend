@@ -47,6 +47,7 @@ import { drainCommands, isAgentConnected, loadLogRequest, storeLogRequest } from
 import { TERMINAL_ACTION, commandRequestSchema } from './protocol.js'
 import {
   activeCredential,
+  isoTimestamp,
   issueNodeCredential,
   revokeNodeCredentials,
   serializeCredential,
@@ -367,7 +368,7 @@ export async function infraRoutes(app: FastifyInstance): Promise<void> {
       if (proof.reason === 'bad_signature') throw errors.unauthorized('Self-test signature does not match the node credential')
       throw errors.conflict(`selftest_${proof.reason}`, `Self-test refused: ${proof.reason.replace(/_/g, ' ')}`)
     }
-    return { ok: true, nodeId: node.id, credentialExpiresAt: proof.credential.expiresAt }
+    return { ok: true, nodeId: node.id, credentialExpiresAt: isoTimestamp(proof.credential.expiresAt) }
   })
 
   // agent → plane: outcome of one command. Idempotent — a retried POST is a no-op.
