@@ -9,6 +9,7 @@ import { errors } from '../../lib/errors.js'
 import { DEFAULT_LIMIT, MAX_LIMIT, decodeCursor, toPage } from '../../lib/pagination.js'
 import { vault } from '../../lib/vault.js'
 import { getMemberRole } from '../../plugins/auth.js'
+import { followDefaultBranch } from '../applications/branch-sync.js'
 import { emitForProject } from '../applications/timeline.js'
 import { openStream } from '../realtime/routes.js'
 import { listArtifacts } from './artifacts.js'
@@ -285,6 +286,9 @@ export async function pipelineRoutes(app: FastifyInstance): Promise<void> {
       .where(and(eq(projects.id, id), eq(projects.workspaceId, req.workspaceId!)))
       .returning()
     const updated = row ?? existing
+    if (body.defaultBranch) {
+      await followDefaultBranch(req.workspaceId!, id, existing.defaultBranch, updated.defaultBranch)
+    }
     await syncPipelineSchedules(updated).catch(() => {})
     await audit(req, 'project.update', id, { fields: Object.keys(body) })
     const conn = await loadConnection(req.workspaceId!, updated.gitConnectionId).catch(() => null)

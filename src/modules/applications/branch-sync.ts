@@ -1,5 +1,6 @@
 import { and, eq } from 'drizzle-orm'
 import { db } from '../../db/index.js'
+import { appEnvironments, applications } from '../../db/schema/applications.js'
 import { projects } from '../../db/schema/pipelines.js'
 import type { BranchRule } from '../pipelines/schemas.js'
 import { loadProject } from '../pipelines/service.js'
@@ -99,4 +100,41 @@ export async function syncEnvironmentBranches(app: ApplicationRow, before: Envir
     .update(projects)
     .set(set)
     .where(and(eq(projects.id, project.id), eq(projects.workspaceId, app.workspaceId)))
+}
+
+/**
+ * Provisioning copied the repository default into production's branch, so a
+ * later change of default left production (and the overview's commit list and
+ * Deploy) on the old one. An environment still pointing at the old default
+ * follows the new one; one somebody re-pointed elsewhere keeps its branch.
+ */
+export async function followDefaultBranch(
+  workspaceId: string,
+  projectId: string,
+  from: string,
+  to: string,
+): Promise<void> {
+  if (!from || from === to) return
+  const apps = await db
+    .select()
+    .from(applications)
+    .where(and(eq(applications.workspaceId, workspaceId), eq(applications.projectId, projectId)))
+  for (const app of apps) {
+    const moved = await db
+      .update(appEnvironments)
+      .set({ branchPattern: to })
+      .where(
+        and(
+          eq(appEnvironments.workspaceId, workspaceId),
+          eq(appEnvironments.appId, app.id),
+          eq(appEnvironments.branchPattern, from),
+        ),
+      )
+      .returning({ slot: appEnvironments.slot })
+    if (moved.length === 0) continue
+    await syncEnvironmentBranches(
+      app,
+      moved.map((m) => ({ slot: m.slot, branchPattern: from })),
+    )
+  }
 }
