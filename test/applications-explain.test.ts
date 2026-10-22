@@ -35,6 +35,21 @@ describe('failure catalog', () => {
     }
   })
 
+  it('reads a frozen install refusing a stale lockfile as that, not as a missing package', () => {
+    const causeOf = (line: string): string | undefined =>
+      [...BUILTIN_FAILURE_RULES]
+        .sort((a, b) => b.priority - a.priority)
+        .find((r) => new RegExp(r.matcher.pattern, r.matcher.flags ?? '').test(line))?.cause
+    for (const line of [
+      'npm error `npm ci` can only install packages when your package.json and package-lock.json or npm-shrinkwrap.json are in sync.',
+      ' ERR_PNPM_OUTDATED_LOCKFILE  Cannot install with "frozen-lockfile" because pnpm-lock.yaml is not up to date with package.json',
+      'error Your lockfile needs to be updated, but yarn was run with `--frozen-lockfile`.',
+      'error: lockfile had changes, but lockfile is frozen',
+    ]) {
+      expect(causeOf(line), line).toBe('lockfile_out_of_sync')
+    }
+  })
+
   it('fills copy from whichever alternation branch captured', () => {
     const match = 'DATABASE_URL is not defined'.match(
       new RegExp(BUILTIN_FAILURE_RULES.find((r) => r.cause === 'missing_env_var')!.matcher.pattern, 'i'),

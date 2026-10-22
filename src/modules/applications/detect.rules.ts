@@ -485,11 +485,16 @@ export const EXTRA_PROBE_FILES = [
 ] as const
 
 /** Lockfile → package manager. First hit wins, so keep the specific ones first. */
-export const LOCKFILES: { file: string; packageManager: 'pnpm' | 'yarn' | 'bun' | 'npm' }[] = [
-  { file: 'pnpm-lock.yaml', packageManager: 'pnpm' },
-  { file: 'yarn.lock', packageManager: 'yarn' },
-  { file: 'bun.lockb', packageManager: 'bun' },
-  { file: 'package-lock.json', packageManager: 'npm' },
+export const LOCKFILES: {
+  file: string
+  packageManager: 'pnpm' | 'yarn' | 'bun' | 'npm'
+  /** installs exactly what the lockfile lists, and fails when package.json has moved past it */
+  frozenInstall: string
+}[] = [
+  { file: 'pnpm-lock.yaml', packageManager: 'pnpm', frozenInstall: 'pnpm install --frozen-lockfile' },
+  { file: 'yarn.lock', packageManager: 'yarn', frozenInstall: 'yarn install --frozen-lockfile' },
+  { file: 'bun.lockb', packageManager: 'bun', frozenInstall: 'bun install --frozen-lockfile' },
+  { file: 'package-lock.json', packageManager: 'npm', frozenInstall: 'npm ci' },
 ]
 
 /** Files that mean "this repo holds many apps" — one Application per package, not per repo. */

@@ -45,6 +45,12 @@ const NEXT_PKG = JSON.stringify({
 const MONO_PKG = JSON.stringify({ name: 'root', private: true, workspaces: ['packages/*'] })
 const MONO_API_PKG = JSON.stringify({ name: 'api', scripts: { start: 'node index.js' }, dependencies: { fastify: '5.0.0' } })
 
+const TS_API_PKG = JSON.stringify({
+  name: 'ts-api',
+  scripts: { dev: 'tsx watch src/server.ts', build: 'tsc -p .', start: 'node dist/server.js', test: 'vitest run' },
+  dependencies: { fastify: '5.0.0' },
+})
+
 /** path (relative to repo root) → contents. Anything absent answers 404. */
 const REPOS: Record<string, Record<string, string>> = {
   'acme/shop': {
@@ -106,6 +112,25 @@ const REPOS: Record<string, Record<string, string>> = {
     '.sdkmanrc': 'java=21.0.2-tem\n',
   },
   'acme/mystery': {},
+  'acme/ts-api': {
+    'package.json': TS_API_PKG,
+    'package-lock.json': '{}',
+  },
+  'acme/ts-api-docker': {
+    'package.json': TS_API_PKG,
+    'package-lock.json': '{}',
+    Dockerfile: [
+      'FROM node:22-bookworm-slim AS build',
+      'RUN npm ci && npm run build',
+      'CMD ["npm", "test"]',
+      'FROM node:22-bookworm-slim AS production',
+      'COPY --from=build /app/dist ./dist',
+      'EXPOSE 3000',
+      'HEALTHCHECK --interval=30s \\',
+      '  CMD node -e "process.exit(0)"',
+      'CMD ["node", "dist/server.js"]',
+    ].join('\n'),
+  },
 }
 
 async function startGitMock(): Promise<void> {
@@ -314,7 +339,8 @@ describe('detection', () => {
     expect(d.framework).toBe('nextjs')
     // no lockfile beside the package — npm here would fail on `workspace:*`
     expect(d.packageManager).toBe('pnpm')
-    expect(d.installCommand).toBe('pnpm install')
+    // the root lockfile pins the tree; pnpm finds it from inside the package
+    expect(d.installCommand).toBe('pnpm install --frozen-lockfile')
     expect(d.buildCommand).toBe('pnpm -w exec turbo run build --filter=@acme/web')
     expect(d.workspace).toEqual({ tool: 'turbo', packageManager: 'pnpm' })
     expect(d.needsReview).toBe(false)
@@ -354,7 +380,41 @@ describe('detection', () => {
     const d = res.json()
     expect(d.framework).toBe('express')
     expect(d.rootDir).toBe('packages/api')
+    // no lockfile anywhere: nothing to freeze to
+    expect(d.installCommand).toBe('npm install')
     expect(d.needsReview).toBe(false)
+  })
+
+  it('runs the build script a plain node server declares, and names the framework it depends on', async () => {
+    const res = await detect({ repo: 'acme/ts-api' })
+    expect(res.statusCode, res.body).toBe(200)
+    const d = res.json()
+    expect(d.framework).toBe('express')
+    expect(d.frameworkLabel).toBe('fastify')
+    // the express rule has no build of its own; without `tsc` there is no dist/server.js to start
+    expect(d.buildCommand).toBe('npm run build')
+    expect(d.startCommand).toBe('npm run start')
+    // package-lock.json is committed: install exactly it
+    expect(d.installCommand).toBe('npm ci')
+    expect(d.scripts).toEqual({
+      build: 'tsc -p .',
+      start: 'node dist/server.js',
+      test: 'vitest run',
+    })
+    expect(d.dockerfile).toBeNull()
+  })
+
+  it('reads what the final stage of a committed Dockerfile runs', async () => {
+    const res = await detect({ repo: 'acme/ts-api-docker' })
+    expect(res.statusCode, res.body).toBe(200)
+    const d = res.json()
+    expect(d.dockerfilePath).toBe('Dockerfile')
+    expect(d.dockerfile).toEqual({
+      baseImage: 'node:22-bookworm-slim',
+      start: 'node dist/server.js',
+      port: 3000,
+      stages: 2,
+    })
   })
 
   it('degrades honestly when nothing matches', async () => {

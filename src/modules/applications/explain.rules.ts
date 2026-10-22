@@ -252,6 +252,33 @@ export const BUILTIN_FAILURE_RULES: FailureRuleDef[] = [
     },
     autofix: null,
   },
+  // Above `dependency_install_failed`: a frozen install that refuses a stale
+  // lockfile is not a package that could not be found, and "check the version"
+  // sends the reader to the wrong file.
+  {
+    cause: 'lockfile_out_of_sync',
+    priority: 79,
+    confidence: 95,
+    matcher: {
+      pattern:
+        String.raw`can only install packages when your package\.json and package-lock\.json` +
+        String.raw`|can only install with an existing package-lock\.json` +
+        String.raw`|ERR_PNPM_OUTDATED_LOCKFILE|because pnpm-lock\.yaml is not up to date` +
+        String.raw`|Your lockfile needs to be updated, but yarn was run with` +
+        String.raw`|The lockfile would have been modified by this install, which is explicitly forbidden` +
+        String.raw`|lockfile had changes, but lockfile is frozen`,
+      flags: '',
+      phases: ['building', 'packaging'],
+    },
+    copy: {
+      what: 'The lockfile does not match package.json, so dependencies were not installed.',
+      why: 'The build installs exactly what the committed lockfile lists. package.json names a dependency or version the lockfile does not, usually because the lockfile was not committed after a change.',
+      fixText:
+        'Run the install locally (npm install, pnpm install, yarn or bun install), commit the updated lockfile and push again. To install without the lockfile instead, change the install command for this application.',
+      simple: 'The lockfile is out of date with package.json.',
+    },
+    autofix: null,
+  },
   {
     cause: 'dependency_install_failed',
     priority: 78,

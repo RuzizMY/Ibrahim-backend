@@ -43,6 +43,8 @@ export interface Detection {
   /** every matching rule id, best first — the primary is `stack[0]` */
   stack: string[]
   framework: string | null
+  /** the framework as a reader knows it — the dependency that matched (`fastify`), else the rule's label */
+  frameworkLabel: string | null
   language: string | null
   /** app kind we recommend the wizard preselect */
   kind: AppKind
@@ -51,10 +53,17 @@ export interface Detection {
   buildCommand: string | null
   startCommand: string | null
   testCommand: string | null
+  /**
+   * The package.json scripts the detected commands run, by name (`build`,
+   * `start`, `serve`, `test`) — so a reader sees `npm run build` is `tsc -p .`
+   */
+  scripts: Record<string, string>
   port: number | null
   rootDir: string
   /** relative to the repository root */
   dockerfilePath: string | null
+  /** what that Dockerfile builds and runs — shown instead of commands it makes unused */
+  dockerfile: DockerfileFacts | null
   /**
    * The folder the image is built FROM, relative to the repository root ('' is
    * the whole checkout). Read off the Dockerfile itself — see `dockerContextFor`.
@@ -207,6 +216,60 @@ export function dockerContextFor(dockerfile: string, rootDir: string): string {
       /^(pnpm-workspace\.yaml|pnpm-lock\.yaml|turbo\.json|nx\.json|lerna\.json)$/.test(src),
   )
   return namesRoot || /\bturbo\s+prune\b/.test(dockerfile) ? '' : rootDir
+}
+
+export interface DockerfileFacts {
+  /** the image the final stage starts FROM — what actually runs */
+  baseImage: string | null
+  /** ENTRYPOINT then CMD of the final stage, as one command line */
+  start: string | null
+  port: number | null
+  stages: number
+}
+
+/** `["node", "dist/server.js"]` and `node dist/server.js` both read as `node dist/server.js`. */
+function instructionCommand(arg: string): string {
+  const trimmed = arg.trim()
+  if (!trimmed.startsWith('[')) return trimmed
+  try {
+    const parts = JSON.parse(trimmed) as unknown
+    return Array.isArray(parts) ? parts.map(String).join(' ') : trimmed
+  } catch {
+    return trimmed
+  }
+}
+
+/**
+ * What a committed Dockerfile says about the image, so the wizard can show it in
+ * place of commands the build will never run. Only the final stage counts: a
+ * multi-stage build's earlier FROMs and CMDs never reach the container.
+ */
+export function dockerfileFacts(dockerfile: string | null | undefined): DockerfileFacts | null {
+  if (!dockerfile) return null
+  const lines = dockerfile
+    .replace(/\\\r?\n/g, ' ')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l && !l.startsWith('#'))
+  let stages = 0
+  let baseImage: string | null = null
+  let entrypoint: string | null = null
+  let cmd: string | null = null
+  for (const line of lines) {
+    const m = /^(\w+)\s+(.*)$/.exec(line)
+    if (!m) continue
+    const op = m[1]!.toUpperCase()
+    const arg = m[2]!
+    if (op === 'FROM') {
+      stages++
+      baseImage = arg.replace(/^--\S+\s+/g, '').split(/\s+/)[0] ?? null
+      entrypoint = null
+      cmd = null
+    } else if (op === 'ENTRYPOINT') entrypoint = instructionCommand(arg)
+    else if (op === 'CMD') cmd = instructionCommand(arg)
+  }
+  const start = [entrypoint, cmd].filter(Boolean).join(' ') || null
+  return { baseImage, start, port: exposedPort(dockerfile), stages }
 }
 
 /** `EXPOSE 8080` in a Dockerfile beats any framework default — the image says so. */
@@ -536,10 +599,15 @@ export async function detectRepo(
 
   const scripts = pkg?.scripts ?? {}
   // a node rule's generic "{pm} run build" is only right if that script exists
+  // and a rule with no build step of its own (a plain node or express server)
+  // still runs the one the repository declares: `tsc` there is what makes the
+  // `dist/server.js` its start script needs
   const plainBuild =
     primary?.rule.language === 'node' && primary.rule.buildCommand?.includes('run build') && !scripts.build
       ? null
-      : render(primary?.rule.buildCommand)
+      : primary?.rule.language === 'node' && !primary.rule.buildCommand && scripts.build
+        ? render('{pm} run build')
+        : render(primary?.rule.buildCommand)
   const buildCommand =
     inWorkspace && plainBuild === `${packageManager} run build` && pkg?.name && PACKAGE_NAME.test(pkg.name)
       ? (workspaceBuildCommand(packageManager ?? 'npm', workspaceTool, pkg.name) ?? plainBuild)
@@ -551,6 +619,19 @@ export async function detectRepo(
         : null
       : (pythonStart?.startCommand ?? render(primary?.rule.startCommand))
   const testCommand = scripts.test ? render('{pm} test') : render(primary?.rule.testCommand)
+
+  // A committed lockfile is the dependency tree the repository was tested
+  // with: install exactly that, and fail on a stale one instead of quietly
+  // resolving something new (`lockfile_out_of_sync` explains the failure).
+  // npm only beside its own lockfile — `npm ci` run in a workspace package
+  // does not reliably find the root one; pnpm, yarn and bun do.
+  const lockfile =
+    LOCKFILES.find((l) => has(files, l.file)) ??
+    (inWorkspace ? LOCKFILES.find((l) => l.packageManager !== 'npm' && has(rootFiles, l.file)) : undefined)
+  const nodeInstall =
+    lockfile && lockfile.packageManager === packageManager && primary?.rule.installCommand === '{pm} install'
+      ? lockfile.frozenInstall
+      : render(primary?.rule.installCommand)
 
   // `Dockerfile` came back with the core probe; the other spellings cost a round
   // of calls, so they are asked for only when it is absent
@@ -654,19 +735,29 @@ export async function detectRepo(
 
   const kind: AppKind = opts.kind ?? primary?.rule.kind ?? (dockerfilePath ? 'docker' : 'web')
 
+  // a rule that stands for several frameworks (express, fastify, koa) names the
+  // one this repository actually depends on
+  const matchedDep = (primary?.rule.deps?.length ?? 0) > 1 ? primary!.rule.deps!.find((d) => deps.has(d)) : undefined
+  const scriptsUsed = Object.fromEntries(
+    (['build', 'start', 'serve', 'test'] as const).filter((s) => scripts[s]).map((s) => [s, scripts[s]!]),
+  )
+
   return {
     stack: matches.map((m) => m.rule.id),
     framework: primary?.rule.id ?? null,
+    frameworkLabel: matchedDep ?? primary?.rule.label ?? null,
     language: primary?.rule.language ?? (dockerfilePath ? 'docker' : null),
     kind,
     packageManager,
-    installCommand: python ? pythonInstallCommand(pythonManager, files) : render(primary?.rule.installCommand),
+    installCommand: python ? pythonInstallCommand(pythonManager, files) : nodeInstall,
     buildCommand,
     startCommand,
     testCommand,
+    scripts: primary?.rule.language === 'node' ? scriptsUsed : {},
     port: exposedPort(dockerfileText) ?? pinnedPort ?? primary?.rule.port ?? null,
     rootDir,
     dockerfilePath,
+    dockerfile: dockerfileFacts(dockerfileText),
     dockerContext,
     nodeVersion,
     nextStandalone,
