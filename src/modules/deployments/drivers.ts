@@ -76,6 +76,17 @@ export interface DeployContext {
    * host can fetch what CI built instead of rebuilding on the box.
    */
   artifacts?: DeployArtifact[]
+  /**
+   * What the release's push step actually published: the tag it pushed and the
+   * registry digest that tag pointed at right after. Absent when the deployment
+   * has no release, or the release pushed no image.
+   *
+   * The digest is what makes a commit-sha tag safe to deploy. The same commit
+   * rebuilt (a recreated application, a template change) pushes a DIFFERENT image
+   * under the SAME tag, and a node that already holds the old one starts it again
+   * under `IfNotPresent` — no pull, no error, just the wrong container.
+   */
+  releaseImage?: { ref: string | null; digest: string | null }
 }
 
 export interface DeployArtifact {
@@ -198,6 +209,39 @@ async function watchRollout(apps: AppsV1Api, namespace: string, name: string, ct
   }
 }
 
+/** `registry:5000/team/app:tag` → `registry:5000/team/app` — a port is not a tag */
+function imageRepo(image: string): string {
+  const name = image.split('@')[0]!
+  const colon = name.lastIndexOf(':')
+  return colon > name.lastIndexOf('/') ? name.slice(0, colon) : name
+}
+
+/**
+ * The image reference a container deploy should write, and the pull policy that
+ * goes with it.
+ *
+ * Pinned (`repo:tag@sha256:…`) when the release pushed this very repository and
+ * recorded a digest: kubelet resolves by digest and ignores the tag, so a stale
+ * image cached under the same tag can never be started, and `IfNotPresent` is
+ * then exactly right. The tag stays in the reference for whoever reads the spec.
+ *
+ * Otherwise — an external image, a release without a push step, a digest the
+ * push could not read back — there is nothing immutable to point at, and the
+ * only safe policy is `Always`: one registry round-trip per pod start, against
+ * silently running whatever the node had last time.
+ */
+export function pinnedImage(
+  image: string,
+  release?: DeployContext['releaseImage'],
+): { image: string; pullPolicy: 'IfNotPresent' | 'Always'; pinned: boolean } {
+  if (image.includes('@')) return { image, pullPolicy: 'IfNotPresent', pinned: true }
+  const digest = release?.digest
+  if (digest && release?.ref && imageRepo(release.ref) === imageRepo(image)) {
+    return { image: `${image}@${digest}`, pullPolicy: 'IfNotPresent', pinned: true }
+  }
+  return { image, pullPolicy: 'Always', pinned: false }
+}
+
 /**
  * The strategic-merge patch one deploy sends: the new image, and — when the service
  * belongs to an Application — the identity that makes its output findable.
@@ -219,6 +263,7 @@ export function deploymentPatchBody(
   portMove?: PortMove | null,
   envSecret?: EnvSecretPatch | null,
   resources?: DeployContext['resources'],
+  pullPolicy?: 'IfNotPresent' | 'Always',
 ): V1Deployment {
   // `ports` strategic-merges on containerPort, so the old entry has to be
   // deleted by name — otherwise two ports would both be called `http`
@@ -261,6 +306,7 @@ export function deploymentPatchBody(
             {
               name: containerName,
               image,
+              ...(pullPolicy ? { imagePullPolicy: pullPolicy } : {}),
               ...(env.length ? { env } : {}),
               ...(envSecret ? { envFrom: envSecret.envFrom } : {}),
               ...(resources ? { resources } : {}),
@@ -439,6 +485,7 @@ export function newDeploymentBody(
     imagePullSecret?: string
     identity?: DeployContext['identity']
     resources?: DeployContext['resources']
+    pullPolicy?: 'IfNotPresent' | 'Always'
   },
 ): V1Deployment {
   // the selector is IMMUTABLE once created, so it carries only what will never
@@ -460,6 +507,7 @@ export function newDeploymentBody(
             {
               name: containerName,
               image,
+              ...(opts.pullPolicy ? { imagePullPolicy: opts.pullPolicy } : {}),
               ...(opts.resources ? { resources: opts.resources } : {}),
               ...(port ? { ports: [{ containerPort: port, name: 'http' }] } : {}),
               ...(port
@@ -500,6 +548,7 @@ async function ensureWorkload(
   image: string,
   cfg: Record<string, unknown>,
   ctx: DeployContext,
+  pullPolicy?: 'IfNotPresent' | 'Always',
 ): Promise<boolean> {
   const apps = kc.makeApiClient(AppsV1Api)
   const existing = await apps.readNamespacedDeployment({ name, namespace }).catch((err: unknown) => {
@@ -523,6 +572,7 @@ async function ensureWorkload(
       imagePullSecret,
       identity: ctx.identity,
       resources: ctx.resources,
+      pullPolicy,
     }),
   })
 
@@ -557,6 +607,7 @@ async function setDeploymentImage(
   image: string,
   ctx: DeployContext,
   port?: number,
+  pullPolicy?: 'IfNotPresent' | 'Always',
 ): Promise<void> {
   const apps = kc.makeApiClient(AppsV1Api)
   const dep = await apps.readNamespacedDeployment({ name, namespace })
@@ -583,7 +634,7 @@ async function setDeploymentImage(
     ctx,
   )
   await apps.patchNamespacedDeployment(
-    { name, namespace, body: deploymentPatchBody(containerName, image, ctx.identity, drain, portMove, envSecret, ctx.resources) },
+    { name, namespace, body: deploymentPatchBody(containerName, image, ctx.identity, drain, portMove, envSecret, ctx.resources, pullPolicy) },
     setHeaderOptions('Content-Type', PatchStrategy.StrategicMergePatch),
   )
   await watchRollout(apps, namespace, name, ctx)
@@ -748,19 +799,21 @@ const kubernetesDriver: DeployDriver = {
     if (typeof cfg.deployment !== 'string' || !cfg.deployment || typeof cfg.image !== 'string' || !cfg.image) {
       throw new Error('kubernetes deployConfig requires { deployment, image } or { manifest }')
     }
-    const image = cfg.image.replaceAll('{version}', ctx.deployment.version)
+    const pin = pinnedImage(cfg.image.replaceAll('{version}', ctx.deployment.version), ctx.releaseImage)
+    if (!pin.pinned) ctx.log('system', `no release digest for ${pin.image} — imagePullPolicy=Always`)
     const container = typeof cfg.container === 'string' && cfg.container ? cfg.container : undefined
     // first deploy into an empty namespace: make the workload the patch below
     // needs, instead of 404ing on something nobody was told to create by hand
-    await ensureWorkload(kc, namespace, cfg.deployment, container ?? cfg.deployment, image, cfg, ctx)
+    await ensureWorkload(kc, namespace, cfg.deployment, container ?? cfg.deployment, pin.image, cfg, ctx, pin.pullPolicy)
     await setDeploymentImage(
       kc,
       namespace,
       cfg.deployment,
       container,
-      image,
+      pin.image,
       ctx,
       typeof cfg.port === 'number' ? cfg.port : undefined,
+      pin.pullPolicy,
     )
   },
 

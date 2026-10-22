@@ -7,7 +7,7 @@ import { pino } from 'pino'
 import { config } from '../../config.js'
 import { db } from '../../db/index.js'
 import { deployments, servicesDeploy } from '../../db/schema/deployments.js'
-import { artifacts as artifactRows } from '../../db/schema/pipelines.js'
+import { artifacts as artifactRows, releases } from '../../db/schema/pipelines.js'
 import { s3Configured, signedGetUrl } from '../../lib/storage.js'
 import { emitEvent, esClient } from '../../events/index.js'
 import { vault } from '../../lib/vault.js'
@@ -300,6 +300,25 @@ function emitDeploymentEvent(deployment: DeploymentRow, service: ServiceDeployRo
 
 async function executeDeployment(deploymentId: string): Promise<void> {
 /**
+ * The image the deployment's release pushed, by tag and by digest. A rollback
+ * carries the OLD release's id, so it gets the old digest too — the tag alone
+ * may have been overwritten since.
+ *
+ * Never fatal: without it the kubernetes driver falls back to pulling the tag
+ * with `imagePullPolicy: Always`.
+ */
+async function releaseImageForDeploy(deployment: DeploymentRow): Promise<DeployContext['releaseImage']> {
+  if (!deployment.releaseId) return undefined
+  const [row] = await db
+    .select({ ref: releases.imageRef, digest: releases.imageDigest })
+    .from(releases)
+    .where(and(eq(releases.id, deployment.releaseId), eq(releases.workspaceId, deployment.workspaceId)))
+    .limit(1)
+    .catch(() => [])
+  return row ? { ref: row.ref, digest: row.digest } : undefined
+}
+
+/**
  * The release's build outputs, each with a URL the target host can fetch.
  *
  * Only script targets get these (ssh · agent): a container target pulls an
@@ -398,6 +417,8 @@ async function artifactsForDeploy(
     }
     // what CI built, fetchable by a host that does not run containers
     ctx.artifacts = await artifactsForDeploy(deployment, target.type, ctx.log)
+    // and the digest it pushed, so a container target can pin the tag to it
+    ctx.releaseImage = await releaseImageForDeploy(deployment)
   } catch (err) {
     await patchDeployment(deployment.id, { status: 'failed', error: (err as Error).message, finishedAt: nowIso() })
     return

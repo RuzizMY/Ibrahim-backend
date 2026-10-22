@@ -7,6 +7,7 @@ import {
   envSecretName,
   envSecretPatch,
   newDeploymentBody,
+  pinnedImage,
 } from '../src/modules/deployments/drivers.js'
 
 /**
@@ -89,5 +90,58 @@ describe('instance resources on the Deployment', () => {
 
   it('refuses a limit below the request', () => {
     expect(instanceResourcesSchema.safeParse({ cpuMillis: 250, memoryMb: 512, memoryLimitMb: 256 }).success).toBe(false)
+  })
+})
+
+/**
+ * A commit-sha tag is not an identity: the same commit rebuilt (a recreated
+ * application, a template change) pushes a different image under the same tag,
+ * and a node that cached the old one starts it again under IfNotPresent. The
+ * release's digest pins the tag; without one, the tag is pulled every time.
+ */
+describe('kubernetes image pinning', () => {
+  const tag = 'ghcr.io/team/app:4b8794a7db7d'
+  const digest = 'sha256:7e2d4662b9f28aec3ec37914df651eb909a43782e91a3b7a626c2ca661c1bc16'
+
+  it('pins the tag to the digest the release pushed', () => {
+    expect(pinnedImage(tag, { ref: tag, digest })).toEqual({
+      image: `${tag}@${digest}`,
+      pullPolicy: 'IfNotPresent',
+      pinned: true,
+    })
+  })
+
+  it('pins a rollback to the old digest even though the tag it names was overwritten', () => {
+    expect(pinnedImage('ghcr.io/team/app:old', { ref: 'ghcr.io/team/app:old', digest }).image).toBe(
+      `ghcr.io/team/app:old@${digest}`,
+    )
+  })
+
+  it('pulls Always when there is no digest, or the digest belongs to another repository', () => {
+    expect(pinnedImage(tag, { ref: tag, digest: null })).toMatchObject({ image: tag, pullPolicy: 'Always' })
+    expect(pinnedImage(tag, undefined)).toMatchObject({ image: tag, pullPolicy: 'Always' })
+    expect(pinnedImage(tag, { ref: 'ghcr.io/team/other:4b8794a7db7d', digest })).toMatchObject({
+      image: tag,
+      pullPolicy: 'Always',
+    })
+  })
+
+  it('treats a registry port as part of the repository, not a tag', () => {
+    const ref = 'registry.local:5000/team/app:abc'
+    expect(pinnedImage(ref, { ref, digest }).image).toBe(`${ref}@${digest}`)
+    expect(pinnedImage('registry.local:5000/team/app:abc', { ref: 'registry.local:6000/team/app:abc', digest }).pinned).toBe(false)
+  })
+
+  it('leaves an image the config already pinned alone', () => {
+    const ref = `ghcr.io/team/app@${digest}`
+    expect(pinnedImage(ref, undefined)).toEqual({ image: ref, pullPolicy: 'IfNotPresent', pinned: true })
+  })
+
+  it('writes the pull policy on create and on the deploy patch, and nothing when unset', () => {
+    const created = newDeploymentBody('web', 'default', 'web', 'img:1', { pullPolicy: 'Always' })
+    expect(created.spec?.template.spec?.containers[0]?.imagePullPolicy).toBe('Always')
+    const patched = deploymentPatchBody('web', 'img:2', undefined, undefined, null, null, undefined, 'IfNotPresent')
+    expect(patched.spec?.template.spec?.containers[0]?.imagePullPolicy).toBe('IfNotPresent')
+    expect('imagePullPolicy' in (deploymentPatchBody('web', 'img:2').spec?.template.spec?.containers[0] ?? {})).toBe(false)
   })
 })
