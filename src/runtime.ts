@@ -1,3 +1,5 @@
+// first: OpenTelemetry must patch http/fastify/ioredis before anything loads them
+import './otel.js'
 import { pathToFileURL } from 'node:url'
 import Fastify, { type FastifyInstance } from 'fastify'
 import { serializerCompiler, validatorCompiler } from 'fastify-type-provider-zod'
@@ -5,8 +7,11 @@ import type { Redis } from 'ioredis'
 import { bindHost, config, isTest } from './config.js'
 import { closeDb, pingDb } from './db/index.js'
 import { newId } from './lib/ids.js'
+import { logOptions, registerHttpMetrics } from './lib/observability.js'
+import { closeFastify, httpServerOptions, installGracefulShutdown, installProcessErrorHandlers, isShuttingDown } from './lib/shutdown.js'
 import { closeAllPools } from './modules/data-sources/pools.js'
 import { runtimeModules } from './modules/runtime-modules.js'
+import { registerDeprecation } from './plugins/deprecation.js'
 import { registerErrorHandler } from './plugins/error-handler.js'
 import { registerWorkspaceScope } from './plugins/workspace.js'
 import { createRedis } from './redis.js'
@@ -32,8 +37,9 @@ export interface BuildRuntimeAppOptions {
 
 export async function buildRuntimeApp(opts: BuildRuntimeAppOptions = {}): Promise<FastifyInstance> {
   const app = Fastify({
-    logger: isTest ? false : { level: config.LOG_LEVEL },
+    logger: isTest ? false : { level: config.LOG_LEVEL, ...logOptions() },
     genReqId: () => newId(),
+    ...httpServerOptions(),
   })
 
   const redis = opts.redis ?? createRedis('runtime')
@@ -45,14 +51,17 @@ export async function buildRuntimeApp(opts: BuildRuntimeAppOptions = {}): Promis
   app.setValidatorCompiler(validatorCompiler)
   app.setSerializerCompiler(serializerCompiler)
   registerErrorHandler(app)
+  registerHttpMetrics(app)
   // `/x/*` resolves its workspace from X-Workspace-Id before the host subdomain
   registerWorkspaceScope(app)
+  registerDeprecation(app)
 
   for (const plugin of runtimeModules) await app.register(plugin)
 
   app.get('/healthz', async () => ({ ok: true }))
   // Redis is reported, not required: rate limiting and the redis cache both fail open
   app.get('/readyz', async (_req, reply) => {
+    if (isShuttingDown()) return reply.status(503).send({ ready: false, shuttingDown: true })
     const [dbOk, redisOk] = await Promise.all([
       pingDb(),
       redis
@@ -68,18 +77,19 @@ export async function buildRuntimeApp(opts: BuildRuntimeAppOptions = {}): Promis
 
 async function main(): Promise<void> {
   const app = await buildRuntimeApp()
+  installProcessErrorHandlers(app.log)
   await app.listen({ port: config.RUNTIME_PORT, host: bindHost })
   app.log.info(`ibrahim runtime listening on ${bindHost}:${config.RUNTIME_PORT}`)
 
-  for (const signal of ['SIGINT', 'SIGTERM'] as const) {
-    process.on(signal, async () => {
-      app.log.info({ signal }, 'runtime shutting down')
-      await app.close()
+  installGracefulShutdown({
+    log: app.log,
+    name: 'runtime',
+    close: async () => {
+      await closeFastify(app)
       await closeAllPools()
       await closeDb()
-      process.exit(0)
-    })
-  }
+    },
+  })
 }
 
 // Importing this file (tests) must never bind a port.

@@ -449,7 +449,7 @@ export async function deploymentRoutes(app: FastifyInstance): Promise<void> {
     return { items: page.items.map((r) => serializeService(r, targets.get(r.targetId))), nextCursor: page.nextCursor }
   })
 
-  app.post('/services-deploy', { preHandler: write }, async (req, reply) => {
+  app.post('/services-deploy', { preHandler: write, config: { requireIdempotency: true } }, async (req, reply) => {
     const body = createServiceSchema.parse(req.body)
     const target = await loadTarget(req.workspaceId!, body.targetId)
     const [row] = await db
@@ -529,7 +529,7 @@ export async function deploymentRoutes(app: FastifyInstance): Promise<void> {
 
   // ---- deployments (§13.2) ------------------------------------------------------------
 
-  app.post('/services-deploy/:id/deploy', { preHandler: write }, async (req, reply) => {
+  app.post('/services-deploy/:id/deploy', { preHandler: write, config: { requireIdempotency: true } }, async (req, reply) => {
     const { id } = req.params as { id: string }
     const body = deployRequestSchema.parse(req.body)
     const service = await loadServiceDeploy(req.workspaceId!, id)
@@ -611,7 +611,7 @@ export async function deploymentRoutes(app: FastifyInstance): Promise<void> {
   })
 
   // §13.3 rollback: NEW deployment redeploying the previous healthy version, Editor+
-  app.post('/deployments/:id/rollback', { preHandler: write }, async (req, reply) => {
+  app.post('/deployments/:id/rollback', { preHandler: write, config: { requireIdempotency: true } }, async (req, reply) => {
     const { id } = req.params as { id: string }
     const { rollback } = await rollbackDeployment(
       { workspaceId: req.workspaceId!, userId: req.auth!.userId, ip: req.ip },

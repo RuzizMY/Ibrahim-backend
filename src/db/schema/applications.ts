@@ -406,5 +406,6 @@ export const appDeployEvents = dbSchema.table(
     index('app_deploy_events_app_at_idx').on(t.appId, t.at),
     index('app_deploy_events_deployment_idx').on(t.deploymentId),
     index('app_deploy_events_run_idx').on(t.runId),
+    index('app_deploy_events_at_idx').on(t.at),
   ],
 )

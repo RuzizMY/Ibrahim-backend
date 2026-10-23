@@ -72,6 +72,8 @@ export interface QueuePayloads {
     template?: string | null
     /** 1-based; retried up to 3 attempts with exponential backoff (§9.3) */
     attempt: number
+    /** X-Ibrahim-Delivery — minted on attempt 1, carried through retries so receivers dedupe */
+    deliveryId?: string
   }
   'health-checks': { meta: JobMeta; dataSourceId: string }
   /** plan 15: per-service metric scrape (prometheus | elasticsearch driver) */
@@ -150,6 +152,17 @@ export interface QueuePayloads {
    */
   'support-jobs': { meta: JobMeta; task: 'retention' }
   /**
+   * P1 platform retention: one fleet sweep of the append-only platform tables
+   * and terminal run history, in bounded batches (src/modules/retention).
+   */
+  'platform-retention': { meta: JobMeta }
+  /**
+   * P1 analytics beacon: one drain of the Redis pageview buffer into a
+   * multi-row INSERT. The beacon route only LPUSHes, so a pageview never
+   * waits on Postgres.
+   */
+  'analytics-beacons': { meta: JobMeta }
+  /**
    * TRACKER_SYNC.md §9 — one queue, two lanes by job priority: a `push` (a case
    * change going out) always runs before `inbound` work, so a big reconcile sweep
    * can never starve a status push.
@@ -217,6 +230,8 @@ export const QUEUE_NAMES: QueueName[] = [
   'assistant-jobs',
   'support-sla-sweep',
   'support-jobs',
+  'platform-retention',
+  'analytics-beacons',
   'tracker-sync',
   'tracker-reconcile',
   'system-test',

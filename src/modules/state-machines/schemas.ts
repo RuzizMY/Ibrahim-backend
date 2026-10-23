@@ -15,6 +15,8 @@ export const transitionActionSchema = z.discriminatedUnion('type', [
     url: z.string().url().max(2048),
     /** `{{payload.x}}` / `{{context.x}}` template — sent as the request body */
     body: z.string().max(20_000).default(''),
+    /** bearer source whose `signingSecret` signs the delivery (X-Ibrahim-Signature) */
+    signingSourceId: z.string().uuid().optional(),
   }),
   z.object({ type: z.literal('workflow'), workflowId: z.string().uuid() }),
 ])

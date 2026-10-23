@@ -1,3 +1,5 @@
+// first: OpenTelemetry must patch http/fastify/ioredis before anything loads them
+import './otel.js'
 import { buildApp } from './app.js'
 import { bindHost, config } from './config.js'
 import { closeDb } from './db/index.js'
@@ -8,9 +10,11 @@ import { bootstrapEventStore } from './events/index.js'
 import { closeTelemetryGuards } from './modules/telemetry/guards.js'
 import { startOtlpGrpcServer, type OtlpGrpcServer } from './modules/telemetry/otlp-grpc.js'
 import { closeQueues } from './queue/index.js'
+import { closeFastify, installGracefulShutdown, installProcessErrorHandlers } from './lib/shutdown.js'
 import { ssoConfigProblems, ssoSettings } from './modules/auth/sso.js'
 
 const app = await buildApp()
+installProcessErrorHandlers(app.log)
 
 await bootstrapEventStore()
 
@@ -35,12 +39,15 @@ if (config.INGEST_INLINE && config.INGEST_GRPC_ENABLED) {
   }
 }
 
-for (const signal of ['SIGINT', 'SIGTERM'] as const) {
-  process.on(signal, async () => {
-    app.log.info({ signal }, 'shutting down')
+// SIGTERM: /readyz fails, SHUTDOWN_DRAIN_MS for the balancer to notice, then close —
+// in-flight requests get SHUTDOWN_CLOSE_GRACE_MS, SSE streams are cut after that
+installGracefulShutdown({
+  log: app.log,
+  name: 'api',
+  close: async () => {
     await otlpGrpc?.close()
     closeTelemetryGuards()
-    await app.close()
+    await closeFastify(app)
     // PLAN_9 N4/N6 — the assistant's own Redis handles are opened lazily on first
     // use, so the API process may or may not hold them; closing is a no-op if not
     closeAssistantIndexer()
@@ -48,6 +55,5 @@ for (const signal of ['SIGINT', 'SIGTERM'] as const) {
     closeAssistantToolRedis()
     await closeQueues()
     await closeDb()
-    process.exit(0)
-  })
-}
+  },
+})

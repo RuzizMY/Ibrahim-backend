@@ -61,6 +61,8 @@ type Opts struct {
 	Attempts         int
 	BackoffType      string
 	BackoffDelayMs   int
+	// ceiling for the `cappedExponential` type; 0 omits it from the stored options
+	BackoffMaxDelayMs int
 	RemoveOnComplete bool
 	// keep failed jobs for at most this long / this many
 	RemoveOnFailAge   int
@@ -148,9 +150,16 @@ func packOpts(o Opts) []byte {
 	b = append(packString(b, "removeOnFail"), 0x82)
 	b = packUint(packString(b, "age"), o.RemoveOnFailAge)
 	b = packUint(packString(b, "count"), o.RemoveOnFailCount)
-	b = append(packString(b, "backoff"), 0x82)
+	if o.BackoffMaxDelayMs > 0 {
+		b = append(packString(b, "backoff"), 0x83)
+	} else {
+		b = append(packString(b, "backoff"), 0x82)
+	}
 	b = packString(packString(b, "type"), o.BackoffType)
 	b = packUint(packString(b, "delay"), o.BackoffDelayMs)
+	if o.BackoffMaxDelayMs > 0 {
+		b = packUint(packString(b, "maxDelay"), o.BackoffMaxDelayMs)
+	}
 	return b
 }
 

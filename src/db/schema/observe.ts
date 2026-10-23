@@ -1,4 +1,4 @@
-import { boolean, index, integer, jsonb, pgEnum, pgSchema, pgTable, text, timestamp, uniqueIndex, uuid } from 'drizzle-orm/pg-core'
+import { boolean, doublePrecision, index, integer, jsonb, pgEnum, pgSchema, pgTable, text, timestamp, uniqueIndex, uuid } from 'drizzle-orm/pg-core'
 // bare-package import only: drizzle-kit loads schema files via CJS require and
 // cannot resolve relative ".js" ESM specifiers — do not import app code here
 import { v7 as newId } from 'uuid'
@@ -63,5 +63,41 @@ export const monitoredServices = dbSchema.table(
   (t) => [
     index('monitored_services_ws_created_idx').on(t.workspaceId, t.createdAt),
     uniqueIndex('monitored_services_ws_slug_idx').on(t.workspaceId, t.slug),
+  ],
+)
+
+/**
+ * P4 — an SLO as an object of its own, with an error budget, rather than the three
+ * thresholds in `monitored_services.slo`. Those thresholds say whether the last hour
+ * looked healthy; this says how much unreliability is left to spend over a rolling
+ * window, and how fast it is being spent. The SLI reads the service's own metric
+ * points in `ibrahim-metrics`, so an SLO always belongs to one monitored service.
+ *
+ * `sli` is jsonb, validated by zod in `modules/slos/schemas.ts`:
+ *   { type: 'ratio', bad, total }            — event-based: bad events / all events
+ *   { type: 'latency', metric, thresholdMs } — time-slice: samples over the threshold / all samples
+ * Burn-rate alerts are ordinary alert rules with a `slo` condition (alerts/schemas.ts).
+ */
+export const slos = dbSchema.table(
+  'slos',
+  {
+    id: id(),
+    workspaceId: uuid('workspace_id').notNull(),
+    serviceId: uuid('service_id').notNull(),
+    name: text('name').notNull(),
+    description: text('description').notNull().default(''),
+    sli: jsonb('sli').notNull(),
+    /** target share of good events, e.g. 99.9 */
+    objectivePct: doublePrecision('objective_pct').notNull(),
+    /** rolling window the budget is counted over */
+    windowDays: integer('window_days').notNull().default(30),
+    createdBy: uuid('created_by'),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (t) => [
+    index('slos_ws_created_idx').on(t.workspaceId, t.createdAt),
+    index('slos_service_idx').on(t.serviceId),
+    uniqueIndex('slos_ws_name_idx').on(t.workspaceId, t.name),
   ],
 )

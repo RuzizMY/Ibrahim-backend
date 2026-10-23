@@ -132,6 +132,7 @@ export const pipelineRuns = dbSchema.table(
   (t) => [
     primaryKey({ columns: [t.id, t.createdAt] }),
     index('pipeline_runs_project_created_idx').on(t.projectId, t.createdAt),
+    index('pipeline_runs_created_idx').on(t.createdAt),
   ],
 )
 
@@ -361,5 +362,5 @@ export const analyticsEvents = dbSchema.table(
     browser: text('browser'),
     country: text('country'),
   },
-  (t) => [index('analytics_events_project_ts_idx').on(t.projectId, t.ts)],
+  (t) => [index('analytics_events_project_ts_idx').on(t.projectId, t.ts), index('analytics_events_ts_idx').on(t.ts)],
 )

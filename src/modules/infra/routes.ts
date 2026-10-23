@@ -4,6 +4,7 @@ import { z } from 'zod'
 import { config } from '../../config.js'
 import { db } from '../../db/index.js'
 import { infraFleetTokens, infraNodes } from '../../db/schema/infra.js'
+import { publishTokenRevocation } from '../telemetry/token-cache.js'
 import { writeAudit } from '../../lib/audit.js'
 import { errors } from '../../lib/errors.js'
 import { newId } from '../../lib/ids.js'
@@ -494,7 +495,7 @@ export async function infraRoutes(app: FastifyInstance): Promise<void> {
     return { items: page.items.map(serialize), nextCursor: page.nextCursor }
   })
 
-  app.post('/infra/nodes', { preHandler: write }, async (req, reply) => {
+  app.post('/infra/nodes', { preHandler: write, config: { requireIdempotency: true } }, async (req, reply) => {
     const body = createNodeSchema.parse(req.body)
     const join = mintJoinToken()
     const [row] = await db
@@ -556,6 +557,8 @@ export async function infraRoutes(app: FastifyInstance): Promise<void> {
       .update(infraNodes)
       .set({ joinTokenHash: join.hash, agentTokenHash: null })
       .where(and(eq(infraNodes.id, id), eq(infraNodes.workspaceId, req.workspaceId!)))
+    // P1: the old agent token is dead — evict it from every ingest token cache
+    await publishTokenRevocation({ nodeId: id })
     await audit(req, 'node.rotate_cert', id, { revoked })
     return { revoked, joinToken: join.token }
   })
@@ -579,6 +582,8 @@ export async function infraRoutes(app: FastifyInstance): Promise<void> {
       .update(infraNodes)
       .set({ joinTokenHash: join.hash, agentTokenHash: null })
       .where(and(eq(infraNodes.id, id), eq(infraNodes.workspaceId, req.workspaceId!)))
+    // P1: the old agent token is dead — evict it from every ingest token cache
+    await publishTokenRevocation({ nodeId: id })
     await audit(req, 'node.rotate_join_token', id)
     return { joinToken: join.token }
   })
@@ -588,6 +593,7 @@ export async function infraRoutes(app: FastifyInstance): Promise<void> {
     const node = await loadNode(req.workspaceId!, id)
     await vault.removeAll('node', id)
     await db.delete(infraNodes).where(and(eq(infraNodes.id, id), eq(infraNodes.workspaceId, req.workspaceId!)))
+    await publishTokenRevocation({ nodeId: id })
     await audit(req, 'node.delete', id, { name: node.name })
     return reply.status(204).send()
   })
@@ -652,7 +658,7 @@ export async function infraRoutes(app: FastifyInstance): Promise<void> {
    * is checked server-side before anything is persisted or queued — a rejected command
    * never reaches Redis.
    */
-  app.post('/infra/nodes/:id/commands', { preHandler: write }, async (req, reply) => {
+  app.post('/infra/nodes/:id/commands', { preHandler: write, config: { requireIdempotency: true } }, async (req, reply) => {
     const { id } = req.params as { id: string }
     const body = commandRequestSchema.parse(req.body)
     const node = await loadNode(req.workspaceId!, id)
@@ -754,7 +760,7 @@ export async function infraRoutes(app: FastifyInstance): Promise<void> {
     return loadRolloutDetail(req.workspaceId!, id)
   })
 
-  app.post('/infra/agent-rollouts', { preHandler: admin }, async (req, reply) => {
+  app.post('/infra/agent-rollouts', { preHandler: admin, config: { requireIdempotency: true } }, async (req, reply) => {
     const body = createAgentRolloutSchema.parse(req.body)
     const release = await loadVerifiedRelease(body.targetVersion)
     const result = await createRollout({

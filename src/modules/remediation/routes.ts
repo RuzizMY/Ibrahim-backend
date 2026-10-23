@@ -227,7 +227,7 @@ export async function remediationRoutes(app: FastifyInstance): Promise<void> {
    * the kill-switch, maintenance windows, cooldown, and rate window all still apply
    * inside the engine.
    */
-  app.post('/remediation/policies/:id/run', { preHandler: admin }, async (req, reply) => {
+  app.post('/remediation/policies/:id/run', { preHandler: admin, config: { requireIdempotency: true } }, async (req, reply) => {
     const { id } = req.params as { id: string }
     const body = runPolicyBodySchema.parse(req.body ?? {})
     const { enqueued } = await runPolicyNow(

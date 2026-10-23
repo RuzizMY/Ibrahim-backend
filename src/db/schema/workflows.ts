@@ -175,6 +175,7 @@ export const workflowRuns = dbSchema.table(
     index('workflow_runs_wf_created_idx').on(t.workflowId, t.createdAt),
     index('workflow_runs_interval_idx').on(t.workflowId, t.logicalIntervalStart),
     index('workflow_runs_backfill_idx').on(t.backfillId),
+    index('workflow_runs_created_idx').on(t.createdAt),
   ],
 )
 

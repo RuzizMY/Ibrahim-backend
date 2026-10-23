@@ -50,6 +50,24 @@ type Config struct {
 	LimitsCacheMs    int64
 	LogRetentionTier []string
 
+	// ---- P1 durability (same names/defaults as src/config.ts) ----
+	JobAttempts          int
+	JobBackoffMs         int
+	JobBackoffMaxMs      int
+	DLQPrefix            string
+	RedisMemoryShedRatio float64
+	RedisMaxBytes        int64
+	TokenCacheTTLMs      int64
+	TokenCacheNegTTLMs   int64
+	TokenCacheMax        int
+
+	// platform object storage (S3_*), for the telemetry DLQ; blank endpoint = not configured
+	S3Endpoint  string
+	S3AccessKey string
+	S3SecretKey string
+	S3Bucket    string
+	S3Region    string
+
 	// ---- telemetry worker (cmd/worker) ----
 	// jobs written to Elasticsearch at once; the Node worker's telemetry role uses 20
 	WorkerConcurrency int
@@ -164,6 +182,28 @@ func (l *loader) int(key string, fallback, min, max int64) int64 {
 
 const noMax = int64(1) << 62
 
+// float is `z.coerce.number().min(min).max(max)`.
+func (l *loader) float(key string, fallback, min, max float64) float64 {
+	raw, ok := os.LookupEnv(key)
+	if !ok {
+		return fallback
+	}
+	var f float64
+	if s := strings.TrimSpace(raw); s != "" {
+		v, err := strconv.ParseFloat(s, 64)
+		if err != nil {
+			l.errs = append(l.errs, fmt.Sprintf("%s: expected a number, got %q", key, raw))
+			return fallback
+		}
+		f = v
+	}
+	if f < min || f > max {
+		l.errs = append(l.errs, fmt.Sprintf("%s: %v is outside %v..%v", key, f, min, max))
+		return fallback
+	}
+	return f
+}
+
 var retentionRE = regexp.MustCompile(`^\d+(d|h|m|s)$`)
 
 func Load() (*Config, error) {
@@ -196,6 +236,22 @@ func Load() (*Config, error) {
 		MaxAttributeSize:  int(l.int("TELEMETRY_MAX_ATTRIBUTE_BYTES", 8*1024, 64, noMax)),
 		CardMaxMetrics:    int(l.int("TELEMETRY_CARDINALITY_MAX_METRICS", 2_000, 10, noMax)),
 		LimitsCacheMs:     l.int("TELEMETRY_LIMITS_CACHE_MS", 30_000, 0, noMax),
+
+		JobAttempts:          int(l.int("TELEMETRY_JOB_ATTEMPTS", 200, 1, 10_000)),
+		JobBackoffMs:         int(l.int("TELEMETRY_JOB_BACKOFF_MS", 2_000, 100, noMax)),
+		JobBackoffMaxMs:      int(l.int("TELEMETRY_JOB_BACKOFF_MAX_MS", 60_000, 1_000, noMax)),
+		DLQPrefix:            l.str("TELEMETRY_DLQ_PREFIX", "telemetry-dlq"),
+		RedisMemoryShedRatio: l.float("TELEMETRY_REDIS_MEMORY_SHED_RATIO", 0.8, 0, 1),
+		RedisMaxBytes:        l.int("TELEMETRY_REDIS_MAX_BYTES", 0, 0, noMax),
+		TokenCacheTTLMs:      l.int("TELEMETRY_TOKEN_CACHE_TTL_MS", 30_000, 0, noMax),
+		TokenCacheNegTTLMs:   l.int("TELEMETRY_TOKEN_CACHE_NEGATIVE_TTL_MS", 5_000, 0, noMax),
+		TokenCacheMax:        int(l.int("TELEMETRY_TOKEN_CACHE_MAX", 10_000, 1, noMax)),
+
+		S3Endpoint:  os.Getenv("S3_ENDPOINT"),
+		S3AccessKey: os.Getenv("S3_ACCESS_KEY"),
+		S3SecretKey: os.Getenv("S3_SECRET_KEY"),
+		S3Bucket:    l.str("S3_BUCKET", "ibrahim"),
+		S3Region:    os.Getenv("S3_REGION"),
 
 		WorkerConcurrency:   int(l.int("TELEMETRY_WORKER_CONCURRENCY", 20, 1, 1000)),
 		WorkerHealthPort:    int(l.int("TELEMETRY_WORKER_HEALTH_PORT", 3002, 0, 65535)),

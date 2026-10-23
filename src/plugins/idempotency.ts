@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import type { FastifyInstance } from 'fastify'
 import type { Redis } from 'ioredis'
+import { config } from '../config.js'
 
 const MUTATING = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 const TTL_SECONDS = 24 * 60 * 60
@@ -20,6 +21,8 @@ declare module 'fastify' {
   interface FastifyContextConfig {
     /** read-only POSTs (e.g. a query with a JSON body) — never store their responses */
     skipIdempotency?: boolean
+    /** infra/money creates — a retried request must not provision twice (IDEMPOTENCY_ENFORCE) */
+    requireIdempotency?: boolean
   }
 }
 
@@ -35,13 +38,32 @@ function requestHash(req: { method: string; url: string; body: unknown }): strin
  * §3.1: every mutating request accepts Idempotency-Key; retries return the original
  * result. Same key + different payload → 409 idempotency_key_reuse.
  */
-export function registerIdempotency(app: FastifyInstance, redis: Redis): void {
+export interface IdempotencyOptions {
+  /** reject `requireIdempotency` routes without a key; defaults to IDEMPOTENCY_ENFORCE */
+  enforce?: boolean
+}
+
+export function registerIdempotency(app: FastifyInstance, redis: Redis, opts: IdempotencyOptions = {}): void {
+  const enforce = opts.enforce ?? config.IDEMPOTENCY_ENFORCE
   app.decorateRequest('idemKey', null)
   app.decorateRequest('idemReplay', false)
 
   app.addHook('preHandler', async (req, reply) => {
+    if (!MUTATING.has(req.method)) return
     const key = req.headers['idempotency-key']
-    if (!MUTATING.has(req.method) || typeof key !== 'string' || key.length === 0) return
+    if (typeof key !== 'string' || key.length === 0) {
+      if (!req.routeOptions.config?.requireIdempotency) return
+      if (!enforce) {
+        req.log.debug({ route: req.routeOptions.url }, 'idempotency key missing on a requireIdempotency route')
+        return
+      }
+      return reply.status(428).send({
+        error: {
+          code: 'idempotency_key_required',
+          message: 'This endpoint requires an Idempotency-Key header so a retried request is not applied twice',
+        },
+      })
+    }
     if (req.routeOptions.config?.skipIdempotency) return
 
     const redisKey = `idem:${req.workspaceId ?? 'global'}:${key}`

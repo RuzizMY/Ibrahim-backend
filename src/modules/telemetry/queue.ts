@@ -1,8 +1,11 @@
 import type { Job } from 'bullmq'
+import { pino } from 'pino'
 import { config } from '../../config.js'
+import { CAPPED_EXPONENTIAL } from '../../queue/backoff.js'
 import { getQueue } from '../../queue/index.js'
 import type { QueuePayloads } from '../../queue/types.js'
 import { recordDiscovery } from './discovery.js'
+import { writeDlq } from './dlq.js'
 import { enrichApplicationIdentity, enrichContainerNames } from './enrich.js'
 import type { LogDocument, MetricDocument, TraceDocument } from './schemas.js'
 import { bulkWrite, recordIngestMetrics, type TelemetrySignal } from './store.js'
@@ -17,6 +20,16 @@ import { publishTail } from './tail.js'
  */
 
 export type TelemetryDoc = LogDocument | TraceDocument | MetricDocument
+
+const log = pino({ name: 'telemetry-queue', level: config.LOG_LEVEL })
+
+// P1 — the capped-exponential retry type lives in src/queue/backoff.ts (every worker
+// registers it); re-exported under the telemetry names.
+export {
+  CAPPED_EXPONENTIAL as TELEMETRY_BACKOFF_TYPE,
+  cappedExponentialDelay as telemetryBackoffDelay,
+  cappedExponentialStrategy as telemetryBackoffStrategy,
+} from '../../queue/backoff.js'
 
 /**
  * Split a request into jobs of at most TELEMETRY_BATCH_MAX_DOCS. One giant job would
@@ -44,9 +57,14 @@ export async function enqueueTelemetry(
       },
       opts: {
         // the batch is already durable in Redis; retries exist to ride out an ES
-        // restart, and the backoff is what stops a retry storm from being the outage
-        attempts: 6,
-        backoff: { type: 'exponential', delay: 2_000 },
+        // outage, and the capped backoff is what stops a retry storm from being the
+        // outage. Exhausted, the batch goes to the S3 DLQ (see processTelemetryIngest).
+        attempts: config.TELEMETRY_JOB_ATTEMPTS,
+        backoff: {
+          type: CAPPED_EXPONENTIAL,
+          delay: config.TELEMETRY_JOB_BACKOFF_MS,
+          maxDelay: config.TELEMETRY_JOB_BACKOFF_MAX_MS,
+        },
         // a job here CARRIES its documents (up to TELEMETRY_BATCH_MAX_DOCS of
         // them), so a kept job is megabytes, not a status row: a written batch is
         // dropped at once, and only a handful of failures stay to be looked at
@@ -82,6 +100,8 @@ export interface Backpressure {
   shed: boolean
   depth: number
   retryAfterSeconds: number
+  /** present when the shed was for Redis memory rather than depth */
+  memory?: RedisMemory
 }
 
 /**
@@ -91,13 +111,99 @@ export interface Backpressure {
  */
 export async function checkBackpressure(): Promise<Backpressure> {
   const depth = await telemetryQueueDepth().catch(() => 0)
-  return { shed: depth >= config.TELEMETRY_QUEUE_MAX, depth, retryAfterSeconds: 15 }
+  if (depth >= config.TELEMETRY_QUEUE_MAX) return { shed: true, depth, retryAfterSeconds: 15 }
+  // P1: depth counts jobs, not bytes — 50k jobs of 5k docs is far past any Redis.
+  // Shed on memory too, before an OOM stalls every BullMQ queue on the instance.
+  const memory = await redisMemoryPressure()
+  return { shed: memory.over, depth, retryAfterSeconds: 15, ...(memory.over ? { memory } : {}) }
+}
+
+export interface RedisMemory {
+  used: number
+  limit: number
+  over: boolean
+}
+
+let memoryCache: { value: RedisMemory; at: number } = { value: { used: 0, limit: 0, over: false }, at: 0 }
+let memoryErrorLoggedAt = 0
+const MEMORY_TTL_MS = 2_000
+
+/** `used_memory` / `maxmemory` out of `INFO memory`. Exported for tests. */
+export function parseRedisMemory(info: string): { used: number; max: number } {
+  const field = (name: string): number => {
+    const m = new RegExp(`^${name}:(\\d+)`, 'm').exec(info)
+    return m ? Number(m[1]) : 0
+  }
+  return { used: field('used_memory'), max: field('maxmemory') }
+}
+
+/** Is Redis past the shedding line? `limit` 0 = no ceiling configured or discoverable. */
+export function memoryVerdict(used: number, max: number): RedisMemory {
+  const ratio = config.TELEMETRY_REDIS_MEMORY_SHED_RATIO
+  const limit =
+    max > 0 && ratio > 0 ? Math.floor(max * ratio) : max === 0 ? config.TELEMETRY_REDIS_MAX_BYTES : 0
+  return { used, limit, over: limit > 0 && used >= limit }
+}
+
+/**
+ * Cached ~2s like depth. A failure to read is NOT a reason to refuse ingest (that would
+ * turn a Redis INFO hiccup into a 429 storm) — it is logged, throttled, and ignored.
+ */
+export async function redisMemoryPressure(): Promise<RedisMemory> {
+  const now = Date.now()
+  if (now - memoryCache.at < MEMORY_TTL_MS) return memoryCache.value
+  try {
+    const client = await getQueue('telemetry-ingest').client
+    const { used, max } = parseRedisMemory(await (client as unknown as { info(section: string): Promise<string> }).info('memory'))
+    memoryCache = { value: memoryVerdict(used, max), at: now }
+    if (memoryCache.value.over) log.warn(memoryCache.value, 'telemetry ingest shedding: Redis memory past threshold')
+  } catch (err) {
+    memoryCache = { value: { used: 0, limit: 0, over: false }, at: now }
+    if (now - memoryErrorLoggedAt > 60_000) {
+      memoryErrorLoggedAt = now
+      log.error({ err: (err as Error).message }, 'could not read Redis memory for backpressure — not shedding on memory')
+    }
+  }
+  return memoryCache.value
 }
 
 // ---- worker ------------------------------------------------------------------------------------
 
 /** Bulk-flush worker. Throws on a whole-batch failure so BullMQ retries with backoff. */
 export async function processTelemetryIngest(job: Job<QueuePayloads['telemetry-ingest']>): Promise<{
+  indexed: number
+  failed: number
+}> {
+  const { signal, docs, meta, stream } = job.data
+  try {
+    return await processBatch(job)
+  } catch (err) {
+    // P1: the last attempt's failure is the batch's last chance — dead-letter it to
+    // object storage before BullMQ marks it failed (and eventually trims it)
+    const attempts = Number(job.opts?.attempts ?? 1)
+    if (job.attemptsMade + 1 >= attempts) {
+      await writeDlq({
+        header: {
+          version: 1,
+          kind: 'final',
+          signal: signal as TelemetrySignal,
+          workspaceId: meta.workspaceId,
+          ...(stream ? { stream } : {}),
+          jobId: String(job.id ?? ''),
+          attemptsMade: job.attemptsMade + 1,
+          enqueuedAt: meta.enqueuedAt,
+          failedAt: new Date().toISOString(),
+          error: (err as Error)?.message ?? String(err),
+          count: docs.length,
+        },
+        docs,
+      })
+    }
+    throw err
+  }
+}
+
+async function processBatch(job: Job<QueuePayloads['telemetry-ingest']>): Promise<{
   indexed: number
   failed: number
 }> {
@@ -113,6 +219,27 @@ export async function processTelemetryIngest(job: Job<QueuePayloads['telemetry-i
     await enrichApplicationIdentity(meta.workspaceId, docs as Array<LogDocument | TraceDocument>)
   }
   const result = await bulkWrite(signal as TelemetrySignal, docs as TelemetryDoc[], stream)
+  // P1: per-document rejects are not retried (one bad doc must not condemn the batch)
+  // but they are no longer only a log line — they go to the DLQ for inspection/replay
+  if (result.rejected?.length) {
+    await writeDlq({
+      header: {
+        version: 1,
+        kind: 'rejected',
+        signal: signal as TelemetrySignal,
+        workspaceId: meta.workspaceId,
+        ...(stream ? { stream } : {}),
+        jobId: String(job.id ?? ''),
+        attemptsMade: job.attemptsMade + 1,
+        enqueuedAt: meta.enqueuedAt,
+        failedAt: new Date().toISOString(),
+        error: result.firstError ?? 'rejected',
+        count: result.rejected.length,
+        errors: result.rejected.map((r) => r.error),
+      },
+      docs: result.rejected.map((r) => r.doc),
+    })
+  }
   // T2 live tail — AFTER the durable write, so a watcher never sees a line that
   // then failed to land. Sampled and fire-and-forget (see tail.ts).
   if (signal === 'logs') publishTail(meta.workspaceId, docs as LogDocument[])

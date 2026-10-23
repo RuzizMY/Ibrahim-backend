@@ -79,7 +79,7 @@ export const actionSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('slack'), sourceId: z.string().uuid(), channel: z.string().min(1).max(255), template: templateField }),
   z.object({ type: z.literal('email'), sourceId: z.string().uuid(), to: z.array(z.string().email()).min(1).max(50), subject: z.string().min(1).max(500), template: templateField }),
   z.object({ type: z.literal('telegram'), sourceId: z.string().uuid(), template: templateField }),
-  z.object({ type: z.literal('webhook'), url: z.string().url().max(2048), method: z.enum(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']).default('POST'), headers: z.record(z.string().max(4096)).default({}), bodyTemplate: templateField.default('') }),
+  z.object({ type: z.literal('webhook'), url: z.string().url().max(2048), method: z.enum(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']).default('POST'), headers: z.record(z.string().max(4096)).default({}), bodyTemplate: templateField.default(''), /** bearer source whose `signingSecret` signs the delivery */ signingSourceId: z.string().uuid().optional() }),
   z.object({ type: z.literal('index'), sourceId: z.string().uuid(), index: z.string().min(1).max(512) }),
   z.object({ type: z.literal('k8s'), targetId: z.string().uuid(), operation: z.string().min(1).max(120), payload: z.record(z.unknown()).default({}) }),
   /**

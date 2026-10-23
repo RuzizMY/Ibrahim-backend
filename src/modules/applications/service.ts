@@ -217,8 +217,9 @@ export async function rollupApplications(
     if (deployment) {
       const status = statusFromDeployment(deployment.status)
       out.set(app.id, {
-        // a build running on top of a healthy deployment is still "deploying"
-        status: status === 'healthy' && (run?.status === 'queued' || run?.status === 'building') ? 'deploying' : status,
+        // a build running on top of the last deployment — healthy or failed — is
+        // "deploying"; reading "failed" there contradicts the live timeline
+        status: run?.status === 'queued' || run?.status === 'building' ? 'deploying' : status,
         currentDeploymentId: deployment.id,
         lastDeployedAt: new Date(deployment.finished_at ?? deployment.created_at).toISOString(),
         version: deployment.version,

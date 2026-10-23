@@ -6,6 +6,8 @@ import { db } from '../../db/index.js'
 import { alertNotifications, alertRules, alerts } from '../../db/schema/alerts.js'
 import { monitoredServices } from '../../db/schema/observe.js'
 import { emitEvent } from '../../events/index.js'
+import { newId } from '../../lib/ids.js'
+import { webhookHeaders } from '../../lib/webhook-signing.js'
 import { getQueue } from '../../queue/index.js'
 import type { QueuePayloads } from '../../queue/types.js'
 import { sendPagerDutyEvent } from '../data-sources/pagerduty.js'
@@ -262,6 +264,7 @@ async function deliver(
   alert: Deliverable,
   kind: NotificationKind,
   rule: AlertRuleRow,
+  deliveryId: string,
 ): Promise<'sent' | 'skipped'> {
   const source = await loadSource(workspaceId, sourceId)
   // dispatchAction renders templates itself — pass the pre-rendered message
@@ -282,20 +285,27 @@ async function deliver(
       return 'sent'
     }
     case 'bearer': {
-      // webhook-style connector: POST the alert payload to the source's baseUrl
+      // webhook-style connector: POST the alert payload to the source's baseUrl.
+      // Serialized here, not by the proxy, so the signed bytes are the sent bytes.
+      const rawBody = JSON.stringify({
+        alertId: alert.id || null,
+        ruleId: alert.ruleId,
+        kind,
+        status,
+        severity: alert.severity,
+        value: alert.value,
+        threshold: alert.threshold,
+        message,
+      })
+      const secrets = await loadSourceSecrets(source.id)
       const res = await queryProxy.http.request(workspaceId, sourceId, {
         method: 'POST',
         path: '/',
-        body: {
-          alertId: alert.id || null,
-          ruleId: alert.ruleId,
-          kind,
-          status,
-          severity: alert.severity,
-          value: alert.value,
-          threshold: alert.threshold,
-          message,
+        headers: {
+          'Content-Type': 'application/json',
+          ...webhookHeaders({ rawBody, event: `alert.${kind}`, deliveryId, secret: secrets.signingSecret }),
         },
+        body: rawBody,
       })
       if (res.status >= 400) throw new Error(`webhook channel failed: HTTP ${res.status}`)
       return 'sent'
@@ -340,6 +350,7 @@ export async function processAlertNotification(
   job: Pick<Job<QueuePayloads['notifications']>, 'data'>,
 ): Promise<void> {
   const { channelSourceId, alertId, ruleId, kind, template, attempt } = job.data
+  const deliveryId = job.data.deliveryId ?? newId()
   try {
     const [rule] = await db.select().from(alertRules).where(eq(alertRules.id, ruleId)).limit(1)
     if (!rule) return // deleted since enqueue
@@ -367,7 +378,7 @@ export async function processAlertNotification(
     const service = await serviceForRule(rule)
     const message = renderAlertMessage(template ?? defaultTemplateFor(rule), rule, subject, kind, service)
     try {
-      const outcome = await deliver(rule.workspaceId, channelSourceId, message, subject, kind, rule)
+      const outcome = await deliver(rule.workspaceId, channelSourceId, message, subject, kind, rule, deliveryId)
       if (outcome === 'skipped') {
         emitEvent({
           workspaceId: rule.workspaceId,
@@ -385,7 +396,7 @@ export async function processAlertNotification(
       if (attempt < MAX_NOTIFY_ATTEMPTS) {
         await getQueue('notifications').add(
           'alert-notification',
-          { ...job.data, attempt: attempt + 1 },
+          { ...job.data, deliveryId, attempt: attempt + 1 },
           { delay: BACKOFF_BASE_MS * 2 ** (attempt - 1) },
         )
       }

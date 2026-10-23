@@ -3,6 +3,7 @@ import { and, eq, gt, isNull, lt, or, sql } from 'drizzle-orm'
 import { config } from '../../config.js'
 import { db } from '../../db/index.js'
 import { infraFleetTokens, infraNodes } from '../../db/schema/infra.js'
+import { publishTokenRevocation } from '../telemetry/token-cache.js'
 import { esClient } from '../../events/index.js'
 import { errors } from '../../lib/errors.js'
 import { registerCountProvider } from '../overview/registry.js'
@@ -98,6 +99,8 @@ export async function registerAgent(
     .set({ agentTokenHash: hashToken(agentToken), joinTokenHash: null, agentVersion })
     .where(eq(infraNodes.id, node.id))
     .returning()
+  // P1: a re-enrollment replaces the agent token; the old one must stop resolving now
+  if (updated) await publishTokenRevocation({ nodeId: updated.id })
   return updated ? { node: updated, agentToken, created: false } : null
 }
 
@@ -143,6 +146,7 @@ async function registerViaFleetToken(
       .where(eq(infraNodes.id, existing.id))
       .returning()
     if (!updated) return null
+    await publishTokenRevocation({ nodeId: updated.id })
     await db.update(infraFleetTokens).set({ lastUsedAt: new Date().toISOString() }).where(eq(infraFleetTokens.id, fleet.id))
     return { node: updated, agentToken, created: false }
   }
@@ -185,6 +189,8 @@ async function registerViaFleetToken(
     })
     .returning()
   if (!row) return null
+  // the conflict branch may have replaced a racing agent's token on this row
+  await publishTokenRevocation({ nodeId: row.id })
   return { node: row, agentToken, created: true }
 }
 

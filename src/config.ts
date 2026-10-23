@@ -37,6 +37,37 @@ const envSchema = z.object({
    * reachable. Binding wider in dev is then a deliberate `HOST=0.0.0.0`, not a default.
    */
   HOST: z.string().optional(),
+  /**
+   * Node's `server.requestTimeout`: the time allowed to RECEIVE a whole request
+   * (headers + body). It does not bound the response, so SSE streams and WebSocket
+   * upgrades are unaffected; it is sized for a large upload on a slow link. 0 = off.
+   */
+  SERVER_REQUEST_TIMEOUT_MS: z.coerce.number().int().min(0).default(300_000),
+  /**
+   * Socket inactivity timeout (Fastify `connectionTimeout`). Off by default: a quiet
+   * SSE stream between heartbeats is idle by this measure. 0 = off.
+   */
+  SERVER_CONNECTION_TIMEOUT_MS: z.coerce.number().int().min(0).default(0),
+  /**
+   * On SIGTERM, /readyz fails first and the process keeps serving this long so the
+   * load balancer stops routing here before the listener closes. Unset = 5000 in
+   * production, 0 elsewhere.
+   */
+  SHUTDOWN_DRAIN_MS: z.coerce.number().int().min(0).optional(),
+  /** After close starts, in-flight requests get this long before every socket (SSE included) is cut. */
+  SHUTDOWN_CLOSE_GRACE_MS: z.coerce.number().int().min(0).default(10_000),
+  /** Hard exit if shutdown has not finished by then. Keep below pm2/k8s kill_timeout. */
+  SHUTDOWN_TIMEOUT_MS: z.coerce.number().int().min(1_000).default(25_000),
+  /**
+   * @fastify/under-pressure on the API: past any of these, requests get 503 +
+   * Retry-After (health and metrics exempt). 0 disables a check; always off in test.
+   */
+  PRESSURE_MAX_EVENT_LOOP_DELAY_MS: z.coerce.number().int().min(0).default(1_000),
+  PRESSURE_MAX_HEAP_USED_BYTES: z.coerce.number().int().min(0).default(0),
+  PRESSURE_MAX_RSS_BYTES: z.coerce.number().int().min(0).default(0),
+  PRESSURE_RETRY_AFTER_S: z.coerce.number().int().min(1).default(10),
+  /** Global cap per API token, per minute, across every route (ingest exempt). 0 = off. */
+  RATE_LIMIT_TOKEN_PER_MIN: z.coerce.number().int().min(0).default(1_200),
   DATABASE_URL: z.string().default('postgres://localhost:5432/ibrahim'),
   /** Postgres schema all app tables live in (Supabase). Set on connection search_path. */
   DB_SCHEMA: z.string().default('ibrahim'),
@@ -55,6 +86,32 @@ const envSchema = z.object({
   DB_POOL_MAX: z.coerce.number().int().min(1).default(4),
   /** Seconds an unused connection is kept before it is handed back to the pooler. */
   DB_POOL_IDLE_TIMEOUT: z.coerce.number().int().min(1).default(20),
+  /**
+   * Which process this is — `api`, `worker`, `ingest` or `runtime`. Set per app in
+   * ecosystem.config.cjs; it picks the per-role pool size below. Env, not code, on
+   * purpose: src/db/index.ts opens the pool at import time, before any entrypoint
+   * body runs. Unset = `api` sizing.
+   */
+  PROCESS_ROLE: z.enum(['api', 'worker', 'ingest', 'runtime']).optional(),
+  /** Per-role pool caps; each falls back to DB_POOL_MAX. Sum them across processes against the pooler's limit. */
+  DB_POOL_MAX_API: z.coerce.number().int().min(1).optional(),
+  DB_POOL_MAX_WORKER: z.coerce.number().int().min(1).optional(),
+  DB_POOL_MAX_INGEST: z.coerce.number().int().min(1).optional(),
+  DB_POOL_MAX_RUNTIME: z.coerce.number().int().min(1).optional(),
+  /**
+   * postgres-js named prepared statements. A transaction-mode pooler (Supabase :6543,
+   * PgBouncer pool_mode=transaction) hands each transaction a different server
+   * connection, so a statement prepared on one is missing on the next — must be false
+   * there. Unset = true, except a DATABASE_URL on port 6543 turns it off automatically.
+   */
+  DB_PREPARE: z
+    .string()
+    .optional()
+    .transform((v) => (v === undefined || v === '' ? undefined : /^(1|true|yes|on)$/i.test(v))),
+  /** Server-side cap on any one statement (ms, 0 = off). Long jobs raise it with SET LOCAL. */
+  DB_STATEMENT_TIMEOUT_MS: z.coerce.number().int().min(0).default(30_000),
+  /** A session left idle inside an open transaction is killed after this (ms, 0 = off). */
+  DB_IDLE_IN_TX_TIMEOUT_MS: z.coerce.number().int().min(0).default(60_000),
   SUPABASE_URL: z.string().optional(),
   SUPABASE_PUBLISHABLE_KEY: z.string().optional(),
   SUPABASE_SECRET_KEY: z.string().optional(),
@@ -79,6 +136,20 @@ const envSchema = z.object({
   FINERACT_STREAM_INTERVAL_MS: z.coerce.number().default(15_000),
   /** worker's own /healthz listener (NFR 7.3 — alerting independent of api) */
   WORKER_HEALTH_PORT: z.coerce.number().default(3001),
+  /**
+   * IMPROVEMENT P1 — BullMQ worker robustness. Lock duration is how long a job's lock
+   * lives between auto-renewals (a blocked event loop longer than this makes the job
+   * look stalled); the stalled checker runs every STALLED_INTERVAL and re-queues a
+   * stalled job at most MAX_STALLED_COUNT times before failing it.
+   */
+  WORKER_LOCK_DURATION_MS: z.coerce.number().int().min(5_000).default(60_000),
+  WORKER_STALLED_INTERVAL_MS: z.coerce.number().int().min(5_000).default(30_000),
+  WORKER_MAX_STALLED_COUNT: z.coerce.number().int().min(0).default(1),
+  /** processor wall-clock cap for queues whose policy has no timeoutMs of its own; 0 = off */
+  WORKER_DEFAULT_TIMEOUT_MS: z.coerce.number().int().min(0).default(10 * 60_000),
+  /** failed-set monitor: how often to read every queue's failed count, and the alert line */
+  QUEUE_FAILED_MONITOR_INTERVAL_MS: z.coerce.number().int().min(0).default(60_000),
+  QUEUE_FAILED_ALERT_THRESHOLD: z.coerce.number().int().min(1).default(50),
   /** overridable so tests can point the telegram dispatcher at a mock server */
   TELEGRAM_API_BASE: z.string().default('https://api.telegram.org'),
   /** PLAN_10 Phase 3 — same override seam for the slack / whatsapp senders */
@@ -526,6 +597,24 @@ const envSchema = z.object({
   TELEMETRY_QUEUE_MAX: z.coerce.number().int().min(100).default(50_000),
   /** documents per queue job — a larger POST is split across several jobs */
   TELEMETRY_BATCH_MAX_DOCS: z.coerce.number().int().min(100).default(5_000),
+  /**
+   * P1 telemetry durability. A job retries with exponential backoff (from
+   * TELEMETRY_JOB_BACKOFF_MS) capped at TELEMETRY_JOB_BACKOFF_MAX_MS, so the defaults
+   * ride out an ES outage of roughly 3h before the batch goes to the S3/MinIO DLQ.
+   */
+  TELEMETRY_JOB_ATTEMPTS: z.coerce.number().int().min(1).max(10_000).default(200),
+  TELEMETRY_JOB_BACKOFF_MS: z.coerce.number().int().min(100).default(2_000),
+  TELEMETRY_JOB_BACKOFF_MAX_MS: z.coerce.number().int().min(1_000).default(60_000),
+  /** object-key prefix for dead-lettered batches (final failures + per-doc rejects) */
+  TELEMETRY_DLQ_PREFIX: z.string().default('telemetry-dlq'),
+  /** shed ingest once Redis used_memory passes this fraction of maxmemory (0 disables) */
+  TELEMETRY_REDIS_MEMORY_SHED_RATIO: z.coerce.number().min(0).max(1).default(0.8),
+  /** absolute used_memory ceiling, used when Redis reports maxmemory=0 (0 disables) */
+  TELEMETRY_REDIS_MAX_BYTES: z.coerce.number().int().min(0).default(0),
+  /** ingest token → tenant cache: positive TTL, negative TTL, max entries */
+  TELEMETRY_TOKEN_CACHE_TTL_MS: z.coerce.number().int().min(0).default(30_000),
+  TELEMETRY_TOKEN_CACHE_NEGATIVE_TTL_MS: z.coerce.number().int().min(0).default(5_000),
+  TELEMETRY_TOKEN_CACHE_MAX: z.coerce.number().int().min(1).default(10_000),
   /** ceiling on one ingest request body (gzip is measured after inflation) */
   TELEMETRY_BODY_MAX_BYTES: z.coerce.number().int().min(1024).default(16 * 1024 * 1024),
   /** a timestamp further from now than this is flagged `late`, never dropped */
@@ -695,10 +784,25 @@ const envSchema = z.object({
    * exposes heap and event-loop shape, so reaching it is always a deliberate act.
    */
   METRICS_TOKEN: z.string().optional(),
+  /**
+   * The service's own tracing (src/otel.ts). Standard OTel names, read by the SDK
+   * straight from process.env — declared here so they are documented and validated.
+   * Tracing is off unless an endpoint (or OTEL_TRACES_EXPORTER) is set; the service
+   * name defaults to `ibrahim-<PROCESS_ROLE>`. Load with `node --import ./dist/otel.js`.
+   */
+  OTEL_EXPORTER_OTLP_ENDPOINT: z.string().optional(),
+  OTEL_SERVICE_NAME: z.string().optional(),
+  OTEL_SDK_DISABLED: z.string().optional(),
   /** Self-serve signup. Off → `/auth/register` is refused and accounts arrive by invite. */
   ALLOW_REGISTRATION: envFlag(true),
   /** Gate `/api/v1/openapi.json` behind auth in production (the schema names every route). */
   PUBLIC_OPENAPI: envFlag(false),
+  /**
+   * Routes marked `requireIdempotency` (infra/money creates) refuse a mutating request
+   * without an Idempotency-Key with 428. Off until every client (web, CLI, MCP) sends one;
+   * while off, a missing key is only logged at debug.
+   */
+  IDEMPOTENCY_ENFORCE: envFlag(false),
   /**
    * Remote MCP OAuth bridge for ChatGPT-style plugin clients. These are a
    * predefined OAuth client; set them in production to the values shown by the
@@ -772,6 +876,48 @@ const envSchema = z.object({
   AUTH_OIDC_AUTO_LOGIN: envFlag(false),
   /** Off → `/auth/login` and `/auth/register` are refused; ignored while no provider is configured. */
   AUTH_PASSWORD_LOGIN: envFlag(true),
+
+  // ---- P1 reliability: platform Postgres retention, beacon buffer, query cache, ES tiers ----
+  /**
+   * Days each append-only platform table keeps rows; 0 = keep forever. Audit is a
+   * compliance trail, so its default is long and 0 is honoured as "never delete".
+   */
+  RETENTION_AUDIT_LOGS_DAYS: z.coerce.number().int().min(0).default(365),
+  RETENTION_ANALYTICS_EVENTS_DAYS: z.coerce.number().int().min(0).default(90),
+  RETENTION_INFRA_COMMAND_RESULTS_DAYS: z.coerce.number().int().min(0).default(30),
+  RETENTION_PENTEST_EXCHANGES_DAYS: z.coerce.number().int().min(0).default(30),
+  RETENTION_SHEDDING_EVENTS_DAYS: z.coerce.number().int().min(0).default(30),
+  RETENTION_APP_DEPLOY_EVENTS_DAYS: z.coerce.number().int().min(0).default(180),
+  /** terminal-state workflow and pipeline runs only; a queued/running run is never swept */
+  RETENTION_RUNS_DAYS: z.coerce.number().int().min(0).default(90),
+  /** the newest N runs of each workflow / pipeline project survive however old they are */
+  RETENTION_RUNS_KEEP_LATEST: z.coerce.number().int().min(0).default(20),
+  /** rows per DELETE statement — small enough that one batch never holds locks for long */
+  RETENTION_BATCH_SIZE: z.coerce.number().int().min(100).max(100_000).default(5000),
+  /** batches per table per sweep — the sweep resumes on the next tick rather than running all night */
+  RETENTION_MAX_BATCHES: z.coerce.number().int().min(1).default(200),
+  RETENTION_STATEMENT_TIMEOUT_MS: z.coerce.number().int().min(1000).default(120_000),
+  RETENTION_INTERVAL_MS: z.coerce.number().int().min(60_000).default(24 * 3600 * 1000),
+  /** pageview beacons are buffered in a Redis list and drained by the worker in multi-row INSERTs */
+  ANALYTICS_BEACON_BUFFER_MAX: z.coerce.number().int().min(100).default(200_000),
+  ANALYTICS_BEACON_FLUSH_MS: z.coerce.number().int().min(1000).default(5000),
+  /** max 5000: the drain moves a batch with one Lua `unpack` */
+  ANALYTICS_BEACON_BATCH: z.coerce.number().int().min(10).max(5000).default(1000),
+  /** shared Redis query-result cache for dashboard panels / viz / ES histograms; 0 disables */
+  QUERY_CACHE_TTL_SECONDS: z.coerce.number().int().min(0).default(30),
+  /** a result serialising larger than this is served but not cached */
+  QUERY_CACHE_MAX_BYTES: z.coerce.number().int().min(1024).default(1024 * 1024),
+  /**
+   * Opt-in ILM storage tiers for the platform event store. Setting either makes the
+   * event store use ILM even on a cluster with data stream lifecycle (DSL has no tiers).
+   * Warm: readonly + forcemerge + shrink after this age. Cold: searchable snapshot in
+   * ES_ILM_SNAPSHOT_REPO (needs an enterprise licence). Blank = off.
+   */
+  ES_ILM_WARM_AFTER: z.string().default(''),
+  ES_ILM_COLD_AFTER: z.string().default(''),
+  ES_ILM_SNAPSHOT_REPO: z.string().default(''),
+  /** off → disable the implicit data-tier `migrate`, for clusters with no warm/cold nodes */
+  ES_ILM_TIER_ALLOCATION: envFlag(true),
 })
 
 export type Config = z.infer<typeof envSchema>

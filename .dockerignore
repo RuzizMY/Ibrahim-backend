@@ -1,0 +1,24 @@
+# Build context for the root Dockerfile (the Node service). Only package*.json,
+# tsconfig.json, src/, drizzle/ and drizzle.config.ts are COPY'd; the rest is excluded
+# so it neither bloats the context nor busts the layer cache.
+node_modules
+dist
+coverage
+.git
+.github
+.claude
+.DS_Store
+*.log
+# secrets: never in an image layer, not even an intermediate one
+.env
+.env.*
+# the Go processes build from their own context (ibrahim-ingest-go/Dockerfile)
+ibrahim-ingest-go
+deploy
+docs
+test
+scripts
+Dockerfile
+.dockerignore
+docker-compose.yml
+ecosystem.config.cjs

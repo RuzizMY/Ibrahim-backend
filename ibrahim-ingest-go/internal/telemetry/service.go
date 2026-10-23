@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"log/slog"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -94,6 +95,15 @@ type Service struct {
 	depthMu sync.Mutex
 	depth   int64
 	depthAt time.Time
+
+	// P1: Redis memory, cached like depth
+	memMu       sync.Mutex
+	memOver     bool
+	memAt       time.Time
+	memErrorLog time.Time
+
+	// P1: token hash → tenant; nil when TELEMETRY_TOKEN_CACHE_TTL_MS is 0
+	tokens *tokenCache
 }
 
 func NewService(cfg *config.Config, db DB, rdb redis.UniversalClient, log *slog.Logger, emit func(Event)) *Service {
@@ -111,7 +121,15 @@ func NewService(cfg *config.Config, db DB, rdb redis.UniversalClient, log *slog.
 		},
 		refusals:      map[string]recentRefusal{},
 		lastSoftCheck: map[string]int64{},
+		tokens:        tokenCacheFor(cfg),
 	}
+}
+
+func tokenCacheFor(cfg *config.Config) *tokenCache {
+	if cfg.TokenCacheTTLMs <= 0 {
+		return nil
+	}
+	return newTokenCache(time.Duration(cfg.TokenCacheTTLMs)*time.Millisecond, time.Duration(cfg.TokenCacheNegTTLMs)*time.Millisecond, cfg.TokenCacheMax)
 }
 
 // Prepare loads the queue script into Redis. Not fatal when Redis is down at boot: the
@@ -138,36 +156,70 @@ func (s *Service) Auth(ctx context.Context, authorization string) (Context, erro
 	}
 
 	if strings.HasPrefix(token, agentTokenPrefix) {
-		node, err := s.db.NodeByAgentTokenHash(ctx, hashToken(token))
+		tenant, err := s.cachedTenant(token, func() (*cachedTenant, error) {
+			node, err := s.db.NodeByAgentTokenHash(ctx, hashToken(token))
+			if err != nil || node == nil {
+				return nil, err
+			}
+			return &cachedTenant{WorkspaceID: node.WorkspaceID, NodeID: node.ID, IngestScope: true}, nil
+		})
 		if err != nil {
 			return Context{}, err
 		}
-		if node == nil {
+		if tenant == nil {
 			return Context{}, unauthorized("Invalid agent token")
 		}
-		return Context{WorkspaceID: node.WorkspaceID, NodeID: node.ID, ReceivedAt: nowMs()}, nil
+		return Context{WorkspaceID: tenant.WorkspaceID, NodeID: tenant.NodeID, ReceivedAt: nowMs()}, nil
 	}
 
 	if strings.HasPrefix(token, apiTokenPrefix) {
-		row, err := s.db.APITokenByHash(ctx, hashToken(token))
+		tenant, err := s.cachedTenant(token, func() (*cachedTenant, error) {
+			row, err := s.db.APITokenByHash(ctx, hashToken(token))
+			if err != nil || row == nil {
+				return nil, err
+			}
+			scoped := false
+			for _, scope := range row.Scopes {
+				if scope == IngestScope {
+					scoped = true
+				}
+			}
+			return &cachedTenant{WorkspaceID: row.WorkspaceID, ExpiresAt: row.ExpiresAt, IngestScope: scoped}, nil
+		})
 		if err != nil {
 			return Context{}, err
 		}
-		if row == nil {
+		if tenant == nil {
 			return Context{}, unauthorized("Invalid token")
 		}
-		if row.ExpiresAt != nil && row.ExpiresAt.Before(time.Now()) {
+		if tenant.ExpiresAt != nil && tenant.ExpiresAt.Before(time.Now()) {
 			return Context{}, unauthorized("Token expired")
 		}
-		for _, scope := range row.Scopes {
-			if scope == IngestScope {
-				return Context{WorkspaceID: row.WorkspaceID, ReceivedAt: nowMs()}, nil
-			}
+		if !tenant.IngestScope {
+			return Context{}, &AppError{Code: "insufficient_role", Message: "Token missing scope " + IngestScope, Status: 403}
 		}
-		return Context{}, &AppError{Code: "insufficient_role", Message: "Token missing scope " + IngestScope, Status: 403}
+		return Context{WorkspaceID: tenant.WorkspaceID, ReceivedAt: nowMs()}, nil
 	}
 
 	return Context{}, unauthorized("Unrecognised ingest credential")
+}
+
+// cachedTenant is the P1 token cache in front of a Postgres lookup. A lookup error is
+// never cached.
+func (s *Service) cachedTenant(token string, load func() (*cachedTenant, error)) (*cachedTenant, error) {
+	if s.tokens == nil {
+		return load()
+	}
+	hash := hashToken(token)
+	if value, found := s.tokens.get(hash); found {
+		return value, nil
+	}
+	value, err := load()
+	if err != nil {
+		return nil, err
+	}
+	s.tokens.set(hash, value)
+	return value, nil
 }
 
 func nowMs() float64 { return float64(time.Now().UnixMilli()) }
@@ -297,13 +349,20 @@ func (s *Service) logStream(tier string) string {
 // backoff is what stops a retry storm from being the outage. A job here CARRIES its
 // documents, so a kept job is megabytes, not a status row: a written batch is dropped at
 // once, and only a handful of failures stay to be looked at.
-var jobOpts = bullmq.Opts{
-	Attempts:          6,
-	BackoffType:       "exponential",
-	BackoffDelayMs:    2_000,
-	RemoveOnComplete:  true,
-	RemoveOnFailAge:   24 * 3600,
-	RemoveOnFailCount: 50,
+//
+// P1: many attempts with a capped exponential backoff (`cappedExponential`, implemented
+// by both workers), so an ES outage of hours is ridden out; exhausted, the worker
+// dead-letters the batch to object storage.
+func (s *Service) jobOpts() bullmq.Opts {
+	return bullmq.Opts{
+		Attempts:          s.cfg.JobAttempts,
+		BackoffType:       bullmq.CappedExponential,
+		BackoffDelayMs:    s.cfg.JobBackoffMs,
+		BackoffMaxDelayMs: s.cfg.JobBackoffMaxMs,
+		RemoveOnComplete:  true,
+		RemoveOnFailAge:   24 * 3600,
+		RemoveOnFailCount: 50,
+	}
 }
 
 // enqueue splits a request into jobs of at most TELEMETRY_BATCH_MAX_DOCS. One giant job
@@ -317,6 +376,7 @@ func (s *Service) enqueue(ctx context.Context, workspaceID string, signal Signal
 	meta.Set("enqueuedAt", jsv.ISOString(nowMs()))
 
 	size := s.cfg.BatchMaxDocs
+	jobOpts := s.jobOpts()
 	jobs := make([]bullmq.Job, 0, (len(docs)+size-1)/size)
 	for i := 0; i < len(docs); i += size {
 		data := jsv.NewMapCap(4)
@@ -362,7 +422,66 @@ func (s *Service) QueueDepth(ctx context.Context) (int64, error) {
 // be read counts as zero.
 func (s *Service) backpressure(ctx context.Context) (depth int64, shed bool) {
 	depth, _ = s.QueueDepth(ctx)
-	return depth, depth >= int64(s.cfg.QueueMax)
+	if depth >= int64(s.cfg.QueueMax) {
+		return depth, true
+	}
+	// P1: depth counts jobs, not bytes — shed on Redis memory too, before an OOM stalls
+	// every BullMQ queue on the instance
+	return depth, s.redisMemoryOver(ctx)
+}
+
+const memoryTTL = 2 * time.Second
+
+// redisMemoryOver reads INFO memory (cached ~2s). A read failure is logged (throttled)
+// and treated as "not over": an INFO hiccup must not become a 429 storm.
+func (s *Service) redisMemoryOver(ctx context.Context) bool {
+	s.memMu.Lock()
+	defer s.memMu.Unlock()
+	if time.Since(s.memAt) < memoryTTL {
+		return s.memOver
+	}
+	s.memAt = time.Now()
+	info, err := s.rdb.Info(ctx, "memory").Result()
+	if err != nil {
+		s.memOver = false
+		if time.Since(s.memErrorLog) > time.Minute {
+			s.memErrorLog = time.Now()
+			s.log.Error("could not read Redis memory for backpressure — not shedding on memory", "err", err.Error())
+		}
+		return false
+	}
+	used, max := parseRedisMemory(info)
+	limit := memoryLimit(max, s.cfg.RedisMemoryShedRatio, s.cfg.RedisMaxBytes)
+	s.memOver = limit > 0 && used >= limit
+	if s.memOver {
+		s.log.Warn("telemetry ingest shedding: Redis memory past threshold", "used", used, "limit", limit)
+	}
+	return s.memOver
+}
+
+// parseRedisMemory reads used_memory and maxmemory out of `INFO memory`.
+func parseRedisMemory(info string) (used, max int64) {
+	for _, line := range strings.Split(info, "\n") {
+		line = strings.TrimSpace(line)
+		if v, ok := strings.CutPrefix(line, "used_memory:"); ok {
+			used, _ = strconv.ParseInt(v, 10, 64)
+		} else if v, ok := strings.CutPrefix(line, "maxmemory:"); ok {
+			max, _ = strconv.ParseInt(v, 10, 64)
+		}
+	}
+	return used, max
+}
+
+// memoryLimit mirrors queue.ts memoryVerdict: a fraction of maxmemory, or the absolute
+// TELEMETRY_REDIS_MAX_BYTES when Redis has no maxmemory. 0 = no limit.
+func memoryLimit(max int64, ratio float64, absolute int64) int64 {
+	if max > 0 {
+		if ratio > 0 {
+			return int64(float64(max) * ratio)
+		}
+		return 0
+	}
+	return absolute
 }
 
 // Saturated reports whether depth is at the shedding threshold (for /readyz).

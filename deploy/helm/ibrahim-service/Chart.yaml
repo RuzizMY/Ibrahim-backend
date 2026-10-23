@@ -1,0 +1,10 @@
+apiVersion: v2
+name: ibrahim-service
+description: Ibrahim control plane — api, worker and runtime (Node) plus ingest and telemetry worker (Go), one Deployment per role (mirrors ecosystem.config.cjs)
+type: application
+version: 0.1.0
+# image tag default; CI publishes sha-<commit> and latest
+appVersion: "latest"
+keywords:
+  - observability
+  - platform

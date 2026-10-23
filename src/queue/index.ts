@@ -1,7 +1,14 @@
-import { Queue, Worker, type Processor } from 'bullmq'
+import { Queue, Worker, type BackoffStrategy, type Processor } from 'bullmq'
 import type { Redis } from 'ioredis'
+import { pino } from 'pino'
+import { config } from '../config.js'
 import { createRedis } from '../redis.js'
+import { cappedExponentialStrategy } from './backoff.js'
+import { policyJobOptions, queuePolicy } from './policies.js'
+import { withProcessorTimeout } from './timeout.js'
 import type { QueueName, QueuePayloads } from './types.js'
+
+const workerLog = pino({ name: 'queue', level: config.LOG_LEVEL })
 
 let connection: Redis | null = null
 const queues = new Map<QueueName, Queue>()
@@ -27,7 +34,11 @@ function getConnection(): Redis {
 export function getQueue<N extends QueueName>(name: N): Queue<QueuePayloads[N]> {
   let q = queues.get(name)
   if (!q) {
-    q = new Queue(name, { connection: getConnection(), defaultJobOptions: FINISHED_JOB_RETENTION })
+    // per-queue attempts + backoff (policies.ts); a job's own add() opts still win
+    q = new Queue(name, {
+      connection: getConnection(),
+      defaultJobOptions: { ...FINISHED_JOB_RETENTION, ...policyJobOptions(name) },
+    })
     queues.set(name, q)
   }
   return q as Queue<QueuePayloads[N]>
@@ -36,11 +47,35 @@ export function getQueue<N extends QueueName>(name: N): Queue<QueuePayloads[N]> 
 export function createWorker<N extends QueueName>(
   name: N,
   processor: Processor<QueuePayloads[N]>,
-  opts: { concurrency?: number } = {},
+  opts: {
+    concurrency?: number
+    /** processor wall-clock cap; defaults to the queue policy's, 0 disables */
+    timeoutMs?: number
+    lockDuration?: number
+    stalledInterval?: number
+    maxStalledCount?: number
+    /** custom backoff for non-built-in types; defaults to `cappedExponential` (backoff.ts) */
+    backoffStrategy?: BackoffStrategy
+  } = {},
 ): Worker<QueuePayloads[N]> {
-  return new Worker(name, processor, {
+  const timeoutMs = opts.timeoutMs ?? queuePolicy(name).timeoutMs
+  const wrapped = withProcessorTimeout(name, processor, timeoutMs, (err, job) => {
+    // the work itself is NOT cancelled — say so, so a slow job that later finishes (or
+    // keeps holding a connection) is explainable from the logs
+    workerLog.error(
+      { queue: name, jobId: job.id, jobName: job.name, timeoutMs, attemptsMade: job.attemptsMade },
+      `${err.message}; the job is failed but its work may still be running in this process`,
+    )
+  })
+  return new Worker(name, wrapped, {
     connection: createRedis(`worker:${name}`),
     concurrency: opts.concurrency ?? 5,
+    lockDuration: opts.lockDuration ?? config.WORKER_LOCK_DURATION_MS,
+    stalledInterval: opts.stalledInterval ?? config.WORKER_STALLED_INTERVAL_MS,
+    maxStalledCount: opts.maxStalledCount ?? config.WORKER_MAX_STALLED_COUNT,
+    // P1: every worker understands the capped-exponential type, so a job carrying it can
+    // never hit BullMQ's "Unknown backoff strategy" on whichever worker picks it up
+    settings: { backoffStrategy: opts.backoffStrategy ?? cappedExponentialStrategy },
   })
 }
 

@@ -1,4 +1,5 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify'
+import { publishTokenRevocation } from '../telemetry/token-cache.js'
 import { z } from 'zod'
 import argon2 from 'argon2'
 import { and, eq, inArray } from 'drizzle-orm'
@@ -161,6 +162,8 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
     const { id } = req.params as { id: string }
     await requireMembership(req, id, 'owner')
     await db.delete(workspaces).where(eq(workspaces.id, id))
+    // P1: every ingest credential of the workspace went with it (cascade)
+    await publishTokenRevocation({ workspaceId: id })
     await writeAudit({
       workspaceId: id,
       actorId: req.auth!.userId,

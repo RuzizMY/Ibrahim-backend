@@ -289,6 +289,36 @@ export const analyticsQueryConditionSchema = z.object({
 })
 
 /**
+ * P4 — a condition over an SLO's error budget (`modules/slos`).
+ *
+ * `burn-rate` is how many times faster than "on budget" the SLI burned over
+ * `longWindow`. With a `shortWindow` it is the multi-window form: the value is the
+ * LOWER of the two burn rates, so `> 14.4` breaches only while both windows exceed
+ * it — significant over the hour, and still happening now. `budget-remaining` is the
+ * percent of the whole window's budget left, compared with `<`.
+ *
+ * A window with no events is an eval error, not a burn rate of zero, the same way an
+ * empty `metric` window is.
+ */
+export const SLO_ALERT_CHECKS = ['burn-rate', 'budget-remaining'] as const
+export type SloAlertCheck = (typeof SLO_ALERT_CHECKS)[number]
+
+/** points live 30 days by default, so a longer burn window would read gaps as good time */
+export const MAX_SLO_BURN_WINDOW = '720h'
+
+const sloQuerySchema = z.object({
+  /** reads the platform's own metric store through the SLO, so no data source */
+  kind: z.literal('slo'),
+  sloId: z.string().uuid(),
+  check: z.enum(SLO_ALERT_CHECKS),
+  /** `burn-rate` only */
+  longWindow: durationField.default('1h'),
+  /** `burn-rate` only: the confirming window, shorter than `longWindow` */
+  shortWindow: durationField.optional(),
+})
+export type SloAlertQuery = z.infer<typeof sloQuerySchema>
+
+/**
  * DATADOG_IMPLT_2 O4 — a rule over other rules. It runs no query: the value is how many
  * member rules are firing right now, read from their stored `eval_state`. `and` breaches
  * when every member fires, `or` when any does; the operator/threshold half is pinned to
@@ -305,6 +335,7 @@ export type CompositeAlertQuery = z.infer<typeof compositeQuerySchema>
 
 export const conditionQuerySchema = z.discriminatedUnion('kind', [
   compositeQuerySchema,
+  sloQuerySchema,
   analyticsQueryConditionSchema,
   k8sQuerySchema,
   workflowQuerySchema,
@@ -353,14 +384,14 @@ export const conditionQuerySchema = z.discriminatedUnion('kind', [
  * `analytics` reads a customer source, but names it through its DATASET, so a
  * `sourceId` beside it would be a second answer to the same question.
  */
-export const OWN_STORE_QUERY_KINDS = ['metric', 'k8s', 'workflow', 'loadtest', 'logs', 'traces', 'analytics', 'composite'] as const
+export const OWN_STORE_QUERY_KINDS = ['metric', 'k8s', 'workflow', 'loadtest', 'logs', 'traces', 'analytics', 'composite', 'slo'] as const
 
 /**
  * O4 — the kinds whose value is a measurement on a scale, so "close to the threshold"
  * means something. k8s and workflow count offending objects (one is already the problem),
  * http extracts an arbitrary number, and a composite counts rules.
  */
-export const WARNING_KINDS = ['metric', 'logs', 'traces', 'analytics', 'es', 'sql'] as const
+export const WARNING_KINDS = ['metric', 'logs', 'traces', 'analytics', 'es', 'sql', 'slo'] as const
 
 export const OPERATORS = ['>', '>=', '<', '<=', '==', '!='] as const
 export type Operator = (typeof OPERATORS)[number]
@@ -478,6 +509,31 @@ export const conditionSchema = z
         path: ['query', 'window'],
         message: 'comparing against the previous period needs a window to compare',
       })
+    }
+    if (c.query.kind === 'slo' && c.query.check === 'burn-rate') {
+      const { longWindow, shortWindow } = c.query
+      if (parseDuration(longWindow) > parseDuration(MAX_SLO_BURN_WINDOW)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['query', 'longWindow'],
+          message: `a burn-rate window can look back at most ${MAX_SLO_BURN_WINDOW}`,
+        })
+      }
+      if (shortWindow && parseDuration(shortWindow) >= parseDuration(longWindow)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['query', 'shortWindow'],
+          message: 'the confirming window must be shorter than the long window',
+        })
+      }
+      // the value is the lower of two burn rates: only "both above" is what it can say
+      if (c.operator !== '>' && c.operator !== '>=') {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['operator'],
+          message: 'a burn-rate condition alerts on burning too fast — use ">" or ">="',
+        })
+      }
     }
     if (c.query.kind === 'k8s' && c.query.check === 'version-below' && !c.query.minVersion) {
       ctx.addIssue({

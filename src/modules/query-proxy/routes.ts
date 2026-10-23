@@ -2,9 +2,11 @@ import { isIP } from 'node:net'
 import type { FastifyInstance, preHandlerHookHandler } from 'fastify'
 import { and, desc, eq } from 'drizzle-orm'
 import { z } from 'zod'
+import { config } from '../../config.js'
 import { db } from '../../db/index.js'
 import { egressAllowlist } from '../../db/schema/query-proxy.js'
 import { writeAudit } from '../../lib/audit.js'
+import { cached, queryCacheKey } from '../../lib/cache.js'
 import { errors } from '../../lib/errors.js'
 import { consoleRequiresAdmin, indexActionRequiresAdmin } from './es.js'
 import { MAX_ROWS_CAP, TIMEOUT_CAP_MS } from './sql.js'
@@ -353,7 +355,13 @@ export async function queryProxyRoutes(app: FastifyInstance): Promise<void> {
 
   app.post('/query/es/:sourceId/histogram', { preHandler: read }, async (req) => {
     const body = esHistogramSchema.parse(req.body)
-    return { items: await queryProxy.es.histogram(req.workspaceId!, sourceId(req), body) }
+    // P1: the Discover/dashboard histogram is a time-bucketed read — shared Redis
+    // cache (short TTL, now rounded to the TTL bucket). Only this route caches: the
+    // proxy SERVICE also answers alerts and workflows, which must always read live.
+    const ttl = config.QUERY_CACHE_TTL_SECONDS
+    const id = sourceId(req)
+    const key = queryCacheKey(req.workspaceId!, 'es-histogram', { sourceId: id, ...body }, body.timeRange, ttl)
+    return { items: await cached(app.redis, key, ttl, () => queryProxy.es.histogram(req.workspaceId!, id, body)) }
   })
 
   // --- SQL (§6.2) -----------------------------------------------------------

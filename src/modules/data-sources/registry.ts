@@ -204,7 +204,9 @@ export const CONNECTOR_REGISTRY: Record<string, ConnectorSpec> = {
         prefix: str('Bearer'),
       })
       .strict(),
-    secretKeys: ['token'],
+    // `signingSecret` (optional) — HMAC key for X-Ibrahim-Signature when this source is
+    // an alert channel / webhook target (src/lib/webhook-signing.ts)
+    secretKeys: ['token', 'signingSecret'],
     hasDriver: true,
   },
   aws_s3: {

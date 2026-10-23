@@ -29,6 +29,7 @@ import { checkBackpressure, enqueueTelemetry, type TelemetryDoc } from './queue.
 import { sampleDirectTraces, stampAgentSampleRate, traceSamplePercent } from './sampling.js'
 import { rawLogRecordSchema, type MetricDocument, type RawLogRecord, type TraceDocument } from './schemas.js'
 import { LOG_INDEX, logStreamFor, type TelemetrySignal } from './store.js'
+import { ensureTokenRevocationSubscriber, ingestTokenCache, type CachedIngestTenant } from './token-cache.js'
 
 /**
  * PLAN_7 T0 — the write API. Registered on the standalone ingest entrypoint
@@ -53,6 +54,23 @@ import { LOG_INDEX, logStreamFor, type TelemetrySignal } from './store.js'
 export const INGEST_SCOPE = 'ingest:telemetry'
 
 /**
+ * P1: the token → tenant answer is cached per process (token-cache.ts), keyed by the
+ * SHA-256 both token kinds already use, with revocations pushed over Redis pub/sub.
+ */
+async function cachedTenant(
+  token: string,
+  load: () => Promise<CachedIngestTenant | null>,
+): Promise<CachedIngestTenant | null> {
+  ensureTokenRevocationSubscriber()
+  const hash = hashApiToken(token)
+  const hit = ingestTokenCache.get(hash)
+  if (hit !== undefined) return hit
+  const value = await load()
+  ingestTokenCache.set(hash, value)
+  return value
+}
+
+/**
  * Two accepted credentials, one resolved shape. An agent token identifies a host and
  * therefore stamps `nodeId`; a workspace token identifies only a tenant and leaves it
  * null. Nothing else about the caller is trusted.
@@ -65,22 +83,34 @@ export async function authIngestToken(authorization: string | undefined): Promis
   if (!token) throw errors.unauthorized('Ingest credential required')
 
   if (token.startsWith(AGENT_TOKEN_PREFIX)) {
-    const node = await nodeByAgentToken(token)
-    if (!node) throw errors.unauthorized('Invalid agent token')
-    return { workspaceId: node.workspaceId, nodeId: node.id, receivedAt: Date.now() }
+    const tenant = await cachedTenant(token, async () => {
+      const node = await nodeByAgentToken(token)
+      return node ? { workspaceId: node.workspaceId, nodeId: node.id, expiresAt: null, ingestScope: true } : null
+    })
+    if (!tenant) throw errors.unauthorized('Invalid agent token')
+    return { workspaceId: tenant.workspaceId, nodeId: tenant.nodeId, receivedAt: Date.now() }
   }
 
   if (token.startsWith(TOKEN_PREFIX)) {
-    const [row] = await db
-      .select()
-      .from(apiTokens)
-      .where(and(eq(apiTokens.tokenHash, hashApiToken(token)), isNull(apiTokens.revokedAt)))
-      .limit(1)
-    if (!row) throw errors.unauthorized('Invalid token')
-    if (row.expiresAt && new Date(row.expiresAt) < new Date()) throw errors.unauthorized('Token expired')
-    const scopes = (row.scopes as string[]) ?? []
-    if (!scopes.includes(INGEST_SCOPE)) throw errors.forbidden(`Token missing scope ${INGEST_SCOPE}`)
-    return { workspaceId: row.workspaceId, nodeId: null, receivedAt: Date.now() }
+    const tenant = await cachedTenant(token, async () => {
+      const [row] = await db
+        .select()
+        .from(apiTokens)
+        .where(and(eq(apiTokens.tokenHash, hashApiToken(token)), isNull(apiTokens.revokedAt)))
+        .limit(1)
+      if (!row) return null
+      const scopes = (row.scopes as string[]) ?? []
+      return {
+        workspaceId: row.workspaceId,
+        nodeId: null,
+        expiresAt: row.expiresAt ? new Date(row.expiresAt).toISOString() : null,
+        ingestScope: scopes.includes(INGEST_SCOPE),
+      }
+    })
+    if (!tenant) throw errors.unauthorized('Invalid token')
+    if (tenant.expiresAt && new Date(tenant.expiresAt) < new Date()) throw errors.unauthorized('Token expired')
+    if (!tenant.ingestScope) throw errors.forbidden(`Token missing scope ${INGEST_SCOPE}`)
+    return { workspaceId: tenant.workspaceId, nodeId: null, receivedAt: Date.now() }
   }
 
   throw errors.unauthorized('Unrecognised ingest credential')

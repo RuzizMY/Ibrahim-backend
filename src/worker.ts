@@ -1,7 +1,9 @@
+// first: OpenTelemetry must patch http/fastify/ioredis before anything loads them
+import './otel.js'
 import { createServer } from 'node:http'
 import { parseArgs } from 'node:util'
 import { pino } from 'pino'
-import type { Worker } from 'bullmq'
+import type { Job, Worker } from 'bullmq'
 import { config } from './config.js'
 import { closeDb, pingDb } from './db/index.js'
 import { bootstrapEventStore, emitEvent } from './events/index.js'
@@ -42,6 +44,9 @@ import { reconcileSupportSchedulers, sweepSlaBreaches } from './modules/support/
 import { reconcileTrackerSchedulers } from './modules/trackers/scheduling.js'
 import { processTrackerJob, reconcileAll as reconcileTrackers } from './modules/trackers/sync.js'
 import { runSupportRetentionSweep } from './modules/support/settings.js'
+import { runPlatformRetentionSweep } from './modules/retention/sweep.js'
+import { reconcilePlatformSchedulers } from './modules/retention/scheduling.js'
+import { beaconDrainRedis, closeBeaconDrainRedis, drainPageviews } from './modules/pipelines/beacon-buffer.js'
 import { reconcileK8sSchedulers, runK8sTick } from './modules/k8s/scheduling.js'
 import { closeK8sSync } from './modules/k8s/watch.js'
 import { sweepStaleNodes } from './modules/infra/service.js'
@@ -65,10 +70,16 @@ import { closeNodeExecutor } from './modules/workflows/executors/node.js'
 import { closeWorkflowRunner, processWorkflowRun } from './modules/workflows/runner.js'
 import { reconcileWorkflowSchedulers } from './modules/workflows/scheduling.js'
 import { createWorker, closeQueues } from './queue/index.js'
+import { installGracefulShutdown, installProcessErrorHandlers } from './lib/shutdown.js'
 import { startSchedulerLeader } from './queue/scheduler.js'
+import { closeSweepLocks, lockedSweep } from './queue/lock.js'
+import { startFailedSetMonitor } from './queue/failed-monitor.js'
+import type { QueuePayloads } from './queue/types.js'
 import { createRedis } from './redis.js'
+import { logOptions } from './lib/observability.js'
 
-const log = pino({ name: 'worker', level: config.LOG_LEVEL })
+const log = pino({ name: 'worker', level: config.LOG_LEVEL, ...logOptions() })
+installProcessErrorHandlers(log)
 
 const { values } = parseArgs({
   options: {
@@ -102,8 +113,11 @@ const has = (r: string) => (role === 'all' || role === r) && !excluded.has(r)
 await bootstrapEventStore()
 
 const workers: Worker[] = []
-let scheduler: { stop: () => void } | null = null
+let scheduler: { stop: () => Promise<void> } | null = null
 const schedulerRedis = has('scheduler') ? createRedis('scheduler') : null
+// P1: failed-set monitor — every replica runs the timer, a Redis lock picks one per pass
+const monitorRedis = createRedis('queue-monitor')
+const failedMonitor = startFailedSetMonitor(monitorRedis, log)
 
 // system-test processor proves the queue → worker → event-store path end to end
 workers.push(
@@ -126,12 +140,18 @@ workers.push(createWorker('health-checks', processHealthCheck))
 // PLAN_10 Phase 5: SLA breach sweep — stamps each breached clock once, fires
 // sla.breached workflows. Cheap bounded scan, rides on every role like the
 // node sweep so breach detection never depends on which roles are deployed.
-workers.push(createWorker('support-sla-sweep', async () => sweepSlaBreaches(), { concurrency: 1 }))
+// P1: lockedSweep — concurrency 1 is per process; the Redis lock makes it per fleet.
+workers.push(createWorker('support-sla-sweep', lockedSweep('support-sla-sweep', async () => sweepSlaBreaches()), { concurrency: 1 }))
 
 // PLAN_10 Phase 8: support retention. Runs far less often than the SLA tick and
 // deletes rather than stamps, so it gets its own queue — a purge must never be
 // stuck behind a minute-by-minute backlog.
-workers.push(createWorker('support-jobs', async () => runSupportRetentionSweep(), { concurrency: 1 }))
+workers.push(createWorker('support-jobs', lockedSweep('support-jobs', async () => runSupportRetentionSweep()), { concurrency: 1 }))
+
+// P1: platform Postgres retention (bounded-batch deletes) and the analytics beacon
+// drain (Redis pageview buffer → multi-row INSERT). Fleet-wide, one at a time.
+workers.push(createWorker('platform-retention', lockedSweep('platform-retention', async () => runPlatformRetentionSweep()), { concurrency: 1 }))
+workers.push(createWorker('analytics-beacons', lockedSweep('analytics-beacons', async () => drainPageviews(beaconDrainRedis())), { concurrency: 1 }))
 
 // TRACKER_SYNC.md §7 — outbound pushes + inbound events on one queue (pushes carry the
 // higher job priority), and the reconcile tick. On every role: whether a case change
@@ -142,18 +162,25 @@ workers.push(
   createWorker('tracker-sync', async (job) => processTrackerJob((trackerRedis ??= createRedis('tracker-sync')), job.data), { concurrency: 4 }),
 )
 workers.push(
-  createWorker('tracker-reconcile', async () => reconcileTrackers((trackerRedis ??= createRedis('tracker-sync'))), { concurrency: 1 }),
+  createWorker(
+    'tracker-reconcile',
+    lockedSweep('tracker-reconcile', async () => reconcileTrackers((trackerRedis ??= createRedis('tracker-sync')))),
+    { concurrency: 1 },
+  ),
 )
 
 // plan 16: heartbeat-timeout sweep — cheap single-row update, rides on every role
 workers.push(
-  createWorker('infra-node-sweep', async () => {
-    const offlined = await sweepStaleNodes()
-    // PLAN_2 P0: a node that dies mid-command must never leave the command
-    // `dispatched` forever — expiry + grace settles it as `timeout`
-    const timedOut = await expireStaleCommands()
-    return { offlined, timedOut }
-  }),
+  createWorker(
+    'infra-node-sweep',
+    lockedSweep('infra-node-sweep', async () => {
+      const offlined = await sweepStaleNodes()
+      // PLAN_2 P0: a node that dies mid-command must never leave the command
+      // `dispatched` forever — expiry + grace settles it as `timeout`
+      const timedOut = await expireStaleCommands()
+      return { offlined, timedOut }
+    }),
+  ),
 )
 
 // DATADOG_IMPLT_2 O5: agent rollouts. Concurrency 1 and a per-rollout Redis lock — the tick
@@ -176,7 +203,7 @@ if (has('workflow')) {
   // WORKFLOW_DAG W3: spilled-dataset retention. Concurrency 1 — the job IS the
   // sweep, and two overlapping ticks would race the same expired rows.
   workers.push(
-    createWorker('workflow-dataset-sweep', async () => ({ deleted: await sweepExpiredDatasets() }), {
+    createWorker('workflow-dataset-sweep', lockedSweep('workflow-dataset-sweep', async () => ({ deleted: await sweepExpiredDatasets() })), {
       concurrency: 1,
     }),
   )
@@ -201,7 +228,7 @@ if (has('pipeline')) {
   workers.push(createWorker('pentest-runs', processPentestRun, { concurrency: 2 }))
   // BURPSUITE Phase 7: scheduled scans. One tick starts everything that is due; it sits beside
   // the runner because a scan it starts with nobody to run it would only queue forever.
-  workers.push(createWorker('pentest-schedules', async () => sweepSchedules(), { concurrency: 1 }))
+  workers.push(createWorker('pentest-schedules', lockedSweep('pentest-schedules', async () => sweepSchedules()), { concurrency: 1 }))
 }
 if (has('deploy')) {
   // plan 10: deploy driver runner — health monitoring can hold a slot for the
@@ -213,7 +240,11 @@ if (has('deploy')) {
   workers.push(
     createWorker(
       'app-domain-checks',
-      async (job) => (job.data.task === 'metrics' ? runAppMetricTick() : runDomainCheckTick()),
+      lockedSweep(
+        (job: Job<QueuePayloads['app-domain-checks']>) => `app-domain-checks:${job.data.task ?? 'domains'}`,
+        async (job: Job<QueuePayloads['app-domain-checks']>) =>
+          job.data.task === 'metrics' ? runAppMetricTick() : runDomainCheckTick(),
+      ),
       { concurrency: 1 },
     ),
   )
@@ -237,7 +268,7 @@ if (has('remediation')) {
   workers.push(createWorker('remediation-runs', processRemediationRun, { concurrency: 4 }))
   // PLAN_2 P5: load-shedding controller. Concurrency 1 — the job IS the fleet
   // walk, and two overlapping ticks would race the per-node dwell timer.
-  workers.push(createWorker('shedding-ticks', async () => runSheddingTick(), { concurrency: 1 }))
+  workers.push(createWorker('shedding-ticks', lockedSweep('shedding-ticks', async () => runSheddingTick()), { concurrency: 1 }))
 }
 if (has('telemetry')) {
   // PLAN_7 T0: the ONLY writer into ibrahim-logs / ibrahim-traces. Concurrency 20 —
@@ -246,9 +277,11 @@ if (has('telemetry')) {
   workers.push(createWorker('telemetry-ingest', processTelemetryIngest, { concurrency: 20 }))
   // T4: the discovery flush. Concurrency 1 — the job IS the drain of one Redis
   // window, and a second one would find it already renamed away.
-  workers.push(createWorker('telemetry-discovery', async () => drainDiscovery(), { concurrency: 1 }))
+  workers.push(createWorker('telemetry-discovery', lockedSweep('telemetry-discovery', async () => drainDiscovery()), { concurrency: 1 }))
 }
 if (has('assistant')) {
+  const lockedRetention = lockedSweep('assistant-jobs:retention', async () => runRetentionSweep())
+  const lockedReindex = lockedSweep('assistant-jobs:reindex', async () => runReindexSweep())
   // PLAN_9 N4/N5: documentation indexing and the retention sweep, one queue, one
   // task field. Concurrency 1 — an index job IS one workspace's full pass, and two
   // of them would race the same (workspace, path, chunk) upserts while both paying
@@ -256,11 +289,14 @@ if (has('assistant')) {
   workers.push(
     createWorker(
       'assistant-jobs',
+      // P1: retention / reindex are fleet walks → fleet-wide lock (a locked tick is
+      // skipped; the next one runs). An index job is NOT locked: skipping it would drop
+      // a requested pass, not a redundant one.
       async (job) =>
         job.data.task === 'retention'
-          ? runRetentionSweep()
+          ? lockedRetention()
           : job.data.task === 'reindex'
-            ? runReindexSweep()
+            ? lockedReindex()
             : runIndex(job.data.meta.workspaceId),
       { concurrency: 1 },
     ),
@@ -270,7 +306,16 @@ if (has('k8s')) {
   // PLAN_5 K0/K1: cluster health probes + resource-cache polling. Concurrency 1 —
   // the job IS the fleet walk, and two overlapping cache ticks would race the
   // seenAt sweep that turns "not seen this pass" into a delete.
-  workers.push(createWorker('k8s-sync', async (job) => runK8sTick(job.data), { concurrency: 1 }))
+  workers.push(
+    createWorker(
+      'k8s-sync',
+      lockedSweep(
+        (job: Job<QueuePayloads['k8s-sync']>) => `k8s-sync:${job.data.task}`,
+        async (job: Job<QueuePayloads['k8s-sync']>) => runK8sTick(job.data),
+      ),
+      { concurrency: 1 },
+    ),
+  )
 }
 if (schedulerRedis) {
   scheduler = startSchedulerLeader(schedulerRedis, log, async () => {
@@ -298,6 +343,7 @@ if (schedulerRedis) {
     await reconcileSupportSchedulers()
     await reconcileTrackerSchedulers()
     await reconcileFineractSchedulers()
+    await reconcilePlatformSchedulers()
   })
 }
 
@@ -318,11 +364,18 @@ healthServer.listen(config.WORKER_HEALTH_PORT, () => {
 
 log.info({ role, excluded: [...excluded], workers: workers.length }, 'worker up')
 
-for (const signal of ['SIGINT', 'SIGTERM'] as const) {
-  process.on(signal, async () => {
-    log.info({ signal }, 'worker shutting down')
-    scheduler?.stop()
+// no load balancer in front of a worker, so no drain delay: BullMQ's worker.close()
+// already lets in-flight jobs finish. A second signal is ignored; a hang hard-exits.
+installGracefulShutdown({
+  log,
+  name: 'worker',
+  drainMs: 0,
+  close: async () => {
+    // awaited: the owner-checked lock release must reach Redis before the disconnect
+    await scheduler?.stop()
     schedulerRedis?.disconnect()
+    failedMonitor.stop()
+    monitorRedis.disconnect()
     healthServer.close()
     await Promise.all(workers.map((w) => w.close()))
     closeWorkflowRunner()
@@ -350,9 +403,10 @@ for (const signal of ['SIGINT', 'SIGTERM'] as const) {
     // so the graph cache handle may be open in this process as well
     closeAssistantToolRedis()
     rolloutRedis?.disconnect()
+    closeSweepLocks()
+    closeBeaconDrainRedis()
     await closeAllPools()
     await closeQueues()
     await closeDb()
-    process.exit(0)
-  })
-}
+  },
+})

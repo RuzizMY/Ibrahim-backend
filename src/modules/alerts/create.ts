@@ -8,6 +8,7 @@ import { loadSource } from '../data-sources/service.js'
 import { validateIncidentTrackers } from '../trackers/incident.js'
 import { SQL_SOURCE_TYPES } from '../data-sources/registry.js'
 import { loadService } from '../observe/service.js'
+import { loadSlo } from '../slos/service.js'
 import { syncAlertSchedule } from './scheduling.js'
 import type { AlertRuleRow } from './service.js'
 import { OWN_STORE_QUERY_KINDS } from './schemas.js'
@@ -57,6 +58,9 @@ export async function validateRefs(
         `service "${service.name}" does not map a metric named "${condition.query.metric}"`,
       )
     }
+  } else if (condition.query.kind === 'slo') {
+    // an SLO in another workspace is indistinguishable from one that does not exist
+    await loadSlo(workspaceId, condition.query.sloId)
   } else if (!(OWN_STORE_QUERY_KINDS as readonly string[]).includes(condition.query.kind)) {
     if (!condition.sourceId) {
       throw errors.badRequest('missing_source', `a ${condition.query.kind} condition requires sourceId`)

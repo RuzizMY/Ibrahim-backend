@@ -56,6 +56,8 @@ export interface BulkResult {
   indexed: number
   failed: number
   firstError?: string
+  /** P1: the documents ES refused one by one, with why — for the DLQ, not to retry here */
+  rejected?: Array<{ doc: LogDocument | TraceDocument | MetricDocument; error: string }>
 }
 
 /**
@@ -79,14 +81,19 @@ export async function bulkWrite(
   if (!res.errors) return { indexed: docs.length, failed: 0 }
   let failed = 0
   let firstError: string | undefined
-  for (const item of res.items) {
+  const rejected: NonNullable<BulkResult['rejected']> = []
+  res.items.forEach((item, i) => {
     const error = item.create?.error
-    if (!error) continue
+    if (!error) return
     failed += 1
-    firstError ??= `${error.type}: ${error.reason ?? 'unknown'}`
-  }
+    const message = `${error.type}: ${error.reason ?? 'unknown'}`
+    firstError ??= message
+    // items come back in request order, one per action
+    const doc = docs[i]
+    if (doc) rejected.push({ doc, error: message })
+  })
   if (failed) log.warn({ index, failed, firstError }, 'telemetry bulk write partially rejected')
-  return { indexed: docs.length - failed, failed, firstError }
+  return { indexed: docs.length - failed, failed, firstError, rejected }
 }
 
 /**

@@ -148,5 +148,8 @@ export const sheddingEvents = dbSchema.table(
     dryRun: boolean('dry_run').notNull().default(false),
     createdAt: createdAt(),
   },
-  (t) => [index('shedding_events_node_created_idx').on(t.nodeId, t.createdAt)],
+  (t) => [
+    index('shedding_events_node_created_idx').on(t.nodeId, t.createdAt),
+    index('shedding_events_created_idx').on(t.createdAt),
+  ],
 )

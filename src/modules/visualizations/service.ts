@@ -1,14 +1,16 @@
 import type { Redis } from 'ioredis'
 import { and, eq } from 'drizzle-orm'
+import { config } from '../../config.js'
 import { db } from '../../db/index.js'
 import { visualizations } from '../../db/schema/dashboards.js'
+import { cachedWithMeta, queryCacheKey } from '../../lib/cache.js'
 import { errors } from '../../lib/errors.js'
 import { registerDependentCheck } from '../data-sources/dependents.js'
 import { runAnalyticsQuery } from '../analytics/execute.js'
 import { analyticsQuerySchema, type AnalyticsFilter, type Granularity } from '../analytics/schemas.js'
 import type { SecurityContext } from '../analytics/policy.js'
 import type { DataTimeRange } from '../datasets/schemas.js'
-import { loadDataset, runDataset, runTabularQuery, type TabularResult } from '../datasets/service.js'
+import { datasetSourceOf, loadDataset, runDataset, runTabularQuery, type TabularResult } from '../datasets/service.js'
 import { drillConfigSchema, vizQueryModelSchema, type VizQueryModel } from './schemas.js'
 
 /** Visualizations (§10.1) — resolves data via the referenced dataset or a custom source query. */
@@ -155,13 +157,37 @@ export async function vizData(
       )
     }
     const dataset = await loadDataset(workspaceId, viz.datasetId)
-    const result = await runDataset(redis, workspaceId, dataset, variables, { timeRange })
-    return { fields: result.fields, rows: result.rows, elapsedMs: result.elapsedMs }
+    // A dataset that declares its own { ttlSeconds } keeps its own cache; one that
+    // does not still gets the short shared one (P1), so a dashboard opened by ten
+    // people on three replicas runs each panel once per bucket, not thirty times.
+    if (dataset.cache) {
+      const result = await runDataset(redis, workspaceId, dataset, variables, { timeRange })
+      return { fields: result.fields, rows: result.rows, elapsedMs: result.elapsedMs }
+    }
+    const ttl = config.QUERY_CACHE_TTL_SECONDS
+    const key = queryCacheKey(
+      workspaceId,
+      'viz-dataset',
+      { datasetId: dataset.id, source: datasetSourceOf(dataset), fields: dataset.fields, variables },
+      timeRange,
+      ttl,
+    )
+    const { value, hit } = await cachedWithMeta(redis, key, ttl, async () => {
+      const result = await runDataset(redis, workspaceId, dataset, variables, { timeRange })
+      return { fields: result.fields, rows: result.rows, elapsedMs: result.elapsedMs }
+    })
+    return ttl > 0 ? { ...value, fromCache: hit } : value
   }
   if (!viz.sourceId || !viz.customQuery) {
     throw errors.badRequest('invalid_visualization', 'visualization has no sourceId/customQuery')
   }
-  return runTabularQuery(workspaceId, viz.sourceId, viz.customQuery, variables, { timeRange })
+  const { sourceId, customQuery } = viz
+  const ttl = config.QUERY_CACHE_TTL_SECONDS
+  const key = queryCacheKey(workspaceId, 'viz-custom', { sourceId, query: customQuery, variables }, timeRange, ttl)
+  const { value, hit } = await cachedWithMeta(redis, key, ttl, () =>
+    runTabularQuery(workspaceId, sourceId, customQuery, variables, { timeRange }),
+  )
+  return ttl > 0 ? { ...value, fromCache: hit } : value
 }
 
 /**

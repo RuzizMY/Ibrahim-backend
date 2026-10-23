@@ -407,7 +407,7 @@ export async function pipelineRoutes(app: FastifyInstance): Promise<void> {
 
   // manual dispatch (§12.2): resolves the commit up front so the run row is
   // immediately meaningful in the UI
-  app.post('/projects/:id/runs', { preHandler: write }, async (req, reply) => {
+  app.post('/projects/:id/runs', { preHandler: write, config: { requireIdempotency: true } }, async (req, reply) => {
     const { id } = req.params as { id: string }
     const body = dispatchSchema.parse(req.body ?? {})
     const project = await loadProject(req.workspaceId!, id)
@@ -485,7 +485,7 @@ export async function pipelineRoutes(app: FastifyInstance): Promise<void> {
   })
 
   // retry (§12.2): a NEW numbered run for the same commit — history stays intact
-  app.post('/runs/:runId/retry', { preHandler: write }, async (req, reply) => {
+  app.post('/runs/:runId/retry', { preHandler: write, config: { requireIdempotency: true } }, async (req, reply) => {
     const { runId } = req.params as { runId: string }
     const retried = await retryPipelineRun(
       { workspaceId: req.workspaceId!, userId: req.auth!.userId, ip: req.ip },

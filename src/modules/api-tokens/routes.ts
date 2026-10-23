@@ -6,6 +6,7 @@ import { apiTokens } from '../../db/schema/auth.js'
 import { errors } from '../../lib/errors.js'
 import { writeAudit } from '../../lib/audit.js'
 import { hashToken, newApiToken } from '../../plugins/auth.js'
+import { publishTokenRevocation } from '../telemetry/token-cache.js'
 
 /** §4.3 token scope list — tokens carry a subset; `read:*` covers all read scopes. */
 export const TOKEN_SCOPES = [
@@ -117,10 +118,14 @@ export async function apiTokenRoutes(app: FastifyInstance): Promise<void> {
       eq(apiTokens.workspaceId, req.workspaceId!),
       isNull(apiTokens.revokedAt),
     )
-    const [before] = await db.select({ name: apiTokens.name, scopes: apiTokens.scopes }).from(apiTokens).where(active)
+    const [before] = await db
+      .select({ name: apiTokens.name, scopes: apiTokens.scopes, tokenHash: apiTokens.tokenHash })
+      .from(apiTokens)
+      .where(active)
     if (!before) throw errors.notFound('api token', id)
     // scopes are read from this row on every request, so the change applies to the
-    // token's next call — nothing is cached and the plaintext stays the same
+    // token's next call; the plaintext stays the same. Ingest caches the token's
+    // tenant + scope (P1), so a scope change is pushed to every ingest process.
     const [row] = await db
       .update(apiTokens)
       .set({
@@ -130,6 +135,7 @@ export async function apiTokenRoutes(app: FastifyInstance): Promise<void> {
       .where(active)
       .returning(tokenMeta)
     if (!row) throw errors.notFound('api token', id)
+    if (body.scopes !== undefined) await publishTokenRevocation({ hash: before.tokenHash })
     await writeAudit({
       workspaceId: req.workspaceId!,
       actorId: req.auth!.userId,
@@ -150,8 +156,10 @@ export async function apiTokenRoutes(app: FastifyInstance): Promise<void> {
       .where(
         and(eq(apiTokens.id, id), eq(apiTokens.workspaceId, req.workspaceId!), isNull(apiTokens.revokedAt)),
       )
-      .returning({ id: apiTokens.id, name: apiTokens.name })
+      .returning({ id: apiTokens.id, name: apiTokens.name, tokenHash: apiTokens.tokenHash })
     if (!row) throw errors.notFound('api token', id)
+    // P1: ingest caches token → tenant; tell every process this one is gone
+    await publishTokenRevocation({ hash: row.tokenHash })
     await writeAudit({
       workspaceId: req.workspaceId!,
       actorId: req.auth!.userId,

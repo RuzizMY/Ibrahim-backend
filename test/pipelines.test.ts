@@ -10,6 +10,7 @@ import { closeDb, db } from '../src/db/index.js'
 import { pipelineRuns } from '../src/db/schema/pipelines.js'
 import { bootstrapEventStore } from '../src/events/index.js'
 import { closeArtifactStore } from '../src/modules/pipelines/artifacts.js'
+import { drainPageviews } from '../src/modules/pipelines/beacon-buffer.js'
 import { closePipelineRunner, docker, makeMasker, processPipelineRun, triggerMismatch } from '../src/modules/pipelines/runner.js'
 import { normalizePipelineDef, matchesPattern, parsePipelineYaml } from '../src/modules/pipelines/schemas.js'
 import { ensurePipelineRunPartitions } from '../src/modules/pipelines/service.js'
@@ -605,6 +606,8 @@ describe('domains, firewall, analytics', () => {
     expect((await beacon({ path: '/', visitorId: 'v1', country: 'MY' })).statusCode).toBe(204)
     expect((await beacon({ path: '/pricing', visitorId: 'v1', country: 'MY' })).statusCode).toBe(204)
     expect((await beacon({ path: '/', visitorId: 'v2', referrer: 'https://google.com' })).statusCode).toBe(204)
+    // P1: the beacon only buffers; the worker's drain tick is what lands the rows
+    expect((await drainPageviews(app.redis)).inserted).toBeGreaterThanOrEqual(3)
 
     const summary = await app.inject(asOwner({ method: 'GET', url: `/api/v1/projects/${project.id}/analytics/summary?range=7d` }))
     expect(summary.json()).toMatchObject({ visitors: 2, pageviews: 3, bounce: 0.5 })

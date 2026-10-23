@@ -1,0 +1,132 @@
+{{- /* One Deployment per enabled role. What a role is: _helpers.tpl roleSpecs. */ -}}
+{{- $specs := include "ibrahim-service.roleSpecs" . | fromYaml -}}
+{{- $fullname := include "ibrahim-service.fullname" . -}}
+{{- range $key := include "ibrahim-service.enabledRoles" . | fromJsonArray }}
+{{- $spec := index $specs $key }}
+{{- $role := index $.Values.roles $key }}
+{{- $img := index $.Values.images $spec.image }}
+{{- $hpa := and $role.hpa $role.hpa.enabled }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}-{{ $spec.name }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "ibrahim-service.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ $spec.name }}
+spec:
+  {{- if not $hpa }}
+  replicas: {{ $role.replicas }}
+  {{- end }}
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      {{- include "ibrahim-service.selectorLabels" $ | nindent 6 }}
+      app.kubernetes.io/component: {{ $spec.name }}
+  strategy:
+    type: RollingUpdate
+    # surge, never dip: a role at its PDB floor must not lose a pod to its own rollout
+    rollingUpdate: { maxSurge: 1, maxUnavailable: 0 }
+  template:
+    metadata:
+      labels:
+        {{- include "ibrahim-service.labels" $ | nindent 8 }}
+        app.kubernetes.io/component: {{ $spec.name }}
+      annotations:
+        # a changed env/ExternalSecret spec rolls the pods; ESO's own refreshes do not —
+        # envFrom is read at container start, so a rotated value needs a rollout restart
+        checksum/config: {{ printf "%s%s" (toJson $.Values.env) (include (print $.Template.BasePath "/externalsecret.yaml") $) | sha256sum }}
+        {{- with $role.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "ibrahim-service.serviceAccountName" $ }}
+      automountServiceAccountToken: {{ $.Values.serviceAccount.automountToken }}
+      {{- with $.Values.imagePullSecrets }}
+      imagePullSecrets: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      terminationGracePeriodSeconds: {{ $role.terminationGracePeriodSeconds }}
+      securityContext:
+        {{- toYaml $.Values.podSecurityContext | nindent 8 }}
+        # node:22 image's `node` user / distroless :nonroot
+        runAsUser: {{ eq $spec.image "go" | ternary 65532 1000 }}
+        runAsGroup: {{ eq $spec.image "go" | ternary 65532 1000 }}
+      containers:
+        - name: {{ $spec.name }}
+          image: {{ include "ibrahim-service.image" (dict "root" $ "kind" $spec.image) | quote }}
+          imagePullPolicy: {{ $img.pullPolicy }}
+          command: {{- toJson $spec.command | nindent 12 }}
+          {{- with $spec.args }}
+          args: {{- toJson . | nindent 12 }}
+          {{- end }}
+          envFrom:
+            - secretRef:
+                name: {{ include "ibrahim-service.secretName" $ }}
+          env:
+            - name: PROCESS_ROLE
+              value: {{ $spec.processRole | quote }}
+            {{- range $spec.ports }}
+            - name: {{ .env }}
+              value: {{ .port | quote }}
+            {{- end }}
+            {{- range $k, $v := mergeOverwrite (deepCopy ($.Values.env | default dict)) ($role.env | default dict) }}
+            - name: {{ $k }}
+              value: {{ $v | quote }}
+            {{- end }}
+          ports:
+            {{- range $spec.ports }}
+            - name: {{ .name }}
+              containerPort: {{ .port }}
+              protocol: TCP
+            {{- end }}
+          startupProbe:
+            {{- toYaml $spec.liveness | nindent 12 }}
+            periodSeconds: 5
+            failureThreshold: 24
+          livenessProbe:
+            {{- toYaml $spec.liveness | nindent 12 }}
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            {{- toYaml $spec.readiness | nindent 12 }}
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 2
+          resources:
+            {{- toYaml $role.resources | nindent 12 }}
+          securityContext:
+            {{- toYaml $.Values.securityContext | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            {{- with $.Values.tmp.medium }}
+            medium: {{ . }}
+            {{- end }}
+            sizeLimit: {{ $.Values.tmp.sizeLimit }}
+      {{- with $role.nodeSelector }}
+      nodeSelector: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $role.tolerations }}
+      tolerations: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if $role.affinity }}
+      affinity: {{- toYaml $role.affinity | nindent 8 }}
+      {{- else }}
+      # spread replicas across nodes by default so one node loss is one pod per role
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    {{- include "ibrahim-service.selectorLabels" $ | nindent 20 }}
+                    app.kubernetes.io/component: {{ $spec.name }}
+      {{- end }}
+{{- end }}

@@ -1,0 +1,199 @@
+# PR gate + main-branch image publish.
+#
+#   node    typecheck, lint, migration lint, migrations on a fresh Postgres, tests, build
+#   go      ibrahim-ingest-go: vet, test, build
+#   helm    lint both charts
+#   docker  build the images on every PR; on main, push them to ghcr.io
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+# a newer push to the same PR supersedes the run in flight. Not on main: every merged
+# commit gets its images published, in order.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  node:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: ibrahim
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres -d ibrahim"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+      redis:
+        image: redis:7
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+      elasticsearch:
+        image: docker.elastic.co/elasticsearch/elasticsearch:8.15.0
+        env:
+          discovery.type: single-node
+          xpack.security.enabled: "false"
+          ES_JAVA_OPTS: -Xms512m -Xmx512m
+        ports: ["9200:9200"]
+        options: >-
+          --health-cmd "curl -fs http://localhost:9200/_cluster/health"
+          --health-interval 10s --health-timeout 5s --health-retries 30
+    env:
+      # tests read these through src/config.ts (vitest sets NODE_ENV=test, which skips
+      # .env); S3_* come from vitest.config.ts and point at the MinIO started below
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/ibrahim
+      REDIS_URL: redis://localhost:6379
+      ES_URL: http://localhost:9200
+      DB_SCHEMA: ibrahim
+    steps:
+      - uses: actions/checkout@v4
+
+      # a services: container cannot be given a command, and MinIO needs `server /data`
+      - name: Start MinIO
+        run: |
+          docker run -d --name minio -p 9000:9000 \
+            -e MINIO_ROOT_USER=ibrahim -e MINIO_ROOT_PASSWORD=ibrahim-secret \
+            minio/minio server /data
+          for i in $(seq 1 30); do
+            curl -fs http://localhost:9000/minio/health/live && break
+            sleep 2
+          done
+          docker run --rm --network host --entrypoint sh minio/mc -c \
+            "mc alias set local http://localhost:9000 ibrahim ibrahim-secret && mc mb --ignore-existing local/ibrahim-test"
+
+      # drizzle.config.ts expects the schema to exist (it only sets search_path).
+      # The role-level search_path matches the platform connection's (`ibrahim,public`):
+      # data-source tests (query-proxy, api-builder) create fixtures through the platform
+      # pool and read them back through a data-source connection that sets no search_path.
+      - name: Prepare database
+        run: |
+          docker exec ${{ job.services.postgres.id }} psql -U postgres -d ibrahim -v ON_ERROR_STOP=1 \
+            -c 'CREATE SCHEMA IF NOT EXISTS ibrahim' \
+            -c 'ALTER ROLE postgres SET search_path = ibrahim, public'
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci --no-audit --no-fund
+      - run: npm run typecheck
+      - run: npm run lint
+      # file-only lint of migrations after the baseline — no database involved
+      - run: npm run db:check
+      # every migration from zero, so a migration that only works on a drifted DB fails here
+      - run: npm run db:migrate
+      - run: npm run test:coverage
+      - name: Upload coverage
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: coverage/
+          if-no-files-found: ignore
+          retention-days: 14
+      - run: npm run build
+
+  go:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: ibrahim-ingest-go
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: ibrahim-ingest-go/go.mod
+          cache-dependency-path: ibrahim-ingest-go/go.sum
+      - run: go vet ./...
+      - run: go test ./...
+      # CGO off, as the image builds it: a cgo import sneaking in fails here first
+      - run: CGO_ENABLED=0 go build -o bin/ ./cmd/...
+
+  helm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+      - run: helm lint deploy/helm/ibrahim-service deploy/helm/ibrahim-agent
+      # lint renders with chart defaults only; these cover the toggled paths too
+      - name: Render (Node ingest, ExternalSecret, migration hook)
+        run: |
+          helm template t deploy/helm/ibrahim-service \
+            --set externalSecrets.enabled=true --set externalSecrets.secretStoreRef.name=ci \
+            --set 'externalSecrets.dataFrom[0].extract.key=ci' --set migrations.enabled=true \
+            --set roles.ingestNode.enabled=true --set roles.ingest.enabled=false > /dev/null
+      - name: Render agent chart
+        run: |
+          helm template t deploy/helm/ibrahim-agent --set ibrahim.url=https://ci.invalid/api/v1 \
+            --set ibrahim.joinToken=ci --set ibrahim.clusterName=ci > /dev/null
+
+  docker:
+    # images are built from what the gates passed — never published past a red build
+    needs: [node, go, helm]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # the Node service: api, worker, runtime (and the Node ingest)
+          - name: service
+            context: .
+            target: runtime
+            suffix: ""
+          # the Helm pre-upgrade migration Job (drizzle-kit is a devDependency)
+          - name: migrate
+            context: .
+            target: migrate
+            suffix: -migrate
+          # Go ingest + telemetry worker
+          - name: ingest-go
+            context: ibrahim-ingest-go
+            target: ""
+            suffix: -ingest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Log in to ghcr.io
+        if: github.event_name == 'push'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # also lowercases the repository, which a registry reference requires
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}${{ matrix.suffix }}
+          tags: |
+            type=sha,format=long
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          target: ${{ matrix.target }}
+          push: ${{ github.event_name == 'push' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=${{ matrix.name }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.name }}

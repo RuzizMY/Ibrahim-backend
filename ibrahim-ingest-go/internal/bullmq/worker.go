@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	mrand "math/rand/v2"
 	"strconv"
 	"strings"
 	"sync"
@@ -439,6 +440,16 @@ func (w *Worker) complete(ctx context.Context, job *ActiveJob, returnValue []byt
 	return scriptResult("moveToFinished", res, err)
 }
 
+// CappedExponential is the telemetry queue's custom backoff type (Node registers it as the
+// worker's backoffStrategy). Shared by name so either worker retries either producer's jobs.
+const CappedExponential = "cappedExponential"
+
+// IsFinalAttempt reports whether a failure now would exhaust the job's attempts.
+func (j *ActiveJob) IsFinalAttempt() bool {
+	attempts := jsv.ToNumber(j.Opts.Get("attempts"))
+	return !(float64(j.AttemptsMade+1) < attempts)
+}
+
 // retryDelay is `Job.shouldRetryJob` with BullMQ's built-in backoff strategies.
 func retryDelay(job *ActiveJob) (retry bool, delay int64) {
 	attempts := jsv.ToNumber(job.Opts.Get("attempts"))
@@ -446,21 +457,31 @@ func retryDelay(job *ActiveJob) (retry bool, delay int64) {
 		return false, 0
 	}
 	backoff := job.Opts.Get("backoff")
-	base, kind := 0.0, "fixed"
+	base, kind, maxDelay := 0.0, "fixed", 0.0
 	switch b := backoff.(type) {
 	case float64:
 		base = b
 	case *jsv.Map:
 		base = jsv.ToNumber(b.Get("delay"))
 		kind, _ = b.Get("type").(string)
+		maxDelay = jsv.ToNumber(b.Get("maxDelay"))
 	default:
 		return true, 0
 	}
 	if !jsv.IsFinite(base) || base < 0 {
 		base = 0
 	}
-	if kind == "exponential" {
+	switch kind {
+	case "exponential":
 		base = math.Pow(2, float64(job.AttemptsMade)) * base
+	case CappedExponential:
+		// the telemetry queue's custom type — `telemetryBackoffStrategy` in
+		// src/modules/telemetry/queue.ts: exponential, capped, 80–100% jitter
+		base = math.Pow(2, float64(job.AttemptsMade)) * base
+		if jsv.IsFinite(maxDelay) && maxDelay > 0 && base > maxDelay {
+			base = maxDelay
+		}
+		base *= 0.8 + 0.2*mrand.Float64()
 	}
 	return true, int64(jsv.Round(base))
 }

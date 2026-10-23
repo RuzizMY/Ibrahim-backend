@@ -31,6 +31,13 @@ type BulkResult struct {
 	Failed  int
 	// "<type>: <reason>" of the first rejected document, "" when none was
 	FirstError string
+	// P1: positions (in request order) of the documents ES refused, with why — for the DLQ
+	Rejected []Rejection
+}
+
+type Rejection struct {
+	Index int
+	Error string
 }
 
 // Create bulk-writes documents with `create` actions. `docs` is the NDJSON body, already
@@ -46,8 +53,9 @@ func (c *Client) Create(ctx context.Context, index string, docs []byte, count in
 		return BulkResult{}, nil
 	}
 	// only what is read below comes back: without the filter a 5,000-document batch
-	// answers with 5,000 item bodies nobody looks at
-	endpoint := c.base + "/" + url.PathEscape(index) + "/_bulk?filter_path=errors,items.*.error.type,items.*.error.reason"
+	// answers with 5,000 item bodies nobody looks at. `status` keeps one entry per item,
+	// so a rejected item's position maps back to its document (the DLQ needs it).
+	endpoint := c.base + "/" + url.PathEscape(index) + "/_bulk?filter_path=errors,items.*.status,items.*.error.type,items.*.error.reason"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(docs))
 	if err != nil {
 		return BulkResult{}, err
@@ -79,19 +87,21 @@ func (c *Client) Create(ctx context.Context, index string, docs []byte, count in
 	if !reply.Errors {
 		return result, nil
 	}
-	for _, item := range reply.Items {
+	for i, item := range reply.Items {
 		for _, action := range item {
 			if action.Error == nil {
 				continue
 			}
 			result.Failed++
-			if result.FirstError == "" {
-				reason := action.Error.Reason
-				if reason == "" {
-					reason = "unknown"
-				}
-				result.FirstError = action.Error.Type + ": " + reason
+			reason := action.Error.Reason
+			if reason == "" {
+				reason = "unknown"
 			}
+			message := action.Error.Type + ": " + reason
+			if result.FirstError == "" {
+				result.FirstError = message
+			}
+			result.Rejected = append(result.Rejected, Rejection{Index: i, Error: message})
 		}
 	}
 	result.Indexed = count - result.Failed

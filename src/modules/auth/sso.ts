@@ -1,5 +1,6 @@
 import { createRemoteJWKSet, decodeJwt, jwtVerify, type JWTPayload } from 'jose'
 import { config, webUrl } from '../../config.js'
+import { breakerFetch, hostOf } from '../../lib/breaker.js'
 import { AppError } from '../../lib/errors.js'
 
 /**
@@ -178,7 +179,7 @@ async function discover(issuer: string): Promise<Record<string, unknown>> {
   if (discovered && discovered.issuer === issuer && Date.now() - discovered.at < DISCOVERY_TTL_MS) {
     return discovered.doc
   }
-  const res = await fetch(`${issuer}/.well-known/openid-configuration`, {
+  const res = await breakerFetch(`oidc:${hostOf(issuer)}`, `${issuer}/.well-known/openid-configuration`, {
     headers: { accept: 'application/json' },
     signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
   })
@@ -273,7 +274,7 @@ export async function ssoExchange(
   params: { code: string; codeVerifier: string; nonce: string },
 ): Promise<SsoIdentity> {
   const endpoints = await ssoEndpoints(s)
-  const tokenRes = await fetch(endpoints.tokenUrl, {
+  const tokenRes = await breakerFetch(`oidc:${hostOf(endpoints.tokenUrl)}`, endpoints.tokenUrl, {
     method: 'POST',
     headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
     body: new URLSearchParams({

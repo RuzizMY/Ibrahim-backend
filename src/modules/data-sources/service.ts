@@ -114,6 +114,22 @@ export async function loadSourceSecrets(sourceId: string): Promise<Record<string
 }
 
 /**
+ * HMAC key for a signed outbound webhook (workflow / state-machine `signingSourceId`).
+ * Only a bearer source's own `signingSecret` — never another connector's key (slack's
+ * `signingSecret` verifies Slack's requests to us). Naming a source without one fails
+ * loudly: the author asked for signed deliveries.
+ */
+export async function loadWebhookSigningSecret(workspaceId: string, sourceId: string): Promise<string> {
+  const source = await loadSource(workspaceId, sourceId)
+  if (source.type !== 'bearer') {
+    throw errors.badRequest('wrong_source_type', 'signingSourceId must reference a bearer (webhook) source')
+  }
+  const { signingSecret } = await loadSourceSecrets(source.id)
+  if (!signingSecret) throw errors.badRequest('missing_secret', 'bearer source has no signingSecret secret')
+  return signingSecret
+}
+
+/**
  * API shape (§5.1): entity + config; secret fields masked as
  * `{ set, secretId? }` (§3.3) — plaintext never serialized.
  */

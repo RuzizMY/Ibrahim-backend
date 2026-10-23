@@ -2,13 +2,14 @@ import type { Redis } from 'ioredis'
 import { errors } from '../../lib/errors.js'
 import { config } from '../../config.js'
 import { guardedFetch } from '../../lib/ssrf.js'
+import { webhookHeaders } from '../../lib/webhook-signing.js'
 import { createRedis } from '../../redis.js'
 import { issueCommand } from '../infra/command-service.js'
 import { parseParams } from '../infra/protocol.js'
 import { getPool } from '../../modules/data-sources/pools.js'
 import type { Config as DriverConfig } from '../data-sources/drivers.js'
 import { canSend, sendNotification } from '../data-sources/senders.js'
-import { loadSource, loadSourceSecrets } from '../data-sources/service.js'
+import { loadSource, loadSourceSecrets, loadWebhookSigningSecret } from '../data-sources/service.js'
 import { and, eq, or } from 'drizzle-orm'
 import { db } from '../../db/index.js'
 import { k8sClusters } from '../../db/schema/k8s.js'
@@ -221,10 +222,15 @@ export async function dispatchAction(
     case 'webhook': {
       // SSRF-guarded (§22.4) — same module as the HTTP proxy (plan 03)
       const method = action.method
+      const body = method === 'GET' ? undefined : String(rendered.preview.body ?? '')
+      const secret = action.signingSourceId ? await loadWebhookSigningSecret(workspaceId, action.signingSourceId) : null
+      // retries are the task's own (spec.retries) — each attempt is a fresh delivery id
+      const signed = webhookHeaders({ rawBody: body ?? '', event: 'workflow.action', secret })
       const res = await guardedFetch(workspaceId, new URL(action.url), {
         method,
-        headers: { 'content-type': 'application/json', ...action.headers },
-        body: method === 'GET' ? undefined : String(rendered.preview.body ?? ''),
+        // ours last: a user header can't spoof the signature or delivery id
+        headers: { 'content-type': 'application/json', ...action.headers, ...signed },
+        body,
         timeoutMs: 30_000,
       })
       if (res.status >= 400) throw new Error(`webhook action failed: HTTP ${res.status}`)

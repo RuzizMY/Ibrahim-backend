@@ -2,7 +2,7 @@ import type { FastifyInstance, preHandlerHookHandler } from 'fastify'
 import { and, desc, eq, lt, or } from 'drizzle-orm'
 import { z } from 'zod'
 import { db } from '../../db/index.js'
-import { monitoredServices } from '../../db/schema/observe.js'
+import { monitoredServices, slos } from '../../db/schema/observe.js'
 import { writeAudit } from '../../lib/audit.js'
 import { errors } from '../../lib/errors.js'
 import { DEFAULT_LIMIT, MAX_LIMIT, decodeCursor, toPage } from '../../lib/pagination.js'
@@ -270,6 +270,8 @@ export async function observeRoutes(app: FastifyInstance): Promise<void> {
     const service = await loadService(req.workspaceId!, id)
     await removeScrapeSchedule(id)
     await vault.removeAll('monitored_service', id)
+    // an SLO has nothing to measure without its service (P4)
+    await db.delete(slos).where(and(eq(slos.serviceId, id), eq(slos.workspaceId, req.workspaceId!)))
     await db.delete(monitoredServices).where(and(eq(monitoredServices.id, id), eq(monitoredServices.workspaceId, req.workspaceId!)))
     await audit(req, 'monitored_service.delete', id, { name: service.name })
     return reply.status(204).send()

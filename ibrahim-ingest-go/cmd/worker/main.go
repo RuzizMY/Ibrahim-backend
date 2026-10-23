@@ -26,6 +26,7 @@ import (
 	"ibrahim-ingest-go/internal/bullmq"
 	"ibrahim-ingest-go/internal/config"
 	"ibrahim-ingest-go/internal/es"
+	"ibrahim-ingest-go/internal/objstore"
 	"ibrahim-ingest-go/internal/store"
 	"ibrahim-ingest-go/internal/telemetry"
 )
@@ -79,6 +80,14 @@ func run(cfg *config.Config, log *slog.Logger) error {
 	defer rdb.Close()
 
 	consumer := telemetry.NewConsumer(cfg, db, rdb, es.New(cfg.ESURL), log)
+	// P1 DLQ: final failures and per-document rejects go to the platform bucket
+	if objects, err := objstore.New(cfg); err != nil {
+		return err
+	} else if objects != nil {
+		consumer.WithDLQ(objects)
+	} else {
+		log.Error("S3 is not configured — telemetry dead letters cannot be persisted (set S3_ENDPOINT/S3_ACCESS_KEY/S3_SECRET_KEY)")
+	}
 	worker := bullmq.NewWorker(rdb, cfg.BullMQPrefix, telemetry.QueueName, consumer.Process, bullmq.WorkerOptions{
 		// each job is one bulk request, so the limit here is ES's bulk queue, not ours, and
 		// a shallow pool is how an ingest burst turns into a backlog instead of throughput

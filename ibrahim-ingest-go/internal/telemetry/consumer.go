@@ -55,6 +55,16 @@ type Consumer struct {
 	enrich    enricher
 	tail      tail
 	discovery discovery
+
+	// P1 dead-letter target; nil = S3 not configured (logged loudly on use)
+	dlq       ObjectPutter
+	dlqPrefix string
+}
+
+// WithDLQ sets where final failures and per-document rejects are dead-lettered.
+func (c *Consumer) WithDLQ(store ObjectPutter) *Consumer {
+	c.dlq = store
+	return c
 }
 
 func NewConsumer(cfg *config.Config, db ConsumerDB, rdb redis.UniversalClient, bulk BulkWriter, log *slog.Logger) *Consumer {
@@ -67,6 +77,7 @@ func NewConsumer(cfg *config.Config, db ConsumerDB, rdb redis.UniversalClient, b
 		enrich:    enricher{db: db, nodes: map[string]nodeEntry{}, apps: map[string]appEntry{}},
 		tail:      tail{rdb: rdb, maxPerSecond: cfg.TailMaxPerSecond, budgets: map[string]*tailBudget{}},
 		discovery: discovery{rdb: rdb, interval: time.Duration(cfg.DiscoveryIntervalMs) * time.Millisecond, seen: map[string]int64{}},
+		dlqPrefix: cfg.DLQPrefix,
 	}
 }
 
@@ -131,12 +142,39 @@ func (c *Consumer) Process(ctx context.Context, job *bullmq.ActiveJob) ([]byte, 
 		body = jsv.AppendJSON(body, doc)
 		body = append(body, '\n')
 	}
+	header := dlqHeader{
+		Signal:       string(signal),
+		WorkspaceID:  workspaceID,
+		Stream:       stream,
+		JobID:        job.ID,
+		AttemptsMade: job.AttemptsMade + 1,
+		EnqueuedAt:   asString(jsv.Field(data.Get("meta"), "enqueuedAt")),
+	}
 	result, err := c.es.Create(ctx, index, body, len(docs))
 	if err != nil {
+		// P1: the last attempt's failure is the batch's last chance — dead-letter it
+		// before BullMQ marks the job failed (and eventually trims it)
+		if job.IsFinalAttempt() {
+			h := header
+			h.Kind, h.Error, h.Count = "final", err.Error(), len(docs)
+			c.deadLetter(ctx, h, docs)
+		}
 		return nil, err
 	}
 	if result.Failed > 0 {
 		c.log.Warn("telemetry bulk write partially rejected", "index", index, "failed", result.Failed, "firstError", result.FirstError)
+		// P1: rejects are not retried, but no longer only a log line
+		rejected := make([]*jsv.Map, 0, len(result.Rejected))
+		reasons := make([]string, 0, len(result.Rejected))
+		for _, r := range result.Rejected {
+			if r.Index >= 0 && r.Index < len(docs) {
+				rejected = append(rejected, docs[r.Index])
+				reasons = append(reasons, r.Error)
+			}
+		}
+		h := header
+		h.Kind, h.Error, h.Count, h.Errors = "rejected", result.FirstError, len(rejected), reasons
+		c.deadLetter(ctx, h, rejected)
 	}
 
 	// live tail — AFTER the durable write, so a watcher never sees a line that then

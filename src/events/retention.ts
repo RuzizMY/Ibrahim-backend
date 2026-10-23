@@ -135,9 +135,29 @@ export function ilmRolloverMaxAge(retention: string): string {
 export function ilmRetentionPolicy(
   retention: string,
   meta: Record<string, unknown> = {},
+  tiers: IlmTiers = {},
 ): estypes.IlmPolicy {
+  const deleteMs = retention ? durationMs(retention) : null
+  // a tier only exists if it starts before the data is deleted — a warm phase at
+  // 30d on a 7d retention would just be a phase nothing ever reaches
+  const before = (age: string | undefined): age is string => {
+    const ms = durationMs(age)
+    return ms !== null && (deleteMs === null || ms < deleteMs)
+  }
+  const warm = before(tiers.warmAfter)
+  const cold = before(tiers.coldAfter) && !!tiers.snapshotRepo &&
+    (!warm || durationMs(tiers.coldAfter)! > durationMs(tiers.warmAfter)!)
+  // ES injects a data-tier `migrate` into warm/cold; on a cluster with no warm/cold
+  // nodes that would park every index in "waiting for allocation" forever
+  const migrate = tiers.allocate === false ? { migrate: { enabled: false } } : {}
   return {
-    _meta: { managed_by: ILM_MANAGED_BY, retention: retention || null, ...meta },
+    _meta: {
+      managed_by: ILM_MANAGED_BY,
+      retention: retention || null,
+      ...(warm ? { warm_after: tiers.warmAfter } : {}),
+      ...(cold ? { cold_after: tiers.coldAfter, snapshot_repository: tiers.snapshotRepo } : {}),
+      ...meta,
+    },
     phases: {
       hot: {
         min_age: '0ms',
@@ -145,9 +165,64 @@ export function ilmRetentionPolicy(
           rollover: { max_age: ilmRolloverMaxAge(retention), max_primary_shard_size: '50gb' },
         },
       },
+      ...(warm
+        ? {
+            warm: {
+              min_age: tiers.warmAfter,
+              actions: {
+                readonly: {},
+                shrink: { number_of_shards: 1 },
+                forcemerge: { max_num_segments: 1 },
+                ...migrate,
+              },
+            },
+          }
+        : {}),
+      ...(cold
+        ? {
+            cold: {
+              min_age: tiers.coldAfter,
+              actions: { searchable_snapshot: { snapshot_repository: tiers.snapshotRepo! }, ...migrate },
+            },
+          }
+        : {}),
       ...(retention ? { delete: { min_age: retention, actions: { delete: {} } } } : {}),
     },
   }
+}
+
+/**
+ * P1 storage tiering — optional warm/cold phases for an ILM policy. All opt-in:
+ * with nothing set the policy is exactly the hot + delete it always was, so a
+ * single-node dev cluster is unaffected.
+ */
+export interface IlmTiers {
+  /** ES duration after rollover: readonly + shrink + forcemerge (+ move to warm nodes) */
+  warmAfter?: string
+  /** ES duration after rollover: mount as a searchable snapshot — only with a repository */
+  coldAfter?: string
+  snapshotRepo?: string
+  /** false → disable the implicit data-tier migrate (no warm/cold nodes) */
+  allocate?: boolean
+}
+
+/** The platform event store's tiers, from ES_ILM_* (never applied to a customer's cluster). */
+export function platformIlmTiers(): IlmTiers {
+  return {
+    warmAfter: config.ES_ILM_WARM_AFTER || undefined,
+    coldAfter: config.ES_ILM_COLD_AFTER || undefined,
+    snapshotRepo: config.ES_ILM_SNAPSHOT_REPO || undefined,
+    allocate: config.ES_ILM_TIER_ALLOCATION,
+  }
+}
+
+/**
+ * Tiers need ILM: data stream lifecycle has no warm/cold phases. When any tier is
+ * configured the event store manages its streams with ILM even on 8.14+.
+ */
+export function platformTieringEnabled(): boolean {
+  const t = platformIlmTiers()
+  return durationMs(t.warmAfter) !== null || (durationMs(t.coldAfter) !== null && !!t.snapshotRepo)
 }
 
 /** The retention an ILM policy enforces: its delete phase's age, or null when it deletes nothing. */

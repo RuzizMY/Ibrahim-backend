@@ -93,5 +93,9 @@ export const auditLogs = dbSchema.table(
     ip: text('ip'),
     createdAt: createdAt(),
   },
-  (t) => [index('audit_logs_ws_created_idx').on(t.workspaceId, t.createdAt)],
+  (t) => [
+    index('audit_logs_ws_created_idx').on(t.workspaceId, t.createdAt),
+    // P1 retention sweep — oldest rows across every workspace
+    index('audit_logs_created_idx').on(t.createdAt),
+  ],
 )

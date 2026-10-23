@@ -4,8 +4,13 @@ import { collectDefaultMetrics, register } from 'prom-client'
 import { config, isProd } from '../../config.js'
 import { pingDb } from '../../db/index.js'
 import { pingEventStore } from '../../events/index.js'
+import { isShuttingDown } from '../../lib/shutdown.js'
+import { registerQueueDepthMetrics } from '../../queue/metrics.js'
 
 collectDefaultMetrics({ register })
+// the API holds a BullMQ connection and serves /metrics, so it reports queue depth for
+// the fleet (counts live in Redis — any one process sees every worker's backlog)
+registerQueueDepthMetrics()
 
 const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1'])
 const isLoopback = (ip: string | undefined): boolean => Boolean(ip && LOOPBACK.has(ip))
@@ -23,6 +28,8 @@ export async function healthRoutes(app: FastifyInstance): Promise<void> {
   app.get('/healthz', async () => ({ ok: true }))
 
   app.get('/readyz', async (req, reply) => {
+    // SIGTERM received: fail readiness first so the load balancer drains us
+    if (isShuttingDown()) return reply.status(503).send({ ready: false, shuttingDown: true })
     const [dbOk, redisOk, esOk] = await Promise.all([
       pingDb(),
       app.redis

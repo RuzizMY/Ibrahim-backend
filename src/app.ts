@@ -7,9 +7,13 @@ import { serializerCompiler, validatorCompiler, jsonSchemaTransform } from 'fast
 import type { Redis } from 'ioredis'
 import { config, isProd, isTest } from './config.js'
 import { newId } from './lib/ids.js'
+import { logOptions, registerHttpMetrics } from './lib/observability.js'
 import { registerAuth } from './plugins/auth.js'
+import { registerDeprecation } from './plugins/deprecation.js'
 import { registerErrorHandler } from './plugins/error-handler.js'
 import { registerIdempotency } from './plugins/idempotency.js'
+import { pressureOptionsFromConfig, registerTokenRateLimit, registerUnderPressure } from './plugins/load-shedding.js'
+import { httpServerOptions } from './lib/shutdown.js'
 import { registerWorkspaceScope } from './plugins/workspace.js'
 import { createRedis } from './redis.js'
 import { RealtimeHub } from './realtime/hub.js'
@@ -29,12 +33,17 @@ declare module 'fastify' {
 
 export interface BuildAppOptions {
   redis?: Redis
+  /** override RATE_LIMIT_TOKEN_PER_MIN (off under test unless given here) */
+  tokenRateLimitPerMinute?: number
+  /** register @fastify/under-pressure even under test (it is off there by default) */
+  underPressure?: boolean
 }
 
 export async function buildApp(opts: BuildAppOptions = {}): Promise<FastifyInstance> {
   const app = Fastify({
-    logger: isTest ? false : { level: config.LOG_LEVEL },
+    logger: isTest ? false : { level: config.LOG_LEVEL, ...logOptions() },
     genReqId: () => newId(),
+    ...httpServerOptions(),
   })
 
   const redis = opts.redis ?? createRedis('api')
@@ -54,6 +63,9 @@ export async function buildApp(opts: BuildAppOptions = {}): Promise<FastifyInsta
   app.setSerializerCompiler(serializerCompiler)
 
   registerErrorHandler(app)
+  // first onRequest hook: an overloaded process sheds before doing any other work
+  if (opts.underPressure ?? !isTest) await registerUnderPressure(app, pressureOptionsFromConfig())
+  registerHttpMetrics(app)
   await app.register(cors, (): ((req: any, cb: any) => void) => {
     return (req, cb) => {
       // PLAN_10 Phase 2 — the browser-SDK ingest door is called from customer
@@ -70,7 +82,13 @@ export async function buildApp(opts: BuildAppOptions = {}): Promise<FastifyInsta
   await app.register(cookie, { secret: config.COOKIE_SECRET })
   registerWorkspaceScope(app)
   registerAuth(app) // hook added before rate-limit so keyGenerator sees req.auth
+  // global per-API-token budget across every route (P1); after auth so req.auth is set
+  registerTokenRateLimit(app, redis, {
+    perMinute: opts.tokenRateLimitPerMinute ?? (isTest ? 0 : config.RATE_LIMIT_TOKEN_PER_MIN),
+  })
   registerIdempotency(app, redis)
+  // onRoute hook — must precede every route registration below
+  registerDeprecation(app)
 
   await app.register(rateLimit, {
     global: false, // opt-in per route

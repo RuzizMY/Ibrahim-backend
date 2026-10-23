@@ -77,14 +77,22 @@ spec:
               protocol: TCP
           {{- end }}
           resources: {{- toYaml .Values.resources | nindent 12 }}
+          {{- with .Values.livenessProbe }}
+          livenessProbe: {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.readinessProbe }}
+          readinessProbe: {{- toYaml . | nindent 12 }}
+          {{- end }}
           securityContext:
             # container logs are root-owned on most distributions, and this pod only
-            # ever READS them — no capabilities are added and the root filesystem is not written
+            # ever READS them — no capabilities are added (values.yaml: why root at all)
             runAsUser: 0
             privileged: false
             allowPrivilegeEscalation: false
             capabilities:
               drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
           volumeMounts:
             - name: containerlogs
               mountPath: {{ .Values.hostPaths.containerLogs }}

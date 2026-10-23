@@ -38,5 +38,21 @@ export default defineConfig({
     },
     hookTimeout: 30000,
     testTimeout: 30000,
+    // `npm run test:coverage`. Thresholds are a ratchet floor a few points under the
+    // measured baseline (2026-10-23: lines/statements 69.8, functions 71.1, branches 75.0,
+    // with MinIO down so 17 files failed); raise them as coverage improves, never lower.
+    coverage: {
+      provider: 'v8',
+      include: ['src/**'],
+      exclude: ['src/**/*.d.ts'],
+      reporter: ['text-summary', 'lcov', 'json-summary'],
+      reportsDirectory: 'coverage',
+      thresholds: {
+        lines: 65,
+        statements: 65,
+        functions: 67,
+        branches: 70,
+      },
+    },
   },
 })

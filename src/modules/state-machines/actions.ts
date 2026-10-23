@@ -8,12 +8,13 @@ import { machineHistory, machineInstances } from '../../db/schema/state-machines
 import { workflows } from '../../db/schema/workflows.js'
 import { AppError } from '../../lib/errors.js'
 import { guardedFetch } from '../../lib/ssrf.js'
+import { webhookHeaders } from '../../lib/webhook-signing.js'
 import type { QueuePayloads } from '../../queue/types.js'
 import { createRedis } from '../../redis.js'
 import { getPool } from '../data-sources/pools.js'
 import { SQL_SOURCE_TYPES, sqlDialectOf } from '../data-sources/registry.js'
 import type { Config as DriverConfig } from '../data-sources/drivers.js'
-import { loadSource, loadSourceSecrets } from '../data-sources/service.js'
+import { loadSource, loadSourceSecrets, loadWebhookSigningSecret } from '../data-sources/service.js'
 import { enqueueWorkflowRun } from '../workflows/scheduling.js'
 import { resolveField } from './engine.js'
 import type { TransitionAction } from './schemas.js'
@@ -129,6 +130,8 @@ export async function executeMachineAction(
   workspaceId: string,
   action: TransitionAction,
   scope: ActionScope,
+  /** stable per (history row, action index) so BullMQ retries reuse X-Ibrahim-Delivery */
+  deliveryId?: string,
 ): Promise<Record<string, unknown>> {
   switch (action.type) {
     case 'sql': {
@@ -143,11 +146,15 @@ export async function executeMachineAction(
     }
     case 'webhook': {
       // SSRF-guarded (§22.4) — same module as the HTTP proxy (plan 03)
-      const body = renderMachineTemplate(action.body, scope)
+      const body = action.method === 'GET' ? undefined : renderMachineTemplate(action.body, scope)
+      const secret = action.signingSourceId ? await loadWebhookSigningSecret(workspaceId, action.signingSourceId) : null
       const res = await guardedFetch(workspaceId, new URL(action.url), {
         method: action.method,
-        headers: { 'content-type': 'application/json' },
-        body: action.method === 'GET' ? undefined : body,
+        headers: {
+          'content-type': 'application/json',
+          ...webhookHeaders({ rawBody: body ?? '', event: 'state_machine.action', deliveryId, secret }),
+        },
+        body,
         timeoutMs: 30_000,
       })
       await res.body?.cancel()
@@ -224,7 +231,7 @@ export async function processMachineAction(job: Job<QueuePayloads['machine-actio
   const scope = await buildScope(hist)
   const attempts = (prior?.attempts ?? 0) + 1
   try {
-    const detail = await executeMachineAction(hist.workspaceId, action, scope)
+    const detail = await executeMachineAction(hist.workspaceId, action, scope, `${historyId}-${actionIndex}`)
     await recordResult(historyId, actionIndex, { delivered: true, detail, attempts, at: new Date().toISOString() })
     return detail
   } catch (err) {

@@ -200,7 +200,10 @@ export const infraCommandResults = dbSchema.table(
     receivedAt: timestamp('received_at', { withTimezone: true, mode: 'string' }).notNull().defaultNow(),
   },
   // one result per command: a replayed result POST is a no-op, not a second row
-  (t) => [uniqueIndex('infra_command_results_command_idx').on(t.commandId)],
+  (t) => [
+    uniqueIndex('infra_command_results_command_idx').on(t.commandId),
+    index('infra_command_results_received_idx').on(t.receivedAt),
+  ],
 )
 
 /**

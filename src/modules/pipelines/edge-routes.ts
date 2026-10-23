@@ -17,6 +17,7 @@ import {
   patchFirewallRuleSchema,
 } from './schemas.js'
 import { loadProject } from './service.js'
+import { bufferPageview, newPageview } from './beacon-buffer.js'
 
 /**
  * Domains + firewall + traffic analytics (§12.2, plan 09 task 6). SSL issuance
@@ -55,6 +56,32 @@ const RANGE_DAYS: Record<string, number> = { '7d': 7, '30d': 30, '90d': 90 }
 
 const rangeStart = (range: string): string =>
   new Date(Date.now() - (RANGE_DAYS[range] ?? 7) * 24 * 3600 * 1000).toISOString()
+
+/**
+ * Beacon token → project, cached in-process for a minute: the beacon is the one
+ * public route hit once per visitor pageview, and the token→project mapping only
+ * changes when a project is deleted (a stale hit then buffers a row for a project
+ * that no longer exists, which its own retention ages out). Unknown tokens are
+ * not cached, so a fresh project is never refused.
+ */
+const BEACON_PROJECT_TTL_MS = 60_000
+const beaconProjects = new Map<string, { project: { id: string; workspaceId: string }; at: number }>()
+async function projectForBeaconToken(token: string): Promise<{ id: string; workspaceId: string } | null> {
+  const hit = beaconProjects.get(token)
+  if (hit && Date.now() - hit.at < BEACON_PROJECT_TTL_MS) return hit.project
+  const [project] = await db
+    .select({ id: projects.id, workspaceId: projects.workspaceId })
+    .from(projects)
+    .where(eq(projects.webhookToken, token))
+    .limit(1)
+  if (!project) {
+    beaconProjects.delete(token)
+    return null
+  }
+  if (beaconProjects.size >= 10_000) beaconProjects.clear()
+  beaconProjects.set(token, { project, at: Date.now() })
+  return project
+}
 
 /** crude UA classification for the beacon — enough for the devices widget */
 export function classifyUa(ua: string): { device: string; browser: string } {
@@ -261,11 +288,7 @@ export async function edgeRoutes(app: FastifyInstance): Promise<void> {
     async (req, reply) => {
       const { projectToken } = req.params as { projectToken: string }
       const body = beaconSchema.parse(req.body ?? {})
-      const [project] = await db
-        .select({ id: projects.id, workspaceId: projects.workspaceId })
-        .from(projects)
-        .where(eq(projects.webhookToken, projectToken))
-        .limit(1)
+      const project = await projectForBeaconToken(projectToken)
       if (!project) throw errors.notFound('project')
 
       const ua = (req.headers['user-agent'] as string | undefined) ?? ''
@@ -279,16 +302,20 @@ export async function edgeRoutes(app: FastifyInstance): Promise<void> {
         ((req.headers['cf-ipcountry'] as string | undefined) ?? (req.headers['x-vercel-ip-country'] as string | undefined)) ??
         null
 
-      await db.insert(analyticsEvents).values({
-        workspaceId: project.workspaceId,
-        projectId: project.id,
-        visitorId,
-        path: body.path,
-        referrer: body.referrer ?? null,
-        device: body.device ?? classified.device,
-        browser: body.browser ?? classified.browser,
-        country: country?.toUpperCase() ?? null,
-      })
+      // P1: buffered — the worker drains the list in multi-row INSERTs (beacon-buffer.ts)
+      await bufferPageview(
+        app.redis,
+        newPageview({
+          workspaceId: project.workspaceId,
+          projectId: project.id,
+          visitorId,
+          path: body.path,
+          referrer: body.referrer ?? null,
+          device: body.device ?? classified.device,
+          browser: body.browser ?? classified.browser,
+          country: country?.toUpperCase() ?? null,
+        }),
+      )
       return reply.status(204).send()
     },
   )

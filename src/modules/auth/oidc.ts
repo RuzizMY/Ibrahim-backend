@@ -4,6 +4,7 @@ import { eq, and, sql } from 'drizzle-orm'
 import { config, isCloud, sessionCookieOptions, webUrl } from '../../config.js'
 import { db } from '../../db/index.js'
 import { oauthAccounts, users, workspaceMembers, workspaces } from '../../db/schema/auth.js'
+import { breakerFetch, hostOf } from '../../lib/breaker.js'
 import { AppError, errors } from '../../lib/errors.js'
 import { slugify } from '../../lib/ids.js'
 import { writeAudit } from '../../lib/audit.js'
@@ -36,6 +37,11 @@ interface Provider {
   fetchProfile: (accessToken: string) => Promise<{ id: string; email: string; name: string; avatarUrl?: string }>
 }
 
+/** Social sign-in calls: bounded, and failing fast while the provider is down. */
+const OIDC_TIMEOUT_MS = 10_000
+const oidcFetch = (url: string, init: RequestInit = {}): Promise<Response> =>
+  breakerFetch(`oidc:${hostOf(url)}`, url, init, OIDC_TIMEOUT_MS)
+
 const PROVIDERS: Record<string, Provider> = {
   google: {
     authUrl: 'https://accounts.google.com/o/oauth2/v2/auth',
@@ -44,7 +50,7 @@ const PROVIDERS: Record<string, Provider> = {
     clientId: () => config.OIDC_GOOGLE_CLIENT_ID,
     clientSecret: () => config.OIDC_GOOGLE_CLIENT_SECRET,
     fetchProfile: async (accessToken) => {
-      const res = await fetch('https://openidconnect.googleapis.com/v1/userinfo', {
+      const res = await oidcFetch('https://openidconnect.googleapis.com/v1/userinfo', {
         headers: { authorization: `Bearer ${accessToken}` },
       })
       if (!res.ok) throw errors.unauthorized('OIDC userinfo failed')
@@ -62,12 +68,12 @@ const PROVIDERS: Record<string, Provider> = {
     clientSecret: () => config.OIDC_GITHUB_CLIENT_SECRET,
     fetchProfile: async (accessToken) => {
       const headers = { authorization: `Bearer ${accessToken}`, accept: 'application/vnd.github+json' }
-      const userRes = await fetch('https://api.github.com/user', { headers })
+      const userRes = await oidcFetch('https://api.github.com/user', { headers })
       if (!userRes.ok) throw errors.unauthorized('GitHub profile fetch failed')
       const u = (await userRes.json()) as { id: number; login: string; name?: string; email?: string; avatar_url?: string }
       let email = u.email
       if (!email) {
-        const emailsRes = await fetch('https://api.github.com/user/emails', { headers })
+        const emailsRes = await oidcFetch('https://api.github.com/user/emails', { headers })
         const emails = emailsRes.ok
           ? ((await emailsRes.json()) as Array<{ email: string; primary: boolean; verified: boolean }>)
           : []
@@ -193,7 +199,7 @@ async function completeSso(pending: PendingLogin, code: string): Promise<SignedI
 
 async function completeOauth(name: string, code: string): Promise<SignedIn> {
   const provider = getProvider(name)
-  const tokenRes = await fetch(provider.tokenUrl, {
+  const tokenRes = await oidcFetch(provider.tokenUrl, {
     method: 'POST',
     headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
     body: new URLSearchParams({

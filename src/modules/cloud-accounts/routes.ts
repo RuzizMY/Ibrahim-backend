@@ -222,7 +222,7 @@ export async function cloudAccountRoutes(app: FastifyInstance): Promise<void> {
     return { items: await Promise.all(page.items.map(serializeAccount)), nextCursor: page.nextCursor }
   })
 
-  app.post('/cloud-accounts', { preHandler: write }, async (req, reply) => {
+  app.post('/cloud-accounts', { preHandler: write, config: { requireIdempotency: true } }, async (req, reply) => {
     const body = createSchema.parse(req.body)
     const config = parseConfig(body.provider, body.config)
     validateSecretKeys(body.provider, body.secrets)

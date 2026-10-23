@@ -1,7 +1,8 @@
 import type { Redis } from 'ioredis'
 import type { Logger } from 'pino'
+import { releaseLock, renewLock } from './lock.js'
 
-const LOCK_KEY = 'ibrahim:scheduler:leader'
+const DEFAULT_LOCK_KEY = 'ibrahim:scheduler:leader'
 const LOCK_TTL_MS = 15_000
 const RENEW_EVERY_MS = 5_000
 
@@ -14,7 +15,9 @@ export function startSchedulerLeader(
   redis: Redis,
   log: Logger,
   onLead: () => Promise<void>,
-): { stop: () => void } {
+  opts: { lockKey?: string } = {},
+): { stop: () => Promise<void>; isLeader: () => boolean } {
+  const LOCK_KEY = opts.lockKey ?? DEFAULT_LOCK_KEY
   const nodeId = `${process.pid}-${Math.random().toString(36).slice(2, 10)}`
   let leader = false
   let stopped = false
@@ -30,10 +33,9 @@ export function startSchedulerLeader(
           await onLead()
         }
       } else {
-        const holder = await redis.get(LOCK_KEY)
-        if (holder === nodeId) {
-          await redis.pexpire(LOCK_KEY, LOCK_TTL_MS)
-        } else {
+        // one atomic compare-and-pexpire: a GET then PEXPIRE could extend a lock
+        // another node took in between
+        if (!(await renewLock(redis, LOCK_KEY, nodeId, LOCK_TTL_MS))) {
           leader = false
           log.warn({ nodeId }, 'scheduler: lost leadership')
         }
@@ -47,10 +49,16 @@ export function startSchedulerLeader(
   void tick()
 
   return {
-    stop: () => {
+    isLeader: () => leader && !stopped,
+    // compare-and-del: only release the lock if this node still owns it
+    stop: async () => {
       stopped = true
       clearInterval(interval)
-      if (leader) void redis.del(LOCK_KEY)
+      if (!leader) return
+      leader = false
+      await releaseLock(redis, LOCK_KEY, nodeId).catch((err: Error) =>
+        log.warn({ err: err.message }, 'scheduler: lock release failed'),
+      )
     },
   }
 }

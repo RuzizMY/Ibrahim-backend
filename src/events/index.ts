@@ -1,10 +1,13 @@
 import { Client, type estypes } from '@elastic/elasticsearch'
 import { pino } from 'pino'
 import { config } from '../config.js'
+import { BreakerTransport } from '../lib/es-breaker.js'
 import {
   configuredLogTiers,
   ilmPolicyNameFor,
   ilmRetentionPolicy,
+  platformIlmTiers,
+  platformTieringEnabled,
   lifecycleFor,
   MIN_LIFECYCLE_VERSION,
   retentionForStream,
@@ -13,7 +16,8 @@ import {
 
 const log = pino({ name: 'event-store', level: config.LOG_LEVEL })
 
-export const esClient = new Client({ node: config.ES_URL })
+// read requests (search/count/esql…) go through a circuit breaker — see lib/es-breaker.ts
+export const esClient = new Client({ node: config.ES_URL, Transport: BreakerTransport })
 
 export interface PlatformEvent {
   workspaceId: string
@@ -149,8 +153,14 @@ const DATASTREAMS: Array<{ name: string; props: Record<string, estypes.MappingPr
 export async function bootstrapEventStore(): Promise<boolean> {
   try {
     const info = await esClient.info()
-    const lifecycle = supportsLifecycle(info.version?.number, info.version?.build_flavor)
-    if (!lifecycle) {
+    // P1 storage tiering: warm/cold phases exist only in ILM, so configuring a tier
+    // (ES_ILM_WARM_AFTER / ES_ILM_COLD_AFTER + ES_ILM_SNAPSHOT_REPO) opts the event
+    // store into ILM even where data stream lifecycle is available
+    const tiering = platformTieringEnabled()
+    const lifecycle = supportsLifecycle(info.version?.number, info.version?.build_flavor) && !tiering
+    if (tiering) {
+      log.info({ tiers: platformIlmTiers() }, 'ILM storage tiers configured — event store retention is managed by ILM')
+    } else if (!lifecycle) {
       log.warn(
         { version: info.version?.number, required: MIN_LIFECYCLE_VERSION },
         'Elasticsearch has no data stream lifecycle — telemetry retention is applied through ILM policies instead',
@@ -173,7 +183,10 @@ export async function bootstrapEventStore(): Promise<boolean> {
     if (!lifecycle) {
       try {
         for (const [name, retention] of managed) {
-          await esClient.ilm.putLifecycle({ name: ilmPolicyNameFor(name), policy: ilmRetentionPolicy(retention) })
+          await esClient.ilm.putLifecycle({
+            name: ilmPolicyNameFor(name),
+            policy: ilmRetentionPolicy(retention, {}, platformIlmTiers()),
+          })
         }
         ilm = true
       } catch (err) {

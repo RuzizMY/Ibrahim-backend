@@ -39,6 +39,7 @@ import { remediationRoutes } from './remediation/routes.js'
 import { savedSearchRoutes } from './saved-searches/routes.js'
 import { sqlScriptRoutes } from './sql-scripts/routes.js'
 import { sheddingRoutes } from './shedding/routes.js'
+import { sloRoutes } from './slos/routes.js'
 import { secretRoutes } from './secrets/routes.js'
 import { stateMachineRoutes } from './state-machines/routes.js'
 import { supportRoutes } from './support/routes.js'
@@ -104,6 +105,8 @@ export const apiModules: RoutePlugin[] = [
   loadTestRoutes,
   // BURPSUITE Phase 1 — security targets, passive runs and findings under /security
   pentestRoutes,
+  // P4 — SLO objects, error budgets and burn-rate alert rules
+  sloRoutes,
 ]
 
 export const rootModules: RoutePlugin[] = [

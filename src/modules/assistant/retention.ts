@@ -1,5 +1,5 @@
 import { and, eq, gt, inArray, lt, ne, sql } from 'drizzle-orm'
-import { db } from '../../db/index.js'
+import { db, withStatementTimeout } from '../../db/index.js'
 import {
   assistantActionRequests,
   assistantMessages,
@@ -29,59 +29,65 @@ export interface RetentionReport {
   actionRequests: number
 }
 
+const RETENTION_STATEMENT_TIMEOUT_MS = 5 * 60_000
+
 /** Sessions whose *every* message aged out are removed too — an empty thread is litter. */
 export async function purgeWorkspace(workspaceId: string, retentionDays: number): Promise<RetentionReport> {
   const report: RetentionReport = { workspaces: 1, messages: 0, toolCalls: 0, sessions: 0, actionRequests: 0 }
   if (retentionDays <= 0) return { ...report, workspaces: 0 }
   const cutoff = new Date(Date.now() - retentionDays * 24 * 3600 * 1000).toISOString()
 
-  const toolCalls = await db
-    .delete(assistantToolCalls)
-    .where(and(eq(assistantToolCalls.workspaceId, workspaceId), lt(assistantToolCalls.startedAt, cutoff)))
-    .returning({ id: assistantToolCalls.id })
-  report.toolCalls = toolCalls.length
+  // a first sweep over a long-unswept workspace can delete a lot — give it longer than
+  // the global DB_STATEMENT_TIMEOUT_MS, in its own transaction (pooler-safe SET LOCAL)
+  await withStatementTimeout(RETENTION_STATEMENT_TIMEOUT_MS, async (tx) => {
+    const toolCalls = await tx
+      .delete(assistantToolCalls)
+      .where(and(eq(assistantToolCalls.workspaceId, workspaceId), lt(assistantToolCalls.startedAt, cutoff)))
+      .returning({ id: assistantToolCalls.id })
+    report.toolCalls = toolCalls.length
 
-  // a *decided* request past the window goes; a pending one stays however old it
-  // is, because deleting an unanswered proposal silently answers it
-  const requests = await db
-    .delete(assistantActionRequests)
-    .where(
-      and(
-        eq(assistantActionRequests.workspaceId, workspaceId),
-        lt(assistantActionRequests.createdAt, cutoff),
-        ne(assistantActionRequests.status, 'pending'),
-      ),
-    )
-    .returning({ id: assistantActionRequests.id })
-  report.actionRequests = requests.length
+    // a *decided* request past the window goes; a pending one stays however old it
+    // is, because deleting an unanswered proposal silently answers it
+    const requests = await tx
+      .delete(assistantActionRequests)
+      .where(
+        and(
+          eq(assistantActionRequests.workspaceId, workspaceId),
+          lt(assistantActionRequests.createdAt, cutoff),
+          ne(assistantActionRequests.status, 'pending'),
+        ),
+      )
+      .returning({ id: assistantActionRequests.id })
+    report.actionRequests = requests.length
 
-  const messages = await db
-    .delete(assistantMessages)
-    .where(and(eq(assistantMessages.workspaceId, workspaceId), lt(assistantMessages.createdAt, cutoff)))
-    .returning({ id: assistantMessages.id })
-  report.messages = messages.length
+    const messages = await tx
+      .delete(assistantMessages)
+      .where(and(eq(assistantMessages.workspaceId, workspaceId), lt(assistantMessages.createdAt, cutoff)))
+      .returning({ id: assistantMessages.id })
+    report.messages = messages.length
 
-  // a session is only dropped once it holds nothing: a thread with one surviving
-  // message is still a conversation, and its title is still how someone finds it
-  const empty = await db
-    .select({ id: assistantSessions.id })
-    .from(assistantSessions)
-    .where(
-      and(
-        eq(assistantSessions.workspaceId, workspaceId),
-        lt(assistantSessions.updatedAt, cutoff),
-        sql`not exists (select 1 from ibrahim.assistant_messages m where m.session_id = ${assistantSessions.id})`,
-      ),
-    )
-  if (empty.length > 0) {
-    await db.delete(assistantSessions).where(
-      inArray(
-        assistantSessions.id,
-        empty.map((row) => row.id),
-      ),
-    )
-    report.sessions = empty.length
-  }
+    // a session is only dropped once it holds nothing: a thread with one surviving
+    // message is still a conversation, and its title is still how someone finds it
+    const empty = await tx
+      .select({ id: assistantSessions.id })
+      .from(assistantSessions)
+      .where(
+        and(
+          eq(assistantSessions.workspaceId, workspaceId),
+          lt(assistantSessions.updatedAt, cutoff),
+          sql`not exists (select 1 from ibrahim.assistant_messages m where m.session_id = ${assistantSessions.id})`,
+        ),
+      )
+    if (empty.length > 0) {
+      await tx.delete(assistantSessions).where(
+        inArray(
+          assistantSessions.id,
+          empty.map((row) => row.id),
+        ),
+      )
+      report.sessions = empty.length
+    }
+  })
   return report
 }
 

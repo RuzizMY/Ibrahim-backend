@@ -1,0 +1,9 @@
+{{ include "ibrahim-service.fullname" . }}: {{ include "ibrahim-service.enabledRoles" . }}
+Config Secret: {{ include "ibrahim-service.secretName" . }} (envFrom on every role)
+{{- if .Values.roles.api.enabled }}
+API: svc/{{ include "ibrahim-service.fullname" . }}-api:{{ .Values.roles.api.port }}
+{{- end }}
+{{- if not .Values.migrations.enabled }}
+Migrations are NOT run by this release (migrations.enabled=false) — apply them before
+rolling code that needs them.
+{{- end }}

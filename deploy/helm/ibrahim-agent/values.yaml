@@ -65,7 +65,32 @@ resources:
     cpu: 100m
     memory: 192Mi
   limits:
+    # a log burst on a busy node is exactly when an uncapped agent competes with the
+    # workloads it observes. Throttling only delays shipping (the pipeline checkpoints
+    # and catches up); raise it, don't remove it, if the node drawer shows lag.
+    cpu: 500m
     memory: 512Mi
+
+# Probes. The agent has no listener of its own — it dials OUT to the plane — so there is
+# nothing to httpGet, and both processes are supervised already: the pipeline by the
+# agent, the agent by tini (PID 1), so a crash restarts the container without a probe.
+# What a probe could add is a check the plane does better: a node that stops
+# heartbeating shows as offline in Ibrahim within a minute. Hence empty by default.
+#
+# Set either to any probe spec to opt in, e.g. once OTLP receive is on (ibrahim.otlp
+# AND switched on in Ibrahim — the chart flag alone opens the port, not the receiver):
+#   readinessProbe: { tcpSocket: { port: otlp-http }, periodSeconds: 10 }
+# A readiness gate on a receiver that is not on yet would hold the rollout forever.
+livenessProbe: {}
+readinessProbe: {}
+
+# Runs as root (uid 0) with EVERY capability dropped: /var/log/pods files are 0640
+# root:root on containerd, and owning them — not CAP_DAC_* — is how it reads them.
+# A non-root user would need CAP_DAC_READ_SEARCH, which Kubernetes cannot grant to a
+# non-root process (no ambient capabilities), so "non-root" would really mean more
+# privilege, not less. No hostPID, no hostNetwork: host processes come from /host/proc.
+# The root filesystem stays writable only because an in-pod agent upgrade replaces its
+# own binary (reverted on the next pod restart); nothing else writes outside its mounts.
 
 # Control-plane nodes produce the logs you most want during an incident, so the
 # DaemonSet tolerates their taints by default.

@@ -9,6 +9,7 @@ import { registerDependentCheck } from '../data-sources/dependents.js'
 import { evaluateK8sCheck } from '../k8s/alerts.js'
 import { evaluateWorkflowCheck } from '../workflows/alerts.js'
 import { evaluateLoadTestCheck } from '../loadtests/alerts.js'
+import { evaluateSloCheck } from '../slos/alerts.js'
 import { evaluateLogsCheck, evaluateTracesCheck } from '../telemetry/alerts.js'
 import { METRIC_INDEX } from '../observe/service.js'
 import { registerRecentAlertsProvider } from '../overview/registry.js'
@@ -282,6 +283,8 @@ export async function extractConditionValue(workspaceId: string, condition: Aler
   // analytics path a chart uses. The dataset names the source, so there is no
   // second answer to which connection this reads.
   if (query.kind === 'analytics') return evaluateAnalyticsCheck(workspaceId, query)
+  // P4: an SLO's burn rate or remaining budget, out of the service's own metric points
+  if (query.kind === 'slo') return evaluateSloCheck(workspaceId, query)
   // every other kind runs through the query-proxy against a data source
   const sourceId = condition.sourceId
   if (!sourceId) throw new Error(`a ${query.kind} condition requires a data source`)

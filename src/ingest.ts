@@ -1,3 +1,5 @@
+// first: OpenTelemetry must patch http/fastify/ioredis before anything loads them
+import './otel.js'
 import { pathToFileURL } from 'node:url'
 import Fastify, { type FastifyInstance } from 'fastify'
 import { serializerCompiler, validatorCompiler } from 'fastify-type-provider-zod'
@@ -5,6 +7,8 @@ import { bindHost, config, isTest } from './config.js'
 import { closeDb, pingDb } from './db/index.js'
 import { bootstrapEventStore } from './events/index.js'
 import { newId } from './lib/ids.js'
+import { logOptions, registerHttpMetrics } from './lib/observability.js'
+import { closeFastify, httpServerOptions, installGracefulShutdown, installProcessErrorHandlers, isShuttingDown } from './lib/shutdown.js'
 import { registerErrorHandler } from './plugins/error-handler.js'
 import { closeQueues } from './queue/index.js'
 import { otlpRootRoutes, telemetryIngestRoutes } from './modules/telemetry/ingest-routes.js'
@@ -30,14 +34,16 @@ import { telemetryQueueDepth } from './modules/telemetry/queue.js'
  */
 export async function buildIngestApp(): Promise<FastifyInstance> {
   const app = Fastify({
-    logger: isTest ? false : { level: config.LOG_LEVEL },
+    logger: isTest ? false : { level: config.LOG_LEVEL, ...logOptions() },
     genReqId: () => newId(),
     bodyLimit: config.TELEMETRY_BODY_MAX_BYTES,
+    ...httpServerOptions(),
   })
 
   app.setValidatorCompiler(validatorCompiler)
   app.setSerializerCompiler(serializerCompiler)
   registerErrorHandler(app)
+  registerHttpMetrics(app)
 
   // same /api/v1 prefix as the API process, so one telemetryIngestUrl() shape serves
   // both the inline (dev) and split (production) deployments
@@ -51,6 +57,7 @@ export async function buildIngestApp(): Promise<FastifyInstance> {
   // reason for an orchestrator to restart the process.
   app.get('/healthz', async () => ({ ok: true }))
   app.get('/readyz', async (_req, reply) => {
+    if (isShuttingDown()) return reply.status(503).send({ ready: false, shuttingDown: true })
     const [dbOk, depth] = await Promise.all([pingDb(), telemetryQueueDepth().catch(() => -1)])
     const saturated = depth >= config.TELEMETRY_QUEUE_MAX
     return reply.status(dbOk ? 200 : 503).send({
@@ -65,6 +72,7 @@ export async function buildIngestApp(): Promise<FastifyInstance> {
 
 async function main(): Promise<void> {
   const app = await buildIngestApp()
+  installProcessErrorHandlers(app.log)
   await bootstrapEventStore()
   await app.listen({ port: config.INGEST_PORT, host: bindHost })
   app.log.info(`ibrahim ingest listening on ${bindHost}:${config.INGEST_PORT}`)
@@ -77,17 +85,17 @@ async function main(): Promise<void> {
     app.log.info(`ibrahim otlp/grpc listening on ${bindHost}:${otlpGrpc.port}`)
   }
 
-  for (const signal of ['SIGINT', 'SIGTERM'] as const) {
-    process.on(signal, async () => {
-      app.log.info({ signal }, 'ingest shutting down')
+  installGracefulShutdown({
+    log: app.log,
+    name: 'ingest',
+    close: async () => {
       await otlpGrpc?.close()
       closeTelemetryGuards()
-      await app.close()
+      await closeFastify(app)
       await closeQueues()
       await closeDb()
-      process.exit(0)
-    })
-  }
+    },
+  })
 }
 
 // Importing this file (tests, the inline registration in app.ts) must never bind a port.

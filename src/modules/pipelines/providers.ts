@@ -1,5 +1,6 @@
 import { Readable } from 'node:stream'
 import { config } from '../../config.js'
+import { breakerFetch, hostOf } from '../../lib/breaker.js'
 import { AppError, errors } from '../../lib/errors.js'
 
 /**
@@ -98,6 +99,19 @@ const providerError = (provider: string, res: Response, body: string): AppError 
     { status: res.status, body: body.slice(0, 300) },
   )
 
+/** API calls; the archive download (requestStream) gets the longer budget. */
+const GIT_API_TIMEOUT_MS = 30_000
+const GIT_STREAM_TIMEOUT_MS = 10 * 60_000
+
+/**
+ * fetch with a timeout and a per-host circuit breaker: a git provider that is down
+ * (or a self-hosted one that stopped answering) fails fast for 30s after five
+ * straight network errors / 5xx / 429s instead of every pipeline trigger and repo
+ * browse hanging on it. 4xx is an answer, not an outage, and never opens it.
+ */
+const gitFetch = (url: string, init: RequestInit = {}, timeoutMs = GIT_API_TIMEOUT_MS): Promise<Response> =>
+  breakerFetch(`git:${hostOf(url)}`, url, init, timeoutMs, { failureThreshold: 5, cooldownMs: 30_000 })
+
 function providerReason(body: string): string {
   try {
     const parsed = JSON.parse(body) as { error?: { message?: string }; message?: string }
@@ -109,7 +123,7 @@ function providerReason(body: string): string {
 }
 
 async function request(provider: string, url: string, headers: Record<string, string>): Promise<unknown> {
-  const res = await fetch(url, { headers })
+  const res = await gitFetch(url, { headers })
   const text = await res.text()
   if (!res.ok) throw providerError(provider, res, text)
   try {
@@ -120,7 +134,7 @@ async function request(provider: string, url: string, headers: Record<string, st
 }
 
 async function requestStream(provider: string, url: string, headers: Record<string, string>): Promise<Readable> {
-  const res = await fetch(url, { headers })
+  const res = await gitFetch(url, { headers }, GIT_STREAM_TIMEOUT_MS)
   if (!res.ok || !res.body) throw providerError(provider, res, await res.text().catch(() => ''))
   return Readable.fromWeb(res.body as import('node:stream/web').ReadableStream)
 }
@@ -149,7 +163,7 @@ function github(token: string, baseUrl?: string | null): GitProviderDriver {
 
   return {
     async whoami() {
-      const res = await fetch(base + '/user', { headers })
+      const res = await gitFetch(base + '/user', { headers })
       const text = await res.text()
       if (!res.ok) throw providerError('github', res, text)
       const scopes = (res.headers.get('x-oauth-scopes') ?? '').split(',').map((s) => s.trim()).filter(Boolean)
@@ -180,7 +194,7 @@ function github(token: string, baseUrl?: string | null): GitProviderDriver {
       return toCommit((await get(`/repos/${repo}/commits/${sha}`)) as Record<string, any>, null)
     },
     async fetchFile(repo, ref, path) {
-      const res = await fetch(`${base}/repos/${repo}/contents/${path}?ref=${encodeURIComponent(ref)}`, {
+      const res = await gitFetch(`${base}/repos/${repo}/contents/${path}?ref=${encodeURIComponent(ref)}`, {
         headers: { ...headers, accept: 'application/vnd.github.raw+json' },
       })
       if (res.status === 404) return null
@@ -188,7 +202,7 @@ function github(token: string, baseUrl?: string | null): GitProviderDriver {
       return res.text()
     },
     async listDir(repo, ref, path) {
-      const res = await fetch(`${base}/repos/${repo}/contents/${path}?ref=${encodeURIComponent(ref)}`, {
+      const res = await gitFetch(`${base}/repos/${repo}/contents/${path}?ref=${encodeURIComponent(ref)}`, {
         headers: { ...headers, accept: 'application/vnd.github+json' },
       })
       if (res.status === 404) return null
@@ -202,7 +216,7 @@ function github(token: string, baseUrl?: string | null): GitProviderDriver {
       return requestStream('github', `${base}/repos/${repo}/tarball/${encodeURIComponent(ref)}`, headers)
     },
     async createWebhook(repo, url, secret) {
-      const res = await fetch(`${base}/repos/${repo}/hooks`, {
+      const res = await gitFetch(`${base}/repos/${repo}/hooks`, {
         method: 'POST',
         headers: { ...headers, 'content-type': 'application/json' },
         body: JSON.stringify({
@@ -231,7 +245,7 @@ function github(token: string, baseUrl?: string | null): GitProviderDriver {
       }
     },
     async deleteWebhook(repo, webhookId) {
-      const res = await fetch(`${base}/repos/${repo}/hooks/${webhookId}`, { method: 'DELETE', headers })
+      const res = await gitFetch(`${base}/repos/${repo}/hooks/${webhookId}`, { method: 'DELETE', headers })
       if (!res.ok && res.status !== 404) throw providerError('github', res, await res.text().catch(() => ''))
     },
   }
@@ -289,7 +303,7 @@ function gitlab(token: string, baseUrl?: string | null): GitProviderDriver {
       return toCommit((await get(`/projects/${pid(repo)}/repository/commits/${sha}`)) as Record<string, any>, null)
     },
     async fetchFile(repo, ref, path) {
-      const res = await fetch(
+      const res = await gitFetch(
         `${base}/projects/${pid(repo)}/repository/files/${encodeURIComponent(path)}/raw?ref=${encodeURIComponent(ref)}`,
         { headers },
       )
@@ -298,7 +312,7 @@ function gitlab(token: string, baseUrl?: string | null): GitProviderDriver {
       return res.text()
     },
     async listDir(repo, ref, path) {
-      const res = await fetch(
+      const res = await gitFetch(
         `${base}/projects/${pid(repo)}/repository/tree?per_page=100&ref=${encodeURIComponent(ref)}&path=${encodeURIComponent(path)}`,
         { headers },
       )
@@ -316,7 +330,7 @@ function gitlab(token: string, baseUrl?: string | null): GitProviderDriver {
       )
     },
     async createWebhook(repo, url, secret) {
-      const res = await fetch(`${base}/projects/${pid(repo)}/hooks`, {
+      const res = await gitFetch(`${base}/projects/${pid(repo)}/hooks`, {
         method: 'POST',
         headers: { ...headers, 'content-type': 'application/json' },
         body: JSON.stringify({ url, token: secret, push_events: true, tag_push_events: true, merge_requests_events: true }),
@@ -332,7 +346,7 @@ function gitlab(token: string, baseUrl?: string | null): GitProviderDriver {
       return { id: String(hook.id), active: typeof hook.disabled_until === 'string' ? false : null, lastDelivery: null }
     },
     async deleteWebhook(repo, webhookId) {
-      const res = await fetch(`${base}/projects/${pid(repo)}/hooks/${webhookId}`, { method: 'DELETE', headers })
+      const res = await gitFetch(`${base}/projects/${pid(repo)}/hooks/${webhookId}`, { method: 'DELETE', headers })
       if (!res.ok && res.status !== 404) throw providerError('gitlab', res, await res.text().catch(() => ''))
     },
   }
@@ -427,14 +441,14 @@ function bitbucket(token: string, baseUrl?: string | null, username?: string | n
       return toCommit((await get(`/repositories/${repo}/commit/${sha}`)) as Record<string, any>, null)
     },
     async fetchFile(repo, ref, path) {
-      const res = await fetch(`${base}/repositories/${repo}/src/${encodeURIComponent(ref)}/${path}`, { headers })
+      const res = await gitFetch(`${base}/repositories/${repo}/src/${encodeURIComponent(ref)}/${path}`, { headers })
       if (res.status === 404) return null
       if (!res.ok) throw providerError('bitbucket', res, await res.text().catch(() => ''))
       return res.text()
     },
     async listDir(repo, ref, path) {
       const dir = path ? `${path.replace(/\/+$/, '')}/` : ''
-      const res = await fetch(`${base}/repositories/${repo}/src/${encodeURIComponent(ref)}/${dir}?pagelen=100`, { headers })
+      const res = await gitFetch(`${base}/repositories/${repo}/src/${encodeURIComponent(ref)}/${dir}?pagelen=100`, { headers })
       if (res.status === 404) return null
       if (!res.ok) throw providerError('bitbucket', res, await res.text().catch(() => ''))
       const page = (await res.json().catch(() => null)) as { values?: Array<Record<string, any>> } | null
@@ -450,7 +464,7 @@ function bitbucket(token: string, baseUrl?: string | null, username?: string | n
       return requestStream('bitbucket', `${web}/${repo}/get/${encodeURIComponent(ref)}.tar.gz`, headers)
     },
     async createWebhook(repo, url, secret) {
-      const res = await fetch(`${base}/repositories/${repo}/hooks`, {
+      const res = await gitFetch(`${base}/repositories/${repo}/hooks`, {
         method: 'POST',
         headers: { ...headers, 'content-type': 'application/json' },
         body: JSON.stringify({
@@ -472,7 +486,7 @@ function bitbucket(token: string, baseUrl?: string | null, username?: string | n
       return { id: String(hook.uuid), active: typeof hook.active === 'boolean' ? hook.active : null, lastDelivery: null }
     },
     async deleteWebhook(repo, webhookId) {
-      const res = await fetch(`${base}/repositories/${repo}/hooks/${encodeURIComponent(webhookId)}`, {
+      const res = await gitFetch(`${base}/repositories/${repo}/hooks/${encodeURIComponent(webhookId)}`, {
         method: 'DELETE',
         headers,
       })

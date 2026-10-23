@@ -1,0 +1,241 @@
+# ibrahim-service — one Deployment per role, mirroring ecosystem.config.cjs.
+#
+# Config is environment only: every role reads the same Secret through envFrom (the
+# keys are .env.example's). Build that Secret with External Secrets (externalSecrets
+# below) or create it yourself and name it in existingSecret.
+
+nameOverride: ""
+fullnameOverride: ""
+
+images:
+  # root Dockerfile, target runtime: api, worker, runtime, Node ingest
+  node:
+    repository: ghcr.io/nurhaqimkamaruddin/ibrahim-backend
+    tag: ""            # defaults to .Chart.AppVersion
+    pullPolicy: IfNotPresent
+  # ibrahim-ingest-go/Dockerfile: ingest + telemetry worker
+  go:
+    repository: ghcr.io/nurhaqimkamaruddin/ibrahim-backend-ingest
+    tag: ""
+    pullPolicy: IfNotPresent
+  # root Dockerfile, target migrate: drizzle-kit is a devDependency, pruned from `node`
+  migrate:
+    repository: ghcr.io/nurhaqimkamaruddin/ibrahim-backend-migrate
+    tag: ""
+    pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+# Existing Secret with DATABASE_URL, REDIS_URL, ES_URL, S3_*, VAULT_MASTER_KEY, ... —
+# ignored when externalSecrets.enabled (the ExternalSecret's target is used instead).
+existingSecret: ibrahim-service-env
+
+externalSecrets:
+  enabled: false
+  # target Secret name; empty = the release fullname
+  targetName: ""
+  refreshInterval: 1h
+  secretStoreRef:
+    kind: ClusterSecretStore
+    name: ""
+  # whole-object pulls, e.g. every key of one Vault/ASM secret:
+  #   - extract: { key: ibrahim/prod }
+  dataFrom: []
+  # single keys:
+  #   - secretKey: DATABASE_URL
+  #     remoteRef: { key: ibrahim/prod, property: DATABASE_URL }
+  data: []
+
+# Plain (non-secret) env for every role. Role env below wins over this.
+env:
+  NODE_ENV: production
+  # the probes and Services need the pod IP, not loopback (production already defaults
+  # to 0.0.0.0; explicit so a NODE_ENV override cannot silently make pods unreachable)
+  HOST: 0.0.0.0
+  # INGEST_INLINE defaults off in production: the ingest role below takes ingest traffic.
+  # RUNTIME_INLINE defaults on: the api also serves /x/* and /m/* until the ingress sends
+  # them to the runtime Service — only then set RUNTIME_INLINE: "0".
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+  # the service talks to Kubernetes only through cluster credentials it stores itself
+  automountToken: false
+
+podSecurityContext:
+  runAsNonRoot: true
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  # nothing writes outside /tmp (an emptyDir): duckdb spill and helm renders go to
+  # os.tmpdir(), and duckdb extension autoinstall is off (analytics/duck.ts)
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: ["ALL"]
+
+# /tmp emptyDir on every pod
+tmp:
+  sizeLimit: 2Gi
+  # Memory = tmpfs, counted against the pod's memory limit
+  medium: ""
+
+# Per role. Shared keys:
+#   enabled, replicas, resources, env, terminationGracePeriodSeconds,
+#   hpa (api/runtime/ingest only), pdb, nodeSelector, tolerations, affinity, podAnnotations
+# terminationGracePeriodSeconds = ecosystem.config.cjs kill_timeout: the process's own
+# hard-exit (SHUTDOWN_TIMEOUT_MS) must land before the kubelet's SIGKILL.
+roles:
+  api:
+    enabled: true
+    replicas: 2
+    port: 3000
+    # SIGTERM → /readyz 503 → 5s drain → close (10s grace) → hard exit at 25s
+    terminationGracePeriodSeconds: 30
+    resources:
+      requests: { cpu: 250m, memory: 512Mi }
+      limits: { cpu: "2", memory: 1Gi }
+    env: {}
+    hpa:
+      enabled: true
+      minReplicas: 2
+      maxReplicas: 6
+      targetCPUUtilizationPercentage: 70
+      targetMemoryUtilizationPercentage: 0   # 0 = not a scaling signal
+    pdb:
+      enabled: true
+      minAvailable: 1
+    nodeSelector: {}
+    tolerations: []
+    affinity: {}
+    podAnnotations: {}
+
+  worker:
+    enabled: true
+    # BullMQ workers share queues safely; schedulers reconcile idempotently
+    replicas: 2
+    healthPort: 3001
+    terminationGracePeriodSeconds: 60
+    resources:
+      requests: { cpu: 250m, memory: 512Mi }
+      limits: { cpu: "2", memory: 1Gi }
+    env:
+      # jobs in flight get this long to finish before the hard exit (< grace above)
+      SHUTDOWN_TIMEOUT_MS: "55000"
+    pdb:
+      enabled: true
+      maxUnavailable: 1
+    nodeSelector: {}
+    tolerations: []
+    affinity: {}
+    podAnnotations: {}
+
+  runtime:
+    enabled: true
+    replicas: 2
+    port: 3004
+    terminationGracePeriodSeconds: 30
+    resources:
+      requests: { cpu: 100m, memory: 256Mi }
+      limits: { cpu: "1", memory: 1Gi }
+    env: {}
+    hpa:
+      enabled: true
+      minReplicas: 2
+      maxReplicas: 6
+      targetCPUUtilizationPercentage: 70
+      targetMemoryUtilizationPercentage: 0
+    pdb:
+      enabled: true
+      minAvailable: 1
+    nodeSelector: {}
+    tolerations: []
+    affinity: {}
+    podAnnotations: {}
+
+  # Go ingest (the pm2 default). Same ports, routes and queue as ingestNode — run ONE.
+  ingest:
+    enabled: true
+    replicas: 2
+    port: 4318
+    grpcPort: 4317     # 0 = no OTLP/gRPC port on the Service
+    terminationGracePeriodSeconds: 30
+    resources:
+      requests: { cpu: 100m, memory: 128Mi }
+      limits: { cpu: "1", memory: 512Mi }
+    env: {}
+    hpa:
+      enabled: true
+      minReplicas: 2
+      maxReplicas: 10
+      targetCPUUtilizationPercentage: 70
+      targetMemoryUtilizationPercentage: 0
+    pdb:
+      enabled: true
+      minAvailable: 1
+    nodeSelector: {}
+    tolerations: []
+    affinity: {}
+    podAnnotations: {}
+
+  # Node ingest (src/ingest.ts) — the fallback for roles.ingest. Same Service name.
+  ingestNode:
+    enabled: false
+    replicas: 2
+    port: 4318
+    grpcPort: 4317
+    terminationGracePeriodSeconds: 30
+    resources:
+      requests: { cpu: 250m, memory: 256Mi }
+      limits: { cpu: "1", memory: 1Gi }
+    env: {}
+    hpa:
+      enabled: true
+      minReplicas: 2
+      maxReplicas: 10
+      targetCPUUtilizationPercentage: 70
+      targetMemoryUtilizationPercentage: 0
+    pdb:
+      enabled: true
+      minAvailable: 1
+    nodeSelector: {}
+    tolerations: []
+    affinity: {}
+    podAnnotations: {}
+
+  # Go port of the worker's telemetry role: the only writer of telemetry to ES while
+  # enabled, and its being enabled is what adds `--exclude telemetry` to the worker.
+  # Disable it and the Node worker takes the role back.
+  telemetryWorker:
+    enabled: true
+    replicas: 2
+    healthPort: 3002
+    terminationGracePeriodSeconds: 30
+    resources:
+      requests: { cpu: 100m, memory: 128Mi }
+      limits: { cpu: "1", memory: 512Mi }
+    env: {}
+    pdb:
+      enabled: true
+      maxUnavailable: 1
+    nodeSelector: {}
+    tolerations: []
+    affinity: {}
+    podAnnotations: {}
+
+service:
+  type: ClusterIP
+  annotations: {}
+
+# drizzle-kit migrate as a pre-install/pre-upgrade hook: the schema moves before any pod
+# runs the code that needs it. Off by default — a hook that fails blocks the release,
+# which is the point, but turn it on deliberately. Migrations must stay backwards
+# compatible with the previous release (npm run db:check enforces the lock rules).
+migrations:
+  enabled: false
+  backoffLimit: 0
+  activeDeadlineSeconds: 900
+  resources:
+    requests: { cpu: 100m, memory: 256Mi }
+    limits: { cpu: "1", memory: 512Mi }

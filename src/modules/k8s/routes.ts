@@ -222,7 +222,7 @@ export async function k8sRoutes(app: FastifyInstance): Promise<void> {
    * the outer gate and the K2 binding check still runs per cluster for `op`, so
    * this is not a way around RBAC — it is the same gate applied N times.
    */
-  app.post('/k8s/fleet/bulk', { preHandler: write }, async (req) => {
+  app.post('/k8s/fleet/bulk', { preHandler: write, config: { requireIdempotency: true } }, async (req) => {
     const body = bulkActionSchema.parse(req.body)
     const result = await runBulk(
       req.workspaceId!,
@@ -442,7 +442,7 @@ export async function k8sRoutes(app: FastifyInstance): Promise<void> {
    * below is the inner one, and both must pass. The verb in the path selects the
    * body parser, so a `scale` body can never be mistaken for a `drain` body.
    */
-  app.post('/k8s/clusters/:id/ops/:verb', { preHandler: write }, async (req, reply) => {
+  app.post('/k8s/clusters/:id/ops/:verb', { preHandler: write, config: { requireIdempotency: true } }, async (req, reply) => {
     const { verb } = req.params as { verb: string }
     if (!K8S_VERBS.includes(verb as K8sVerb)) {
       throw errors.badRequest('unknown_verb', `unsupported verb "${verb}" — expected one of ${K8S_VERBS.join(', ')}`)
@@ -473,7 +473,7 @@ export async function k8sRoutes(app: FastifyInstance): Promise<void> {
    * cluster permissions. A dry run needs neither — it touches nothing — and is
    * not recorded; a real one is, whether it applied, failed or was refused.
    */
-  app.post('/k8s/clusters/:id/apply', { preHandler: write }, async (req) => {
+  app.post('/k8s/clusters/:id/apply', { preHandler: write, config: { requireIdempotency: true } }, async (req) => {
     const body = applyManifestSchema.parse(req.body)
     const cluster = await clusterOf(req)
     return runApply(cluster, { type: 'user', id: req.auth!.userId, ip: req.ip }, body, {
@@ -582,7 +582,7 @@ export async function k8sRoutes(app: FastifyInstance): Promise<void> {
    * `apply`/`delete` binding in every namespace the chart touches, and an admin
    * for kinds that change who can do what.
    */
-  app.post('/k8s/clusters/:id/helm/releases', { preHandler: write }, async (req) => {
+  app.post('/k8s/clusters/:id/helm/releases', { preHandler: write, config: { requireIdempotency: true } }, async (req) => {
     const body = helmReleaseSchema.parse(req.body)
     if (body.op === 'install' || body.op === 'upgrade') parseValues(body.values)
     return runRelease(

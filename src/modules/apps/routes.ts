@@ -143,7 +143,7 @@ export async function appsRoutes(app: FastifyInstance): Promise<void> {
 
   // ---- install ----------------------------------------------------------------------
 
-  app.post('/apps/install', { preHandler: write }, async (req, reply) => {
+  app.post('/apps/install', { preHandler: write, config: { requireIdempotency: true } }, async (req, reply) => {
     const body = installSchema.parse(req.body)
     const appDef = getApp(body.appId)
     if (!appDef) throw errors.notFound('app', body.appId)
@@ -391,7 +391,7 @@ export async function appsRoutes(app: FastifyInstance): Promise<void> {
    * One route, two scopes: the target decides which is needed, and it is checked
    * here because a preHandler cannot read the body's meaning.
    */
-  app.post('/apps/stacks/:stackId/deploy', { preHandler: write }, async (req, reply) => {
+  app.post('/apps/stacks/:stackId/deploy', { preHandler: write, config: { requireIdempotency: true } }, async (req, reply) => {
     const { stackId } = req.params as { stackId: string }
     const input = stackDeploySchema.parse(req.body)
     await requireTargetScope(req, input.clusterId ? 'kubernetes' : 'docker')

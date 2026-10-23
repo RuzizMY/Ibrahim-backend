@@ -393,7 +393,7 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
     return { items, nextCursor: page.nextCursor }
   })
 
-  app.post('/applications', { preHandler: write }, async (req, reply) => {
+  app.post('/applications', { preHandler: write, config: { requireIdempotency: true } }, async (req, reply) => {
     const body = createApplicationSchema.parse(req.body)
     if (body.source && body.projectId) {
       throw errors.badRequest('source_conflict', 'Pass either `source` (bind a new repository) or `projectId`')
@@ -726,7 +726,7 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
    * service, registry pull secret, repo webhook — then hands off to the shipped
    * pipeline runner (with a repo) or the shipped deploy runner (image-only).
    */
-  app.post('/applications/:id/deploy', { preHandler: write }, async (req, reply) => {
+  app.post('/applications/:id/deploy', { preHandler: write, config: { requireIdempotency: true } }, async (req, reply) => {
     const { id } = req.params as { id: string }
     const body = deployRequestSchema.parse(req.body ?? {})
     const row = await loadApplication(req.workspaceId!, id)
@@ -775,7 +775,7 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
   })
 
   /** Provision without deploying — lets the UI show what Magic Deploy would create. */
-  app.post('/applications/:id/provision', { preHandler: write }, async (req) => {
+  app.post('/applications/:id/provision', { preHandler: write, config: { requireIdempotency: true } }, async (req) => {
     const { id } = req.params as { id: string }
     const body = deployRequestSchema.parse(req.body ?? {})
     const row = await loadApplication(req.workspaceId!, id)

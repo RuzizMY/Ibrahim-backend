@@ -88,6 +88,11 @@ func run(cfg *config.Config, log *slog.Logger) error {
 	}
 	cancel()
 
+	// P1: token cache revocations pushed over Redis pub/sub
+	revokeCtx, stopRevocations := context.WithCancel(ctx)
+	defer stopRevocations()
+	go svc.RunTokenRevocations(revokeCtx)
+
 	addr := net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.IngestPort))
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {

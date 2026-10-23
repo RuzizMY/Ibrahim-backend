@@ -617,6 +617,20 @@
       "when": 1790370000000,
       "tag": "0087_pipeline_run_environment",
       "breakpoints": true
+    },
+    {
+      "idx": 88,
+      "version": "7",
+      "when": 1790456400000,
+      "tag": "0088_platform_retention_indexes",
+      "breakpoints": true
+    },
+    {
+      "idx": 89,
+      "version": "7",
+      "when": 1790542800000,
+      "tag": "0089_slos",
+      "breakpoints": true
     }
   ]
 }
