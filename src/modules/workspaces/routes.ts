@@ -2,7 +2,7 @@ import type { FastifyInstance, FastifyRequest } from 'fastify'
 import { publishTokenRevocation } from '../telemetry/token-cache.js'
 import { z } from 'zod'
 import argon2 from 'argon2'
-import { and, eq, inArray } from 'drizzle-orm'
+import { and, eq, inArray, sql } from 'drizzle-orm'
 import { db } from '../../db/index.js'
 import { users, workspaces, workspaceMembers } from '../../db/schema/auth.js'
 import { AppError, errors } from '../../lib/errors.js'
@@ -208,7 +208,13 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
     // only an owner grants the owner role (§4.2)
     if (body.role === 'owner' && actorRole !== 'owner') throw errors.forbidden('Only an owner can grant the owner role')
 
-    const [found] = await db.select({ id: users.id }).from(users).where(eq(users.email, body.email)).limit(1)
+    // case-insensitive, the way SSO sign-in matches: Keycloak lowercases addresses,
+    // so an exact match would miss an SSO account and offer to create a duplicate
+    const [found] = await db
+      .select({ id: users.id })
+      .from(users)
+      .where(sql`lower(${users.email}) = ${body.email.toLowerCase()}`)
+      .limit(1)
     let userId: string
     let accountCreated = false
     if (found) {
