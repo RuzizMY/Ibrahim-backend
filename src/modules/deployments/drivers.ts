@@ -1035,6 +1035,26 @@ async function runSshScript(ctx: DeployContext, script: string): Promise<void> {
   }
 }
 
+/**
+ * One short command on an ssh target outside a deploy — the application power
+ * switch (`docker stop`/`docker start`). Output is collected rather than
+ * streamed, because there is no deployment log to stream it into.
+ */
+export async function sshRun(
+  target: DeployTargetRow,
+  secrets: TargetSecrets,
+  script: string,
+): Promise<{ exit: number; output: string }> {
+  const client = await sshConnect(sshConnectConfig(target, secrets))
+  try {
+    const lines: string[] = []
+    const exit = await sshExec(client, script, {}, (_stream, line) => lines.push(line))
+    return { exit, output: lines.join('\n').trim() }
+  } finally {
+    client.end()
+  }
+}
+
 const sshDriver: DeployDriver = {
   async test(target, secrets) {
     try {

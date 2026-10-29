@@ -65,6 +65,7 @@ import {
   saveDrain,
   saveScaling,
 } from './scaling.js'
+import { readPower, startApplication, stopApplication } from './power.js'
 import { appMetrics, infrastructureSummary } from './metrics.js'
 import {
   applyGeneratedDefinition,
@@ -1416,4 +1417,34 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
       live: await readLiveScaling(row, environment),
     }
   })
+
+  // ---- power: stop / start an environment without deleting it -------------------------------
+
+  const powerSchema = z.object({
+    environmentId: z.string().uuid().optional(),
+    confirmEnvironment: z.string().optional(),
+  })
+
+  /** Read from the target, never stored — see power.ts. */
+  app.get('/applications/:id/power', { preHandler: read }, async (req) => {
+    const { id } = req.params as { id: string }
+    const query = scalingQuerySchema.parse(req.query ?? {})
+    const row = await loadApplication(req.workspaceId!, id)
+    const environment = await resolveEnvironment(req.workspaceId!, row.id, query.environmentId)
+    return { environment: serializeEnvironment(environment), ...(await readPower(row, environment)) }
+  })
+
+  for (const verb of ['stop', 'start'] as const) {
+    app.post(`/applications/:id/${verb}`, { preHandler: write }, async (req) => {
+      const { id } = req.params as { id: string }
+      const body = powerSchema.parse(req.body ?? {})
+      const row = await loadApplication(req.workspaceId!, id)
+      assertAppWritable(row)
+      const environment = await resolveEnvironment(req.workspaceId!, row.id, body.environmentId)
+      assertEnvironmentConfirmed(environment, body.confirmEnvironment)
+      const result = verb === 'stop' ? await stopApplication(row, environment) : await startApplication(row, environment)
+      await audit(req, `application.${verb}`, id, { environment: environment.slot, targetType: result.targetType })
+      return { environment: serializeEnvironment(environment), ...result }
+    })
+  }
 }
