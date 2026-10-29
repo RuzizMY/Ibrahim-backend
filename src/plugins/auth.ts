@@ -118,18 +118,27 @@ export function registerAuth(app: FastifyInstance): void {
   const requireScope = (scope: string): preHandlerHookHandler => {
     return async (req: FastifyRequest) => {
       if (!req.auth) throw errors.unauthorized()
-      if (req.auth.kind !== 'token') return // session auth: role governs (§4.3)
-      const scopes = req.auth.scopes ?? []
-      const [domain] = scope.split(':')
-      const ok =
-        scopes.includes(scope) ||
-        scopes.includes(`${domain}:*`) ||
-        (scope.startsWith('read:') && scopes.includes('read:*'))
-      if (!ok) throw errors.forbidden(`Token missing scope ${scope}`)
+      if (!hasScope(req, scope)) throw errors.forbidden(`Token missing scope ${scope}`)
     }
   }
 
   app.decorate('requireAuth', requireAuth)
   app.decorate('requireRole', requireRole)
   app.decorate('requireScope', requireScope)
+}
+
+/**
+ * Whether the caller may use `scope`, without refusing — for routes that read
+ * across several domains and leave out the ones a token was not granted
+ * (`/calendar`). Session auth always passes: the role governs (§4.3).
+ */
+export function hasScope(req: FastifyRequest, scope: string): boolean {
+  if (!req.auth || req.auth.kind !== 'token') return true
+  const scopes = req.auth.scopes ?? []
+  const [domain] = scope.split(':')
+  return (
+    scopes.includes(scope) ||
+    scopes.includes(`${domain}:*`) ||
+    (scope.startsWith('read:') && scopes.includes('read:*'))
+  )
 }

@@ -12,6 +12,7 @@ import { mcpRoutes } from './mcp/routes.js'
 import { mcpOAuthRoutes } from './mcp/oauth-routes.js'
 import { apiTokenRoutes } from './api-tokens/routes.js'
 import { authRoutes } from './auth/routes.js'
+import { calendarRoutes } from './calendar/routes.js'
 import { cloudAccountRoutes } from './cloud-accounts/routes.js'
 import { cloudflareRoutes } from './cloudflare/routes.js'
 import { dashboardRoutes } from './dashboards/routes.js'
@@ -107,6 +108,8 @@ export const apiModules: RoutePlugin[] = [
   pentestRoutes,
   // P4 — SLO objects, error budgets and burn-rate alert rules
   sloRoutes,
+  // deployments, support cases and alerts on one time axis — a read, no table
+  calendarRoutes,
 ]
 
 export const rootModules: RoutePlugin[] = [
