@@ -2,6 +2,7 @@ import { Readable } from 'node:stream'
 import { config } from '../../config.js'
 import { breakerFetch, hostOf } from '../../lib/breaker.js'
 import { AppError, errors } from '../../lib/errors.js'
+import { finishDiff, splitUnifiedDiff } from './commit-diff.js'
 
 /**
  * Git provider drivers (§12.1–12.2, plan 09 task 1): github | gitlab |
@@ -39,6 +40,36 @@ export interface CommitInfo {
   url: string
 }
 
+export interface DiffFile {
+  path: string
+  /** the path before a rename, else null */
+  previousPath: string | null
+  status: 'added' | 'removed' | 'modified' | 'renamed'
+  /** null where neither the provider nor a patch says */
+  additions: number | null
+  deletions: number | null
+  /** the hunks (from the first `@@`), or null — `omitted` says why */
+  patch: string | null
+  /** null with a null patch means the file changed in name or mode only */
+  omitted: 'too_large' | 'binary' | 'budget' | null
+}
+
+/**
+ * What changed in one commit (`base` null: against its first parent) or between
+ * two (`base`...`head`, merge-base semantics on every provider).
+ */
+export interface CommitDiff {
+  base: string | null
+  head: string
+  /** the provider's own page for this diff, '' where the response omits it */
+  url: string
+  /** commits in base...head; null for a single commit or where not reported */
+  commits: number | null
+  files: DiffFile[]
+  /** more files changed than are listed */
+  truncated: boolean
+}
+
 export interface DirEntry {
   name: string
   type: 'dir' | 'file'
@@ -68,6 +99,11 @@ export interface GitProviderDriver {
   listBranches(repo: string): Promise<BranchInfo[]>
   listCommits(repo: string, branch?: string, limit?: number): Promise<CommitInfo[]>
   getCommit(repo: string, sha: string): Promise<CommitInfo>
+  /**
+   * The files `sha` changed — against its first parent, or against `base` when
+   * given. Optional so a test fake need not implement it; every shipped driver does.
+   */
+  getCommitDiff?(repo: string, sha: string, base?: string): Promise<CommitDiff>
   /** raw file contents at ref, or null when the path does not exist */
   fetchFile(repo: string, ref: string, path: string): Promise<string | null>
   /**
@@ -193,6 +229,36 @@ function github(token: string, baseUrl?: string | null): GitProviderDriver {
     async getCommit(repo, sha) {
       return toCommit((await get(`/repos/${repo}/commits/${sha}`)) as Record<string, any>, null)
     },
+    async getCommitDiff(repo, sha, baseSha) {
+      // both routes list at most 300 files on the first page
+      const body = (await get(
+        baseSha ? `/repos/${repo}/compare/${baseSha}...${sha}?per_page=300` : `/repos/${repo}/commits/${sha}?per_page=300`,
+      )) as Record<string, any>
+      const files = (body.files ?? []) as Array<Record<string, any>>
+      return finishDiff({
+        base: baseSha ?? null,
+        head: sha,
+        url: body.html_url ?? '',
+        commits: baseSha ? (body.ahead_by ?? null) : null,
+        providerTruncated: files.length >= 300,
+        files: files.map((f): DiffFile => {
+          const status = f.status === 'added' || f.status === 'removed' ? f.status : f.status === 'renamed' || f.status === 'copied' ? 'renamed' : 'modified'
+          const patch = typeof f.patch === 'string' ? f.patch : null
+          // no patch: a pure rename has nothing to show; a changed file without one was
+          // either binary (GitHub counts no lines for it) or too large for the API to inline
+          const omitted = patch !== null ? null : (f.changes ?? 0) > 0 ? 'too_large' : status === 'renamed' ? null : 'binary'
+          return {
+            path: f.filename,
+            previousPath: f.previous_filename ?? null,
+            status,
+            additions: f.additions ?? null,
+            deletions: f.deletions ?? null,
+            patch,
+            omitted,
+          }
+        }),
+      })
+    },
     async fetchFile(repo, ref, path) {
       const res = await gitFetch(`${base}/repos/${repo}/contents/${path}?ref=${encodeURIComponent(ref)}`, {
         headers: { ...headers, accept: 'application/vnd.github.raw+json' },
@@ -301,6 +367,48 @@ function gitlab(token: string, baseUrl?: string | null): GitProviderDriver {
     },
     async getCommit(repo, sha) {
       return toCommit((await get(`/projects/${pid(repo)}/repository/commits/${sha}`)) as Record<string, any>, null)
+    },
+    async getCommitDiff(repo, sha, baseSha) {
+      let diffs: Array<Record<string, any>>
+      let url = ''
+      let commits: number | null = null
+      let providerTruncated = false
+      if (baseSha) {
+        const body = (await get(
+          `/projects/${pid(repo)}/repository/compare?from=${encodeURIComponent(baseSha)}&to=${encodeURIComponent(sha)}`,
+        )) as Record<string, any>
+        diffs = body.diffs ?? []
+        url = body.web_url ?? ''
+        commits = Array.isArray(body.commits) ? body.commits.length : null
+        providerTruncated = Boolean(body.compare_timeout) || Boolean(body.overflow)
+      } else {
+        diffs = (await get(`/projects/${pid(repo)}/repository/commits/${sha}/diff?per_page=100`)) as Array<Record<string, any>>
+        // one page; a commit touching more files than that is named as cut, not paged for
+        providerTruncated = diffs.length >= 100
+      }
+      return finishDiff({
+        base: baseSha ?? null,
+        head: sha,
+        url,
+        commits,
+        providerTruncated,
+        files: diffs.map((d): DiffFile => {
+          const text = typeof d.diff === 'string' ? d.diff : ''
+          const binary = text.startsWith('Binary files')
+          const tooLarge = Boolean(d.too_large) || Boolean(d.collapsed)
+          const patch = !binary && !tooLarge && text ? text.replace(/\n+$/, '') : null
+          const status = d.new_file ? 'added' : d.deleted_file ? 'removed' : d.renamed_file ? 'renamed' : 'modified'
+          return {
+            path: d.new_path ?? d.old_path,
+            previousPath: d.renamed_file ? (d.old_path ?? null) : null,
+            status,
+            additions: null,
+            deletions: null,
+            patch,
+            omitted: patch !== null ? null : tooLarge ? 'too_large' : binary ? 'binary' : null,
+          }
+        }),
+      })
     },
     async fetchFile(repo, ref, path) {
       const res = await gitFetch(
@@ -439,6 +547,40 @@ function bitbucket(token: string, baseUrl?: string | null, username?: string | n
     },
     async getCommit(repo, sha) {
       return toCommit((await get(`/repositories/${repo}/commit/${sha}`)) as Record<string, any>, null)
+    },
+    async getCommitDiff(repo, sha, baseSha) {
+      // Bitbucket's spec reads `source..destination`: what `sha` has that `base` lacks
+      const spec = baseSha ? `${sha}..${baseSha}` : sha
+      const diffText = async () => {
+        const res = await gitFetch(`${base}/repositories/${repo}/diff/${spec}`, { headers })
+        const text = await res.text()
+        if (!res.ok) throw providerError('bitbucket', res, text)
+        return text
+      }
+      const [stat, raw] = await Promise.all([
+        get(`/repositories/${repo}/diffstat/${spec}?pagelen=500`) as Promise<{
+          values?: Array<Record<string, any>>
+          next?: string
+        }>,
+        diffText(),
+      ])
+      const patches = splitUnifiedDiff(raw)
+      const files = (stat.values ?? []).map((v): DiffFile => {
+        const path = v.new?.path ?? v.old?.path ?? ''
+        const status = v.status === 'added' || v.status === 'removed' || v.status === 'renamed' ? v.status : 'modified'
+        const entry = patches.get(path)
+        const patch = entry?.patch ?? null
+        return {
+          path,
+          previousPath: status === 'renamed' ? (v.old?.path ?? null) : null,
+          status,
+          additions: v.lines_added ?? null,
+          deletions: v.lines_removed ?? null,
+          patch,
+          omitted: patch !== null ? null : entry?.binary ? 'binary' : null,
+        }
+      })
+      return finishDiff({ base: baseSha ?? null, head: sha, url: '', commits: null, files, providerTruncated: Boolean(stat.next) })
     },
     async fetchFile(repo, ref, path) {
       const res = await gitFetch(`${base}/repositories/${repo}/src/${encodeURIComponent(ref)}/${path}`, { headers })

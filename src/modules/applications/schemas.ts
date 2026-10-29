@@ -565,6 +565,15 @@ export const changesQuerySchema = z.object({
   branch: z.string().trim().min(1).max(255).regex(/^[\w./-]+$/).optional(),
 })
 
+const commitShaSchema = z.string().regex(/^[0-9a-f]{7,64}$/i, 'a commit sha')
+
+export const commitDiffParamsSchema = z.object({ id: z.string(), sha: commitShaSchema })
+
+export const commitDiffQuerySchema = z.object({
+  /** compare `base...sha` instead of `sha` against its parent */
+  base: commitShaSchema.optional(),
+})
+
 export const approvalDecisionSchema = z
   .object({
     reason: z.string().max(1000).optional(),

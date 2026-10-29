@@ -70,6 +70,7 @@ import { appMetrics, infrastructureSummary } from './metrics.js'
 import {
   applyGeneratedDefinition,
   environmentUrl,
+  commitDiff,
   latestChanges,
   pipelineView,
   saveDefinition,
@@ -114,6 +115,8 @@ import {
   approvalDecisionSchema,
   approvalsQuerySchema,
   changesQuerySchema,
+  commitDiffParamsSchema,
+  commitDiffQuerySchema,
   appVarDeleteSchema,
   appVarsCopySchema,
   appVarsDiffQuerySchema,
@@ -1298,6 +1301,14 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
     const row = await loadApplication(req.workspaceId!, id)
     const environment = await resolveEnvironment(req.workspaceId!, row.id, query.environmentId)
     return await latestChanges(row, environment, query.limit, query.branch)
+  })
+
+  /** What one commit changed, or with `?base=` everything between two (compare with live). */
+  app.get('/applications/:id/commits/:sha/diff', { preHandler: read }, async (req) => {
+    const { id, sha } = commitDiffParamsSchema.parse(req.params)
+    const { base } = commitDiffQuerySchema.parse(req.query ?? {})
+    const row = await loadApplication(req.workspaceId!, id)
+    return await commitDiff(row, sha, base)
   })
 
   // ---- A7 approvals -------------------------------------------------------------------------

@@ -5,6 +5,7 @@ import { appEnvironments } from '../../db/schema/applications.js'
 import { pipelineRuns, projects } from '../../db/schema/pipelines.js'
 import { errors } from '../../lib/errors.js'
 import { pipelineDefSchema, validateDag } from '../pipelines/schemas.js'
+import type { CommitDiff } from '../pipelines/providers.js'
 import { driverForProject, loadProject } from '../pipelines/service.js'
 import { staticAssetBaseUrl } from '../pipelines/staticassets.js'
 import { listDomains } from './domains.js'
@@ -422,6 +423,8 @@ export interface AppChange {
   author: string
   authorAvatar: string | null
   at: string | null
+  /** the provider's page for the commit, '' when it did not say */
+  url: string
   /** the run for this commit, when one exists — the per-stage checkmarks */
   run: {
     id: string
@@ -481,6 +484,7 @@ export async function latestChanges(
       author: commit.author,
       authorAvatar: commit.authorAvatar ?? null,
       at: (commit as { date?: string }).date ?? null,
+      url: commit.url ?? '',
       run: run
         ? {
             id: run.id,
@@ -496,4 +500,20 @@ export async function latestChanges(
     }
   })
   return { branch, items }
+}
+
+/**
+ * The files a commit changed — or, with `base`, everything between two commits
+ * (merge-base semantics, so "compare with live" shows what a deploy would add).
+ * Read through the application's own git connection: the token never leaves the
+ * server, and the shas are validated hex before they reach a provider URL.
+ */
+export async function commitDiff(app: ApplicationRow, sha: string, base?: string): Promise<CommitDiff> {
+  if (!app.projectId) throw errors.badRequest('no_repository', 'This application has no repository connected')
+  const project = await loadProject(app.workspaceId, app.projectId)
+  const driver = await driverForProject(project)
+  if (!driver.getCommitDiff) {
+    throw errors.badRequest('diff_unsupported', "This repository's git connection cannot read diffs")
+  }
+  return driver.getCommitDiff(project.repo, sha, base)
 }
