@@ -230,6 +230,25 @@ export const STACK_RULES: StackRule[] = [
     confidence: 0.9,
   },
   {
+    // ASGI like FastAPI, so it starts the same way: `litestar run` needs the
+    // `litestar[standard]` extra, uvicorn is what such a repository already pins
+    id: 'litestar',
+    label: 'Litestar',
+    kind: 'api',
+    language: 'python',
+    manifestContains: [
+      { file: 'requirements.txt', needles: ['litestar'] },
+      { file: 'pyproject.toml', needles: ['litestar'] },
+      { file: 'Pipfile', needles: ['litestar'] },
+    ],
+    installCommand: 'pip install -r requirements.txt',
+    buildCommand: null,
+    startCommand: 'uvicorn main:app --host 0.0.0.0 --port 8000',
+    port: 8000,
+    weight: 90,
+    confidence: 0.9,
+  },
+  {
     id: 'django',
     label: 'Django',
     kind: 'web',

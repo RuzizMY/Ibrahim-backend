@@ -26,6 +26,7 @@ import { runSecretsFor } from '../applications/registry.js'
 // PLAN_6 × PLAN_7 — an app-owned service deploys with its telemetry identity, and
 // registers with observe the moment it is live. Both are additive and best-effort.
 import { onAppDeploymentHealthy } from '../applications/metrics.js'
+import { retestOnDeploy } from '../pentest/auto-assess.js'
 import { containerResources, resourcesForService } from '../applications/scaling.js'
 import { appIdentityForService } from '../applications/telemetry.js'
 import { describeObservation, judge, observe, type CanaryVerdict } from './canary.js'
@@ -466,6 +467,9 @@ async function artifactsForDeploy(
       // live now → monitored now: creates the observe service (probe when a domain is
       // active, our own telemetry otherwise) and samples the first runtime point
       await onAppDeploymentHealthy(service.id, deployment.environment).catch(() => undefined)
+      // PENTEST Phase 4 — a healthy deploy retests the linked target's findings.
+      // Opt-in and explicit (the deploy service is linked by hand); never throws here.
+      await retestOnDeploy({ workspaceId: deployment.workspaceId, deployServiceId: service.id, deploymentId: deployment.id }).catch(() => undefined)
     }
 
     const triggeredBy = deployment.triggeredBy as TriggeredBy

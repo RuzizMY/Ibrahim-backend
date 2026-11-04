@@ -55,7 +55,8 @@ import { tickAgentRollouts } from './modules/infra/rollouts.js'
 import { closeAgentEvents } from './modules/infra/agent-events.js'
 import { reconcilePipelineSchedulers } from './modules/pipelines/scheduling.js'
 import { processLoadTestRun } from './modules/loadtests/runner.js'
-import { processPentestRun } from './modules/pentest/active-runner.js'
+import { dispatchPentestJob } from './modules/pentest/providers/orchestrator.js'
+import './modules/pentest/providers/index.js' // registers external engine implementations (Nuclei)
 import { reconcilePentestSchedulers, sweepSchedules } from './modules/pentest/schedules.js'
 import { closeRemediationEngine } from './modules/remediation/engine.js'
 import { processRemediationRun } from './modules/remediation/runner.js'
@@ -225,7 +226,7 @@ if (has('pipeline')) {
   workers.push(createWorker('loadtest-runs', processLoadTestRun, { concurrency: 4 }))
   // BURPSUITE Phase 4: active security runs ride the same role and queue machinery as load
   // tests — both are "this deployment sends traffic at a target somebody approved".
-  workers.push(createWorker('pentest-runs', processPentestRun, { concurrency: 2 }))
+  workers.push(createWorker('pentest-runs', dispatchPentestJob, { concurrency: 2 }))
   // BURPSUITE Phase 7: scheduled scans. One tick starts everything that is due; it sits beside
   // the runner because a scan it starts with nobody to run it would only queue forever.
   workers.push(createWorker('pentest-schedules', lockedSweep('pentest-schedules', async () => sweepSchedules()), { concurrency: 1 }))

@@ -167,7 +167,8 @@ export function pythonEntry(framework: string, files: Map<string, string | null>
     const file = ['main.py', 'app.py'].find((f) => files.get(f) != null)
     return file ? { startCommand: `python ${file}`, evidence: file } : null
   }
-  const ctor = framework === 'fastapi' ? 'FastAPI' : framework === 'flask' ? 'Flask' : null
+  const asgi = framework === 'fastapi' || framework === 'litestar'
+  const ctor = framework === 'fastapi' ? 'FastAPI' : framework === 'litestar' ? 'Litestar' : framework === 'flask' ? 'Flask' : null
   if (!ctor) return null
   for (const file of PYTHON_ENTRY_FILES) {
     const text = files.get(file)
@@ -177,7 +178,7 @@ export function pythonEntry(framework: string, files: Map<string, string | null>
     const factory = /^def\s+(create_app|make_app|get_app)\s*\(/m.exec(text)?.[1]
     if (!variable && !factory) continue
     const evidence = `${file} → ${variable ? `${variable} = ${ctor}()` : `${factory}()`}`
-    if (framework === 'fastapi') {
+    if (asgi) {
       const target = variable ? `${module}:${variable}` : `${module}:${factory} --factory`
       return { startCommand: `uvicorn ${target} --host 0.0.0.0 --port ${port}`, evidence }
     }

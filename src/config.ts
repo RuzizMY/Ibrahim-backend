@@ -305,6 +305,24 @@ const envSchema = z.object({
   PENTEST_SCHEDULE_SWEEP_MS: z.coerce.number().int().min(5_000).default(60_000),
   /** captured and replayed exchanges kept per security target; the oldest go first */
   PENTEST_MAX_EXCHANGES_PER_TARGET: z.coerce.number().int().min(10).max(50_000).default(2000),
+  /** external scanner (Nuclei) container image, pinned */
+  PENTEST_NUCLEI_IMAGE: z.string().default('projectdiscovery/nuclei:3.3.7'),
+  /** external DAST scanner (OWASP ZAP) container image, pinned */
+  PENTEST_ZAP_IMAGE: z.string().default('zaproxy/zap-stable:2.15.0'),
+  /** external SCA/secret/misconfig scanner (Trivy) container image, pinned */
+  PENTEST_TRIVY_IMAGE: z.string().default('aquasec/trivy:0.58.1'),
+  /** external SAST scanner (Semgrep) container image, pinned */
+  PENTEST_SEMGREP_IMAGE: z.string().default('semgrep/semgrep:1.97.0'),
+  /** external agentic engine (Strix) container image — override to a pinned tag you trust */
+  PENTEST_STRIX_IMAGE: z.string().default('ghcr.io/usestrix/strix:latest'),
+  /** external agentic white-box engine (Shannon, AGPL-3.0) container image — override to a pinned tag you trust */
+  PENTEST_SHANNON_IMAGE: z.string().default('ghcr.io/keygraphhq/shannon:latest'),
+  /** PentAGI deployed instance base URL — unset = the PentAGI provider refuses with a clear message */
+  PENTEST_PENTAGI_URL: z.string().url().optional(),
+  /** PentAGI API bearer token (operator-set deployment credential, not a per-workspace secret) */
+  PENTEST_PENTAGI_TOKEN: z.string().optional(),
+  /** the registered k8s cluster id external pentest engines run their isolated jobs on; unset = provider runs refused with a clear message */
+  PENTEST_SCANNER_CLUSTER_ID: z.string().optional(),
   /** §23 per-panel data timeout — one slow source 504s its own panel only */
   PANEL_TIMEOUT_MS: z.coerce.number().int().min(100).default(10_000),
   /** §16 model provider proxies — overridable so tests can point drivers at mock servers */

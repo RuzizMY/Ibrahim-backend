@@ -1,636 +1,650 @@
 {
-  "version": "7",
-  "dialect": "postgresql",
-  "entries": [
-    {
-      "idx": 0,
-      "version": "7",
-      "when": 1783335206002,
-      "tag": "0000_absurd_darwin",
-      "breakpoints": true
-    },
-    {
-      "idx": 1,
-      "version": "7",
-      "when": 1783358875971,
-      "tag": "0001_lyrical_aaron_stack",
-      "breakpoints": true
-    },
-    {
-      "idx": 2,
-      "version": "7",
-      "when": 1783361434432,
-      "tag": "0002_hesitant_silver_fox",
-      "breakpoints": true
-    },
-    {
-      "idx": 3,
-      "version": "7",
-      "when": 1783363962544,
-      "tag": "0003_aspiring_joshua_kane",
-      "breakpoints": true
-    },
-    {
-      "idx": 4,
-      "version": "7",
-      "when": 1783406644945,
-      "tag": "0004_lonely_cobalt_man",
-      "breakpoints": true
-    },
-    {
-      "idx": 5,
-      "version": "7",
-      "when": 1785161383417,
-      "tag": "0005_flimsy_invisible_woman",
-      "breakpoints": true
-    },
-    {
-      "idx": 6,
-      "version": "7",
-      "when": 1785228359980,
-      "tag": "0006_lonely_gwen_stacy",
-      "breakpoints": true
-    },
-    {
-      "idx": 7,
-      "version": "7",
-      "when": 1785232721343,
-      "tag": "0007_smart_azazel",
-      "breakpoints": true
-    },
-    {
-      "idx": 8,
-      "version": "7",
-      "when": 1785398639999,
-      "tag": "0008_striped_puppet_master",
-      "breakpoints": true
-    },
-    {
-      "idx": 9,
-      "version": "7",
-      "when": 1785492666042,
-      "tag": "0009_goofy_speed_demon",
-      "breakpoints": true
-    },
-    {
-      "idx": 10,
-      "version": "7",
-      "when": 1785499510683,
-      "tag": "0010_curly_gamma_corps",
-      "breakpoints": true
-    },
-    {
-      "idx": 11,
-      "version": "7",
-      "when": 1785746022157,
-      "tag": "0011_mysterious_gravity",
-      "breakpoints": true
-    },
-    {
-      "idx": 12,
-      "version": "7",
-      "when": 1785747038687,
-      "tag": "0012_tan_clint_barton",
-      "breakpoints": true
-    },
-    {
-      "idx": 13,
-      "version": "7",
-      "when": 1786876113524,
-      "tag": "0013_magenta_shriek",
-      "breakpoints": true
-    },
-    {
-      "idx": 14,
-      "version": "7",
-      "when": 1786877587921,
-      "tag": "0014_hot_cloak",
-      "breakpoints": true
-    },
-    {
-      "idx": 15,
-      "version": "7",
-      "when": 1786887981303,
-      "tag": "0015_hot_tiger_shark",
-      "breakpoints": true
-    },
-    {
-      "idx": 16,
-      "version": "7",
-      "when": 1786889915507,
-      "tag": "0016_naive_madripoor",
-      "breakpoints": true
-    },
-    {
-      "idx": 17,
-      "version": "7",
-      "when": 1786892133965,
-      "tag": "0017_kind_speed",
-      "breakpoints": true
-    },
-    {
-      "idx": 18,
-      "version": "7",
-      "when": 1786893918842,
-      "tag": "0018_odd_cloak",
-      "breakpoints": true
-    },
-    {
-      "idx": 19,
-      "version": "7",
-      "when": 1786896148188,
-      "tag": "0019_careful_albert_cleary",
-      "breakpoints": true
-    },
-    {
-      "idx": 20,
-      "version": "7",
-      "when": 1786906835063,
-      "tag": "0020_clammy_franklin_storm",
-      "breakpoints": true
-    },
-    {
-      "idx": 21,
-      "version": "7",
-      "when": 1786947266835,
-      "tag": "0021_nasty_elektra",
-      "breakpoints": true
-    },
-    {
-      "idx": 22,
-      "version": "7",
-      "when": 1786949002075,
-      "tag": "0022_amused_barracuda",
-      "breakpoints": true
-    },
-    {
-      "idx": 23,
-      "version": "7",
-      "when": 1786949506598,
-      "tag": "0023_hard_legion",
-      "breakpoints": true
-    },
-    {
-      "idx": 24,
-      "version": "7",
-      "when": 1786953300572,
-      "tag": "0024_blue_luke_cage",
-      "breakpoints": true
-    },
-    {
-      "idx": 25,
-      "version": "7",
-      "when": 1787046502057,
-      "tag": "0025_opposite_korvac",
-      "breakpoints": true
-    },
-    {
-      "idx": 26,
-      "version": "7",
-      "when": 1787049930322,
-      "tag": "0026_kind_silver_fox",
-      "breakpoints": true
-    },
-    {
-      "idx": 27,
-      "version": "7",
-      "when": 1787060353493,
-      "tag": "0027_crazy_gwen_stacy",
-      "breakpoints": true
-    },
-    {
-      "idx": 28,
-      "version": "7",
-      "when": 1787142437017,
-      "tag": "0028_sticky_tinkerer",
-      "breakpoints": true
-    },
-    {
-      "idx": 29,
-      "version": "7",
-      "when": 1787277010430,
-      "tag": "0029_overconfident_nitro",
-      "breakpoints": true
-    },
-    {
-      "idx": 30,
-      "version": "7",
-      "when": 1787278613392,
-      "tag": "0030_next_human_torch",
-      "breakpoints": true
-    },
-    {
-      "idx": 31,
-      "version": "7",
-      "when": 1787281692321,
-      "tag": "0031_wealthy_misty_knight",
-      "breakpoints": true
-    },
-    {
-      "idx": 32,
-      "version": "7",
-      "when": 1787283954925,
-      "tag": "0032_bizarre_albert_cleary",
-      "breakpoints": true
-    },
-    {
-      "idx": 33,
-      "version": "7",
-      "when": 1787292489877,
-      "tag": "0033_bizarre_squadron_sinister",
-      "breakpoints": true
-    },
-    {
-      "idx": 34,
-      "version": "7",
-      "when": 1787297989534,
-      "tag": "0034_nice_ser_duncan",
-      "breakpoints": true
-    },
-    {
-      "idx": 35,
-      "version": "7",
-      "when": 1787744686610,
-      "tag": "0035_opposite_blob",
-      "breakpoints": true
-    },
-    {
-      "idx": 36,
-      "version": "7",
-      "when": 1787748202200,
-      "tag": "0036_jittery_inhumans",
-      "breakpoints": true
-    },
-    {
-      "idx": 37,
-      "version": "7",
-      "when": 1787801550374,
-      "tag": "0037_cute_living_mummy",
-      "breakpoints": true
-    },
-    {
-      "idx": 38,
-      "version": "7",
-      "when": 1787804205392,
-      "tag": "0038_aspiring_professor_monster",
-      "breakpoints": true
-    },
-    {
-      "idx": 39,
-      "version": "7",
-      "when": 1787811614759,
-      "tag": "0039_majestic_rictor",
-      "breakpoints": true
-    },
-    {
-      "idx": 40,
-      "version": "7",
-      "when": 1787817449210,
-      "tag": "0040_wakeful_smasher",
-      "breakpoints": true
-    },
-    {
-      "idx": 41,
-      "version": "7",
-      "when": 1787822289264,
-      "tag": "0041_lame_vin_gonzales",
-      "breakpoints": true
-    },
-    {
-      "idx": 42,
-      "version": "7",
-      "when": 1787830330206,
-      "tag": "0042_redundant_aaron_stack",
-      "breakpoints": true
-    },
-    {
-      "idx": 43,
-      "version": "7",
-      "when": 1787841545456,
-      "tag": "0043_regular_tomorrow_man",
-      "breakpoints": true
-    },
-    {
-      "idx": 44,
-      "version": "7",
-      "when": 1787843374353,
-      "tag": "0044_panoramic_onslaught",
-      "breakpoints": true
-    },
-    {
-      "idx": 45,
-      "version": "7",
-      "when": 1787907005251,
-      "tag": "0045_past_trish_tilby",
-      "breakpoints": true
-    },
-    {
-      "idx": 46,
-      "version": "7",
-      "when": 1787910317271,
-      "tag": "0046_jittery_paibok",
-      "breakpoints": true
-    },
-    {
-      "idx": 47,
-      "version": "7",
-      "when": 1788194571295,
-      "tag": "0047_tearful_tyrannus",
-      "breakpoints": true
-    },
-    {
-      "idx": 48,
-      "version": "7",
-      "when": 1788196204767,
-      "tag": "0048_worthless_meltdown",
-      "breakpoints": true
-    },
-    {
-      "idx": 49,
-      "version": "7",
-      "when": 1788198514641,
-      "tag": "0049_nebulous_lord_tyger",
-      "breakpoints": true
-    },
-    {
-      "idx": 50,
-      "version": "7",
-      "when": 1788200855158,
-      "tag": "0050_easy_nekra",
-      "breakpoints": true
-    },
-    {
-      "idx": 51,
-      "version": "7",
-      "when": 1788202083471,
-      "tag": "0051_married_franklin_richards",
-      "breakpoints": true
-    },
-    {
-      "idx": 52,
-      "version": "7",
-      "when": 1788202727957,
-      "tag": "0052_condemned_lady_bullseye",
-      "breakpoints": true
-    },
-    {
-      "idx": 53,
-      "version": "7",
-      "when": 1788248715182,
-      "tag": "0053_cloudy_nightcrawler",
-      "breakpoints": true
-    },
-    {
-      "idx": 54,
-      "version": "7",
-      "when": 1788323687886,
-      "tag": "0054_assistant_tool_limits",
-      "breakpoints": true
-    },
-    {
-      "idx": 55,
-      "version": "7",
-      "when": 1788336048000,
-      "tag": "0055_assistant_context_sources",
-      "breakpoints": true
-    },
-    {
-      "idx": 56,
-      "version": "7",
-      "when": 1788339000000,
-      "tag": "0056_assistant_skills",
-      "breakpoints": true
-    },
-    {
-      "idx": 57,
-      "version": "7",
-      "when": 1788342600000,
-      "tag": "0057_assistant_retrieval_controls",
-      "breakpoints": true
-    },
-    {
-      "idx": 58,
-      "version": "7",
-      "when": 1788350000000,
-      "tag": "0058_user_preferences",
-      "breakpoints": true
-    },
-    {
-      "idx": 59,
-      "version": "7",
-      "when": 1788630000000,
-      "tag": "0059_platform_panel_viz",
-      "breakpoints": true
-    },
-    {
-      "idx": 60,
-      "version": "7",
-      "when": 1788720000000,
-      "tag": "0060_sql_scripts",
-      "breakpoints": true
-    },
-    {
-      "idx": 61,
-      "version": "7",
-      "when": 1789200000000,
-      "tag": "0061_infra_node_host",
-      "breakpoints": true
-    },
-    {
-      "idx": 62,
-      "version": "7",
-      "when": 1789203600000,
-      "tag": "0062_app_environment_traffic_router",
-      "breakpoints": true
-    },
-    {
-      "idx": 63,
-      "version": "7",
-      "when": 1789207200000,
-      "tag": "0063_telemetry_ingest_guards",
-      "breakpoints": true
-    },
-    {
-      "idx": 64,
-      "version": "7",
-      "when": 1789210800000,
-      "tag": "0064_telemetry_sampling",
-      "breakpoints": true
-    },
-    {
-      "idx": 65,
-      "version": "7",
-      "when": 1789214400000,
-      "tag": "0065_alert_transitions_incidents",
-      "breakpoints": true
-    },
-    {
-      "idx": 66,
-      "version": "7",
-      "when": 1789218000000,
-      "tag": "0066_agent_rollouts",
-      "breakpoints": true
-    },
-    {
-      "idx": 67,
-      "version": "7",
-      "when": 1789221600000,
-      "tag": "0067_page_databases",
-      "breakpoints": true
-    },
-    {
-      "idx": 68,
-      "version": "7",
-      "when": 1789225200000,
-      "tag": "0068_page_database_automations",
-      "breakpoints": true
-    },
-    {
-      "idx": 69,
-      "version": "7",
-      "when": 1789228800000,
-      "tag": "0069_helm_repositories",
-      "breakpoints": true
-    },
-    {
-      "idx": 70,
-      "version": "7",
-      "when": 1789232400000,
-      "tag": "0070_k8s_blueprints",
-      "breakpoints": true
-    },
-    {
-      "idx": 71,
-      "version": "7",
-      "when": 1789236000000,
-      "tag": "0071_tracker_link_target_idx",
-      "breakpoints": true
-    },
-    {
-      "idx": 72,
-      "version": "7",
-      "when": 1789239600000,
-      "tag": "0072_load_tests",
-      "breakpoints": true
-    },
-    {
-      "idx": 73,
-      "version": "7",
-      "when": 1789243200000,
-      "tag": "0073_load_test_baseline",
-      "breakpoints": true
-    },
-    {
-      "idx": 74,
-      "version": "7",
-      "when": 1789246800000,
-      "tag": "0074_load_test_targets",
-      "breakpoints": true
-    },
-    {
-      "idx": 75,
-      "version": "7",
-      "when": 1789333200000,
-      "tag": "0075_load_test_generators",
-      "breakpoints": true
-    },
-    {
-      "idx": 76,
-      "version": "7",
-      "when": 1789419600000,
-      "tag": "0076_app_scaling_resources",
-      "breakpoints": true
-    },
-    {
-      "idx": 77,
-      "version": "7",
-      "when": 1789506000000,
-      "tag": "0077_app_stack_installs",
-      "breakpoints": true
-    },
-    {
-      "idx": 78,
-      "version": "7",
-      "when": 1789592400000,
-      "tag": "0078_ai_native_pentest",
-      "breakpoints": true
-    },
-    {
-      "idx": 79,
-      "version": "7",
-      "when": 1789678800000,
-      "tag": "0079_pentest_finding_case",
-      "breakpoints": true
-    },
-    {
-      "idx": 80,
-      "version": "7",
-      "when": 1789765200000,
-      "tag": "0080_pentest_active",
-      "breakpoints": true
-    },
-    {
-      "idx": 81,
-      "version": "7",
-      "when": 1789851600000,
-      "tag": "0081_pentest_finding_ai",
-      "breakpoints": true
-    },
-    {
-      "idx": 82,
-      "version": "7",
-      "when": 1789938000000,
-      "tag": "0082_pentest_exchanges",
-      "breakpoints": true
-    },
-    {
-      "idx": 83,
-      "version": "7",
-      "when": 1790024400000,
-      "tag": "0083_pentest_continuous",
-      "breakpoints": true
-    },
-    {
-      "idx": 84,
-      "version": "7",
-      "when": 1790110800000,
-      "tag": "0084_support_widgets",
-      "breakpoints": true
-    },
-    {
-      "idx": 85,
-      "version": "7",
-      "when": 1790197200000,
-      "tag": "0085_dataset_join_full",
-      "breakpoints": true
-    },
-    {
-      "idx": 86,
-      "version": "7",
-      "when": 1790283600000,
-      "tag": "0086_domain_path_prefix",
-      "breakpoints": true
-    },
-    {
-      "idx": 87,
-      "version": "7",
-      "when": 1790370000000,
-      "tag": "0087_pipeline_run_environment",
-      "breakpoints": true
-    },
-    {
-      "idx": 88,
-      "version": "7",
-      "when": 1790456400000,
-      "tag": "0088_platform_retention_indexes",
-      "breakpoints": true
-    },
-    {
-      "idx": 89,
-      "version": "7",
-      "when": 1790542800000,
-      "tag": "0089_slos",
-      "breakpoints": true
-    }
-  ]
+	"version": "7",
+	"dialect": "postgresql",
+	"entries": [
+		{
+			"idx": 0,
+			"version": "7",
+			"when": 1783335206002,
+			"tag": "0000_absurd_darwin",
+			"breakpoints": true
+		},
+		{
+			"idx": 1,
+			"version": "7",
+			"when": 1783358875971,
+			"tag": "0001_lyrical_aaron_stack",
+			"breakpoints": true
+		},
+		{
+			"idx": 2,
+			"version": "7",
+			"when": 1783361434432,
+			"tag": "0002_hesitant_silver_fox",
+			"breakpoints": true
+		},
+		{
+			"idx": 3,
+			"version": "7",
+			"when": 1783363962544,
+			"tag": "0003_aspiring_joshua_kane",
+			"breakpoints": true
+		},
+		{
+			"idx": 4,
+			"version": "7",
+			"when": 1783406644945,
+			"tag": "0004_lonely_cobalt_man",
+			"breakpoints": true
+		},
+		{
+			"idx": 5,
+			"version": "7",
+			"when": 1785161383417,
+			"tag": "0005_flimsy_invisible_woman",
+			"breakpoints": true
+		},
+		{
+			"idx": 6,
+			"version": "7",
+			"when": 1785228359980,
+			"tag": "0006_lonely_gwen_stacy",
+			"breakpoints": true
+		},
+		{
+			"idx": 7,
+			"version": "7",
+			"when": 1785232721343,
+			"tag": "0007_smart_azazel",
+			"breakpoints": true
+		},
+		{
+			"idx": 8,
+			"version": "7",
+			"when": 1785398639999,
+			"tag": "0008_striped_puppet_master",
+			"breakpoints": true
+		},
+		{
+			"idx": 9,
+			"version": "7",
+			"when": 1785492666042,
+			"tag": "0009_goofy_speed_demon",
+			"breakpoints": true
+		},
+		{
+			"idx": 10,
+			"version": "7",
+			"when": 1785499510683,
+			"tag": "0010_curly_gamma_corps",
+			"breakpoints": true
+		},
+		{
+			"idx": 11,
+			"version": "7",
+			"when": 1785746022157,
+			"tag": "0011_mysterious_gravity",
+			"breakpoints": true
+		},
+		{
+			"idx": 12,
+			"version": "7",
+			"when": 1785747038687,
+			"tag": "0012_tan_clint_barton",
+			"breakpoints": true
+		},
+		{
+			"idx": 13,
+			"version": "7",
+			"when": 1786876113524,
+			"tag": "0013_magenta_shriek",
+			"breakpoints": true
+		},
+		{
+			"idx": 14,
+			"version": "7",
+			"when": 1786877587921,
+			"tag": "0014_hot_cloak",
+			"breakpoints": true
+		},
+		{
+			"idx": 15,
+			"version": "7",
+			"when": 1786887981303,
+			"tag": "0015_hot_tiger_shark",
+			"breakpoints": true
+		},
+		{
+			"idx": 16,
+			"version": "7",
+			"when": 1786889915507,
+			"tag": "0016_naive_madripoor",
+			"breakpoints": true
+		},
+		{
+			"idx": 17,
+			"version": "7",
+			"when": 1786892133965,
+			"tag": "0017_kind_speed",
+			"breakpoints": true
+		},
+		{
+			"idx": 18,
+			"version": "7",
+			"when": 1786893918842,
+			"tag": "0018_odd_cloak",
+			"breakpoints": true
+		},
+		{
+			"idx": 19,
+			"version": "7",
+			"when": 1786896148188,
+			"tag": "0019_careful_albert_cleary",
+			"breakpoints": true
+		},
+		{
+			"idx": 20,
+			"version": "7",
+			"when": 1786906835063,
+			"tag": "0020_clammy_franklin_storm",
+			"breakpoints": true
+		},
+		{
+			"idx": 21,
+			"version": "7",
+			"when": 1786947266835,
+			"tag": "0021_nasty_elektra",
+			"breakpoints": true
+		},
+		{
+			"idx": 22,
+			"version": "7",
+			"when": 1786949002075,
+			"tag": "0022_amused_barracuda",
+			"breakpoints": true
+		},
+		{
+			"idx": 23,
+			"version": "7",
+			"when": 1786949506598,
+			"tag": "0023_hard_legion",
+			"breakpoints": true
+		},
+		{
+			"idx": 24,
+			"version": "7",
+			"when": 1786953300572,
+			"tag": "0024_blue_luke_cage",
+			"breakpoints": true
+		},
+		{
+			"idx": 25,
+			"version": "7",
+			"when": 1787046502057,
+			"tag": "0025_opposite_korvac",
+			"breakpoints": true
+		},
+		{
+			"idx": 26,
+			"version": "7",
+			"when": 1787049930322,
+			"tag": "0026_kind_silver_fox",
+			"breakpoints": true
+		},
+		{
+			"idx": 27,
+			"version": "7",
+			"when": 1787060353493,
+			"tag": "0027_crazy_gwen_stacy",
+			"breakpoints": true
+		},
+		{
+			"idx": 28,
+			"version": "7",
+			"when": 1787142437017,
+			"tag": "0028_sticky_tinkerer",
+			"breakpoints": true
+		},
+		{
+			"idx": 29,
+			"version": "7",
+			"when": 1787277010430,
+			"tag": "0029_overconfident_nitro",
+			"breakpoints": true
+		},
+		{
+			"idx": 30,
+			"version": "7",
+			"when": 1787278613392,
+			"tag": "0030_next_human_torch",
+			"breakpoints": true
+		},
+		{
+			"idx": 31,
+			"version": "7",
+			"when": 1787281692321,
+			"tag": "0031_wealthy_misty_knight",
+			"breakpoints": true
+		},
+		{
+			"idx": 32,
+			"version": "7",
+			"when": 1787283954925,
+			"tag": "0032_bizarre_albert_cleary",
+			"breakpoints": true
+		},
+		{
+			"idx": 33,
+			"version": "7",
+			"when": 1787292489877,
+			"tag": "0033_bizarre_squadron_sinister",
+			"breakpoints": true
+		},
+		{
+			"idx": 34,
+			"version": "7",
+			"when": 1787297989534,
+			"tag": "0034_nice_ser_duncan",
+			"breakpoints": true
+		},
+		{
+			"idx": 35,
+			"version": "7",
+			"when": 1787744686610,
+			"tag": "0035_opposite_blob",
+			"breakpoints": true
+		},
+		{
+			"idx": 36,
+			"version": "7",
+			"when": 1787748202200,
+			"tag": "0036_jittery_inhumans",
+			"breakpoints": true
+		},
+		{
+			"idx": 37,
+			"version": "7",
+			"when": 1787801550374,
+			"tag": "0037_cute_living_mummy",
+			"breakpoints": true
+		},
+		{
+			"idx": 38,
+			"version": "7",
+			"when": 1787804205392,
+			"tag": "0038_aspiring_professor_monster",
+			"breakpoints": true
+		},
+		{
+			"idx": 39,
+			"version": "7",
+			"when": 1787811614759,
+			"tag": "0039_majestic_rictor",
+			"breakpoints": true
+		},
+		{
+			"idx": 40,
+			"version": "7",
+			"when": 1787817449210,
+			"tag": "0040_wakeful_smasher",
+			"breakpoints": true
+		},
+		{
+			"idx": 41,
+			"version": "7",
+			"when": 1787822289264,
+			"tag": "0041_lame_vin_gonzales",
+			"breakpoints": true
+		},
+		{
+			"idx": 42,
+			"version": "7",
+			"when": 1787830330206,
+			"tag": "0042_redundant_aaron_stack",
+			"breakpoints": true
+		},
+		{
+			"idx": 43,
+			"version": "7",
+			"when": 1787841545456,
+			"tag": "0043_regular_tomorrow_man",
+			"breakpoints": true
+		},
+		{
+			"idx": 44,
+			"version": "7",
+			"when": 1787843374353,
+			"tag": "0044_panoramic_onslaught",
+			"breakpoints": true
+		},
+		{
+			"idx": 45,
+			"version": "7",
+			"when": 1787907005251,
+			"tag": "0045_past_trish_tilby",
+			"breakpoints": true
+		},
+		{
+			"idx": 46,
+			"version": "7",
+			"when": 1787910317271,
+			"tag": "0046_jittery_paibok",
+			"breakpoints": true
+		},
+		{
+			"idx": 47,
+			"version": "7",
+			"when": 1788194571295,
+			"tag": "0047_tearful_tyrannus",
+			"breakpoints": true
+		},
+		{
+			"idx": 48,
+			"version": "7",
+			"when": 1788196204767,
+			"tag": "0048_worthless_meltdown",
+			"breakpoints": true
+		},
+		{
+			"idx": 49,
+			"version": "7",
+			"when": 1788198514641,
+			"tag": "0049_nebulous_lord_tyger",
+			"breakpoints": true
+		},
+		{
+			"idx": 50,
+			"version": "7",
+			"when": 1788200855158,
+			"tag": "0050_easy_nekra",
+			"breakpoints": true
+		},
+		{
+			"idx": 51,
+			"version": "7",
+			"when": 1788202083471,
+			"tag": "0051_married_franklin_richards",
+			"breakpoints": true
+		},
+		{
+			"idx": 52,
+			"version": "7",
+			"when": 1788202727957,
+			"tag": "0052_condemned_lady_bullseye",
+			"breakpoints": true
+		},
+		{
+			"idx": 53,
+			"version": "7",
+			"when": 1788248715182,
+			"tag": "0053_cloudy_nightcrawler",
+			"breakpoints": true
+		},
+		{
+			"idx": 54,
+			"version": "7",
+			"when": 1788323687886,
+			"tag": "0054_assistant_tool_limits",
+			"breakpoints": true
+		},
+		{
+			"idx": 55,
+			"version": "7",
+			"when": 1788336048000,
+			"tag": "0055_assistant_context_sources",
+			"breakpoints": true
+		},
+		{
+			"idx": 56,
+			"version": "7",
+			"when": 1788339000000,
+			"tag": "0056_assistant_skills",
+			"breakpoints": true
+		},
+		{
+			"idx": 57,
+			"version": "7",
+			"when": 1788342600000,
+			"tag": "0057_assistant_retrieval_controls",
+			"breakpoints": true
+		},
+		{
+			"idx": 58,
+			"version": "7",
+			"when": 1788350000000,
+			"tag": "0058_user_preferences",
+			"breakpoints": true
+		},
+		{
+			"idx": 59,
+			"version": "7",
+			"when": 1788630000000,
+			"tag": "0059_platform_panel_viz",
+			"breakpoints": true
+		},
+		{
+			"idx": 60,
+			"version": "7",
+			"when": 1788720000000,
+			"tag": "0060_sql_scripts",
+			"breakpoints": true
+		},
+		{
+			"idx": 61,
+			"version": "7",
+			"when": 1789200000000,
+			"tag": "0061_infra_node_host",
+			"breakpoints": true
+		},
+		{
+			"idx": 62,
+			"version": "7",
+			"when": 1789203600000,
+			"tag": "0062_app_environment_traffic_router",
+			"breakpoints": true
+		},
+		{
+			"idx": 63,
+			"version": "7",
+			"when": 1789207200000,
+			"tag": "0063_telemetry_ingest_guards",
+			"breakpoints": true
+		},
+		{
+			"idx": 64,
+			"version": "7",
+			"when": 1789210800000,
+			"tag": "0064_telemetry_sampling",
+			"breakpoints": true
+		},
+		{
+			"idx": 65,
+			"version": "7",
+			"when": 1789214400000,
+			"tag": "0065_alert_transitions_incidents",
+			"breakpoints": true
+		},
+		{
+			"idx": 66,
+			"version": "7",
+			"when": 1789218000000,
+			"tag": "0066_agent_rollouts",
+			"breakpoints": true
+		},
+		{
+			"idx": 67,
+			"version": "7",
+			"when": 1789221600000,
+			"tag": "0067_page_databases",
+			"breakpoints": true
+		},
+		{
+			"idx": 68,
+			"version": "7",
+			"when": 1789225200000,
+			"tag": "0068_page_database_automations",
+			"breakpoints": true
+		},
+		{
+			"idx": 69,
+			"version": "7",
+			"when": 1789228800000,
+			"tag": "0069_helm_repositories",
+			"breakpoints": true
+		},
+		{
+			"idx": 70,
+			"version": "7",
+			"when": 1789232400000,
+			"tag": "0070_k8s_blueprints",
+			"breakpoints": true
+		},
+		{
+			"idx": 71,
+			"version": "7",
+			"when": 1789236000000,
+			"tag": "0071_tracker_link_target_idx",
+			"breakpoints": true
+		},
+		{
+			"idx": 72,
+			"version": "7",
+			"when": 1789239600000,
+			"tag": "0072_load_tests",
+			"breakpoints": true
+		},
+		{
+			"idx": 73,
+			"version": "7",
+			"when": 1789243200000,
+			"tag": "0073_load_test_baseline",
+			"breakpoints": true
+		},
+		{
+			"idx": 74,
+			"version": "7",
+			"when": 1789246800000,
+			"tag": "0074_load_test_targets",
+			"breakpoints": true
+		},
+		{
+			"idx": 75,
+			"version": "7",
+			"when": 1789333200000,
+			"tag": "0075_load_test_generators",
+			"breakpoints": true
+		},
+		{
+			"idx": 76,
+			"version": "7",
+			"when": 1789419600000,
+			"tag": "0076_app_scaling_resources",
+			"breakpoints": true
+		},
+		{
+			"idx": 77,
+			"version": "7",
+			"when": 1789506000000,
+			"tag": "0077_app_stack_installs",
+			"breakpoints": true
+		},
+		{
+			"idx": 78,
+			"version": "7",
+			"when": 1789592400000,
+			"tag": "0078_ai_native_pentest",
+			"breakpoints": true
+		},
+		{
+			"idx": 79,
+			"version": "7",
+			"when": 1789678800000,
+			"tag": "0079_pentest_finding_case",
+			"breakpoints": true
+		},
+		{
+			"idx": 80,
+			"version": "7",
+			"when": 1789765200000,
+			"tag": "0080_pentest_active",
+			"breakpoints": true
+		},
+		{
+			"idx": 81,
+			"version": "7",
+			"when": 1789851600000,
+			"tag": "0081_pentest_finding_ai",
+			"breakpoints": true
+		},
+		{
+			"idx": 82,
+			"version": "7",
+			"when": 1789938000000,
+			"tag": "0082_pentest_exchanges",
+			"breakpoints": true
+		},
+		{
+			"idx": 83,
+			"version": "7",
+			"when": 1790024400000,
+			"tag": "0083_pentest_continuous",
+			"breakpoints": true
+		},
+		{
+			"idx": 84,
+			"version": "7",
+			"when": 1790110800000,
+			"tag": "0084_support_widgets",
+			"breakpoints": true
+		},
+		{
+			"idx": 85,
+			"version": "7",
+			"when": 1790197200000,
+			"tag": "0085_dataset_join_full",
+			"breakpoints": true
+		},
+		{
+			"idx": 86,
+			"version": "7",
+			"when": 1790283600000,
+			"tag": "0086_domain_path_prefix",
+			"breakpoints": true
+		},
+		{
+			"idx": 87,
+			"version": "7",
+			"when": 1790370000000,
+			"tag": "0087_pipeline_run_environment",
+			"breakpoints": true
+		},
+		{
+			"idx": 88,
+			"version": "7",
+			"when": 1790456400000,
+			"tag": "0088_platform_retention_indexes",
+			"breakpoints": true
+		},
+		{
+			"idx": 89,
+			"version": "7",
+			"when": 1790542800000,
+			"tag": "0089_slos",
+			"breakpoints": true
+		},
+		{
+			"idx": 90,
+			"version": "7",
+			"when": 1790629200000,
+			"tag": "0090_pentest_providers",
+			"breakpoints": true
+		},
+		{
+			"idx": 91,
+			"version": "7",
+			"when": 1790715600000,
+			"tag": "0091_pentest_auto_assess",
+			"breakpoints": true
+		}
+	]
 }

@@ -14,6 +14,7 @@ import { fanOut } from '../remediation/runner.js'
 import { policiesForAlertRule } from '../remediation/service.js'
 import type { StoredTrigger } from '../workflows/schemas.js'
 import { enqueueWorkflowRun } from '../workflows/scheduling.js'
+import { onAlertFired } from '../pentest/auto-assess.js'
 import { noteIncidentAlertResolved, openOrAppendIncident } from '../support/incidents.js'
 import { enqueueIncidentTrackers } from '../trackers/incident.js'
 import { enqueueAlertNotifications, enqueueWarnNotifications } from './notify.js'
@@ -238,6 +239,11 @@ export async function evaluateAlertRule(ruleId: string): Promise<void> {
       state.pendingSince = null
       if (fired.incidentCaseId) state.incidentCaseId = fired.incidentCaseId
       moveTo('firing', fired.alert.id)
+      // PENTEST Phase 4 — a firing alert on a monitored service may trigger an
+      // authorized assessment of a linked target. Best-effort and opt-in; it
+      // never throws into the evaluator and does nothing unless a workspace linked one.
+      const serviceId = (condition as { serviceId?: string }).serviceId
+      if (serviceId) void onAlertFired({ workspaceId: rule.workspaceId, serviceId, alertId: fired.alert.id })
     }
   } else {
     if (current === 'pending') {

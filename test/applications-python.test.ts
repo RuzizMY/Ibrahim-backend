@@ -108,6 +108,16 @@ describe('python detection', () => {
     expect(bare.pythonVersion).toBeNull()
   })
 
+  it('detects a Litestar application and starts it with uvicorn', async () => {
+    const d = await detect({
+      'requirements.txt': 'litestar==2.16.0\nlitestar-htmx==0.5.0\nuvicorn==0.35.0\n',
+      'main.py': 'from litestar import Litestar\n\napp = Litestar(\n    route_handlers=[],\n)\n',
+    })
+    expect(d.framework).toBe('litestar')
+    expect(d.needsReview).toBe(false)
+    expect(d.startCommand).toBe('uvicorn main:app --host 0.0.0.0 --port 8000')
+  })
+
   it('leaves the rule’s guess alone when no entry file can be read', async () => {
     const d = await detect({ 'requirements.txt': 'fastapi\nuvicorn\n' })
     expect(d.startCommand).toBe('uvicorn main:app --host 0.0.0.0 --port 8000')
