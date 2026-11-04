@@ -25,6 +25,7 @@
     "db:generate": "drizzle-kit generate",
     "db:migrate": "drizzle-kit migrate",
     "db:check": "tsx scripts/check-migrations.ts",
+    "db:status": "tsx scripts/migration-status.ts",
     "agent:release": "tsx --tsconfig tsconfig.runtime.json scripts/agent-release.ts",
     "vault:rotate": "tsx --tsconfig tsconfig.runtime.json scripts/vault-rotate.ts",
     "queue:clean": "tsx --tsconfig tsconfig.runtime.json scripts/queue-clean.ts",
