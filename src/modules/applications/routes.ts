@@ -74,6 +74,7 @@ import {
   latestChanges,
   pipelineView,
   saveDefinition,
+  syncImageStep,
   switchTemplate,
   templateInputFor,
 } from './pipeline.js'
@@ -684,9 +685,15 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
     // linking a deploy service is the other way an application gains one — its
     // pending variables move onto it, or they would vanish from every read
     if (!existing.serviceId && row.serviceId) await flushPendingVars(row)
-    await audit(req, 'application.update', id, { fields: Object.keys(body) })
+    // the start command and port are baked into the stored image step; saving
+    // them without following there would build the old image on the next push
+    const imageStep = body.config !== undefined ? await syncImageStep(existing, row) : undefined
+    await audit(req, 'application.update', id, {
+      fields: Object.keys(body),
+      ...(imageStep ? { imageStep: imageStep.status } : {}),
+    })
     const envs = await listEnvironments(req.workspaceId!, id)
-    return serializeApplication(row, { environments: envs })
+    return { ...serializeApplication(row, { environments: envs }), ...(imageStep ? { imageStep } : {}) }
   })
 
   /**

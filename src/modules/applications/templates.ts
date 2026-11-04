@@ -627,6 +627,37 @@ function artifactPathFor(input: TemplateInput): string {
   return `${root}/${dir.replace(/^\/+|\/+$/g, '')}`
 }
 
+export const IMAGE_STEP_NAME = 'Prepare container image'
+
+// written at the checkout root whatever the root directory: that is where
+// `docker-build` reads it, and the context it builds from
+function imageStepRun(input: TemplateInput, standalone: boolean): string {
+  const { config: cfg, detected } = input
+  return `cat > Dockerfile <<'IBRAHIM_EOF'\n${generateDockerfile(
+    detected.language ?? null,
+    cfg,
+    detected.language === 'java'
+      ? javaVersionFor(input)
+      : detected.language === 'python'
+        ? pythonVersionFor(input)
+        : (cfg.nodeVersion ?? detected.nodeVersion),
+    input.rootDir,
+    { nextStandalone: standalone },
+  )}\nIBRAHIM_EOF`
+}
+
+/**
+ * The `run` of the image step `buildSteps` would write for this input, or null
+ * when it writes none — a committed Dockerfile owns the image, and a `script` or
+ * `static` runtime makes no image at all. Read by `syncImageStep` to tell which
+ * lines of a stored step are still ours.
+ */
+export function imageStepRunFor(input: TemplateInput): string | null {
+  const runtime = input.runtime ?? 'container'
+  if (hasDockerfile(input) || (runtime !== 'container' && runtime !== 'managed')) return null
+  return imageStepRun(input, standaloneFor(input))
+}
+
 /** checkout → (install → build) → write a Dockerfile when the repo has none. */
 function buildSteps(input: TemplateInput, opts: { withTests: boolean; scanImage?: boolean }): PipelineStepDef[] {
   const { config: cfg, detected } = input
@@ -668,24 +699,7 @@ function buildSteps(input: TemplateInput, opts: { withTests: boolean; scanImage?
     if (standalone) {
       steps.push({ name: STANDALONE_STEP_NAME, run: standaloneStepRun(input.rootDir, { forImage: usesImage }) })
     }
-    if (usesImage) {
-      steps.push({
-        name: 'Prepare container image',
-        // written at the checkout root whatever the root directory: that is
-        // where `docker-build` reads it, and the context it builds from
-        run: `cat > Dockerfile <<'IBRAHIM_EOF'\n${generateDockerfile(
-          detected.language ?? null,
-          cfg,
-          detected.language === 'java'
-            ? javaVersionFor(input)
-            : detected.language === 'python'
-              ? pythonVersionFor(input)
-              : (cfg.nodeVersion ?? detected.nodeVersion),
-          input.rootDir,
-          { nextStandalone: standalone },
-        )}\nIBRAHIM_EOF`,
-      })
-    }
+    if (usesImage) steps.push({ name: IMAGE_STEP_NAME, run: imageStepRun(input, standalone) })
   }
 
   // PLAN_13 S0 — a host-run process or a folder of files needs no registry in
