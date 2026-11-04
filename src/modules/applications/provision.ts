@@ -20,9 +20,13 @@ import { credentialsFor, ensurePullSecret, imageBaseForWorkspace, registryConfig
 import { NEXT_CONFIG_FILES, nextStandaloneOf, readsStandalone } from './nextjs.js'
 import {
   generatePipeline,
+  IMAGE_STEP_NAME,
+  imageStepInput,
+  imageStepRunFor,
   PIPELINE_TEMPLATES,
   repairNextStandalone,
   repairNodeBaseImage,
+  rewriteImageStep,
   type PipelineStepDef,
   type PipelineTemplate,
 } from './templates.js'
@@ -588,11 +592,19 @@ async function repairGeneratedDockerfile(app: ApplicationRow, cfg: AppConfig): P
   }
   if (source.type !== 'visual' || !Array.isArray(source.definition?.jobs)) return
   let changed = false
+  // a Vite image generated before `reachableViteStart` starts `vite preview` on
+  // loopback, where no probe reaches it; moved only while the lines are ours
+  const imageInput = imageStepInput(cfg, (app.detected ?? {}) as AppDetected, runtimeOf(cfg))
+  const viteWas = imageStepRunFor(imageInput, { viteReachable: false })
+  const viteWant = imageStepRunFor(imageInput)
   let jobs = source.definition.jobs.map((job) => ({
     ...job,
     steps: (job.steps ?? []).map((step) => {
       if (typeof step.run !== 'string') return step
-      const run = repairNodeBaseImage(step.run)
+      let run = repairNodeBaseImage(step.run)
+      if (step.name === IMAGE_STEP_NAME && viteWant !== null && viteWas !== viteWant) {
+        run = rewriteImageStep(run, viteWas, viteWant) ?? run
+      }
       if (run === step.run) return step
       changed = true
       return { ...step, run }

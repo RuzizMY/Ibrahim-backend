@@ -629,10 +629,40 @@ function artifactPathFor(input: TemplateInput): string {
 
 export const IMAGE_STEP_NAME = 'Prepare container image'
 
+/**
+ * `vite preview` binds to localhost and to 4173 unless told otherwise. In a
+ * container that means the readiness probe can reach neither, and the rollout
+ * waits out its timeout with the app running perfectly well behind loopback —
+ * so the generated image always starts it on every interface, on the port the
+ * platform probes, and refuses to drift to another port silently.
+ *
+ * Only a command that ends in the preview is touched (`npm run preview`,
+ * `pnpm preview`, `npx vite preview`, …), and never one that already names a
+ * host: that is somebody's decision. npm alone needs `--` to hand flags to the
+ * script; pnpm, yarn and bun forward them as written, and pnpm would pass a
+ * literal `--` that vite reads as the end of its options.
+ */
+export function reachableViteStart(start: string, port: number): string {
+  const cmd = start.trim()
+  const match = /^(?:(npm)\s+run\s+preview|(?:pnpm|yarn|bun)\s+(?:run\s+)?preview|(?:npx\s+|pnpm\s+exec\s+|bunx\s+)?vite\s+preview)(\s.*)?$/.exec(cmd)
+  const rest = match?.[2] ?? ''
+  // a chain or a redirect means the preview is not the last word of the line,
+  // and flags appended there would land on something else
+  if (!match || /[;&|<>`$()]/.test(rest) || /(?:^|\s)--host(?:[\s=]|$)/.test(cmd)) return start
+  const flags = ['--host', '0.0.0.0', ...(/(?:^|\s)--port(?:[\s=]|$)/.test(rest) ? [] : ['--port', String(port)])]
+  if (!/(?:^|\s)--strictPort(?:[\s=]|$)/.test(rest)) flags.push('--strictPort')
+  const separator = match[1] === 'npm' && !/(?:^|\s)--(?:\s|$)/.test(rest) ? ' --' : ''
+  return `${cmd}${separator} ${flags.join(' ')}`
+}
+
 // written at the checkout root whatever the root directory: that is where
 // `docker-build` reads it, and the context it builds from
-function imageStepRun(input: TemplateInput, standalone: boolean): string {
-  const { config: cfg, detected } = input
+function imageStepRun(input: TemplateInput, standalone: boolean, opts: { viteReachable?: boolean } = {}): string {
+  const { config: raw, detected } = input
+  const cfg =
+    detected.framework === 'vite' && raw.startCommand && opts.viteReachable !== false
+      ? { ...raw, startCommand: reachableViteStart(raw.startCommand, raw.port ?? 3000) }
+      : raw
   return `cat > Dockerfile <<'IBRAHIM_EOF'\n${generateDockerfile(
     detected.language ?? null,
     cfg,
@@ -646,16 +676,44 @@ function imageStepRun(input: TemplateInput, standalone: boolean): string {
   )}\nIBRAHIM_EOF`
 }
 
+/** What the image step reads off an application — nothing environment-specific. */
+export function imageStepInput(cfg: AppConfig, detected: AppDetected, runtime: AppRuntime): TemplateInput {
+  return { imageRef: '', runtime, config: cfg, detected, environment: '', branches: [], rootDir: cfg.rootDir ?? '' }
+}
+
 /**
  * The `run` of the image step `buildSteps` would write for this input, or null
  * when it writes none — a committed Dockerfile owns the image, and a `script` or
- * `static` runtime makes no image at all. Read by `syncImageStep` to tell which
- * lines of a stored step are still ours.
+ * `static` runtime makes no image at all. Read by `syncImageStep` and the
+ * provisioning repair to tell which lines of a stored step are still ours;
+ * `viteReachable: false` is what the generator wrote before `reachableViteStart`.
  */
-export function imageStepRunFor(input: TemplateInput): string | null {
+export function imageStepRunFor(input: TemplateInput, opts: { viteReachable?: boolean } = {}): string | null {
   const runtime = input.runtime ?? 'container'
   if (hasDockerfile(input) || (runtime !== 'container' && runtime !== 'managed')) return null
-  return imageStepRun(input, standaloneFor(input))
+  return imageStepRun(input, standaloneFor(input), opts)
+}
+
+/**
+ * The stored image step with the generator's change applied, or null when it
+ * cannot be applied without touching something we did not write. `was` is what
+ * the generator wrote for the previous settings, `want` what it writes now.
+ */
+export function rewriteImageStep(run: string, was: string | null, want: string): string | null {
+  if (run === want) return run
+  if (run === was) return want
+  const wasLines = (was ?? '').split('\n')
+  const wantLines = want.split('\n')
+  // line-for-line only when the generator's change is a substitution
+  if (was === null || wasLines.length !== wantLines.length) return null
+  const lines = run.split('\n')
+  for (let i = 0; i < wasLines.length; i++) {
+    if (wasLines[i] === wantLines[i]) continue
+    const at = lines.flatMap((line, idx) => (line === wasLines[i] ? [idx] : []))
+    if (at.length !== 1) return null
+    lines[at[0]!] = wantLines[i]!
+  }
+  return lines.join('\n')
 }
 
 /** checkout → (install → build) → write a Dockerfile when the repo has none. */

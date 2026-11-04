@@ -17,7 +17,9 @@ import {
   diffPipelines,
   generatePipeline,
   IMAGE_STEP_NAME,
+  imageStepInput,
   imageStepRunFor,
+  rewriteImageStep,
   PIPELINE_TEMPLATES,
   TEMPLATE_COPY,
   type GeneratedPipeline,
@@ -417,28 +419,6 @@ export async function applyGeneratedDefinition(
   return parsed as GeneratedPipeline
 }
 
-/**
- * The stored image step with the generator's change applied, or null when it
- * cannot be applied without touching something we did not write. `was` is what
- * the generator wrote for the previous settings, `want` what it writes now.
- */
-export function rewriteImageStep(run: string, was: string | null, want: string): string | null {
-  if (run === want) return run
-  if (run === was) return want
-  const wasLines = (was ?? '').split('\n')
-  const wantLines = want.split('\n')
-  // line-for-line only when the generator's change is a substitution
-  if (was === null || wasLines.length !== wantLines.length) return null
-  const lines = run.split('\n')
-  for (let i = 0; i < wasLines.length; i++) {
-    if (wasLines[i] === wantLines[i]) continue
-    const at = lines.flatMap((line, idx) => (line === wasLines[i] ? [idx] : []))
-    if (at.length !== 1) return null
-    lines[at[0]!] = wantLines[i]!
-  }
-  return lines.join('\n')
-}
-
 export type ImageStepSync =
   /** the stored step now writes the image the new settings describe */
   | { status: 'updated' }
@@ -464,27 +444,31 @@ export async function syncImageStep(before: ApplicationRow, after: ApplicationRo
   if (!after.projectId) return { status: 'skipped', reason: 'no_repository' }
   const inputOf = (app: ApplicationRow): TemplateInput => {
     const cfg = (app.config ?? {}) as AppConfig
-    return {
-      imageRef: '',
-      runtime: runtimeOf(cfg),
-      config: cfg,
-      detected: (app.detected ?? {}) as AppDetected,
-      environment: '',
-      branches: [],
-      rootDir: cfg.rootDir ?? '',
-    }
+    return imageStepInput(cfg, (app.detected ?? {}) as AppDetected, runtimeOf(cfg))
   }
-  const was = imageStepRunFor(inputOf(before))
   const want = imageStepRunFor(inputOf(after))
   if (want === null) return { status: 'skipped', reason: 'no_image_step' }
-  if (was === want) return { status: 'unchanged' }
+  // what we may have written for the previous settings: today's generator, and
+  // the one before `reachableViteStart` — a stored step can be either
+  const was = [...new Set([imageStepRunFor(inputOf(before)), imageStepRunFor(inputOf(before), { viteReachable: false })])]
+  if (was.length === 1 && was[0] === want) return { status: 'unchanged' }
 
   const project = await loadProject(after.workspaceId, after.projectId)
   const source = (project.pipelineSource ?? {}) as { type?: string; definition?: GeneratedPipeline }
   // provisioning generates a non-visual source afresh, from the config just saved
   if (source.type !== 'visual' || !Array.isArray(source.definition?.jobs)) return { status: 'deferred' }
 
-  const rewrite = (run: string) => rewriteImageStep(run, was, want)
+  // a candidate equal to `want` "applies" by changing nothing, so one that moves
+  // the step wins over one that merely accepts it
+  const rewrite = (run: string): string | null => {
+    let accepted: string | null = null
+    for (const candidate of was) {
+      const next = rewriteImageStep(run, candidate, want)
+      if (next !== null && next !== run) return next
+      accepted ??= next
+    }
+    return accepted
+  }
 
   let found = false
   let changed = false
