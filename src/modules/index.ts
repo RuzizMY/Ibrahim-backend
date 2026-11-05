@@ -14,6 +14,7 @@ import { apiTokenRoutes } from './api-tokens/routes.js'
 import { authRoutes } from './auth/routes.js'
 import { calendarRoutes } from './calendar/routes.js'
 import { cloudAccountRoutes } from './cloud-accounts/routes.js'
+import { cloudRoutes } from './cloud/routes.js'
 import { cloudflareRoutes } from './cloudflare/routes.js'
 import { dashboardRoutes } from './dashboards/routes.js'
 import { sharedDashboardRoutes } from './dashboards/shared-routes.js'
@@ -87,6 +88,7 @@ export const apiModules: RoutePlugin[] = [
   appsRoutes,
   infraRoutes,
   cloudAccountRoutes,
+  cloudRoutes,
   pageRoutes,
   remediationRoutes,
   sheddingRoutes,

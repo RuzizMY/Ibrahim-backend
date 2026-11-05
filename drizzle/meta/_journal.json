@@ -645,6 +645,13 @@
 			"when": 1790715600000,
 			"tag": "0091_pentest_auto_assess",
 			"breakpoints": true
+		},
+		{
+			"idx": 92,
+			"version": "7",
+			"when": 1790802000000,
+			"tag": "0092_cloud_workspace",
+			"breakpoints": true
 		}
 	]
 }

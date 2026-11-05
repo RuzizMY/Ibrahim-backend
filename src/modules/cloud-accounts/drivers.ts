@@ -10,6 +10,9 @@ import {
 } from './cost-detail.js'
 import { signRequest, type AwsCreds } from './aws-sigv4.js'
 import { listDigitalOceanResourcesDeep } from './digitalocean-deep.js'
+import type { MetricPoint } from './aws-deep.js'
+import { azureCpuSeries, gcpCpuSeries, type CpuWindow } from './cpu.js'
+import { listAzureRelations, listCloudflareRelations, listGcpRelations, listLinodeRelations, type JsonGet } from './relations.js'
 import type { Provider } from './registry.js'
 
 /**
@@ -240,6 +243,11 @@ export interface CloudDriver {
     period: CostPeriod,
     dimension: CostGroupBy,
   ): Promise<string[]>
+  /**
+   * Hourly CPU % for one VM (docs/CLOUD.md Phase 6 sizing). OPTIONAL: only a
+   * provider with a platform CPU metric answers; AWS goes through CloudWatch.
+   */
+  getCpuUtilization?(config: Config, secrets: Secrets, resourceId: string, window: CpuWindow): Promise<MetricPoint[]>
 }
 
 // --- shared helpers -------------------------------------------------------
@@ -354,33 +362,8 @@ const linodeDriver: CloudDriver = {
   async listResources(_config, secrets, filter) {
     requireSecrets(secrets, ['token'])
     const h = { authorization: `Bearer ${secrets.token!}` }
-    const base = config.LINODE_API_BASE
-    const out: CloudResource[] = []
-    const linodes = await jsonFetch<{ data: Array<{ id: number; label: string; status: string; region: string; type: string }> }>(
-      'linode',
-      `${base}/v4/linode/instances`,
-      { headers: h },
-    )
-    for (const l of linodes.data ?? []) {
-      out.push({ id: String(l.id), type: 'compute', name: l.label, region: l.region, status: l.status, metadata: { type: l.type } })
-    }
-    const vols = await jsonFetch<{ data: Array<{ id: number; label: string; status: string; region: string; size: number }> }>(
-      'linode',
-      `${base}/v4/volumes`,
-      { headers: h },
-    ).catch(() => ({ data: [] }))
-    for (const v of vols.data ?? []) {
-      out.push({ id: String(v.id), type: 'storage', name: v.label, region: v.region, status: v.status, metadata: { sizeGb: v.size } })
-    }
-    const nbs = await jsonFetch<{ data: Array<{ id: number; label: string; region: string }> }>(
-      'linode',
-      `${base}/v4/nodebalancers`,
-      { headers: h },
-    ).catch(() => ({ data: [] }))
-    for (const n of nbs.data ?? []) {
-      out.push({ id: String(n.id), type: 'loadbalancer', name: n.label, region: n.region, status: 'active', metadata: {} })
-    }
-    return applyFilter(out, filter)
+    const get: JsonGet = (url, init) => jsonFetch('linode', url, { ...init, headers: { ...h, ...(init?.headers ?? {}) } })
+    return applyFilter(await listLinodeRelations(get, config.LINODE_API_BASE), filter)
   },
   async getCost(_config, secrets, period) {
     requireSecrets(secrets, ['token'])
@@ -424,34 +407,8 @@ const cloudflareDriver: CloudDriver = {
   async listResources(cfg, secrets, filter) {
     requireSecrets(secrets, ['apiToken'])
     const h = { authorization: `Bearer ${secrets.apiToken!}` }
-    const base = config.CLOUDFLARE_API_BASE
-    const acct = encodeURIComponent(cfg.accountId!)
-    const out: CloudResource[] = []
-    const zones = await jsonFetch<{ result: Array<{ id: string; name: string; status: string }> }>(
-      'cloudflare',
-      `${base}/client/v4/zones?account.id=${acct}&per_page=50`,
-      { headers: h },
-    )
-    for (const z of zones.result ?? []) {
-      out.push({ id: z.id, type: 'cdn', name: z.name, region: 'global', status: z.status, metadata: { kind: 'zone' } })
-    }
-    const workers = await jsonFetch<{ result: Array<{ id: string; created_on?: string }> }>(
-      'cloudflare',
-      `${base}/client/v4/accounts/${acct}/workers/scripts`,
-      { headers: h },
-    ).catch(() => ({ result: [] }))
-    for (const w of workers.result ?? []) {
-      out.push({ id: w.id, type: 'serverless', name: w.id, region: 'global', status: 'active', metadata: { kind: 'worker' } })
-    }
-    const r2 = await jsonFetch<{ result: { buckets?: Array<{ name: string }> } }>(
-      'cloudflare',
-      `${base}/client/v4/accounts/${acct}/r2/buckets`,
-      { headers: h },
-    ).catch(() => ({ result: { buckets: [] } }))
-    for (const b of r2.result?.buckets ?? []) {
-      out.push({ id: b.name, type: 'storage', name: b.name, region: 'global', status: 'active', metadata: { kind: 'r2' } })
-    }
-    return applyFilter(out, filter)
+    const get: JsonGet = (url, init) => jsonFetch('cloudflare', url, { ...init, headers: { ...h, ...(init?.headers ?? {}) } })
+    return applyFilter(await listCloudflareRelations(get, config.CLOUDFLARE_API_BASE, cfg.accountId!), filter)
   },
   async getCost() {
     // Cloudflare exposes no per-account cost/billing API on the standard plan.
@@ -480,17 +437,6 @@ async function azureToken(config_: Config, secrets: Secrets): Promise<string> {
   return body.access_token
 }
 
-const AZURE_TYPE_MAP: Record<string, ResourceType> = {
-  'microsoft.compute/virtualmachines': 'compute',
-  'microsoft.compute/disks': 'storage',
-  'microsoft.storage/storageaccounts': 'storage',
-  'microsoft.sql/servers': 'database',
-  'microsoft.dbforpostgresql/servers': 'database',
-  'microsoft.network/loadbalancers': 'loadbalancer',
-  'microsoft.network/virtualnetworks': 'network',
-  'microsoft.cdn/profiles': 'cdn',
-}
-
 const azureDriver: CloudDriver = {
   async ping(cfg, secrets) {
     return measurePing(async () => {
@@ -505,20 +451,9 @@ const azureDriver: CloudDriver = {
   },
   async listResources(cfg, secrets, filter) {
     const token = await azureToken(cfg, secrets)
-    const body = await jsonFetch<{ value: Array<{ id: string; name: string; type: string; location: string }> }>(
-      'azure',
-      `${config.AZURE_API_BASE}/subscriptions/${encodeURIComponent(cfg.subscriptionId!)}/resources?api-version=2021-04-01`,
-      { headers: { authorization: `Bearer ${token}` } },
-    )
-    const out: CloudResource[] = (body.value ?? []).map((r) => ({
-      id: r.id,
-      type: AZURE_TYPE_MAP[r.type?.toLowerCase()] ?? 'other',
-      name: r.name,
-      region: r.location,
-      status: 'active',
-      metadata: { azureType: r.type },
-    }))
-    return applyFilter(out, filter)
+    const h = { authorization: `Bearer ${token}` }
+    const get: JsonGet = (url, init) => jsonFetch('azure', url, { ...init, headers: { ...h, ...(init?.headers ?? {}) } })
+    return applyFilter(await listAzureRelations(get, config.AZURE_API_BASE, cfg.subscriptionId!), filter)
   },
   async getCost(cfg, secrets, period) {
     const token = await azureToken(cfg, secrets)
@@ -561,6 +496,11 @@ const azureDriver: CloudDriver = {
   },
   async getCostBreakdown(cfg, secrets, query) {
     return azureCostBreakdown(cfg, query, await azureToken(cfg, secrets))
+  },
+  async getCpuUtilization(cfg, secrets, resourceId, window) {
+    const token = await azureToken(cfg, secrets)
+    const get: JsonGet = (url, init) => jsonFetch('azure', url, { ...init, headers: { authorization: `Bearer ${token}` } })
+    return azureCpuSeries(get, config.AZURE_API_BASE, cfg.subscriptionId!, resourceId, window)
   },
 }
 
@@ -760,30 +700,18 @@ const gcpDriver: CloudDriver = {
   },
   async listResources(cfg, secrets, filter) {
     const token = await gcpToken(secrets)
-    const body = await jsonFetch<{
-      items?: Record<string, { instances?: Array<{ id: string; name: string; status: string; zone: string; machineType: string }> }>
-    }>('gcp', `${config.GCP_API_BASE}/compute/v1/projects/${encodeURIComponent(cfg.projectId!)}/aggregated/instances`, {
-      headers: { authorization: `Bearer ${token}` },
-    })
-    const out: CloudResource[] = []
-    for (const scope of Object.values(body.items ?? {})) {
-      for (const inst of scope.instances ?? []) {
-        const zone = inst.zone?.split('/').pop() ?? ''
-        out.push({
-          id: inst.id,
-          type: 'compute',
-          name: inst.name,
-          region: zone,
-          status: inst.status,
-          metadata: { machineType: inst.machineType?.split('/').pop() },
-        })
-      }
-    }
-    return applyFilter(out, filter)
+    const h = { authorization: `Bearer ${token}` }
+    const get: JsonGet = (url, init) => jsonFetch('gcp', url, { ...init, headers: { ...h, ...(init?.headers ?? {}) } })
+    return applyFilter(await listGcpRelations(get, config.GCP_API_BASE, config.GCP_CONTAINER_API_BASE, cfg.projectId!), filter)
   },
   async getCost() {
     // GCP billing requires a BigQuery billing-export dataset, not a live API.
     throw new ProviderError('billing_scope_missing', 'GCP cost requires a BigQuery billing export; no live cost API')
+  },
+  async getCpuUtilization(cfg, secrets, resourceId, window) {
+    const token = await gcpToken(secrets)
+    const get: JsonGet = (url, init) => jsonFetch('gcp', url, { ...init, headers: { authorization: `Bearer ${token}` } })
+    return gcpCpuSeries(get, config.GCP_MONITORING_API_BASE, cfg.projectId!, resourceId, window)
   },
 }
 

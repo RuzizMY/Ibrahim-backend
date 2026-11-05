@@ -362,6 +362,10 @@ const envSchema = z.object({
   AWS_API_BASE: z.string().default(''),
   GCP_API_BASE: z.string().default('https://www.googleapis.com'),
   GCP_OAUTH_BASE: z.string().default('https://oauth2.googleapis.com'),
+  /** GKE's API is not served from www.googleapis.com; tests point both at one mock */
+  GCP_CONTAINER_API_BASE: z.string().default('https://container.googleapis.com'),
+  /** Cloud Monitoring (observed CPU for Compare & plan) lives on its own host too */
+  GCP_MONITORING_API_BASE: z.string().default('https://monitoring.googleapis.com'),
   AZURE_API_BASE: z.string().default('https://management.azure.com'),
   AZURE_LOGIN_BASE: z.string().default('https://login.microsoftonline.com'),
   /** §14.2 cloud provider call wall-clock cap (ping/resources/cost) */
@@ -377,6 +381,24 @@ const envSchema = z.object({
   CLOUD_COST_EXTRAS_TTL_SECONDS: z.coerce.number().int().min(0).default(21_600),
   /** a cost analysis is cached against its billing window, never stored */
   CLOUD_COST_ANALYSIS_TTL_SECONDS: z.coerce.number().int().min(0).default(86_400),
+  /** docs/CLOUD.md overview — how long one account's inventory read is reused across page loads */
+  CLOUD_OVERVIEW_TTL_SECONDS: z.coerce.number().int().min(0).default(300),
+  /** a credential not re-tested for this long is reported as a freshness finding */
+  CLOUD_OVERVIEW_STALE_MINUTES: z.coerce.number().int().min(1).default(1440),
+  /**
+   * Vantage reference instance catalogue (Compare & plan). Public list prices,
+   * never a bill. Off → the compare routes answer `catalog_disabled`. Check the
+   * feed's terms before relying on it commercially.
+   */
+  CLOUD_CATALOG_ENABLED: z
+    .enum(['true', 'false'])
+    .default('true')
+    .transform((v) => v === 'true'),
+  CLOUD_CATALOG_BASE_URL: z.string().url().default('https://instances.vantage.sh'),
+  CLOUD_CATALOG_TTL_SECONDS: z.coerce.number().int().min(60).default(86_400),
+  CLOUD_CATALOG_TIMEOUT_MS: z.coerce.number().int().min(1000).default(300_000),
+  /** the EC2 feed is ~320 MB today; refuse a feed that has grown far past it */
+  CLOUD_CATALOG_MAX_BYTES: z.coerce.number().int().min(1).default(1_000_000_000),
   /** CLOUDFLARE C0 — read cache TTL for the Cloudflare REST API (per account + path) */
   CLOUDFLARE_CACHE_TTL_MS: z.coerce.number().int().min(0).default(60_000),
   /** CLOUDFLARE C0 — self-imposed ceiling per account per 5 min. Cloudflare's own

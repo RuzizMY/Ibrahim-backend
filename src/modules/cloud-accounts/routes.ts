@@ -9,6 +9,7 @@ import { DEFAULT_LIMIT, decodeCursor, toPage } from '../../lib/pagination.js'
 import { vault } from '../../lib/vault.js'
 import { config } from '../../config.js'
 import { getAwsMetrics } from './aws-deep.js'
+import { isAzureVmId, isGcpInstanceId } from './cpu.js'
 import { analyzeAccountCost, deterministicSignals, type CostAnalysis } from './cost-analyze.js'
 import { COST_CAPABILITIES, cachedCostRead, costCapabilities } from './cost-detail.js'
 import {
@@ -113,6 +114,13 @@ const metricsQuerySchema = z.object({
   dimensionValue: z.string().min(1).optional(),
   range: z.enum(['15m', '1h', '6h', '24h', '7d']).default('1h'),
   period: z.coerce.number().int().min(60).max(86400).optional(),
+})
+
+const observedCpuQuerySchema = z.object({
+  resourceId: z.string().min(1).max(512),
+  /** AWS only: which CloudWatch namespace the id belongs to */
+  service: z.enum(['ec2', 'rds']).optional(),
+  range: z.enum(['24h', '7d']).default('7d'),
 })
 
 function parseConfig(provider: Provider, raw: unknown): Record<string, string> {
@@ -559,6 +567,57 @@ export async function cloudAccountRoutes(app: FastifyInstance): Promise<void> {
       ip: req.ip,
     })
     return { analysis, cached: false, period }
+  })
+
+  // Observed CPU for one VM, one shape for every provider that publishes it
+  // (docs/CLOUD.md Phase 6): hourly averages in PERCENT plus the peak, which is
+  // what Compare & plan sizes a smaller alternative from. AWS reads CloudWatch,
+  // Azure reads Azure Monitor, GCP reads Cloud Monitoring; anyone else is
+  // refused by name rather than answered with an empty series that reads idle.
+  app.get('/cloud-accounts/:id/observed-cpu', { preHandler: read }, async (req) => {
+    const { id } = req.params as { id: string }
+    const q = observedCpuQuerySchema.parse(req.query)
+    const row = await loadAccount(req.workspaceId!, id)
+    const cfg = row.config as DriverConfig
+    const driver = driverFor(row.provider as Provider)
+    if (row.provider !== 'aws' && !driver.getCpuUtilization) {
+      throw errors.badRequest('cpu_metrics_unsupported', `${row.provider} publishes no platform CPU metric we read`)
+    }
+    if (row.provider === 'aws' && !q.service) throw errors.badRequest('service_required', 'service is ec2 or rds for aws')
+    if (row.provider === 'azure' && !isAzureVmId(cfg.subscriptionId ?? '', q.resourceId)) {
+      throw errors.badRequest('invalid_resource_id', 'resourceId must be a virtual machine id in this subscription')
+    }
+    if (row.provider === 'gcp' && !isGcpInstanceId(q.resourceId)) {
+      throw errors.badRequest('invalid_resource_id', 'resourceId must be a numeric Compute Engine instance id')
+    }
+    const endTime = new Date()
+    const window = { startTime: new Date(endTime.getTime() - RANGE_SECONDS[q.range]! * 1000), endTime, period: 3600 }
+    const secrets = await loadAccountSecrets(id)
+    let points
+    try {
+      points =
+        row.provider === 'aws'
+          ? await getAwsMetrics(cfg, secrets, cfg.region || 'us-east-1', {
+              namespace: q.service === 'rds' ? 'AWS/RDS' : 'AWS/EC2',
+              metric: 'CPUUtilization',
+              stat: 'Average',
+              dimensions: [{ Name: q.service === 'rds' ? 'DBInstanceIdentifier' : 'InstanceId', Value: q.resourceId }],
+              ...window,
+            })
+          : await driver.getCpuUtilization!(cfg, secrets, q.resourceId, window)
+    } catch (err) {
+      throw mapProviderError(err)
+    }
+    const source = row.provider === 'aws' ? 'CloudWatch' : row.provider === 'azure' ? 'Azure Monitor' : 'Cloud Monitoring'
+    return {
+      provider: row.provider,
+      source,
+      range: q.range,
+      period: window.period,
+      points,
+      // no datapoints is "not observed", never 0% busy
+      peakPct: points.length ? Math.round(Math.max(...points.map((p) => p.value)) * 10) / 10 : null,
+    }
   })
 
   // CloudWatch timeseries for one metric (AWS only). Point it at any namespace/

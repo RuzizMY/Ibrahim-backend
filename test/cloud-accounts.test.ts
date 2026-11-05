@@ -86,7 +86,8 @@ function startDoMock(): Promise<void> {
     if (url.startsWith('/v2/account')) return send(200, { account: { email: 'ops@example.com', status: 'active' } })
     if (url.startsWith('/v2/droplets')) {
       if (doState.dropletsStatus !== 200) return send(doState.dropletsStatus, { message: 'boom' })
-      if (url.includes('page=2')) {
+      // `per_page=200` contains the substring `page=2`, so read the param itself
+      if (new URL(url, 'http://do.test').searchParams.get('page') === '2') {
         return send(200, {
           droplets: [{ id: 102, name: 'worker-1', status: 'off', region: { slug: 'nyc3' }, size_slug: 's-2vcpu-2gb' }],
           links: {},
@@ -401,6 +402,15 @@ describe('test / resources / cost', () => {
     expect(body.provider).toBe('digitalocean')
     expect(body.total).toBeCloseTo(12.34)
     expect(body.period.from).toBeTruthy()
+  })
+
+  it('GET /:id/observed-cpu refuses a provider with no platform CPU metric', async () => {
+    const acct = await createDo('do-observed-cpu')
+    const res = await app.inject(
+      asActor(viewer, { method: 'GET', url: `/api/v1/cloud-accounts/${acct.id}/observed-cpu?resourceId=101` }),
+    )
+    expect(res.statusCode).toBe(400)
+    expect(res.json().error.code).toBe('cpu_metrics_unsupported')
   })
 
   it('GET /:id/metrics rejects a non-aws provider with 400', async () => {
