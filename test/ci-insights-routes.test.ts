@@ -1,0 +1,188 @@
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import type { FastifyInstance, InjectOptions } from 'fastify'
+import { and, eq } from 'drizzle-orm'
+import { buildApp } from '../src/app.js'
+import { closeDb, db } from '../src/db/index.js'
+import { ciJobPolicies, ciSettings } from '../src/db/schema/ci-insights.js'
+import { gitConnections, pipelineRuns, projects } from '../src/db/schema/pipelines.js'
+import { closeAllPools } from '../src/modules/data-sources/pools.js'
+import { closeQueues } from '../src/queue/index.js'
+
+/**
+ * docs/CI.md — `/ci/*` over real run rows. Worth asserting end to end: a job
+ * that failed and then passed on the same commit comes back flaky with the
+ * reason; executions page and filter; a job that deploys cannot be approved for
+ * automatic retry; cost stays null until an admin sets a rate; and one
+ * workspace cannot read another's runs.
+ *
+ * Postgres + Redis required; migration 0093 applied.
+ */
+
+const stamp = Date.now()
+let app: FastifyInstance
+
+interface Actor {
+  cookie: string
+  workspaceId: string
+}
+let owner: Actor
+let outsider: Actor
+let projectId: string
+
+const as = (a: Actor, opts: InjectOptions): InjectOptions => ({
+  ...opts,
+  headers: { cookie: a.cookie, 'x-workspace-id': a.workspaceId, ...(opts.headers ?? {}) },
+})
+
+async function register(who: string): Promise<Actor> {
+  const res = await app.inject({
+    method: 'POST',
+    url: '/api/v1/auth/register',
+    payload: { email: `t${stamp}-${who}@example.com`, password: 'correct-horse-battery', name: who },
+  })
+  expect(res.statusCode).toBe(201)
+  const cookie = res.headers['set-cookie'] as string
+  const me = await app.inject({ method: 'GET', url: '/api/v1/auth/me', headers: { cookie } })
+  return { cookie, workspaceId: me.json().workspaces[0].id }
+}
+
+const minutesAgo = (m: number) => new Date(Date.now() - m * 60_000).toISOString()
+
+function runRow(n: number, sha: string, unit: 'success' | 'error', at: number) {
+  return {
+    projectId,
+    workspaceId: owner.workspaceId,
+    number: n,
+    trigger: 'push' as const,
+    commit: { sha, shortSha: sha.slice(0, 7), branch: 'main' },
+    status: unit === 'success' ? ('ready' as const) : ('error' as const),
+    createdAt: minutesAgo(at + 1),
+    startedAt: minutesAgo(at),
+    finishedAt: minutesAgo(at - 3),
+    durationMs: 180_000,
+    jobs: [
+      {
+        id: 'unit',
+        name: 'Unit tests',
+        status: unit,
+        startedAt: minutesAgo(at),
+        finishedAt: minutesAgo(at - 2),
+        runner: { host: 'build-01', label: 'node-20', image: 'node:20-bookworm', worker: 'w1' },
+        steps: [{ name: 'test', status: unit, tests: { total: 10, passed: unit === 'success' ? 10 : 9, failed: unit === 'success' ? 0 : 1, skipped: 0, durationMs: 1000 } }],
+      },
+    ],
+  }
+}
+
+beforeAll(async () => {
+  app = await buildApp()
+  await app.ready()
+  owner = await register('ci-owner')
+  outsider = await register('ci-outsider')
+  const [conn] = await db
+    .insert(gitConnections)
+    .values({ workspaceId: owner.workspaceId, provider: 'github', authType: 'pat', accountLogin: 'acme', baseUrl: 'http://127.0.0.1:1' })
+    .returning()
+  const [project] = await db
+    .insert(projects)
+    .values({
+      workspaceId: owner.workspaceId,
+      slug: `ci-${stamp}`,
+      name: 'web',
+      gitConnectionId: conn!.id,
+      repo: 'acme/web',
+      webhookToken: `tok-${stamp}`,
+      pipelineSource: {
+        type: 'visual',
+        definition: {
+          jobs: [
+            { id: 'unit', runsOn: 'node-20', steps: [{ name: 'test', run: 'npm test' }] },
+            { id: 'ship', runsOn: 'node-20', needs: ['unit'], steps: [{ uses: 'deploy', with: { environment: 'production' } }] },
+          ],
+        },
+      },
+    })
+    .returning()
+  projectId = project!.id
+  await db.insert(pipelineRuns).values([
+    runRow(1, 'aaaaaaaaaaaa', 'error', 100),
+    runRow(2, 'aaaaaaaaaaaa', 'success', 90),
+    runRow(3, 'bbbbbbbbbbbb', 'error', 80),
+    runRow(4, 'bbbbbbbbbbbb', 'success', 70),
+    runRow(5, 'cccccccccccc', 'success', 60),
+  ])
+})
+
+afterAll(async () => {
+  await db.delete(pipelineRuns).where(eq(pipelineRuns.workspaceId, owner.workspaceId))
+  await db.delete(ciJobPolicies).where(eq(ciJobPolicies.workspaceId, owner.workspaceId))
+  await db.delete(ciSettings).where(eq(ciSettings.workspaceId, owner.workspaceId))
+  await db.delete(projects).where(eq(projects.workspaceId, owner.workspaceId))
+  await db.delete(gitConnections).where(eq(gitConnections.workspaceId, owner.workspaceId))
+  await app.close()
+  await closeQueues()
+  await closeAllPools()
+  await closeDb()
+})
+
+describe('/ci', () => {
+  it('summarises the window with flaky evidence and null cost', async () => {
+    const res = await app.inject(as(owner, { method: 'GET', url: '/api/v1/ci/summary' }))
+    expect(res.statusCode).toBe(200)
+    const body = res.json()
+    expect(body.kpis.executions).toBe(5)
+    expect(body.kpis.failures).toBe(2)
+    expect(body.kpis.flakyJobs).toBe(1)
+    expect(body.kpis.estimatedCost).toBeNull()
+    expect(body.series.length).toBeGreaterThan(0)
+  })
+
+  it('classifies the job flaky and says why', async () => {
+    const res = await app.inject(as(owner, { method: 'GET', url: '/api/v1/ci/jobs' }))
+    const [job] = res.json().items
+    expect(job.jobId).toBe('unit')
+    expect(job.health).toBe('flaky')
+    expect(job.reasons.join(' ')).toContain('same commit twice')
+    expect(job.projectName).toBe('web')
+  })
+
+  it('pages and filters executions; runners group by host', async () => {
+    const flaky = await app.inject(as(owner, { method: 'GET', url: '/api/v1/ci/executions?flaky=true' }))
+    expect(flaky.json().total).toBe(2)
+    const runners = await app.inject(as(owner, { method: 'GET', url: '/api/v1/ci/runners' }))
+    expect(runners.json().runners.map((r: { host: string }) => r.host)).toEqual(['build-01'])
+  })
+
+  it('refuses to approve auto-retry for a job that deploys', async () => {
+    const bad = await app.inject(as(owner, { method: 'PUT', url: `/api/v1/ci/policies/${projectId}/ship`, payload: { autoRetry: true } }))
+    expect(bad.statusCode).toBe(400)
+    expect(bad.json().error.code).toBe('job_not_retryable')
+    const ok = await app.inject(as(owner, { method: 'PUT', url: `/api/v1/ci/policies/${projectId}/unit`, payload: { autoRetry: true, maxRetries: 2 } }))
+    expect(ok.statusCode).toBe(200)
+    const jobs = await app.inject(as(owner, { method: 'GET', url: '/api/v1/ci/jobs' }))
+    expect(jobs.json().items[0].autoRetry).toEqual({ enabled: true, maxRetries: 2 })
+  })
+
+  it('costs appear once a rate is set', async () => {
+    const put = await app.inject(as(owner, { method: 'PUT', url: '/api/v1/ci/settings', payload: { costPerMinute: 0.5, currency: 'USD' } }))
+    expect(put.statusCode).toBe(200)
+    const res = await app.inject(as(owner, { method: 'GET', url: '/api/v1/ci/summary' }))
+    expect(res.json().kpis.estimatedCost).toBeGreaterThan(0)
+  })
+
+  it('summarises a run in sentences', async () => {
+    const [run] = await db.select().from(pipelineRuns).where(and(eq(pipelineRuns.projectId, projectId), eq(pipelineRuns.number, 3))).limit(1)
+    const res = await app.inject(as(owner, { method: 'GET', url: `/api/v1/ci/runs/${run!.id}/summary` }))
+    expect(res.statusCode).toBe(200)
+    expect(res.json().lines[0].text).toMatch(/^Build failed after 3m 0s/)
+  })
+
+  it('a window is bounded and another workspace sees nothing', async () => {
+    const wide = await app.inject(
+      as(owner, { method: 'GET', url: `/api/v1/ci/summary?from=${encodeURIComponent(minutesAgo(200 * 24 * 60))}` }),
+    )
+    expect(wide.statusCode).toBe(400)
+    const other = await app.inject(as(outsider, { method: 'GET', url: '/api/v1/ci/summary' }))
+    expect(other.json().kpis.executions).toBe(0)
+  })
+})

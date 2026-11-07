@@ -1,3 +1,4 @@
+import { hostname } from 'node:os'
 import { Transform, Writable, type Readable } from 'node:stream'
 import { createGunzip } from 'node:zlib'
 import { pipeline as pump } from 'node:stream/promises'
@@ -13,6 +14,7 @@ import { pipelineRuns } from '../../db/schema/pipelines.js'
 // from this module, so there is no cycle and no control flow depends on it
 import { emitForProject, type AppEventPhase } from '../applications/timeline.js'
 import { esClient } from '../../events/index.js'
+import { maybeAutoRetry } from '../ci-insights/autoretry.js'
 import type { QueuePayloads } from '../../queue/types.js'
 import { createRedis } from '../../redis.js'
 import { baselineSummary, gateVerdict, resolveTest, runAndWait, runDigest } from '../loadtests/automation.js'
@@ -241,7 +243,27 @@ type JobState = {
   status: 'queued' | 'running' | 'success' | 'error' | 'canceled' | 'skipped'
   startedAt?: string
   finishedAt?: string
+  /** docs/CI.md — where the job container ran, so CI health can answer per runner */
+  runner?: { host: string; label: string; image: string; worker: string }
   steps: StepState[]
+}
+
+/**
+ * The machine a job ran on, as CI health groups it: the Docker host behind
+ * `DOCKER_HOST` (the job container's machine), not the worker process that
+ * drove it — two workers sharing one daemon are one runner.
+ */
+function runnerIdentity(runsOn: string): NonNullable<JobState['runner']> {
+  const dockerHost = process.env.DOCKER_HOST
+  let host = 'local docker'
+  if (dockerHost && !dockerHost.startsWith('unix://') && !dockerHost.startsWith('npipe://')) {
+    try {
+      host = new URL(dockerHost).hostname || dockerHost
+    } catch {
+      host = dockerHost
+    }
+  }
+  return { host, label: runsOn, image: resolveImage(runsOn), worker: hostname() }
 }
 
 const nowIso = (): string => new Date().toISOString()
@@ -551,6 +573,7 @@ async function executeRun(data: QueuePayloads['pipeline-jobs']): Promise<void> {
       const state = stateOf(jobDef.id)
       state.status = 'running'
       state.startedAt = nowIso()
+      state.runner = runnerIdentity(jobDef.runsOn)
       logger.status({ runId: run.id, jobId: jobDef.id, status: 'running' })
       running.set(
         jobDef.id,
@@ -594,7 +617,10 @@ async function executeRun(data: QueuePayloads['pipeline-jobs']): Promise<void> {
     }
     const failed = jobStates.filter((j) => j.status === 'error')
     if (failed.length > 0) {
-      return await finish('error', `job${failed.length > 1 ? 's' : ''} failed: ${failed.map((j) => j.id).join(', ')}`)
+      await finish('error', `job${failed.length > 1 ? 's' : ''} failed: ${failed.map((j) => j.id).join(', ')}`)
+      // docs/CI.md §5 — after the failure is recorded, never instead of it
+      await maybeAutoRetry(project, run, commit, def, jobStates, (line) => log.info({ runId: run.id }, line))
+      return
     }
     // PLAN_11 §21: every successful build produces an immutable release, whether
     // or not anything deploys it. Recorded before `finish` so the archived log

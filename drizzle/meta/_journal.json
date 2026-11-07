@@ -652,6 +652,13 @@
 			"when": 1790802000000,
 			"tag": "0092_cloud_workspace",
 			"breakpoints": true
+		},
+		{
+			"idx": 93,
+			"version": "7",
+			"when": 1790888400000,
+			"tag": "0093_ci_insights",
+			"breakpoints": true
 		}
 	]
 }

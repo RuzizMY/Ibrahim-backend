@@ -13,6 +13,7 @@ import { mcpOAuthRoutes } from './mcp/oauth-routes.js'
 import { apiTokenRoutes } from './api-tokens/routes.js'
 import { authRoutes } from './auth/routes.js'
 import { calendarRoutes } from './calendar/routes.js'
+import { ciInsightsRoutes } from './ci-insights/routes.js'
 import { cloudAccountRoutes } from './cloud-accounts/routes.js'
 import { cloudRoutes } from './cloud/routes.js'
 import { cloudflareRoutes } from './cloudflare/routes.js'
@@ -112,6 +113,8 @@ export const apiModules: RoutePlugin[] = [
   sloRoutes,
   // deployments, support cases and alerts on one time axis — a read, no table
   calendarRoutes,
+  // docs/CI.md — CI health: job health, flakiness, queue, runners, cost, approved auto-retry
+  ciInsightsRoutes,
 ]
 
 export const rootModules: RoutePlugin[] = [
