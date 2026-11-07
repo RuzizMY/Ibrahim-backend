@@ -1,9 +1,9 @@
 import { and, desc, eq, gte, inArray, lt, sql } from 'drizzle-orm'
 import { db } from '../../db/index.js'
 import { applications } from '../../db/schema/applications.js'
-import { ciSettings } from '../../db/schema/ci-insights.js'
+import { ciAutoRetries, ciSettings } from '../../db/schema/ci-insights.js'
 import { pipelineRuns, projects, testRuns } from '../../db/schema/pipelines.js'
-import { flattenExecutions, type Execution, type RunLike, type TestRunLike } from './analysis.js'
+import { flattenExecutions, runSummary, type Execution, type RunLike, type SummaryLine, type TestRunLike } from './analysis.js'
 
 /**
  * The reads behind CI health. Every answer is computed from `pipeline_runs`
@@ -118,4 +118,55 @@ export async function projectNames(
     out.set(r.id, { name: r.name, repo: r.repo, applicationId: app?.id ?? null, applicationName: app?.name ?? null })
   }
   return out
+}
+
+const DAY = 86_400_000
+
+export interface RunSummaryResult {
+  runId: string
+  lines: SummaryLine[]
+  autoRetriedAs: { runId: string } | null
+  autoRetryOf: { runId: string } | null
+}
+
+/**
+ * One run in sentences, with the history the sentences need (the project's
+ * last 30 days before it). Shared by `GET /ci/runs/:runId/summary` and the PR
+ * comment, so what the build panel says and what the pull request says are one
+ * answer.
+ */
+export async function buildRunSummary(run: typeof pipelineRuns.$inferSelect): Promise<RunSummaryResult> {
+  const since = new Date(new Date(run.createdAt).getTime() - 30 * DAY).toISOString()
+  const history = await db
+    .select()
+    .from(pipelineRuns)
+    .where(and(eq(pipelineRuns.projectId, run.projectId), gte(pipelineRuns.createdAt, since), lt(pipelineRuns.createdAt, run.createdAt)))
+    .orderBy(desc(pipelineRuns.createdAt))
+    .limit(300)
+  const usualDurationsMs = history
+    .filter((r) => r.status === 'ready' && r.durationMs !== null)
+    .slice(0, 20)
+    .map((r) => r.durationMs!)
+  const flakyHistory = new Map<string, number>()
+  for (const e of flattenExecutions([...history, run] as unknown as RunLike[])) {
+    if (e.flaky === 'failed_then_passed') flakyHistory.set(e.jobId, (flakyHistory.get(e.jobId) ?? 0) + 1)
+  }
+  const [as] = await db.select().from(ciAutoRetries).where(eq(ciAutoRetries.fromRunId, run.id)).limit(1)
+  const [of] = await db.select().from(ciAutoRetries).where(eq(ciAutoRetries.toRunId, run.id)).limit(1)
+  const numberOf = async (id: string) => {
+    const [r] = await db.select({ number: pipelineRuns.number }).from(pipelineRuns).where(eq(pipelineRuns.id, id)).limit(1)
+    return r?.number ?? 0
+  }
+  return {
+    runId: run.id,
+    lines: runSummary({
+      run: run as unknown as RunLike,
+      usualDurationsMs,
+      flakyHistory,
+      autoRetriedAs: as ? { number: await numberOf(as.toRunId), reason: as.reason } : null,
+      autoRetryOf: of ? { number: await numberOf(of.fromRunId) } : null,
+    }),
+    autoRetriedAs: as ? { runId: as.toRunId } : null,
+    autoRetryOf: of ? { runId: of.fromRunId } : null,
+  }
 }

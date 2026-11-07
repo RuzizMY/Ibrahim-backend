@@ -9,6 +9,7 @@ import { registerDependentCheck } from '../data-sources/dependents.js'
 import { evaluateK8sCheck } from '../k8s/alerts.js'
 import { evaluateWorkflowCheck } from '../workflows/alerts.js'
 import { evaluateLoadTestCheck } from '../loadtests/alerts.js'
+import { evaluateCiCheck } from '../ci-insights/alerts.js'
 import { evaluateSloCheck } from '../slos/alerts.js'
 import { evaluateLogsCheck, evaluateTracesCheck } from '../telemetry/alerts.js'
 import { METRIC_INDEX } from '../observe/service.js'
@@ -275,6 +276,8 @@ export async function extractConditionValue(workspaceId: string, condition: Aler
   if (query.kind === 'workflow') return evaluateWorkflowCheck(workspaceId, query)
   // K6_TESTING L3: performance test runs — the platform's own rows again
   if (query.kind === 'loadtest') return evaluateLoadTestCheck(workspaceId, query)
+  // docs/CI.md: CI health over pipeline runs — the same numbers `/ci` draws
+  if (query.kind === 'ci') return evaluateCiCheck(workspaceId, query)
   // PLAN_7 × alerts: logs and traces we collected ourselves — the same query
   // shape `/logs` and `/traces` search with, so no data source either
   if (query.kind === 'logs') return evaluateLogsCheck(workspaceId, query)

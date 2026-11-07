@@ -153,6 +153,13 @@ export interface CommitRef {
   author: string
   authorAvatar: string | null
   branch: string | null
+  /**
+   * docs/CI.md — the pull request a `pr`-triggered run was built for, so its
+   * summary can be posted back there. Absent on push/tag/manual runs and on
+   * every run recorded before this field existed. Rides in the `commit` jsonb:
+   * no column.
+   */
+  pr?: { number: number; url: string | null }
 }
 
 /**

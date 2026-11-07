@@ -13,6 +13,7 @@ import { syncAlertSchedule } from './scheduling.js'
 import type { AlertRuleRow } from './service.js'
 import { OWN_STORE_QUERY_KINDS } from './schemas.js'
 import type { AlertChannel, AlertCondition, AlertEscalation, CreateAlertRuleInput } from './schemas.js'
+import { loadProject } from '../pipelines/service.js'
 
 /**
  * Alert-rule creation, lifted out of the route so it has exactly one
@@ -58,6 +59,9 @@ export async function validateRefs(
         `service "${service.name}" does not map a metric named "${condition.query.metric}"`,
       )
     }
+  } else if (condition.query.kind === 'ci' && condition.query.projectId) {
+    // a pipeline in another workspace is indistinguishable from one that does not exist
+    await loadProject(workspaceId, condition.query.projectId)
   } else if (condition.query.kind === 'slo') {
     // an SLO in another workspace is indistinguishable from one that does not exist
     await loadSlo(workspaceId, condition.query.sloId)

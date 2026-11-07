@@ -170,6 +170,44 @@ const loadTestQuerySchema = z.object({
 export type LoadTestAlertQuery = z.infer<typeof loadTestQuerySchema>
 
 /**
+ * docs/CI.md — a condition over CI health, computed by the same functions the
+ * `/ci` page draws from (`ci-insights/analysis.ts`), over `pipeline_runs` in
+ * `window`. One more own-store kind, the way `loadtest` was added.
+ *
+ * - `success-rate` — % of finished executions that passed (canceled excluded); compare with `<`
+ * - `failures` — failed executions; 0 is a real answer
+ * - `unhealthy-jobs` — jobs whose verdict is one of `health` (broken / flaky by default)
+ * - `p95-queue` — seconds a run waited for a runner, p95
+ * - `duration-regression` — median job duration against the previous window of equal length, in %
+ *
+ * A rate, percentile or change over a window with nothing to measure THROWS:
+ * the evaluator reads that as "no answer", never as a pass.
+ */
+export const CI_ALERT_CHECKS = ['success-rate', 'failures', 'unhealthy-jobs', 'p95-queue', 'duration-regression'] as const
+export type CiAlertCheck = (typeof CI_ALERT_CHECKS)[number]
+export const CI_ALERT_HEALTH = ['broken', 'flaky', 'degraded', 'possible_flake'] as const
+/** the CI health page reads at most 90 days, and so does a rule */
+export const MAX_CI_ALERT_WINDOW = '2160h'
+
+const ciQuerySchema = z.object({
+  /** reads the platform's own run rows, so it carries no data source */
+  kind: z.literal('ci'),
+  check: z.enum(CI_ALERT_CHECKS),
+  /** the pipeline (an application's project); omit for every pipeline in the workspace */
+  projectId: z.string().uuid().optional(),
+  /** one job inside `projectId` — job ids repeat across pipelines, so it needs the project */
+  jobId: z
+    .string()
+    .regex(/^[a-zA-Z0-9_-]{1,64}$/)
+    .optional(),
+  branch: z.string().min(1).max(200).optional(),
+  window: durationField.default('24h'),
+  /** `unhealthy-jobs` only: which verdicts count */
+  health: z.array(z.enum(CI_ALERT_HEALTH)).min(1).max(4).default(['broken', 'flaky']),
+})
+export type CiAlertQuery = z.infer<typeof ciQuerySchema>
+
+/**
  * PLAN_7 × alerts — a condition over the logs the platform collected itself.
  *
  * The query half is `{ q, filters }`, the SAME structured shape `/logs` searches
@@ -340,6 +378,7 @@ export const conditionQuerySchema = z.discriminatedUnion('kind', [
   k8sQuerySchema,
   workflowQuerySchema,
   loadTestQuerySchema,
+  ciQuerySchema,
   logsQuerySchema,
   tracesQuerySchema,
   z.object({
@@ -384,7 +423,7 @@ export const conditionQuerySchema = z.discriminatedUnion('kind', [
  * `analytics` reads a customer source, but names it through its DATASET, so a
  * `sourceId` beside it would be a second answer to the same question.
  */
-export const OWN_STORE_QUERY_KINDS = ['metric', 'k8s', 'workflow', 'loadtest', 'logs', 'traces', 'analytics', 'composite', 'slo'] as const
+export const OWN_STORE_QUERY_KINDS = ['metric', 'k8s', 'workflow', 'loadtest', 'ci', 'logs', 'traces', 'analytics', 'composite', 'slo'] as const
 
 /**
  * O4 — the kinds whose value is a measurement on a scale, so "close to the threshold"
@@ -493,6 +532,18 @@ export const conditionSchema = z
         path: ['query', 'testId'],
         message: `a ${c.query.check} condition reads one test's latest run — name the test`,
       })
+    }
+    if (c.query.kind === 'ci') {
+      if (c.query.jobId && !c.query.projectId) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['query', 'projectId'],
+          message: 'a job id names a job inside one pipeline — pick the application or pipeline too',
+        })
+      }
+      if (parseDuration(c.query.window) > parseDuration(MAX_CI_ALERT_WINDOW)) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['query', 'window'], message: 'a CI health window is at most 90 days' })
+      }
     }
     // A window with nothing to measure it on would silently become "all time",
     // and a rule that quietly widens its own window is the one nobody catches.

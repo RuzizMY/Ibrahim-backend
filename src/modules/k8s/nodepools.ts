@@ -108,6 +108,33 @@ export interface PodFact {
   mirror: boolean
   /** the reader's status word (`Running`, `CrashLoopBackOff`, …) — what the pod map colours by */
   status?: string
+  /** the workload that owns it (ReplicaSet → its Deployment), for cost allocation; null for a bare pod */
+  workload?: { kind: string; name: string } | null
+}
+
+/**
+ * The workload a pod belongs to, without listing ReplicaSets: a Deployment's
+ * ReplicaSet is named `<deployment>-<pod-template-hash>` and the pod carries the
+ * hash as a label, so stripping it is exact. A ReplicaSet without the label is
+ * reported as itself rather than guessed into a Deployment.
+ */
+export function workloadOfPod(
+  owner: { kind: string; name: string } | undefined,
+  labels: Record<string, string>,
+): { kind: string; name: string } | null {
+  if (!owner) return null
+  const hash = labels['pod-template-hash']
+  if (owner.kind === 'ReplicaSet' && hash && owner.name.endsWith(`-${hash}`)) {
+    return { kind: 'deployments', name: owner.name.slice(0, -(hash.length + 1)) }
+  }
+  const plural: Record<string, string> = {
+    ReplicaSet: 'replicasets',
+    StatefulSet: 'statefulsets',
+    DaemonSet: 'daemonsets',
+    Job: 'jobs',
+  }
+  const kind = plural[owner.kind]
+  return kind ? { kind, name: owner.name } : null
 }
 
 export interface PdbFact {
@@ -210,6 +237,7 @@ export async function gatherPoolFacts(cluster: ClusterRow): Promise<PoolFacts> {
             owner: owner?.kind ?? null,
             mirror: Boolean(p.metadata?.annotations?.['kubernetes.io/config.mirror']),
             status: podStatus(p),
+            workload: workloadOfPod(owner, p.metadata?.labels ?? {}),
           }
         })
     }),

@@ -2,12 +2,15 @@ import type { FastifyInstance, preHandlerHookHandler } from 'fastify'
 import { and, desc, eq, gte, inArray, lt } from 'drizzle-orm'
 import { z } from 'zod'
 import { db } from '../../db/index.js'
-import { ciAutoRetries, ciJobPolicies, ciSettings } from '../../db/schema/ci-insights.js'
-import { pipelineRuns } from '../../db/schema/pipelines.js'
+import { ciAutoRetries, ciJobPolicies, ciPrComments, ciProjectSettings, ciSettings } from '../../db/schema/ci-insights.js'
+import { gitConnections, pipelineRuns, projects } from '../../db/schema/pipelines.js'
 import { writeAudit } from '../../lib/audit.js'
 import { errors } from '../../lib/errors.js'
 import { normalizePipelineDef, type PipelineSource } from '../pipelines/schemas.js'
-import { loadProject, loadRun } from '../pipelines/service.js'
+import { driverForProject, loadConnection, loadProject, loadRun, type CommitRef } from '../pipelines/service.js'
+import { userName } from '../support/service.js'
+import { openCiCases, openJobCase } from './cases.js'
+import { PERMISSION_HINT, prCommentsEnabled, publishPrSummary } from './pr-comments.js'
 import {
   bucketFor,
   flattenExecutions,
@@ -21,7 +24,7 @@ import {
   type RunLike,
 } from './analysis.js'
 import { forbiddenSteps, NEVER_AUTO_RETRY } from './autoretry.js'
-import { getSettings, loadRuns, loadTestRuns, MAX_WINDOW_DAYS, projectNames, type Scope } from './service.js'
+import { buildRunSummary, getSettings, loadRuns, loadTestRuns, MAX_WINDOW_DAYS, projectNames, type Scope } from './service.js'
 
 /**
  * docs/CI.md — CI health under `/ci/*`.
@@ -138,6 +141,8 @@ export async function ciInsightsRoutes(app: FastifyInstance): Promise<void> {
       const p = policies.find((x) => x.projectId === r.projectId && x.jobId === r.jobId)
       return { ...r, autoRetry: p ? { enabled: p.autoRetry, maxRetries: p.maxRetries } : null }
     })
+    const cases = await openCiCases(w.scope.workspaceId, [...new Set(rows.map((r) => r.projectId))])
+    for (const item of items) Object.assign(item, { openCase: cases.get(`${item.projectId}\u0000${item.jobId}`) ?? null })
     return { items, currency: settings.currency, truncated: cur.truncated }
   })
 
@@ -202,40 +207,157 @@ export async function ciInsightsRoutes(app: FastifyInstance): Promise<void> {
 
   app.get('/ci/runs/:runId/summary', { preHandler: read }, async (req) => {
     const { runId } = req.params as { runId: string }
-    const run = await loadRun(req.workspaceId!, runId)
-    const since = new Date(new Date(run.createdAt).getTime() - 30 * DAY).toISOString()
-    const history = await db
+    return buildRunSummary(await loadRun(req.workspaceId!, runId))
+  })
+
+  // ---- a CI issue as a support case (→ tracker) -------------------------------------
+
+  const caseWrite: preHandlerHookHandler[] = [...write, app.requireScope('write:support')]
+  const caseSchema = z
+    .object({
+      note: z.string().max(4000).default(''),
+      /** health is read over this many days before now, matching what the person was looking at */
+      windowDays: z.number().int().min(1).max(MAX_WINDOW_DAYS).default(14),
+      tracker: z.object({ connectorId: z.string().uuid(), target: z.record(z.unknown()).optional() }).optional(),
+    })
+    .strict()
+
+  app.post('/ci/jobs/:projectId/:jobId/case', { preHandler: caseWrite }, async (req, reply) => {
+    const { projectId, jobId } = req.params as { projectId: string; jobId: string }
+    if (!/^[a-zA-Z0-9_-]{1,64}$/.test(jobId)) throw errors.badRequest('invalid_job', 'Not a pipeline job id')
+    const body = caseSchema.parse(req.body ?? {})
+    const project = await loadProject(req.workspaceId!, projectId)
+    const now = Date.now()
+    const scope: Scope = { workspaceId: req.workspaceId!, from: new Date(now - body.windowDays * DAY).toISOString(), to: new Date(now).toISOString(), projectId }
+    const previous: Scope = { ...scope, from: new Date(now - 2 * body.windowDays * DAY).toISOString(), to: scope.from }
+    const [cur, prev] = await Promise.all([loadRuns(scope), loadRuns(previous)])
+    const health = jobHealth(cur.executions, prev.executions, 0).find((r) => r.jobId === jobId) ?? null
+    const names = await projectNames(req.workspaceId!, [projectId])
+    const result = await openJobCase(app.redis, {
+      workspaceId: req.workspaceId!,
+      projectId,
+      projectName: names.get(projectId)?.applicationName ?? project.name,
+      applicationId: names.get(projectId)?.applicationId ?? null,
+      health,
+      jobId,
+      windowDays: body.windowDays,
+      note: body.note,
+      actor: { id: req.auth?.userId ?? null, name: await userName(req.auth?.userId) },
+      tracker: body.tracker ?? null,
+    })
+    await writeAudit({
+      workspaceId: req.workspaceId!,
+      actorId: req.auth?.userId ?? null,
+      action: result.created ? 'ci.case_open' : 'ci.case_reuse',
+      resourceType: 'support_case',
+      resourceId: result.case.id,
+      metadata: { projectId, jobId, tracker: body.tracker?.connectorId ?? null, trackerError: result.trackerError },
+      ip: req.ip,
+    })
+    return reply.status(result.created ? 201 : 200).send(result)
+  })
+
+  // ---- per-pipeline settings + PR comments -------------------------------------------
+
+  const projectSettingsSchema = z.object({ prComments: z.boolean() }).strict()
+
+  const prCommentRows = (workspaceId: string, projectId?: string) =>
+    db
       .select()
-      .from(pipelineRuns)
-      .where(and(eq(pipelineRuns.projectId, run.projectId), gte(pipelineRuns.createdAt, since), lt(pipelineRuns.createdAt, run.createdAt)))
-      .orderBy(desc(pipelineRuns.createdAt))
-      .limit(300)
-    const usualDurationsMs = history
-      .filter((r) => r.status === 'ready' && r.durationMs !== null)
-      .slice(0, 20)
-      .map((r) => r.durationMs!)
-    const flakyHistory = new Map<string, number>()
-    for (const e of flattenExecutions([...history, run] as unknown as RunLike[])) {
-      if (e.flaky === 'failed_then_passed') flakyHistory.set(e.jobId, (flakyHistory.get(e.jobId) ?? 0) + 1)
-    }
-    const [as] = await db.select().from(ciAutoRetries).where(eq(ciAutoRetries.fromRunId, run.id)).limit(1)
-    const [of] = await db.select().from(ciAutoRetries).where(eq(ciAutoRetries.toRunId, run.id)).limit(1)
-    const numberOf = async (id: string) => {
-      const [r] = await db.select({ number: pipelineRuns.number }).from(pipelineRuns).where(eq(pipelineRuns.id, id)).limit(1)
-      return r?.number ?? 0
-    }
+      .from(ciPrComments)
+      .where(projectId ? and(eq(ciPrComments.workspaceId, workspaceId), eq(ciPrComments.projectId, projectId)) : eq(ciPrComments.workspaceId, workspaceId))
+      .orderBy(desc(ciPrComments.updatedAt))
+      .limit(50)
+
+  app.get('/ci/projects/:projectId/settings', { preHandler: read }, async (req) => {
+    const { projectId } = req.params as { projectId: string }
+    const project = await loadProject(req.workspaceId!, projectId)
+    const conn = await loadConnection(req.workspaceId!, project.gitConnectionId).catch(() => null)
     return {
-      runId: run.id,
-      lines: runSummary({
-        run: run as unknown as RunLike,
-        usualDurationsMs,
-        flakyHistory,
-        autoRetriedAs: as ? { number: await numberOf(as.toRunId), reason: as.reason } : null,
-        autoRetryOf: of ? { number: await numberOf(of.fromRunId) } : null,
-      }),
-      autoRetriedAs: as ? { runId: as.toRunId } : null,
-      autoRetryOf: of ? { runId: of.fromRunId } : null,
+      projectId,
+      prComments: await prCommentsEnabled(projectId),
+      provider: conn?.provider ?? null,
+      permissionHint: conn ? (PERMISSION_HINT[conn.provider] ?? null) : null,
+      recentComments: await prCommentRows(req.workspaceId!, projectId),
     }
+  })
+
+  app.put('/ci/projects/:projectId/settings', { preHandler: write }, async (req) => {
+    const { projectId } = req.params as { projectId: string }
+    const body = projectSettingsSchema.parse(req.body ?? {})
+    await loadProject(req.workspaceId!, projectId)
+    const now = new Date().toISOString()
+    await db
+      .insert(ciProjectSettings)
+      .values({ projectId, workspaceId: req.workspaceId!, prComments: body.prComments, updatedBy: req.auth!.userId, updatedAt: now })
+      .onConflictDoUpdate({ target: ciProjectSettings.projectId, set: { prComments: body.prComments, updatedBy: req.auth!.userId, updatedAt: now } })
+    await writeAudit({
+      workspaceId: req.workspaceId!,
+      actorId: req.auth!.userId,
+      action: body.prComments ? 'ci.pr_comments_on' : 'ci.pr_comments_off',
+      resourceType: 'project',
+      resourceId: projectId,
+      metadata: body,
+      ip: req.ip,
+    })
+    return { projectId, prComments: body.prComments }
+  })
+
+  /** Every pipeline's PR-comment switch and its latest posts — the workspace settings tab. */
+  app.get('/ci/pr-comments', { preHandler: read }, async (req) => {
+    const ws = req.workspaceId!
+    const [rows, overrides] = await Promise.all([
+      prCommentRows(ws),
+      db.select().from(ciProjectSettings).where(eq(ciProjectSettings.workspaceId, ws)),
+    ])
+    // the hint depends on the provider, which is the project's git connection's
+    const ids = [...new Set(rows.map((r) => r.projectId))]
+    const providers = ids.length
+      ? await db
+          .select({ projectId: projects.id, provider: gitConnections.provider })
+          .from(projects)
+          .innerJoin(gitConnections, eq(gitConnections.id, projects.gitConnectionId))
+          .where(and(eq(projects.workspaceId, ws), inArray(projects.id, ids)))
+      : []
+    const providerOf = new Map(providers.map((p) => [p.projectId, p.provider]))
+    return {
+      items: (await withProjects(ws, rows)).map((r) => {
+        const provider = providerOf.get(r.projectId) ?? null
+        return { ...r, provider, permissionHint: provider ? (PERMISSION_HINT[provider] ?? null) : null }
+      }),
+      disabledProjects: overrides.filter((o) => !o.prComments).map((o) => o.projectId),
+    }
+  })
+
+  /**
+   * What a token can do, as far as the provider says. Only a GitHub classic token
+   * lists its scopes; everywhere else the honest answer is "unknown until the
+   * first post", and the post's own result (above) is the real check.
+   */
+  app.post('/ci/projects/:projectId/pr-comments/check', { preHandler: write }, async (req) => {
+    const { projectId } = req.params as { projectId: string }
+    const project = await loadProject(req.workspaceId!, projectId)
+    const conn = await loadConnection(req.workspaceId!, project.gitConnectionId)
+    const hint = PERMISSION_HINT[conn.provider] ?? null
+    try {
+      const who = await (await driverForProject(project)).whoami()
+      if (conn.provider === 'github' && who.scopes.length > 0) {
+        const ok = who.scopes.includes('repo') || who.scopes.includes('public_repo')
+        return { verdict: ok ? 'ok' : 'missing', login: who.login, scopes: who.scopes, hint }
+      }
+      return { verdict: 'unknown', login: who.login, scopes: who.scopes, hint }
+    } catch (err) {
+      return { verdict: 'error', login: null, scopes: [], hint, error: err instanceof Error ? err.message : String(err) }
+    }
+  })
+
+  /** Post (or re-post) one build's summary now — after fixing a token, without pushing again. */
+  app.post('/ci/runs/:runId/pr-comment', { preHandler: write }, async (req) => {
+    const { runId } = req.params as { runId: string }
+    const run = await loadRun(req.workspaceId!, runId)
+    if (!(run.commit as CommitRef | null)?.pr) throw errors.badRequest('not_a_pull_request', 'This build was not triggered by a pull request')
+    const project = await loadProject(req.workspaceId!, run.projectId)
+    return publishPrSummary(app.redis, project, run.id)
   })
 
   // ---- settings -----------------------------------------------------------------

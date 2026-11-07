@@ -52,6 +52,10 @@ export function verifyGitWebhook(provider: string, req: FastifyRequest, rawBody:
   }
 }
 
+/** A pull request number the provider sent, or nothing — never a guessed one. */
+const prRef = (n: unknown, url: unknown): Pick<CommitRef, 'pr'> =>
+  Number.isInteger(n) && (n as number) > 0 ? { pr: { number: n as number, url: typeof url === 'string' && url ? url : null } } : {}
+
 /** Provider payload → normalized event; null = event kind we don't run on. */
 export function parseGitEvent(provider: string, req: FastifyRequest, body: Record<string, any>): ParsedGitEvent | null {
   switch (provider) {
@@ -91,6 +95,7 @@ export function parseGitEvent(provider: string, req: FastifyRequest, body: Recor
             author: pr.user?.login ?? 'unknown',
             authorAvatar: pr.user?.avatar_url ?? null,
             branch,
+            ...prRef(pr.number, pr.html_url),
           },
         }
       }
@@ -132,6 +137,8 @@ export function parseGitEvent(provider: string, req: FastifyRequest, body: Recor
             author: body.user?.name ?? 'unknown',
             authorAvatar: body.user?.avatar_url ?? null,
             branch: attrs.source_branch,
+            // GitLab's API addresses a merge request by its per-project `iid`, not its global `id`
+            ...prRef(attrs.iid, attrs.url),
           },
         }
       }
@@ -170,6 +177,7 @@ export function parseGitEvent(provider: string, req: FastifyRequest, body: Recor
             author: pr.author?.display_name ?? 'unknown',
             authorAvatar: null,
             branch: pr.source?.branch?.name ?? null,
+            ...prRef(pr.id, pr.links?.html?.href),
           },
         }
       }

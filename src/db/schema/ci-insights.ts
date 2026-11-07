@@ -73,3 +73,54 @@ export const ciAutoRetries = dbSchema.table(
     index('ci_auto_retries_ws_created_idx').on(t.workspaceId, t.createdAt),
   ],
 )
+
+/**
+ * docs/CI.md — per-pipeline CI options. ABSENT ROW = DEFAULTS, and the default
+ * for PR comments is ON: a project nobody configured posts its build summary
+ * on its pull requests. A row exists only once somebody changed something.
+ */
+export const ciProjectSettings = dbSchema.table(
+  'ci_project_settings',
+  {
+    projectId: uuid('project_id').primaryKey(),
+    workspaceId: uuid('workspace_id').notNull(),
+    prComments: boolean('pr_comments').notNull().default(true),
+    updatedBy: uuid('updated_by'),
+    updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'string' }).notNull().defaultNow(),
+  },
+  (t) => [index('ci_project_settings_ws_idx').on(t.workspaceId)],
+)
+
+/**
+ * The ONE comment we keep on each pull request, so a push edits it instead of
+ * adding another. `lastRunNumber` keeps an older build that finishes late from
+ * overwriting a newer one's summary. A failed post is recorded here with the
+ * provider's reason — that is how a read-only token is reported.
+ */
+export const ciPrComments = dbSchema.table(
+  'ci_pr_comments',
+  {
+    id: uuid('id').primaryKey().$defaultFn(newId),
+    workspaceId: uuid('workspace_id').notNull(),
+    projectId: uuid('project_id').notNull(),
+    prNumber: integer('pr_number').notNull(),
+    prUrl: text('pr_url'),
+    /** the provider's comment id; null until a post succeeded */
+    commentId: text('comment_id'),
+    commentUrl: text('comment_url'),
+    lastRunId: uuid('last_run_id').notNull(),
+    lastRunNumber: integer('last_run_number').notNull(),
+    lastSha: text('last_sha'),
+    /** posted | failed */
+    status: text('status').notNull(),
+    /** permission | provider | null */
+    errorKind: text('error_kind'),
+    error: text('error'),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'string' }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'string' }).notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex('ci_pr_comments_project_pr_idx').on(t.projectId, t.prNumber),
+    index('ci_pr_comments_ws_updated_idx').on(t.workspaceId, t.updatedAt),
+  ],
+)

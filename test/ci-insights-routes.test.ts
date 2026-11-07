@@ -3,7 +3,8 @@ import type { FastifyInstance, InjectOptions } from 'fastify'
 import { and, eq } from 'drizzle-orm'
 import { buildApp } from '../src/app.js'
 import { closeDb, db } from '../src/db/index.js'
-import { ciJobPolicies, ciSettings } from '../src/db/schema/ci-insights.js'
+import { ciJobPolicies, ciProjectSettings, ciSettings } from '../src/db/schema/ci-insights.js'
+import { supportCaseEvents, supportCases } from '../src/db/schema/support.js'
 import { gitConnections, pipelineRuns, projects } from '../src/db/schema/pipelines.js'
 import { closeAllPools } from '../src/modules/data-sources/pools.js'
 import { closeQueues } from '../src/queue/index.js'
@@ -117,6 +118,9 @@ afterAll(async () => {
   await db.delete(pipelineRuns).where(eq(pipelineRuns.workspaceId, owner.workspaceId))
   await db.delete(ciJobPolicies).where(eq(ciJobPolicies.workspaceId, owner.workspaceId))
   await db.delete(ciSettings).where(eq(ciSettings.workspaceId, owner.workspaceId))
+  await db.delete(ciProjectSettings).where(eq(ciProjectSettings.workspaceId, owner.workspaceId))
+  await db.delete(supportCaseEvents).where(eq(supportCaseEvents.workspaceId, owner.workspaceId))
+  await db.delete(supportCases).where(eq(supportCases.workspaceId, owner.workspaceId))
   await db.delete(projects).where(eq(projects.workspaceId, owner.workspaceId))
   await db.delete(gitConnections).where(eq(gitConnections.workspaceId, owner.workspaceId))
   await app.close()
@@ -184,5 +188,55 @@ describe('/ci', () => {
     expect(wide.statusCode).toBe(400)
     const other = await app.inject(as(outsider, { method: 'GET', url: '/api/v1/ci/summary' }))
     expect(other.json().kpis.executions).toBe(0)
+  })
+
+  it('PR comments are on for a pipeline nobody configured, and can be turned off', async () => {
+    const before = await app.inject(as(owner, { method: 'GET', url: `/api/v1/ci/projects/${projectId}/settings` }))
+    expect(before.statusCode).toBe(200)
+    expect(before.json().prComments).toBe(true)
+    const off = await app.inject(as(owner, { method: 'PUT', url: `/api/v1/ci/projects/${projectId}/settings`, payload: { prComments: false } }))
+    expect(off.json().prComments).toBe(false)
+    const list = await app.inject(as(owner, { method: 'GET', url: '/api/v1/ci/pr-comments' }))
+    expect(list.json().disabledProjects).toEqual([projectId])
+    const other = await app.inject(as(outsider, { method: 'GET', url: `/api/v1/ci/projects/${projectId}/settings` }))
+    expect(other.statusCode).toBe(404)
+  })
+
+  it('refuses to post a PR comment for a build that was not a pull request', async () => {
+    const [run] = await db.select().from(pipelineRuns).where(and(eq(pipelineRuns.projectId, projectId), eq(pipelineRuns.number, 3))).limit(1)
+    const res = await app.inject(as(owner, { method: 'POST', url: `/api/v1/ci/runs/${run!.id}/pr-comment` }))
+    expect(res.statusCode).toBe(400)
+    expect(res.json().error.code).toBe('not_a_pull_request')
+  })
+
+  it('opens ONE case for a flaky job, and the jobs table points at it', async () => {
+    const first = await app.inject(as(owner, { method: 'POST', url: `/api/v1/ci/jobs/${projectId}/unit/case`, payload: {} }))
+    expect(first.statusCode).toBe(201)
+    const body = first.json()
+    expect(body.created).toBe(true)
+    const [row] = await db.select().from(supportCases).where(eq(supportCases.id, body.case.id)).limit(1)
+    expect(row!.title).toBe('CI: Unit tests is flaky (web)')
+    expect(row!.type).toBe('bug')
+    const again = await app.inject(as(owner, { method: 'POST', url: `/api/v1/ci/jobs/${projectId}/unit/case`, payload: {} }))
+    expect(again.statusCode).toBe(200)
+    expect(again.json().case.id).toBe(body.case.id)
+    const jobs = await app.inject(as(owner, { method: 'GET', url: '/api/v1/ci/jobs' }))
+    expect(jobs.json().items[0].openCase.id).toBe(body.case.id)
+  })
+
+  it('evaluates a ci alert rule over the same runs', async () => {
+    const res = await app.inject(
+      as(owner, {
+        method: 'POST',
+        url: '/api/v1/alert-rules/preview',
+        payload: {
+          name: 'CI failures',
+          severity: 'warning',
+          condition: { query: { kind: 'ci', check: 'failures', projectId, window: '24h' }, operator: '>', threshold: 0, evaluateEvery: '5m' },
+        },
+      }),
+    )
+    expect(res.statusCode).toBe(200)
+    expect(res.json().value).toBe(2)
   })
 })

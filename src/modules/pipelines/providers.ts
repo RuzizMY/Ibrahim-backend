@@ -92,6 +92,12 @@ export interface ExistingWebhook {
   lastDelivery: { ok: boolean; code: number | null; message: string | null } | null
 }
 
+export interface PullRequestComment {
+  id: string
+  /** the provider's own link to the comment, '' where the response omits it */
+  url: string
+}
+
 export interface GitProviderDriver {
   /** validate the token; returns the account login it belongs to */
   whoami(): Promise<{ login: string; scopes: string[] }>
@@ -114,6 +120,14 @@ export interface GitProviderDriver {
   listDir?(repo: string, ref: string, path: string): Promise<DirEntry[] | null>
   /** repo tarball (gzip) at ref — the runner untars it into the job container */
   downloadArchive(repo: string, ref: string): Promise<Readable>
+  /**
+   * docs/CI.md — write the CI summary on a pull request: edit `commentId` when
+   * given, else create one. An edit of a comment that no longer exists (deleted
+   * by a person) creates a fresh one instead. Needs a token that can WRITE:
+   * GitHub `repo` / `pull_requests:write`, GitLab `api`, Bitbucket `pullrequest:write`.
+   * Optional so a test fake need not implement it; every shipped driver does.
+   */
+  upsertPullRequestComment?(repo: string, pr: number, body: string, commentId: string | null): Promise<PullRequestComment>
   createWebhook(repo: string, url: string, secret: string): Promise<WebhookInfo>
   /** the hook on `repo` delivering to exactly `url`, or null when there is none */
   findWebhook(repo: string, url: string): Promise<ExistingWebhook | null>
@@ -281,6 +295,16 @@ function github(token: string, baseUrl?: string | null): GitProviderDriver {
     downloadArchive(repo, ref) {
       return requestStream('github', `${base}/repos/${repo}/tarball/${encodeURIComponent(ref)}`, headers)
     },
+    async upsertPullRequestComment(repo, pr, body, commentId) {
+      const send = (url: string, method: 'POST' | 'PATCH') =>
+        gitFetch(url, { method, headers: { ...headers, 'content-type': 'application/json' }, body: JSON.stringify({ body }) })
+      let res = commentId ? await send(`${base}/repos/${repo}/issues/comments/${encodeURIComponent(commentId)}`, 'PATCH') : null
+      if (!res || res.status === 404) res = await send(`${base}/repos/${repo}/issues/${pr}/comments`, 'POST')
+      const text = await res.text()
+      if (!res.ok) throw providerError('github', res, text)
+      const c = JSON.parse(text) as { id: number; html_url?: string }
+      return { id: String(c.id), url: c.html_url ?? '' }
+    },
     async createWebhook(repo, url, secret) {
       const res = await gitFetch(`${base}/repos/${repo}/hooks`, {
         method: 'POST',
@@ -436,6 +460,17 @@ function gitlab(token: string, baseUrl?: string | null): GitProviderDriver {
         `${base}/projects/${pid(repo)}/repository/archive.tar.gz?sha=${encodeURIComponent(ref)}`,
         headers,
       )
+    },
+    async upsertPullRequestComment(repo, pr, body, commentId) {
+      const notes = `${base}/projects/${pid(repo)}/merge_requests/${pr}/notes`
+      const send = (url: string, method: 'POST' | 'PUT') =>
+        gitFetch(url, { method, headers: { ...headers, 'content-type': 'application/json' }, body: JSON.stringify({ body }) })
+      let res = commentId ? await send(`${notes}/${encodeURIComponent(commentId)}`, 'PUT') : null
+      if (!res || res.status === 404) res = await send(notes, 'POST')
+      const text = await res.text()
+      if (!res.ok) throw providerError('gitlab', res, text)
+      const c = JSON.parse(text) as { id: number }
+      return { id: String(c.id), url: '' }
     },
     async createWebhook(repo, url, secret) {
       const res = await gitFetch(`${base}/projects/${pid(repo)}/hooks`, {
@@ -604,6 +639,21 @@ function bitbucket(token: string, baseUrl?: string | null, username?: string | n
       // bitbucket serves archives from the web host, not the API host
       const web = base.replace('api.bitbucket.org/2.0', 'bitbucket.org')
       return requestStream('bitbucket', `${web}/${repo}/get/${encodeURIComponent(ref)}.tar.gz`, headers)
+    },
+    async upsertPullRequestComment(repo, pr, body, commentId) {
+      const comments = `${base}/repositories/${repo}/pullrequests/${pr}/comments`
+      const send = (url: string, method: 'POST' | 'PUT') =>
+        gitFetch(url, {
+          method,
+          headers: { ...headers, 'content-type': 'application/json' },
+          body: JSON.stringify({ content: { raw: body } }),
+        })
+      let res = commentId ? await send(`${comments}/${encodeURIComponent(commentId)}`, 'PUT') : null
+      if (!res || res.status === 404) res = await send(comments, 'POST')
+      const text = await res.text()
+      if (!res.ok) throw providerError('bitbucket', res, text)
+      const c = JSON.parse(text) as { id: number; links?: { html?: { href?: string } } }
+      return { id: String(c.id), url: c.links?.html?.href ?? '' }
     },
     async createWebhook(repo, url, secret) {
       const res = await gitFetch(`${base}/repositories/${repo}/hooks`, {

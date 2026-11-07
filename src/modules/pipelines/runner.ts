@@ -15,6 +15,7 @@ import { pipelineRuns } from '../../db/schema/pipelines.js'
 import { emitForProject, type AppEventPhase } from '../applications/timeline.js'
 import { esClient } from '../../events/index.js'
 import { maybeAutoRetry } from '../ci-insights/autoretry.js'
+import { autoRetriedFrom, publishPrSummary } from '../ci-insights/pr-comments.js'
 import type { QueuePayloads } from '../../queue/types.js'
 import { createRedis } from '../../redis.js'
 import { baselineSummary, gateVerdict, resolveTest, runAndWait, runDigest } from '../loadtests/automation.js'
@@ -488,6 +489,13 @@ async function executeRun(data: QueuePayloads['pipeline-jobs']): Promise<void> {
         error,
       }).catch(() => {})
     }
+    // docs/CI.md — the build summary on its pull request. After the run is
+    // recorded, never instead of it: a refusal is stored, not raised.
+    await postPrSummary()
+  }
+  const postPrSummary = async () => {
+    const res = await publishPrSummary(r, project, run.id)
+    if (res.outcome === 'failed') log.warn({ runId: run.id, reason: res.reason }, 'pr summary not posted')
   }
 
   try {
@@ -620,6 +628,8 @@ async function executeRun(data: QueuePayloads['pipeline-jobs']): Promise<void> {
       await finish('error', `job${failed.length > 1 ? 's' : ''} failed: ${failed.map((j) => j.id).join(', ')}`)
       // docs/CI.md §5 — after the failure is recorded, never instead of it
       await maybeAutoRetry(project, run, commit, def, jobStates, (line) => log.info({ runId: run.id }, line))
+      // re-post so the comment says which build retried it, when one did
+      if (commit?.pr && (await autoRetriedFrom(run.id))) await postPrSummary()
       return
     }
     // PLAN_11 §21: every successful build produces an immutable release, whether

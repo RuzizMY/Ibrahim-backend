@@ -5,6 +5,7 @@ import { db } from '../../db/index.js'
 import { deployTargets } from '../../db/schema/deployments.js'
 import { k8sBlueprintClusters, k8sClusterHealth, k8sClusters } from '../../db/schema/k8s.js'
 import { errors } from '../../lib/errors.js'
+import { poolSamples, recordCapacity, type PoolSample } from './capacity.js'
 import { vault } from '../../lib/vault.js'
 import { resolveAwsCreds } from '../cloud-accounts/aws-deep.js'
 import { loadAccount, loadAccountSecrets } from '../cloud-accounts/service.js'
@@ -555,6 +556,7 @@ export async function probeClusterHealth(cluster: ClusterRow): Promise<ClusterHe
   let podFailed = 0
   const nodeVersions: string[] = []
   let capacity: Record<string, number> = {}
+  let samples: PoolSample[] = []
 
   try {
     const apis = await apisFor(cluster)
@@ -590,6 +592,7 @@ export async function probeClusterHealth(cluster: ClusterRow): Promise<ClusterHe
       memoryAllocatableBytes: memAllocatable,
     }
 
+    samples = poolSamples(nodes.items, pods.items)
     namespaceCount = namespaces.items.length
     podCount = pods.items.length
     for (const pod of pods.items) {
@@ -650,6 +653,8 @@ export async function probeClusterHealth(cluster: ClusterRow): Promise<ClusterHe
     .where(eq(k8sClusters.id, cluster.id))
 
   await trimHealthHistory(cluster.id)
+  // the forecast's history — a failed write must never fail the probe it rode on
+  await recordCapacity(cluster, samples).catch(() => undefined)
   return row
 }
 

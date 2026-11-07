@@ -659,6 +659,20 @@
 			"when": 1790888400000,
 			"tag": "0093_ci_insights",
 			"breakpoints": true
+		},
+		{
+			"idx": 94,
+			"version": "7",
+			"when": 1790974800000,
+			"tag": "0094_ci_pr_comments",
+			"breakpoints": true
+		},
+		{
+			"idx": 95,
+			"version": "7",
+			"when": 1791061200000,
+			"tag": "0095_k8s_insights",
+			"breakpoints": true
 		}
 	]
 }

@@ -122,6 +122,7 @@ import {
   serializeBlueprint,
   updateBlueprint,
 } from './blueprints.js'
+import { registerK8sInsightRoutes } from './insights-routes.js'
 import { clusterNodePools } from './nodepools.js'
 import { clusterSetup } from './setup.js'
 import { planFix, saveRouting, setupFixSchema, setupRoutingSchema } from './setup-fix.js'
@@ -751,6 +752,8 @@ export async function k8sRoutes(app: FastifyInstance): Promise<void> {
    * take a rolling upgrade right now. Read-only, live, nothing stored — and no
    * cloud account is asked anything.
    */
+  registerK8sInsightRoutes(app, { read, write, admin }, clusterOf)
+
   app.get('/k8s/clusters/:id/node-pools', { preHandler: read }, async (req) => clusterNodePools(await clusterOf(req)))
 
   /** `kubectl rollout status` — read-only, so viewer, and deliberately not logged. */

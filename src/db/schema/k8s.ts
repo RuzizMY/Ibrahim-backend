@@ -1,4 +1,5 @@
-import { index, integer, jsonb, pgSchema, real, text, timestamp, uniqueIndex, uuid } from 'drizzle-orm/pg-core'
+import { sql } from 'drizzle-orm'
+import { date, doublePrecision, index, integer, jsonb, pgSchema, primaryKey, real, text, timestamp, uniqueIndex, uuid } from 'drizzle-orm/pg-core'
 // bare-package import only: drizzle-kit loads schema files via CJS require and
 // cannot resolve relative ".js" ESM specifiers — do not import app code here
 import { v7 as newId } from 'uuid'
@@ -281,3 +282,89 @@ export const k8sBlueprintClusters = dbSchema.table(
     index('k8s_blueprint_clusters_cluster_idx').on(t.clusterId),
   ],
 )
+
+// ---- docs/KUBE.md data enhancements (migration 0095) --------------------------------------
+
+/**
+ * Who owns a workload, and who to escalate to. A row names one workload
+ * (`kind` + `name`) or, with both null, a whole namespace — the default for
+ * everything in it. `clusterId` null applies the rule to that namespace on
+ * every cluster. The most specific row wins; a workload with no row falls back
+ * to its own `team`/`owner` labels, and says that is where the answer came from.
+ */
+export const k8sWorkloadOwners = dbSchema.table(
+  'k8s_workload_owners',
+  {
+    id: id(),
+    workspaceId: uuid('workspace_id').notNull(),
+    clusterId: uuid('cluster_id'),
+    namespace: text('namespace').notNull(),
+    kind: text('kind'),
+    name: text('name'),
+    team: text('team').notNull().default(''),
+    /** a workspace member — validated at write time, never trusted from the body */
+    ownerUserId: uuid('owner_user_id'),
+    /** free text: an email, a Slack channel, a phone number */
+    contact: text('contact').notNull().default(''),
+    /** ordered steps `{ afterMinutes, channel, contact }` — who to try next, and when */
+    escalation: jsonb('escalation').notNull().default([]),
+    runbookUrl: text('runbook_url'),
+    notes: text('notes').notNull().default(''),
+    createdBy: uuid('created_by'),
+    updatedBy: uuid('updated_by'),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (t) => [
+    uniqueIndex('k8s_workload_owners_scope_idx').on(
+      t.workspaceId,
+      sql`COALESCE(${t.clusterId}, '00000000-0000-0000-0000-000000000000'::uuid)`,
+      t.namespace,
+      sql`COALESCE(${t.kind}, '')`,
+      sql`COALESCE(${t.name}, '')`,
+    ),
+  ],
+)
+
+/**
+ * One row per cluster · machine pool · UTC day, upserted by every health probe
+ * with the day's PEAK requests (what the scheduler had to fit) and the latest
+ * allocatable. The capacity forecast reads these; `k8s_cluster_health` keeps
+ * only 72 hours, which is too short to see a trend in.
+ */
+export const k8sCapacityDaily = dbSchema.table(
+  'k8s_capacity_daily',
+  {
+    workspaceId: uuid('workspace_id').notNull(),
+    clusterId: uuid('cluster_id').notNull(),
+    day: date('day', { mode: 'string' }).notNull(),
+    pool: text('pool').notNull(),
+    nodes: integer('nodes').notNull().default(0),
+    cpuAllocatable: doublePrecision('cpu_allocatable').notNull().default(0),
+    memoryAllocatable: doublePrecision('memory_allocatable').notNull().default(0),
+    cpuRequestedPeak: doublePrecision('cpu_requested_peak').notNull().default(0),
+    memoryRequestedPeak: doublePrecision('memory_requested_peak').notNull().default(0),
+    podsPendingPeak: integer('pods_pending_peak').notNull().default(0),
+    samples: integer('samples').notNull().default(0),
+    updatedAt: updatedAt(),
+  },
+  (t) => [
+    primaryKey({ name: 'k8s_capacity_daily_pk', columns: [t.clusterId, t.day, t.pool] }),
+    index('k8s_capacity_daily_ws_idx').on(t.workspaceId, t.day),
+  ],
+)
+
+/**
+ * An operator's own price for a cluster's capacity. When set it prices EVERY
+ * node of the cluster (one currency, one basis); when absent the public
+ * catalogue prices what it can and the rest is reported unpriced, never zero.
+ */
+export const k8sCostRates = dbSchema.table('k8s_cost_rates', {
+  clusterId: uuid('cluster_id').primaryKey(),
+  workspaceId: uuid('workspace_id').notNull(),
+  costPerCoreHour: doublePrecision('cost_per_core_hour').notNull(),
+  costPerGibHour: doublePrecision('cost_per_gib_hour').notNull(),
+  currency: text('currency').notNull().default('USD'),
+  updatedBy: uuid('updated_by'),
+  updatedAt: updatedAt(),
+})
