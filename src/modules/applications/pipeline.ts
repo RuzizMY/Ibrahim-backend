@@ -69,6 +69,8 @@ export interface PipelineStepView {
   attempts: number | null
   /** PLAN_11 R1 §43 — the last run's failure here was tolerated by `continueOnError` */
   tolerated: boolean
+  /** docs/CI_GAPS.md B1 — a `test-split` step's impact order on the last run (changedFiles null = not known) */
+  impact: { changedFiles: number | null; impacted: number; files: number } | null
 }
 
 export interface PipelineJobView {
@@ -121,6 +123,7 @@ interface RunStep {
   checks?: { total: number; passed: number; failed: number }
   attempts?: number
   tolerated?: boolean
+  impact?: { changedFiles: number | null; impacted: number; files: number }
   scan?: { kind: string; critical: number; high: number; medium: number; low: number; unknown: number }
 }
 
@@ -207,6 +210,7 @@ function overlayRun(definition: GeneratedPipeline, runJobs: RunJob[]): PipelineJ
           scan: ran?.scan ?? null,
           attempts: ran?.attempts ?? null,
           tolerated: ran?.tolerated ?? false,
+          impact: ran?.impact ? { changedFiles: ran.impact.changedFiles, impacted: ran.impact.impacted, files: ran.impact.files } : null,
         }
       }),
     }

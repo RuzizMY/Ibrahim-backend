@@ -181,6 +181,22 @@ describe('/ci', () => {
     expect(res.json().lines[0].text).toMatch(/^Build failed after 3m 0s/)
   })
 
+  it('judges a build as one ship verdict, and names what it could not check', async () => {
+    const runOf = async (n: number) =>
+      (await db.select().from(pipelineRuns).where(and(eq(pipelineRuns.projectId, projectId), eq(pipelineRuns.number, n))).limit(1))[0]!
+    const failed = await app.inject(as(owner, { method: 'GET', url: `/api/v1/ci/runs/${(await runOf(3)).id}/verdict` }))
+    expect(failed.statusCode).toBe(200)
+    expect(failed.json()).toMatchObject({ verdict: 'hold', runNumber: 3 })
+    const green = await app.inject(as(owner, { method: 'GET', url: `/api/v1/ci/runs/${(await runOf(5)).id}/verdict` }))
+    const body = green.json()
+    expect(body.verdict).toBe('ship')
+    expect(body.headline).toContain('Not checked')
+    expect(body.checks.map((c: { id: string }) => c.id)).toEqual(['build', 'tests', 'scan', 'load_test', 'incidents', 'error_budget'])
+    expect(body.unchecked).toContain('Load test')
+    const other = await app.inject(as(outsider, { method: 'GET', url: `/api/v1/ci/runs/${(await runOf(5)).id}/verdict` }))
+    expect(other.statusCode).toBe(404)
+  })
+
   it('a window is bounded and another workspace sees nothing', async () => {
     const wide = await app.inject(
       as(owner, { method: 'GET', url: `/api/v1/ci/summary?from=${encodeURIComponent(minutesAgo(200 * 24 * 60))}` }),
@@ -238,5 +254,52 @@ describe('/ci', () => {
     )
     expect(res.statusCode).toBe(200)
     expect(res.json().value).toBe(2)
+  })
+})
+
+describe('docs/CI_GAPS.md B4 · B5 over real runs', () => {
+  it('prices a build only with a rate, and says nothing about a runtime it cannot see', async () => {
+    const [run] = await db.select().from(pipelineRuns).where(and(eq(pipelineRuns.projectId, projectId), eq(pipelineRuns.number, 5))).limit(1)
+    const res = await app.inject(as(owner, { method: 'GET', url: `/api/v1/ci/runs/${run!.id}/cost` }))
+    expect(res.statusCode).toBe(200)
+    const body = res.json()
+    expect(body.build.minutes).toBe(2)
+    // no application behind this project: no runtime, and no PR compare to read
+    expect(body.runtime).toBeNull()
+    expect(body.change).toBeNull()
+    expect(body.lines[0].text).toMatch(/^Build: 2 runner min/)
+    const foreign = await app.inject(as(outsider, { method: 'GET', url: `/api/v1/ci/runs/${run!.id}/cost` }))
+    expect(foreign.statusCode).toBe(404)
+  })
+
+  it('suggests retrying the flaky step, refuses a stale hash, and applies once', async () => {
+    const list = await app.inject(as(owner, { method: 'GET', url: `/api/v1/ci/projects/${projectId}/suggestions` }))
+    expect(list.statusCode).toBe(200)
+    const report = list.json()
+    expect(report.applicable).toBe(true)
+    const retry = report.items.find((s: { id: string }) => s.id === 'retry_flaky_step:unit:0')
+    expect(retry.patch).toMatchObject({ op: 'step_retry', attempts: 2 })
+    expect(retry.diff.some((l: { op: string; text: string }) => l.op === '+' && l.text.includes('attempts: 2'))).toBe(true)
+
+    const stale = await app.inject(
+      as(owner, { method: 'POST', url: `/api/v1/ci/projects/${projectId}/suggestions/apply`, payload: { suggestionId: retry.id, hash: 'nope' } }),
+    )
+    expect(stale.statusCode).toBe(409)
+    expect(stale.json().error.code).toBe('pipeline_changed')
+
+    const applied = await app.inject(
+      as(owner, { method: 'POST', url: `/api/v1/ci/projects/${projectId}/suggestions/apply`, payload: { suggestionId: retry.id, hash: report.hash } }),
+    )
+    expect(applied.statusCode).toBe(200)
+    const [project] = await db.select().from(projects).where(eq(projects.id, projectId)).limit(1)
+    const def = (project!.pipelineSource as { definition: { jobs: Array<{ steps: Array<{ retry?: { attempts: number } }> }> } }).definition
+    expect(def.jobs[0]!.steps[0]!.retry?.attempts).toBe(2)
+
+    // the step now retries, so the suggestion is gone — and replaying it is refused
+    const again = await app.inject(
+      as(owner, { method: 'POST', url: `/api/v1/ci/projects/${projectId}/suggestions/apply`, payload: { suggestionId: retry.id, hash: applied.json().hash } }),
+    )
+    expect(again.statusCode).toBe(409)
+    expect(again.json().error.code).toBe('suggestion_stale')
   })
 })

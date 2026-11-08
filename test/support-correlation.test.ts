@@ -508,3 +508,28 @@ describe('AI case context', () => {
     expect(context).toContain('v1.8.21')
   })
 })
+
+describe('what shipped (docs/CI_GAPS.md B3)', () => {
+  it('reads the linked deployment back to its build, and names a deploy with no build as such', async () => {
+    const near = await seedDeployment(12)
+    const caseId = await createCase({ title: 'what shipped', serviceId: near.serviceId })
+    await app.inject(
+      asOwner({ method: 'POST', url: `/api/v1/support/cases/${caseId}/link-deployment`, payload: { deploymentId: near.deploymentId } }),
+    )
+    const res = await app.inject(asOwner({ method: 'GET', url: `/api/v1/support/cases/${caseId}/what-shipped` }))
+    expect(res.statusCode, res.body).toBe(200)
+    const body = res.json()
+    expect(body.releases).toHaveLength(1)
+    const r = body.releases[0]
+    expect(r).toMatchObject({ deploymentId: near.deploymentId, linked: true, version: 'v1.8.21', build: null, findings: [] })
+    // a manual version has no release behind it — said, not hidden
+    expect(r.diffNote).toMatch(/no release behind it/)
+  })
+
+  it('says when a case names nothing that deploys', async () => {
+    const caseId = await createCase({ title: 'nothing deploys' })
+    const res = await app.inject(asOwner({ method: 'GET', url: `/api/v1/support/cases/${caseId}/what-shipped` }))
+    expect(res.statusCode).toBe(200)
+    expect(res.json()).toMatchObject({ releases: [], note: expect.stringMatching(/no deployment is linked/) })
+  })
+})

@@ -175,6 +175,13 @@ export interface CommitRef {
    * "Debug this job" refuses unless it is explicitly false.
    */
   fork?: boolean
+  /**
+   * docs/CI_GAPS.md B1/B3 — the COMPLETE changed-file list, recorded by the
+   * runner the first time it reads one (path filter, `changed()`, `test-split`).
+   * Absent when the list was never read or was truncated — absent means "not
+   * known", never "nothing changed".
+   */
+  changedFiles?: string[]
 }
 
 /**

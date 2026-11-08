@@ -455,3 +455,50 @@ export const appRelations = dbSchema.table(
       .where(sql`${t.derivedKey} IS NOT NULL`),
   ],
 )
+
+/**
+ * docs/CI_GAPS.md B6 — one preview environment per open pull request.
+ *
+ * Not an `app_environments` row: those name a SLOT in the shipped
+ * dev/staging/production enum that `deployments` and `env_vars` key on, and a
+ * preview is none of them — it lives for as long as a pull request does. Not a
+ * `deployments` row either, for the same reason. This table records what we
+ * created on the target (`workload`), so tearing it down acts on exactly that
+ * and nothing we only think is ours.
+ */
+export const appPreviews = dbSchema.table(
+  'app_previews',
+  {
+    id: id(),
+    workspaceId: uuid('workspace_id').notNull(),
+    appId: uuid('app_id').notNull(),
+    projectId: uuid('project_id').notNull(),
+    prNumber: integer('pr_number').notNull(),
+    prUrl: text('pr_url'),
+    branch: text('branch'),
+    sha: text('sha'),
+    /** the green PR build that produced what is (or will be) running */
+    runId: uuid('run_id'),
+    runNumber: integer('run_number'),
+    releaseId: uuid('release_id'),
+    targetId: uuid('target_id'),
+    targetType: text('target_type'),
+    /** deploying · live · failed · removing · removed · refused */
+    status: text('status').notNull().default('deploying'),
+    url: text('url'),
+    /** what we created: { namespace, name, host } on kubernetes, { deploymentId } on vercel */
+    workload: jsonb('workload').notNull().default({}),
+    error: text('error'),
+    expiresAt: timestamp('expires_at', { withTimezone: true, mode: 'string' }),
+    removedAt: timestamp('removed_at', { withTimezone: true, mode: 'string' }),
+    /** closed · merged · expired · by hand — why it was removed */
+    removedReason: text('removed_reason'),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (t) => [
+    uniqueIndex('app_previews_app_pr_idx').on(t.appId, t.prNumber),
+    index('app_previews_project_pr_idx').on(t.projectId, t.prNumber),
+    index('app_previews_status_expires_idx').on(t.status, t.expiresAt),
+  ],
+)

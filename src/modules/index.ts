@@ -1,3 +1,4 @@
+import { oidcRoutes } from './pipelines/oidc.js'
 import type { FastifyInstance } from 'fastify'
 import { alertRoutes } from './alerts/routes.js'
 import { analyticsRoutes } from './analytics/routes.js'
@@ -7,6 +8,7 @@ import { apiEnvironmentRoutes } from './api-builder/environments.js'
 import { mockServerRoutes } from './api-builder/mock-servers.js'
 import { applicationRoutes } from './applications/routes.js'
 import { appStoryRoutes } from './applications/story-routes.js'
+import { previewRoutes } from './applications/preview-routes.js'
 import { appsRoutes } from './apps/routes.js'
 import { assistantRoutes } from './assistant/routes.js'
 import { mcpRoutes } from './mcp/routes.js'
@@ -97,6 +99,7 @@ export const apiModules: RoutePlugin[] = [
   apiCatalogRoutes,
   k8sRoutes,
   applicationRoutes,
+  previewRoutes,
   // docs/APPS.md — overview, unified timeline and the identity contract
   appStoryRoutes,
   telemetryRoutes,
@@ -127,4 +130,6 @@ export const rootModules: RoutePlugin[] = [
   embedDashboardRoutes,
   // PLAN_11 R6 §30 — per-release static assets, served to browsers at the root
   staticAssetRoutes,
+  // docs/CI_GAPS.md G11 — the OIDC issuer clouds fetch keys from (no session)
+  oidcRoutes,
 ]

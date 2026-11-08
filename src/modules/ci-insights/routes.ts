@@ -24,6 +24,11 @@ import {
   type RunLike,
 } from './analysis.js'
 import { forbiddenSteps, NEVER_AUTO_RETRY } from './autoretry.js'
+import { buildShipVerdict } from './ship-verdict.js'
+import { buildCost } from './build-cost.js'
+import { applySuggestion, pipelineSuggestions } from './suggestions.js'
+import { applications } from '../../db/schema/applications.js'
+import { hasScope } from '../../plugins/auth.js'
 import { buildRunSummary, getSettings, loadRuns, loadTestRuns, MAX_WINDOW_DAYS, projectNames, type Scope } from './service.js'
 
 /**
@@ -208,6 +213,58 @@ export async function ciInsightsRoutes(app: FastifyInstance): Promise<void> {
   app.get('/ci/runs/:runId/summary', { preHandler: read }, async (req) => {
     const { runId } = req.params as { runId: string }
     return buildRunSummary(await loadRun(req.workspaceId!, runId))
+  })
+
+  /** docs/CI_GAPS.md B2 — one build as "safe to ship?", read from the rows each check belongs to */
+  app.get('/ci/runs/:runId/verdict', { preHandler: read }, async (req) => {
+    const { runId } = req.params as { runId: string }
+    return buildShipVerdict(await loadRun(req.workspaceId!, runId), {
+      support: hasScope(req, 'read:support'),
+      observe: hasScope(req, 'read:observe'),
+    })
+  })
+
+  /** docs/CI_GAPS.md B4 — build minutes beside the running cost, and what this change adds to it */
+  app.get('/ci/runs/:runId/cost', { preHandler: read }, async (req) => {
+    const { runId } = req.params as { runId: string }
+    return buildCost(await loadRun(req.workspaceId!, runId))
+  })
+
+  // ---- docs/CI_GAPS.md B5 — the pipeline proposing its own fixes -----------------------
+
+  app.get('/ci/projects/:projectId/suggestions', { preHandler: read }, async (req) => {
+    const { projectId } = req.params as { projectId: string }
+    return pipelineSuggestions(await loadProject(req.workspaceId!, projectId))
+  })
+
+  const applySchema = z.object({ suggestionId: z.string().min(1).max(200), hash: z.string().min(1).max(64) }).strict()
+
+  /**
+   * Apply one suggestion. Recomputed from the runs at this moment, pinned to the
+   * definition version it was shown against (409 `pipeline_changed`), and stored
+   * only if `enforceChangeInvariants` accepts the patched definition.
+   */
+  app.post('/ci/projects/:projectId/suggestions/apply', { preHandler: write }, async (req) => {
+    const { projectId } = req.params as { projectId: string }
+    const body = applySchema.parse(req.body ?? {})
+    const project = await loadProject(req.workspaceId!, projectId)
+    const [owner] = await db
+      .select({ archivedAt: applications.archivedAt })
+      .from(applications)
+      .where(and(eq(applications.projectId, projectId), eq(applications.workspaceId, req.workspaceId!)))
+      .limit(1)
+    if (owner?.archivedAt) throw errors.conflict('application_archived', 'Un-archive the application before changing it')
+    const result = await applySuggestion(project, body.suggestionId, body.hash)
+    await writeAudit({
+      workspaceId: req.workspaceId!,
+      actorId: req.auth?.userId ?? null,
+      action: 'ci.suggestion_apply',
+      resourceType: 'project',
+      resourceId: projectId,
+      metadata: { suggestionId: body.suggestionId, kind: result.suggestion.kind, patch: result.suggestion.patch },
+      ip: req.ip,
+    })
+    return { applied: true, hash: result.hash, suggestion: result.suggestion }
   })
 
   // ---- a CI issue as a support case (→ tracker) -------------------------------------

@@ -23,6 +23,21 @@ import { gatePolicySchema, startGate, waitForGate, type GateResult } from '../pe
 import { resolveSecurityTarget } from '../pentest/service.js'
 import { notifyUser, publishRealtimeEvent } from '../../realtime/hub.js'
 import { vault } from '../../lib/vault.js'
+import { writeAudit } from '../../lib/audit.js'
+import * as tarStream from 'tar-stream'
+import { mintOidcToken, oidcIssuer, oidcRefusal } from './oidc.js'
+import { deleteObject, putObject, putStream, s3Configured, signedGetUrl } from '../../lib/storage.js'
+import { awaitCommandResult, issueCommand } from '../infra/command-service.js'
+import {
+  buildPlacedProgram,
+  envFile,
+  MAX_PROGRAM_BYTES,
+  parsePlacedOutput,
+  placementApproval,
+  placementHash,
+  resolvePlacementNode,
+  type PlacedStep,
+} from './placement.js'
 import { recordArtifact, uploadArtifact } from './artifacts.js'
 import {
   daemonHasBuildKit,
@@ -36,6 +51,7 @@ import {
   stripTarPrefix,
 } from './dockerhost.js'
 import { changedFiles, compareBaseFor, pathFilterFor, pathFilterVerdict } from './path-filters.js'
+import { describeReason, IMPACTED_FILES_PATH, loadImpactHistory, planImpact, productionFiles, recordChangedFiles } from './test-impact.js'
 import {
   attachScript,
   persistScript,
@@ -141,6 +157,26 @@ export function registerDeployHandler(handler: DeployHandler): void {
   deployHandler = handler
 }
 
+// ---- preview hook (docs/CI_GAPS.md B6) -------------------------------------------
+
+/**
+ * A green pull-request build asks for its preview here. Applications owns
+ * previews and registers the handler; the runner only says "this PR build
+ * passed". Awaited before the PR comment is posted, so the comment can already
+ * say a preview is on its way — the deploy itself is queued, never run inline.
+ */
+export type PreviewHandler = (req: { projectId: string; workspaceId: string; runId: string }) => Promise<void>
+let previewHandler: PreviewHandler | null = null
+export function registerPreviewHandler(handler: PreviewHandler): void {
+  previewHandler = handler
+}
+/** Applications answers whether a project's pull-request builds deploy to a preview instead. */
+export type PreviewsEnabled = (projectId: string) => Promise<boolean>
+let previewsEnabled: PreviewsEnabled = async () => false
+export function registerPreviewsEnabled(fn: PreviewsEnabled): void {
+  previewsEnabled = fn
+}
+
 /** §13.4 seam: plan 10 injects secret-group values into pipeline run env. */
 export type ExtraSecretsProvider = (workspaceId: string, projectId: string) => Promise<Record<string, string>>
 let extraSecretsProvider: ExtraSecretsProvider | null = null
@@ -205,14 +241,22 @@ export function makeMasker(secretValues: string[]): (line: string) => string {
 
 class RunLog {
   readonly lines: PipelineLogLine[] = []
+  /** G11 — values minted mid-run (an OIDC token) are masked from then on, like a secret */
+  private extra: (line: string) => string = (line) => line
+  private readonly minted: string[] = []
   constructor(
     private readonly r: Redis,
     private readonly runId: string,
     private readonly mask: (line: string) => string,
   ) {}
 
+  addSecret(value: string): void {
+    this.minted.push(value)
+    this.extra = makeMasker(this.minted)
+  }
+
   write(jobId: string, stepId: string, stream: PipelineLogLine['stream'], raw: string): void {
-    const entry: PipelineLogLine = { jobId, stepId, stream, line: this.mask(raw), t: new Date().toISOString() }
+    const entry: PipelineLogLine = { jobId, stepId, stream, line: this.extra(this.mask(raw)), t: new Date().toISOString() }
     if (this.lines.length < config.PIPELINE_LOG_MAX_LINES) this.lines.push(entry)
     // fire-and-forget: log streaming must never fail the run
     void publishRealtimeEvent(this.r, `pipeline-run:${this.runId}`, entry, 'log').catch(() => {})
@@ -285,6 +329,8 @@ type StepState = {
   securityGate?: { gateId: string; runId: string | null; status: string; blocking: number; considered: number }
   /** docs/CI_GAPS.md G6 — set by `test-split`: this node's share and what it should take (null = no timings yet) */
   split?: { node: number; total: number; files: number; expectedMs: number | null }
+  /** docs/CI_GAPS.md B1 — set by `test-split`: how many of its files the change touches (changedFiles null = not known) */
+  impact?: { changedFiles: number | null; impacted: number; files: number; top: Array<{ path: string; reasons: string[] }> }
   /** PLAN_11 R2 §12 — set by `scan` */
   scan?: { kind: string; critical: number; high: number; medium: number; low: number; unknown: number }
 }
@@ -565,6 +611,13 @@ async function executeRun(data: QueuePayloads['pipeline-jobs']): Promise<void> {
         error,
       }).catch(() => {})
     }
+    // docs/CI_GAPS.md B6 — a green PR build asks for its preview first, so the
+    // comment below can already say one is deploying. Never fails the run.
+    if (status === 'ready' && commit?.pr && previewHandler) {
+      await previewHandler({ projectId: project.id, workspaceId: project.workspaceId, runId: run.id }).catch((err) =>
+        log.warn({ runId: run.id, err: (err as Error).message }, 'preview not requested'),
+      )
+    }
     // docs/CI.md — the build summary on its pull request. After the run is
     // recorded, never instead of it: a refusal is stored, not raised.
     await postPrSummary()
@@ -623,14 +676,25 @@ async function executeRun(data: QueuePayloads['pipeline-jobs']): Promise<void> {
     const triggerBlock = triggerMismatch(def, run.trigger, commit.branch)
     if (triggerBlock) return await finish('canceled', triggerBlock)
 
+    // One read of the changed-file list per run, shared by the path filter (G4),
+    // `changed()` (G9) and `test-split`'s impact order (B1). A COMPLETE list is
+    // recorded on the run, which is what B1's history and B3 read later.
+    let listingMemo: Promise<{ files: string[] | null; note: string | null }> | null = null
+    const changedListing = (): Promise<{ files: string[] | null; note: string | null }> => {
+      listingMemo ??= (async () => {
+        const base = compareBaseFor(commit!, run.trigger, project.defaultBranch)
+        const listed = base ? await changedFiles(driver, project.repo, commit!, base) : { files: null, note: 'nothing to compare this commit with' }
+        if (listed.files) await recordChangedFiles(run.id, listed.files).catch(() => undefined)
+        return listed
+      })().catch((err: unknown) => ({ files: null, note: `could not list changed files: ${(err as Error).message}` }))
+      return listingMemo
+    }
+
     // docs/CI_GAPS.md G4 — path filters. Skipped only when the changed-file list
     // is known in FULL and nothing in it is relevant; anything less builds.
     const filter = pathFilterFor(def, run.trigger)
     if (filter) {
-      const base = compareBaseFor(commit, run.trigger, project.defaultBranch)
-      const listed = base
-        ? await changedFiles(driver, project.repo, commit, base)
-        : { files: null, note: 'nothing to compare this commit with' }
+      const listed = await changedListing()
       const skip = pathFilterVerdict(filter, listed.files)
       if (skip) return await finish('canceled', `skipped: ${skip}`)
       logger.write(
@@ -645,14 +709,7 @@ async function executeRun(data: QueuePayloads['pipeline-jobs']): Promise<void> {
 
     // G9 — `changed('…')` reads the same compare the path filter uses, once per
     // run and only when a condition asks; an unknown list reads as "changed"
-    let changedMemo: Promise<string[] | null> | null = null
-    const changedList = (): Promise<string[] | null> => {
-      changedMemo ??= (async () => {
-        const base = compareBaseFor(commit!, run.trigger, project.defaultBranch)
-        return base ? (await changedFiles(driver, project.repo, commit!, base)).files : null
-      })().catch(() => null)
-      return changedMemo
-    }
+    const changedList = async (): Promise<string[] | null> => (await changedListing()).files
 
     for (const jobDef of def.jobs) {
       jobStates.push({
@@ -666,6 +723,7 @@ async function executeRun(data: QueuePayloads['pipeline-jobs']): Promise<void> {
     const stateOf = (id: string): JobState => jobStates.find((j) => j.id === id)!
 
     const ctx: JobContext = {
+      stored,
       project,
       run,
       commit,
@@ -689,6 +747,7 @@ async function executeRun(data: QueuePayloads['pipeline-jobs']): Promise<void> {
       target: deployTargetFor(def, run.environment, (project.branchRules as BranchRule[] | null) ?? [], commit.branch),
       deployedEnvironments: new Set(),
       changedList,
+      changedListing,
     }
     if (ctx.target) logger.write('', '', 'system', `deploy target: ${ctx.target.environment} (chosen for this run)`)
 
@@ -704,7 +763,8 @@ async function executeRun(data: QueuePayloads['pipeline-jobs']): Promise<void> {
       logger.status({ runId: run.id, jobId: jobDef.id, status: 'running' })
       running.set(
         jobDef.id,
-        runJob(ctx, jobDef, state)
+        // G10 — a placed job runs on a Fleet Agent host, as one signed command
+        (jobDef.placement ? runPlacedJob : runJob)(ctx, jobDef, state)
           .catch((err) => {
             state.status = 'error'
             logger.write(jobDef.id, '', 'system', `job crashed: ${(err as Error).message}`)
@@ -777,7 +837,11 @@ async function executeRun(data: QueuePayloads['pipeline-jobs']): Promise<void> {
     // Not when a deploy step already shipped there (one release, not two), and
     // not to a different environment than the run was asked for — "deploy main
     // to staging" must not also ship main to production.
-    if (deployHandler && commit.branch) {
+    // a pull request's head branch matching a rule is not a push to it: the push
+    // of that branch already deployed (or will), and a PR ships to its preview
+    if (deployHandler && commit.branch && run.trigger === 'pr') {
+      logger.write('', '', 'system', 'auto-deploy skipped: a pull-request build does not deploy to a branch environment')
+    } else if (deployHandler && commit.branch) {
       const rules = (project.branchRules as BranchRule[] | null) ?? []
       const rule = rules.find((r) => r.autoDeploy && matchesPattern(r.pattern, commit!.branch!))
       if (
@@ -859,10 +923,14 @@ interface JobContext {
   markShipping: () => void
   /** the whole definition, expanded (G5/G6) — G12 needs to know what the jobs upstream persisted */
   def: RunDef
+  /** the definition before matrix / parallelism expansion — G10 approvals are pinned to the job as written */
+  stored: PipelineDef
   /** G2 — the `:buildcache` tag `docker-build` left for `docker-push` to publish, when this build may write the cache */
   layerCache: { ref: string | null }
   /** G9 — files this push / PR changed, for `changed('…')`; null when unknown */
   changedList: () => Promise<string[] | null>
+  /** B1 — the same read with the reason it is unknown, for `test-split`'s impact order */
+  changedListing: () => Promise<{ files: string[] | null; note: string | null }>
   /** G12 — the run's shared volume, or null when no job persists anything */
   workspace: RunWorkspace | null
   /** PLAN_11 §22 — create-or-return this run's release (a deploy step needs one) */
@@ -1017,9 +1085,18 @@ async function runJob(ctx: JobContext, jobDef: RunJob, state: JobState): Promise
   if (cache.describe) logger.write(jobDef.id, '', 'system', cache.describe)
   const env = [...cache.env, ...Object.entries(ctx.secrets).map(([k, v]) => `${k}=${v}`)]
   env.push(`CI=true`, `IBRAHIM_RUN_ID=${ctx.run.id}`, `IBRAHIM_SHA=${ctx.ref}`, `IBRAHIM_BRANCH=${ctx.branch ?? ''}`)
+  // G11 — a cloud identity, only when the job asked for one
+  const oidc = await jobOidc(ctx, jobDef)
+  if (oidc && 'error' in oidc) {
+    state.status = 'error'
+    state.steps.forEach((step) => (step.status = 'skipped'))
+    logger.write(jobDef.id, '', 'stderr', `oidc: ${oidc.error}`)
+    return
+  }
+  if (oidc) env.push(...oidc.env)
   // G5/G6 — which copy this is; G6 — where `test-split` leaves this node's files
   env.push(...groupEnv(jobDef.group))
-  if (jobDef.steps.some((s) => s.uses === 'test-split')) env.push(`IBRAHIM_TEST_FILES=${TEST_FILES_PATH}`)
+  if (jobDef.steps.some((s) => s.uses === 'test-split')) env.push(`IBRAHIM_TEST_FILES=${TEST_FILES_PATH}`, `IBRAHIM_IMPACTED_TEST_FILES=${IMPACTED_FILES_PATH}`)
 
   const labels = { 'ibrahim.pipeline-run': ctx.run.id, 'ibrahim.job': jobDef.id }
 
@@ -1090,6 +1167,7 @@ async function runJob(ctx: JobContext, jobDef: RunJob, state: JobState): Promise
   }, config.PIPELINE_JOB_TIMEOUT_MS)
 
   try {
+    if (oidc) await container.putArchive(oidcTokenArchive(oidc.token), { path: '/workspace' })
     if (!(await prepareJobContainer(ctx, jobDef, container, cache.prepare))) {
       state.status = 'error'
       state.steps.forEach((step) => (step.status = 'skipped'))
@@ -1184,6 +1262,234 @@ async function runJob(ctx: JobContext, jobDef: RunJob, state: JobState): Promise
     for (const serviceId of services.containers.keys()) ctx.containers.delete(`${jobDef.id}:${serviceId}`)
     await services.stop()
   }
+}
+
+/**
+ * docs/CI_GAPS.md G10 — run a whole job on a Fleet Agent host. See placement.ts
+ * for the model; what this does in order:
+ *
+ *  1. the approval: an admin's, pinned to the job as written — else fail closed
+ *  2. the host: by role tag or name, online and enrolled
+ *  3. the source archive and the env file (secrets, OIDC token) into object
+ *     storage behind URLs that expire with the job, never into the command
+ *  4. one `run-script`, then the step markers in its output back into state
+ */
+async function runPlacedJob(ctx: JobContext, jobDef: RunJob, state: JobState): Promise<void> {
+  const { logger } = ctx
+  const placement = jobDef.placement!
+  const fail = (line: string) => {
+    state.status = 'error'
+    state.steps.forEach((s) => (s.status = s.status === 'queued' ? 'skipped' : s.status))
+    logger.write(jobDef.id, '', 'stderr', line)
+  }
+  const baseId = jobDef.group?.of ?? jobDef.id
+  const written = ctx.stored.jobs.find((j) => j.id === baseId)
+  if (!written) return fail(`placement: job "${baseId}" is not in the stored definition`)
+  const hash = placementHash(written)
+  const approval = await placementApproval(ctx.project.id, baseId)
+  if (!approval || approval.jobHash !== hash) {
+    return fail(
+      approval
+        ? `placement: "${baseId}" changed since an admin approved it to run on a Fleet Agent host — approve it again (Build settings → Jobs on your hosts)`
+        : `placement: "${baseId}" runs on a Fleet Agent host and needs an admin's approval first (Build settings → Jobs on your hosts)`,
+    )
+  }
+  if (!s3Configured()) return fail('placement: object storage is not configured, so the source cannot reach the host (S3_* settings)')
+
+  // a fork's code on somebody's own machine, with this workspace's secrets, is the attack self-hosted runners are known for
+  if (ctx.run.trigger === 'pr' && ctx.commit?.fork !== false) {
+    return fail('placement: a pull request that may come from a fork never runs on a Fleet Agent host')
+  }
+  // copies of one job spread across the matching hosts
+  const spread = ctx.def.jobs.filter((j) => (j.group?.of ?? j.id) === baseId).findIndex((j) => j.id === jobDef.id)
+  const node = await resolvePlacementNode(ctx.project.workspaceId, placement, Math.max(0, spread))
+  if ('error' in node) return fail(`placement: ${node.error}`)
+  const image = placement.container ? resolveImage(jobDef.runsOn) : null
+  state.runner = { host: node.name, label: placement.label ?? placement.node ?? '', image: image ?? 'host', worker: hostname() }
+  logger.write(jobDef.id, '', 'system', `job ${jobDef.id}: on Fleet Agent host ${node.name}${image ? ` in ${image}` : ' (directly on the host)'}`)
+
+  const oidc = await jobOidc(ctx, jobDef)
+  if (oidc && 'error' in oidc) return fail(`oidc: ${oidc.error}`)
+
+  // secrets are the run's, exactly as the platform runner hands them out
+  const env: Record<string, string> = { ...jobEnvFor(ctx, jobDef) }
+  for (const e of oidc?.env ?? []) env[e.slice(0, e.indexOf('='))] = e.slice(e.indexOf('=') + 1)
+
+  const failedEnv = async (failed: boolean, text: string, stepEnv?: Record<string, string>) =>
+    conditionHolds(text, await conditionContext(ctx, jobDef, { ...env, ...(stepEnv ?? {}) }, text, failed))
+  const steps: PlacedStep[] = []
+  for (const [index, raw] of jobDef.steps.entries()) {
+    const step: PipelineStep = { ...raw, with: expandStepTemplates(raw.with, { sha: ctx.ref, branch: ctx.branch }) }
+    const script = builtinScript(step)
+    steps.push({
+      index,
+      name: state.steps[index]!.name,
+      kind: step.uses === 'checkout' ? 'checkout' : 'shell',
+      script: step.timeoutSeconds ? withStepWatchdog(script, step.timeoutSeconds) : script,
+      env: step.env ?? {},
+      runIfOk: step.if ? await failedEnv(false, step.if, step.env) : true,
+      runIfFailed: step.if ? await failedEnv(!step.always, step.if, step.env) : runsAfterFailure(step),
+      tolerate: mayTolerateFailure(step),
+      attempts: step.retry?.attempts ?? 1,
+      backoffSeconds: step.retry?.backoffSeconds ?? 0,
+    })
+  }
+
+  const prefix = `pipeline-placement/${ctx.run.id}/${jobDef.id}`
+  const ttl = Math.ceil(config.PIPELINE_JOB_TIMEOUT_MS / 1000) + 300
+  try {
+    if (steps.some((s) => s.kind === 'checkout')) {
+      await putStream(`${prefix}/source.tar.gz`, await ctx.driver.downloadArchive(ctx.project.repo, ctx.ref), 'application/gzip')
+    }
+    await putObject(`${prefix}/env`, Buffer.from(envFile(env)), 'text/plain')
+    const program = buildPlacedProgram({
+      runId: ctx.run.id,
+      jobId: jobDef.id,
+      image,
+      gpus: placement.gpus,
+      sourceUrl: steps.some((s) => s.kind === 'checkout') ? await signedGetUrl(`${prefix}/source.tar.gz`, { expiresIn: ttl }) : '',
+      envUrl: await signedGetUrl(`${prefix}/env`, { expiresIn: ttl }),
+      envNames: Object.keys(env),
+      steps,
+    })
+    if (Buffer.byteLength(program) > MAX_PROGRAM_BYTES) {
+      return fail(`placement: this job's steps add up to more than ${MAX_PROGRAM_BYTES / 1000} KB of script — move the long ones into a file in the repository`)
+    }
+    if (await ctx.isCanceled()) {
+      state.status = 'canceled'
+      return
+    }
+    state.steps.forEach((s) => (s.status = 'running'))
+    let issued
+    try {
+      // actor is the pipeline, not a person: the kill-switch is meant to stop robots
+      issued = await issueCommand({
+        redis: redis(),
+        workspaceId: ctx.project.workspaceId,
+        nodeId: node.id,
+        action: 'run-script',
+        params: { script: program, shell: 'bash' },
+        actor: { type: 'rule', id: ctx.project.id },
+        approvedBy: approval.approvedBy,
+        timeoutMs: config.PIPELINE_JOB_TIMEOUT_MS,
+      })
+    } catch (err) {
+      return fail(`placement: ${node.name} refused the job — ${(err as Error).message}`)
+    }
+    logger.write(jobDef.id, '', 'system', `dispatched as command ${issued.row.id} — the output arrives when the job finishes`)
+    const result = await awaitCommandResult(issued.row.id, Math.ceil(config.PIPELINE_JOB_TIMEOUT_MS / 1000) + 60)
+    const outcome = parsePlacedOutput(result.stdout ?? '')
+    for (const line of outcome.lines.slice(0, config.PIPELINE_LOG_MAX_LINES)) {
+      logger.write(jobDef.id, line.step >= 0 ? (state.steps[line.step]?.name ?? '') : '', 'stdout', line.text.slice(0, 8192))
+    }
+    for (const line of (result.stderr ?? '').split('\n')) if (line.trim()) logger.write(jobDef.id, '', 'stderr', line.slice(0, 8192))
+    const now = nowIso()
+    let failed = false
+    for (const [index, step] of state.steps.entries()) {
+      const got = outcome.steps.get(index)
+      step.finishedAt = now
+      if (!got) {
+        step.status = 'skipped'
+        continue
+      }
+      step.status = got.status
+      if (got.exitCode !== undefined) step.exitCode = got.exitCode
+      if (got.attempts !== undefined && (steps[index]?.attempts ?? 1) > 1) step.attempts = got.attempts
+      if (got.status === 'error') {
+        if (steps[index]?.tolerate) step.tolerated = true
+        else failed = true
+      }
+    }
+    if (outcome.fatal) {
+      logger.write(jobDef.id, '', 'stderr', `on ${node.name}: ${outcome.fatal}`)
+      failed = true
+    }
+    if (result.status !== 'ok' && outcome.steps.size === 0) {
+      logger.write(jobDef.id, '', 'stderr', `on ${node.name}: command ${result.status}${result.exitCode !== null ? ` (exit ${result.exitCode})` : ''}`)
+      failed = true
+    }
+    state.status = failed ? 'error' : 'success'
+  } finally {
+    await Promise.all([deleteObject(`${prefix}/source.tar.gz`).catch(() => {}), deleteObject(`${prefix}/env`).catch(() => {})])
+  }
+}
+
+/** Where a job's OIDC token is written — what `AWS_WEB_IDENTITY_TOKEN_FILE` points at. */
+export const OIDC_TOKEN_PATH = '/workspace/.ibrahim/oidc-token'
+
+/**
+ * The environment a job's token names: the one its own `deploy` step ships to,
+ * and nothing otherwise — a test job on `main` must not hold the identity a
+ * production trust policy was written for just because main deploys there.
+ */
+function jobEnvironment(ctx: JobContext, jobDef: RunJob): string | null {
+  const deploy = jobDef.steps.find((s) => s.uses === 'deploy')
+  if (!deploy) return null
+  if (ctx.target) return ctx.target.environment
+  return stepEnvironment(deploy, (ctx.project.branchRules as BranchRule[] | null) ?? [], ctx.branch)
+}
+
+/**
+ * G11 — mint this job's token when it asked for one. Null = not asked; an error
+ * fails the job, because a job that needs cloud credentials and runs without
+ * them fails later, somewhere less obvious.
+ */
+export async function jobOidc(
+  ctx: JobContext,
+  jobDef: RunJob,
+): Promise<{ token: string; env: string[] } | { error: string } | null> {
+  if (!jobDef.oidc) return null
+  const refusal = oidcRefusal({ trigger: ctx.run.trigger, commit: ctx.commit })
+  if (refusal) return { error: refusal }
+  const opts = typeof jobDef.oidc === 'object' ? jobDef.oidc : {}
+  const audience = opts.audience === undefined ? [config.PIPELINE_OIDC_DEFAULT_AUDIENCE] : Array.isArray(opts.audience) ? opts.audience : [opts.audience]
+  try {
+    const minted = await mintOidcToken({
+      repo: ctx.project.repo,
+      ref: ctx.branch,
+      trigger: ctx.run.trigger,
+      environment: jobEnvironment(ctx, jobDef),
+      audience,
+      sha: ctx.ref,
+      workspaceId: ctx.project.workspaceId,
+      projectId: ctx.project.id,
+      runId: ctx.run.id,
+      runNumber: ctx.run.number,
+      jobId: jobDef.id,
+      ttlSeconds: Math.ceil(config.PIPELINE_JOB_TIMEOUT_MS / 1000),
+    })
+    ctx.logger.addSecret(minted.token)
+    ctx.logger.write(jobDef.id, '', 'system', `oidc: token for ${minted.claims.sub} (aud ${audience.join(', ')}), valid until ${minted.expiresAt}`)
+    await writeAudit({
+      workspaceId: ctx.project.workspaceId,
+      actorId: null,
+      action: 'pipeline.oidc_token',
+      resourceType: 'project',
+      resourceId: ctx.project.id,
+      metadata: { runId: ctx.run.id, jobId: jobDef.id, sub: minted.claims.sub, aud: audience, expiresAt: minted.expiresAt },
+    }).catch(() => {})
+    const env = [`IBRAHIM_OIDC_TOKEN=${minted.token}`, `IBRAHIM_OIDC_TOKEN_FILE=${OIDC_TOKEN_PATH}`, `IBRAHIM_OIDC_ISSUER=${oidcIssuer()}`]
+    if (opts.awsRoleArn) {
+      // what every AWS SDK and the CLI read for web-identity credentials
+      env.push(
+        `AWS_ROLE_ARN=${opts.awsRoleArn}`,
+        `AWS_WEB_IDENTITY_TOKEN_FILE=${OIDC_TOKEN_PATH}`,
+        `AWS_ROLE_SESSION_NAME=ibrahim-${ctx.run.number}-${jobDef.id}`.slice(0, 64),
+      )
+    }
+    return { token: minted.token, env }
+  } catch (err) {
+    return { error: `could not mint a token: ${(err as Error).message}` }
+  }
+}
+
+export function oidcTokenArchive(token: string): Readable {
+  const pack = tarStream.pack()
+  pack.entry({ name: '.ibrahim/', type: 'directory', mode: 0o755 })
+  // readable by a non-root image user; it lives only as long as this container
+  pack.entry({ name: '.ibrahim/oidc-token', mode: 0o644 }, token)
+  pack.finalize()
+  return pack as unknown as Readable
 }
 
 /** G9 — the job's env as a condition reads it: secrets, CI vars, matrix / node values. */
@@ -1770,7 +2076,20 @@ async function runStep(
       const timings = await loadFileTimings(ctx.project.id, ctx.run.id, ctx.run.createdAt).catch(() => ({}))
       const plan = planSplit(files, timings, node.total)
       const mine = plan.nodes[node.index]!
-      await container.putArchive(sliceArchive(mine.files), { path: '/workspace' })
+      // docs/CI_GAPS.md B1 — the partition above is fixed; impact only ORDERS
+      // this node's slice, and a second list holds just the impacted files
+      const impact = cfg.impact
+        ? await (async () => {
+            const [listing, history, production] = await Promise.all([
+              ctx.changedListing(),
+              loadImpactHistory(ctx.project.id, ctx.run.id, ctx.run.createdAt).catch(() => []),
+              productionFiles(ctx.project.workspaceId, ctx.project.id),
+            ])
+            return { plan: planImpact(mine.files, listing.files, history, production), note: listing.note }
+          })().catch(() => null)
+        : null
+      const ordered = impact ? impact.plan.ordered : mine.files
+      await container.putArchive(sliceArchive(ordered, impact ? impact.plan.impacted.map((i) => i.path) : []), { path: '/workspace' })
       const expected = plan.basis === 'size' ? null : mine.expectedMs
       logger.write(
         jobDef.id,
@@ -1796,7 +2115,34 @@ async function runStep(
           'this node got no files — a test command handed an empty list may run EVERYTHING; guard it with `[ -s "$IBRAHIM_TEST_FILES" ]`',
         )
       }
+      if (impact) {
+        const p = impact.plan
+        if (p.basis.changedFiles === null) {
+          logger.write(jobDef.id, stepId, 'system', `test impact: not ordered — ${impact.note ?? 'the changed files are not known'}`)
+        } else if (!p.impacted.length) {
+          logger.write(jobDef.id, stepId, 'system', `test impact: none of this node's files is linked to the ${p.basis.changedFiles} changed file(s) — order unchanged`)
+        } else {
+          logger.write(
+            jobDef.id,
+            stepId,
+            'system',
+            `test impact: ${p.impacted.length} of ${ordered.length} file(s) run first ($IBRAHIM_IMPACTED_TEST_FILES) — from ${p.basis.changedFiles} changed file(s), ${p.basis.historyRuns} earlier build(s)` +
+              (p.basis.productionFiles !== null ? `, ${p.basis.productionFiles} file(s) seen in production traces` : ', no production traces'),
+          )
+          for (const f of p.impacted.slice(0, 5)) {
+            logger.write(jobDef.id, stepId, 'system', `  ${f.path} — ${f.reasons.map(describeReason).join('; ')}${f.productionSpans ? ` · ${f.productionSpans} production spans/7d` : ''}`)
+          }
+        }
+      }
       state.split = { node: node.index, total: node.total, files: mine.files.length, expectedMs: expected }
+      state.impact = impact
+        ? {
+            changedFiles: impact.plan.basis.changedFiles,
+            impacted: impact.plan.impacted.length,
+            files: ordered.length,
+            top: impact.plan.impacted.slice(0, 10).map((f) => ({ path: f.path, reasons: f.reasons.map(describeReason) })),
+          }
+        : undefined
       state.exitCode = 0
       return true
     }
@@ -2013,6 +2359,13 @@ async function runStep(
       const environment = resolveDeployEnvironment(stepDef, rules, ctx.branch, ctx.target)
       if (environment === null) {
         logger.write(jobDef.id, stepId, 'system', `skipped: this run deploys to ${ctx.target!.environment} only`)
+        state.exitCode = 0
+        return true
+      }
+      // B6: with previews on, a PR build's deploy step must not ship the PR to a
+      // real environment — `stepEnvironment` falls back to production
+      if (ctx.run.trigger === 'pr' && (await previewsEnabled(ctx.project.id).catch(() => false))) {
+        logger.write(jobDef.id, stepId, 'system', `skipped: a pull-request build deploys to its preview, not to ${environment}`)
         state.exitCode = 0
         return true
       }

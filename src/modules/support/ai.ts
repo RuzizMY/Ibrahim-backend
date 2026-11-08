@@ -1,4 +1,5 @@
 import { and, desc, eq, ne } from 'drizzle-orm'
+import { whatShipped, whatShippedLines } from '../ci-insights/what-shipped.js'
 import { z } from 'zod'
 import { db } from '../../db/index.js'
 import {
@@ -162,6 +163,18 @@ export async function caseContext(workspaceId: string, row: CaseRow): Promise<st
       return `  [${link.targetType}] ${clip(String(data.title ?? link.targetId), 160)}${at}${detail}`
     })
     parts.push(`Linked technical resources (linked by a human or by correlation):\n${lines.join('\n')}`)
+  }
+
+  /**
+   * docs/CI_GAPS.md B3 — what the build behind the deployment did NOT do (skipped
+   * tests, retries, tolerated failures, deleted tests). Only for an incident or a
+   * case with a linked deployment: it costs a provider compare. Best-effort — a
+   * case context must never fail because a git provider was slow.
+   */
+  if (row.type === 'incident' || links.some((l) => l.targetType === 'deployment')) {
+    const shipped = await whatShipped(workspaceId, row).catch(() => null)
+    const lines = shipped ? whatShippedLines(shipped) : []
+    if (lines.length) parts.push(`What shipped before this case (build evidence — correlation, not a cause):\n${lines.join('\n')}`)
   }
 
   return parts.join('\n\n')

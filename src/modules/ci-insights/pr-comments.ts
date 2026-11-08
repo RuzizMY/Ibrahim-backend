@@ -2,7 +2,7 @@ import { and, eq } from 'drizzle-orm'
 import type { Redis } from 'ioredis'
 import { webUrl } from '../../config.js'
 import { db } from '../../db/index.js'
-import { applications } from '../../db/schema/applications.js'
+import { appPreviews, applications } from '../../db/schema/applications.js'
 import { ciAutoRetries, ciPrComments, ciProjectSettings } from '../../db/schema/ci-insights.js'
 import { pipelineRuns } from '../../db/schema/pipelines.js'
 import { AppError } from '../../lib/errors.js'
@@ -10,6 +10,8 @@ import type { SummaryLine } from './analysis.js'
 import type { CommitRef, ProjectRow } from '../pipelines/service.js'
 import { driverForProject } from '../pipelines/service.js'
 import { buildRunSummary } from './service.js'
+import { buildShipVerdict, type ShipVerdict } from './ship-verdict.js'
+import { buildCost, type CostLine } from './build-cost.js'
 
 /**
  * docs/CI.md — the build summary, posted on the pull request it was built for.
@@ -44,6 +46,56 @@ export interface PrCommentBodyInput {
   shortSha: string | null
   lines: SummaryLine[]
   buildUrl: string
+  /** docs/CI_GAPS.md B2 — absent when it could not be computed; the summary still posts */
+  verdict?: Pick<ShipVerdict, 'verdict' | 'headline' | 'checks'> | null
+  /** docs/CI_GAPS.md B6 — this PR's preview environment, when the app has previews on */
+  preview?: PreviewLine | null
+  /** docs/CI_GAPS.md B4 — build minutes and what the change does to the running cost */
+  cost?: CostLine[] | null
+}
+
+export interface PreviewLine {
+  status: string
+  url: string | null
+  runNumber: number | null
+  error: string | null
+  removedReason: string | null
+}
+
+/** one line a reviewer can click — or why there is nothing to click */
+export function previewText(p: PreviewLine): string {
+  const build = p.runNumber ? ` (build #${p.runNumber})` : ''
+  switch (p.status) {
+    case 'deploying':
+      return `🚀 **Preview:** deploying${build}…`
+    case 'live':
+      return p.url
+        ? `🚀 **Preview:** ${p.url}${build}`
+        : `🚀 **Preview:** running${build}, but no preview domain is set — add one in the application’s Previews settings to get a URL.`
+    case 'removing':
+      return '🧹 **Preview:** being removed.'
+    case 'removed':
+      return `🧹 **Preview:** removed${p.removedReason ? ` (${p.removedReason === 'by hand' ? 'removed by hand' : p.removedReason === 'expired' ? 'it expired' : `pull request ${p.removedReason}`})` : ''}.`
+    case 'refused':
+      return `➖ **Preview:** not created — ${p.error ?? 'refused'}`
+    default:
+      return `⚠️ **Preview:** failed${build}${p.error ? ` — ${p.error}` : ''}`
+  }
+}
+
+const VERDICT_ICON: Record<ShipVerdict['verdict'], string> = { ship: '🟢', caution: '🟡', hold: '🔴', pending: '⏳' }
+const CHECK_ICON: Record<ShipVerdict['checks'][number]['state'], string> = { pass: '✅', warn: '⚠️', fail: '❌', running: '⏳', unknown: '➖' }
+
+/** the verdict, then only the checks that are not a plain pass — a reviewer reads what needs them */
+function verdictBlock(v: NonNullable<PrCommentBodyInput['verdict']>): string[] {
+  const notable = v.checks.filter((c) => c.state !== 'pass')
+  return [
+    `**Safe to ship?** ${VERDICT_ICON[v.verdict]} ${v.headline}`,
+    ...(notable.length
+      ? ['', '<details><summary>Checks</summary>', '', ...v.checks.map((c) => `- ${CHECK_ICON[c.state]} **${c.label}** — ${c.detail}`), '', '</details>']
+      : []),
+    '',
+  ]
 }
 
 /** Pure — the markdown we post. The marker makes our comment findable by a human and by a later version of us. */
@@ -55,6 +107,9 @@ export function prCommentBody(input: PrCommentBodyInput): string {
     PR_COMMENT_MARKER,
     `### Ibrahim CI — build #${input.runNumber} ${verdict}`,
     '',
+    ...(input.verdict ? verdictBlock(input.verdict) : []),
+    ...(input.preview ? [previewText(input.preview), ''] : []),
+    ...(input.cost?.length ? ['**Cost**', ...input.cost.map((l) => `- ${l.tone === 'warn' ? '⚠️' : '💰'} ${l.text}`), ''] : []),
     ...lines.map((l) => `- ${ICON[l.tone]} ${l.text}`),
     '',
     `${input.shortSha ? `Commit \`${input.shortSha}\` · ` : ''}[Open build #${input.runNumber} in Ibrahim](${input.buildUrl})`,
@@ -133,11 +188,30 @@ export async function publishPrSummary(
       }
 
       const summary = await buildRunSummary(run)
+      // a verdict that cannot be read must not cost the PR its summary
+      const ship = await buildShipVerdict(run).catch(() => null)
+      // B4 — the same rule: a cost that cannot be read is left out, never a failed post
+      const cost = await buildCost(run).then((c) => c.lines, () => null)
+      const [preview] = await db
+        .select({
+          status: appPreviews.status,
+          url: appPreviews.url,
+          runNumber: appPreviews.runNumber,
+          error: appPreviews.error,
+          removedReason: appPreviews.removedReason,
+        })
+        .from(appPreviews)
+        .where(and(eq(appPreviews.projectId, project.id), eq(appPreviews.prNumber, pr.number)))
+        .limit(1)
+        .catch(() => [])
       const body = prCommentBody({
         runNumber: run.number,
         status: run.status,
         shortSha: commit.shortSha ?? null,
         lines: summary.lines,
+        verdict: ship,
+        preview: preview ?? null,
+        cost,
         buildUrl: await buildLink(project, run.id),
       })
 

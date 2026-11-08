@@ -7,6 +7,7 @@ import { errors } from '../../lib/errors.js'
 import { listScanRunsForRun } from '../pipelines/scan.js'
 import { loadProject, loadRun, type PipelineRunRow, type ProjectRow } from '../pipelines/service.js'
 import { listTestRunsForRun } from '../pipelines/testreport.js'
+import { pipelineSuggestions } from '../ci-insights/suggestions.js'
 import type { AssistantTool, ToolContext } from './tools.js'
 
 /**
@@ -58,7 +59,7 @@ const RUN_STATUSES = ['queued', 'building', 'ready', 'error', 'canceled'] as con
  * that owns the runs. An Application without a pipeline is a real state and says
  * so rather than answering with an empty list that reads as "no builds failed".
  */
-async function resolveProject(ctx: ToolContext, ref: string): Promise<ProjectRow> {
+export async function resolveProject(ctx: ToolContext, ref: string): Promise<ProjectRow> {
   const [byProjectSlug] = await db
     .select()
     .from(projects)
@@ -287,7 +288,48 @@ const getBuild: AssistantTool<z.infer<typeof getBuildInput>> = {
   },
 }
 
+// ---- docs/CI_GAPS.md B5 — what the pipeline's own history says to change ----------------------
+
+const getPipelineSuggestionsInput = z.object({ app: z.string().min(1).max(200) })
+
+const getPipelineSuggestions: AssistantTool<z.infer<typeof getPipelineSuggestionsInput>> = {
+  name: 'getPipelineSuggestions',
+  description:
+    "Changes the last 30 days of builds say this pipeline should make — retry a step that fails and then passes on the same commit, skip builds for documentation-only pushes, put a timeout on a step that hangs, split a slow test job. " +
+    'Each comes with the evidence sentence, the runner minutes it would have saved, and the YAML diff. They are computed from the build rows, not guessed: quote the evidence, and propose one with proposePipelineChange (a person approves it). ' +
+    'A suggestion with no diff is advice to act on by hand.',
+  risk: 'read',
+  input: getPipelineSuggestionsInput,
+  parameters: objectSchema({ app: { type: 'string', description: 'application or project slug or id' } }, ['app']),
+  async run(ctx, input) {
+    const project = await resolveProject(ctx, input.app)
+    const report = await pipelineSuggestions(project)
+    return {
+      projectId: project.id,
+      applicable: report.applicable,
+      reason: report.reason,
+      runsRead: report.runsRead,
+      windowDays: report.windowDays,
+      href: await buildHref(ctx, project.id),
+      suggestions: report.items.map((s) => ({
+        suggestionId: s.id,
+        kind: s.kind,
+        title: s.title,
+        evidence: s.why,
+        savesRunnerMinutes: s.savesMinutes,
+        canApply: report.applicable && s.patch !== null,
+        diff: s.diff ? s.diff.map((l) => `${l.op}${l.text}`).join('\n') : null,
+      })),
+    }
+  },
+  cite: (_input, output) => {
+    const out = output as { projectId: string; href: string }
+    return [{ kind: 'document' as const, label: 'pipeline suggestions', href: out.href, resourceId: out.projectId }]
+  },
+}
+
 export const ASSISTANT_PIPELINE_TOOLS: AssistantTool<never>[] = [
   listBuilds,
   getBuild,
+  getPipelineSuggestions,
 ] as unknown as AssistantTool<never>[]

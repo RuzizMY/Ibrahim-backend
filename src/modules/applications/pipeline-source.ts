@@ -105,6 +105,8 @@ export function pipelineToYaml(definition: unknown): string {
       ...(job.matrix ? { matrix: job.matrix } : {}),
       ...(job.parallelism && job.parallelism > 1 ? { parallelism: job.parallelism } : {}),
       ...(job.if ? { if: job.if } : {}),
+      ...(job.oidc ? { oidc: job.oidc } : {}),
+      ...(job.placement ? { placement: job.placement } : {}),
       ...(job.uses ? { uses: job.uses, ...(job.with ? { with: job.with } : {}) } : {}),
       steps: job.steps.map((step) => {
         const out = pick(step as unknown as Loose, ['name', 'uses', 'run', 'with', 'env'])
@@ -130,7 +132,7 @@ export function pipelineToYaml(definition: unknown): string {
 // ---- YAML → definition --------------------------------------------------------------------
 
 const TOP_KEYS = new Set(['triggers', 'on', 'jobs'])
-const JOB_KEYS = new Set(['id', 'name', 'runsOn', 'runs-on', 'needs', 'services', 'resources', 'persist', 'attach', 'matrix', 'strategy', 'parallelism', 'if', 'uses', 'with', 'steps'])
+const JOB_KEYS = new Set(['id', 'name', 'runsOn', 'runs-on', 'needs', 'services', 'resources', 'persist', 'attach', 'matrix', 'strategy', 'parallelism', 'if', 'uses', 'with', 'oidc', 'permissions', 'placement', 'steps'])
 const STEP_KEYS = new Set([
   'name', 'uses', 'run', 'env', 'with', 'always', 'if',
   'timeoutSeconds', 'timeout-minutes', 'retry', 'continueOnError', 'continue-on-error',

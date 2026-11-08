@@ -218,6 +218,8 @@ export const testRuns = dbSchema.table(
     failures: jsonb('failures').notNull().default([]),
     /** docs/CI_GAPS.md G6 — { "<file or classname>": ms } over every case, clamped; what `test-split` balances by */
     fileTimings: jsonb('file_timings').notNull().default({}),
+    /** docs/CI_GAPS.md B3 — [{ name, classname, file? }] for skipped cases, clamped */
+    skippedCases: jsonb('skipped_cases').notNull().default([]),
     createdAt: timestamp('created_at', { withTimezone: true, mode: 'string' }).notNull().defaultNow(),
   },
   (t) => [index('test_runs_run_idx').on(t.runId), index('test_runs_project_created_idx').on(t.projectId, t.createdAt)],
@@ -408,4 +410,25 @@ export const pipelineLibraryVersions = dbSchema.table(
     createdAt: timestamp('created_at', { withTimezone: true, mode: 'string' }).notNull().defaultNow(),
   },
   (t) => [uniqueIndex('pipeline_library_versions_item_version_idx').on(t.itemId, t.version)],
+)
+
+/**
+ * docs/CI_GAPS.md G10 — an admin's approval for a pipeline job to run on a Fleet
+ * Agent host. `run-script` is dual-control and a 3am build has nobody to ask, so
+ * the approval is taken ahead of time and pinned to a hash of the job as written:
+ * editing its steps, image or placement revokes it and the next build fails closed.
+ */
+export const pipelinePlacementApprovals = dbSchema.table(
+  'pipeline_placement_approvals',
+  {
+    id: uuid('id').primaryKey().$defaultFn(newId),
+    workspaceId: uuid('workspace_id').notNull(),
+    projectId: uuid('project_id').notNull(),
+    /** the job id as written (a matrix job's copies share one approval) */
+    jobId: text('job_id').notNull(),
+    jobHash: text('job_hash').notNull(),
+    approvedBy: uuid('approved_by').notNull(),
+    approvedAt: timestamp('approved_at', { withTimezone: true, mode: 'string' }).notNull().defaultNow(),
+  },
+  (t) => [uniqueIndex('pipeline_placement_approvals_project_job_idx').on(t.projectId, t.jobId)],
 )

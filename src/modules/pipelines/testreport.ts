@@ -195,6 +195,7 @@ export async function recordTestRun(input: {
     durationMs: input.summary.durationMs,
     failures: input.summary.failures,
     fileTimings: input.summary.fileTimings,
+    skippedCases: input.summary.skippedCases,
   })
 }
 

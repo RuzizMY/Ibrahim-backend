@@ -216,6 +216,46 @@ export const jobMatrixSchema = z
   })
 export type JobMatrix = z.infer<typeof jobMatrixSchema>
 
+/**
+ * docs/CI_GAPS.md G11 — ask for a short-lived OIDC token (`IBRAHIM_OIDC_TOKEN`).
+ * `awsRoleArn` also sets the variables the AWS SDKs read, so `aws sts …` needs
+ * no script at all. Off unless asked: a job that never calls a cloud holds no
+ * cloud identity.
+ */
+export const jobOidcSchema = z.union([
+  z.boolean(),
+  z.object({
+    audience: z.union([z.string().min(1).max(300), z.array(z.string().min(1).max(300)).min(1).max(10)]).optional(),
+    awsRoleArn: z
+      .string()
+      .regex(/^arn:aws(-[a-z]+)*:iam::\d{12}:role\/[\w+=,.@\/-]{1,512}$/, 'an IAM role ARN looks like arn:aws:iam::123456789012:role/name')
+      .optional(),
+  }),
+])
+export type JobOidc = z.infer<typeof jobOidcSchema>
+
+/**
+ * docs/CI_GAPS.md G10 — run this job on one of the workspace's own Fleet Agent
+ * hosts instead of the platform's Docker daemon: an ARM box, a GPU machine,
+ * somebody's Mac. `label` matches a node's role tags, `node` names one.
+ * `container: true` runs the steps in `runsOn`'s image on that host's Docker
+ * (`gpus` passes `--gpus`); false runs them on the host itself, which is what
+ * GitHub's `runs-on: [self-hosted, gpu]` means.
+ */
+export const jobPlacementSchema = z
+  .object({
+    label: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,62}$/, 'a label is a node role tag').optional(),
+    node: z.string().min(1).max(200).optional(),
+    container: z.boolean().default(true),
+    gpus: z.union([z.literal('all'), z.number().int().min(1).max(16)]).optional(),
+  })
+  .refine((p) => Boolean(p.label) !== Boolean(p.node), { message: 'place a job by `label` or by `node`, not both' })
+  .refine((p) => p.container || p.gpus === undefined, { message: '`gpus` needs `container: true` — on the bare host every GPU is already visible' })
+export type JobPlacement = z.infer<typeof jobPlacementSchema>
+
+/** What a placed job may contain in this version — everything else acts from the platform side. */
+export const PLACED_JOB_STEPS: ReadonlySet<string> = new Set(['checkout', 'setup-node', 'setup-python', 'setup-java', 'install', 'test', 'build'])
+
 export const jobSchema = z.object({
   id: z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/),
   name: z.string().max(200).optional(),
@@ -236,6 +276,10 @@ export const jobSchema = z.object({
    * failed"; without a status function a failed or skipped dependency skips it.
    */
   if: z.string().min(1).max(500).optional(),
+  /** G10 — run on a Fleet Agent host (by role tag or name) rather than the platform's runner */
+  placement: jobPlacementSchema.optional(),
+  /** G11 — a short-lived OIDC token for this job */
+  oidc: jobOidcSchema.optional(),
   /** G8 — a job template from the workspace library (`ws/node-ci@1`); the template supplies the steps */
   uses: z.string().regex(LIBRARY_REF_RE, 'a job template is `ws/<name>@<version>` — the version is required').optional(),
   /** G8 — the template's inputs */
@@ -316,6 +360,22 @@ export function validateDag(stored: PipelineDef): void {
         throw errors.badRequest('duplicate_service', `Job "${job.id}" declares service "${service.id}" twice`)
       }
       serviceIds.add(service.id)
+    }
+  }
+  // G10 — a placed job runs as one script on somebody's host: only steps that
+  // live inside the checkout, no sidecars, no files handed between jobs
+  for (const job of def.jobs) {
+    if (!job.placement) continue
+    const outside = job.steps.find((s) => s.uses !== undefined && !PLACED_JOB_STEPS.has(s.uses))
+    if (outside) {
+      throw errors.badRequest(
+        'placement_unsupported_step',
+        `Job "${job.id}" runs on a Fleet Agent host and has a \`${outside.uses}\` step — on a host a job runs shell and ${[...PLACED_JOB_STEPS].join(', ')} only`,
+      )
+    }
+    if (job.services.length > 0) throw errors.badRequest('placement_services', `Job "${job.id}" runs on a Fleet Agent host, which does not start sidecar services`)
+    if (job.persist.length > 0 || job.attach) {
+      throw errors.badRequest('placement_workspace', `Job "${job.id}" runs on a Fleet Agent host, so it cannot persist or attach a workspace`)
     }
   }
   // G9 — a job that ships (or gates) may only be narrowed by branch, tag or trigger
@@ -429,7 +489,7 @@ function normalizeJob(id: string | undefined, j: Record<string, any>): Record<st
   return {
     id,
     name: j.name,
-    runsOn: j.runsOn ?? j['runs-on'] ?? undefined,
+    ...normalizeRunsOn(j.runsOn ?? j['runs-on'], j.placement),
     needs,
     services,
     resources: normalizeResources(j.resources),
@@ -441,6 +501,8 @@ function normalizeJob(id: string | undefined, j: Record<string, any>): Record<st
     if: j.if === undefined || j.if === null ? undefined : String(j.if),
     uses: j.uses,
     with: j.with,
+    // GH spelling: `permissions: { id-token: write }` is how a workflow asks for a token
+    oidc: j.oidc ?? (j.permissions?.['id-token'] === 'write' ? true : undefined),
     steps: (j.steps ?? []).map((s: Record<string, any>) => ({
       name: s.name,
       uses: s.uses,
@@ -458,6 +520,32 @@ function normalizeJob(id: string | undefined, j: Record<string, any>): Record<st
       continueOnError: s.continueOnError ?? s['continue-on-error'] ?? false,
     })),
   }
+}
+
+/**
+ * G10 spellings of "where":
+ *   runs-on: node-20                         the platform runner (as before)
+ *   runs-on: { image: cuda-12, on: { label: gpu }, gpus: all }
+ *   runs-on: [self-hosted, gpu]              GitHub's: the bare host with that label
+ */
+function normalizeRunsOn(raw: unknown, placement: unknown): Record<string, unknown> {
+  if (placement !== undefined) return { runsOn: typeof raw === 'string' ? raw : undefined, placement }
+  if (Array.isArray(raw)) {
+    const labels = raw.map(String).filter((l) => l !== 'self-hosted')
+    if (raw.map(String).includes('self-hosted')) {
+      return { placement: { label: labels[labels.length - 1] ?? 'self-hosted', container: false } }
+    }
+    return { runsOn: labels[0] }
+  }
+  if (raw && typeof raw === 'object') {
+    const r = raw as Record<string, any>
+    const on = r.on ?? {}
+    return {
+      runsOn: r.image,
+      placement: { label: on.label, node: on.node, container: r.image !== undefined, gpus: r.gpus },
+    }
+  }
+  return { runsOn: raw }
 }
 
 function normalizeRetry(retry: unknown): Record<string, unknown> | undefined {

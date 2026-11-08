@@ -158,7 +158,9 @@ describe('G6 — splitting', () => {
       { path: 'src/a.test.ts', sizeBytes: 80 },
       { path: 'src/b.test.ts', sizeBytes: 120 },
     ])
-    expect(parseTestSplitConfig({ glob: 'a/**, ./b/*.py' })).toEqual({ globs: ['a/**', 'b/*.py'] })
+    expect(parseTestSplitConfig({ glob: 'a/**, ./b/*.py' })).toEqual({ globs: ['a/**', 'b/*.py'], impact: true })
+    // docs/CI_GAPS.md B1 — impact ordering is on unless turned off
+    expect(parseTestSplitConfig({ glob: 'a/**', impact: false })).toEqual({ globs: ['a/**'], impact: false })
     expect(parseTestSplitConfig({})).toHaveProperty('error')
     expect(parseTestSplitConfig({ glob: '../x/**' })).toHaveProperty('error')
   })

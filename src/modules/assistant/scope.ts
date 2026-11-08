@@ -95,6 +95,9 @@ export const SCOPE_RECIPES: Record<AssistantScopeKind, ScopeRecipe> = {
       'listDeployTargets',
       'retryBuild',
       'rollbackDeployment',
+      // docs/CI_GAPS.md B5 — the pipeline's own history, and the one approved edit it may propose
+      'getPipelineSuggestions',
+      'proposePipelineChange',
       'draftSkill',
     ],
     guidance: `This session is about one application (Ibrahim's deploy unit: a repo, a pipeline, environments and a running service).
@@ -111,7 +114,9 @@ is the answer to "Deploy is blocked".
 Two actions end an investigation here and both only PROPOSE — a person approves before anything happens:
 retryBuild re-runs a finished build for the same commit, worth proposing for a failure that looks transient and not
 for one the code caused; rollbackDeployment ships the previous healthy version and needs an admin. Read getDeployment
-first and give the evidence that the deployment is the cause — a rollback proposed on a hunch is worse than none.`,
+first and give the evidence that the deployment is the cause — a rollback proposed on a hunch is worse than none.
+For "make the pipeline faster / less flaky", getPipelineSuggestions lists what the builds themselves say to change, each with its
+evidence; proposePipelineChange proposes one of them by id. Never invent a pipeline change outside that list.`,
     retrievalTopic: 'application deployment build pipeline environment',
     brief: { tool: 'getApplication', input: idInput('app') },
   },

@@ -98,6 +98,22 @@ export function vercelTargetFor(environment: string, override: string | null): s
   return environment === 'production' ? 'production' : null
 }
 
+/**
+ * docs/CI_GAPS.md B6 — remove one deployment we created (a PR preview). Only an
+ * id we recorded ourselves is ever passed here; a 404 means it is already gone,
+ * which is what was asked for.
+ */
+export async function deleteVercelDeployment(target: DeployTargetRow, secrets: TargetSecrets, deploymentId: string): Promise<void> {
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(deploymentId)) throw new Error('vercel: not a deployment id')
+  const teamId = str(targetCfg(target).teamId)
+  const res = await callProvider(target.workspaceId, vercelUrl(`/v13/deployments/${deploymentId}`, teamId), {
+    method: 'DELETE',
+    headers: vercelHeaders(secrets),
+  })
+  if (res.status === 404) return
+  if (res.status >= 300) throw providerError('vercel delete', res.status, res.body, res.text)
+}
+
 export const vercelDriver: DeployDriver = {
   async test(target, secrets) {
     if (!secrets.token) return { ok: false, message: 'vercel token missing from vault' }
@@ -171,6 +187,7 @@ export const vercelDriver: DeployDriver = {
     const id = str(deployment.id)
     if (!id) throw new Error('vercel deployment: the API returned no deployment id')
     if (deployment.url) ctx.log('system', `vercel: https://${deployment.url}`)
+    ctx.providerUrl = str(deployment.url) ? `https://${str(deployment.url)}` : null
 
     await waitForVercel(ctx, id, teamId)
     // where promote() finds it. Deliberately on the CONTEXT and not a new

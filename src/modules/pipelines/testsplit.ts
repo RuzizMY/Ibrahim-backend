@@ -23,6 +23,8 @@ export const TEST_FILES_PATH = '/workspace/.ibrahim/test-files'
 export interface TestSplitConfig {
   /** globs over checkout paths, comma-separated or a list */
   globs: string[]
+  /** docs/CI_GAPS.md B1 — order the slice impacted-first (default on; `impact: false` keeps path order) */
+  impact: boolean
 }
 
 export function parseTestSplitConfig(raw: Record<string, unknown> | undefined): TestSplitConfig | { error: string } {
@@ -33,7 +35,7 @@ export function parseTestSplitConfig(raw: Record<string, unknown> | undefined): 
     .filter(Boolean)
   if (globs.length === 0) return { error: 'test-split: `with.glob` is required (e.g. "src/**/*.test.ts")' }
   if (globs.some((g) => g.split('/').includes('..'))) return { error: 'test-split: a glob must stay inside the checkout' }
-  return { globs: globs.slice(0, 20) }
+  return { globs: globs.slice(0, 20), impact: w.impact !== false && w.impact !== 'false' }
 }
 
 /**
@@ -167,10 +169,13 @@ export async function loadFileTimings(projectId: string, runId: string, before: 
  * `printf`, because a `sh -c` script is ONE argument and Linux caps that at
  * 128 KB, which a few thousand test paths pass.
  */
-export function sliceArchive(files: string[]): Readable {
+export function sliceArchive(files: string[], impacted: string[] = []): Readable {
   const pack = tarStream.pack()
+  const lines = (list: string[]) => (list.length > 0 ? `${list.join('\n')}\n` : '')
   pack.entry({ name: '.ibrahim/', type: 'directory', mode: 0o755 })
-  pack.entry({ name: '.ibrahim/test-files', mode: 0o644 }, files.length > 0 ? `${files.join('\n')}\n` : '')
+  pack.entry({ name: '.ibrahim/test-files', mode: 0o644 }, lines(files))
+  // B1 — always written, empty when nothing is impacted, so `$(cat …)` never fails on a missing file
+  pack.entry({ name: '.ibrahim/impacted-test-files', mode: 0o644 }, lines(impacted))
   pack.finalize()
   return pack
 }

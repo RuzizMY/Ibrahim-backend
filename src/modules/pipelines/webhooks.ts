@@ -53,6 +53,46 @@ export function verifyGitWebhook(provider: string, req: FastifyRequest, rawBody:
   }
 }
 
+/**
+ * docs/CI_GAPS.md B6 — a pull request that closed or merged. Not a run-worthy
+ * event (nothing builds), but the one moment its preview should go away.
+ */
+export function parsePrClosed(
+  provider: string,
+  req: FastifyRequest,
+  body: Record<string, any>,
+): { number: number; reason: 'closed' | 'merged' } | null {
+  const num = (n: unknown) => (Number.isInteger(n) && (n as number) > 0 ? (n as number) : null)
+  switch (provider) {
+    case 'github': {
+      if (req.headers['x-github-event'] !== 'pull_request' || body.action !== 'closed') return null
+      const n = num(body.pull_request?.number)
+      return n ? { number: n, reason: body.pull_request?.merged ? 'merged' : 'closed' } : null
+    }
+    case 'gitlab': {
+      const attrs = body.object_attributes
+      if (req.headers['x-gitlab-event'] !== 'Merge Request Hook' || !['close', 'merge'].includes(attrs?.action ?? '')) return null
+      const n = num(attrs?.iid)
+      return n ? { number: n, reason: attrs.action === 'merge' ? 'merged' : 'closed' } : null
+    }
+    case 'bitbucket': {
+      const event = req.headers['x-event-key']
+      if (event !== 'pullrequest:fulfilled' && event !== 'pullrequest:rejected') return null
+      const n = num(body.pullrequest?.id)
+      return n ? { number: n, reason: event === 'pullrequest:fulfilled' ? 'merged' : 'closed' } : null
+    }
+    default:
+      return null
+  }
+}
+
+export type PrClosedHandler = (projectId: string, prNumber: number, reason: 'closed' | 'merged') => Promise<number>
+let prClosedHandler: PrClosedHandler | null = null
+/** Applications registers its preview teardown here; pipelines never imports it. */
+export function registerPrClosedHandler(handler: PrClosedHandler): void {
+  prClosedHandler = handler
+}
+
 /** A pull request number the provider sent, or nothing — never a guessed one. */
 const prRef = (n: unknown, url: unknown): Pick<CommitRef, 'pr'> =>
   Number.isInteger(n) && (n as number) > 0 ? { pr: { number: n as number, url: typeof url === 'string' && url ? url : null } } : {}
@@ -306,6 +346,12 @@ export async function gitWebhookRoutes(app: FastifyInstance): Promise<void> {
         body = JSON.parse(rawBody.toString('utf8')) as Record<string, unknown>
       } catch {
         throw errors.badRequest('invalid_payload', 'Webhook body is not valid JSON')
+      }
+
+      const closed = parsePrClosed(provider, req, body)
+      if (closed) {
+        const removing = prClosedHandler ? await prClosedHandler(project.id, closed.number, closed.reason).catch(() => 0) : 0
+        return reply.status(202).send({ ignored: true, reason: `pull request ${closed.reason}`, previewsRemoving: removing })
       }
 
       const event = parseGitEvent(provider, req, body)

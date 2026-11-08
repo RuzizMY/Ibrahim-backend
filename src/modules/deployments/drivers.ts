@@ -66,6 +66,12 @@ export interface DeployContext {
    */
   providerRef?: string | null
   /**
+   * docs/CI_GAPS.md B6 — the URL the provider says the new deployment answers on
+   * (Vercel's `deployment.url`). Written by the driver; read by the preview
+   * module, which is the only caller that needs it outside the deploy log.
+   */
+  providerUrl?: string | null
+  /**
    * The build outputs of the release being deployed, each with a short-lived
    * signed URL. Present only for targets that run a SCRIPT (ssh · agent), and
    * deliberately not folded into `env`: a signed URL is a bearer credential, and

@@ -230,7 +230,7 @@ export function expandWithVersions(def: PipelineDef, versions: Map<string, Resol
       if (v.kind !== 'job') throw errors.badRequest('library_kind_mismatch', `${job.uses} is a library step — use it under \`steps:\`, not as a job`)
       const template = substituteInputs((v.definition as { job: Record<string, unknown> }).job, stringInputs(v.inputs, job.with, job.uses))
       const { uses: _u, with: _w, steps: _s, ...caller } = job
-      body = { ...template, ...pick(caller, ['id', 'name', 'needs', 'if', 'matrix', 'parallelism', 'attach']) }
+      body = { ...template, ...pick(caller, ['id', 'name', 'needs', 'if', 'matrix', 'parallelism', 'attach', 'oidc', 'placement']) }
       if (template.runsOn === undefined) body.runsOn = job.runsOn
     }
     const steps = (body.steps as PipelineStep[]).flatMap((step) => {

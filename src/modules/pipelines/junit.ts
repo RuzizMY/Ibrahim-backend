@@ -21,6 +21,19 @@ export interface TestFailure {
   type: 'failure' | 'error'
   message: string
   durationMs: number
+  /**
+   * docs/CI_GAPS.md B1 — the test file as a checkout path, when the report
+   * names one. Absent on rows written before it and from tools that write only a
+   * classname. Rides in the `failures` jsonb, so no column.
+   */
+  file?: string
+}
+
+/** docs/CI_GAPS.md B3 — a case the suite skipped: what "this release skipped X" names */
+export interface SkippedCase {
+  name: string
+  classname: string | null
+  file?: string
 }
 
 export interface TestSummary {
@@ -36,9 +49,12 @@ export interface TestSummary {
    * tool writes no file), summed over its cases. What `test-split` balances by.
    */
   fileTimings: Record<string, number>
+  /** docs/CI_GAPS.md B3 — the skipped cases, clamped to MAX_SKIPPED_CASES */
+  skippedCases: SkippedCase[]
 }
 
 export const MAX_FAILURES = 50
+export const MAX_SKIPPED_CASES = 100
 /** files per report kept for splitting — a monorepo's worth, not a fuzzer's */
 export const MAX_TIMED_FILES = 5000
 const MAX_MESSAGE = 2000
@@ -52,6 +68,7 @@ export const emptySummary = (): TestSummary => ({
   durationMs: 0,
   failures: [],
   fileTimings: {},
+  skippedCases: [],
 })
 
 /**
@@ -219,8 +236,13 @@ export function parseJUnitXml(xml: string): TestSummary {
   const commitCase = (): void => {
     if (!current) return
     out.total++
-    if (current.outcome === 'skipped') out.skipped++
-    else if (current.outcome === 'passed') out.passed++
+    const file = current.file ? timingKey(current.file) : ''
+    if (current.outcome === 'skipped') {
+      out.skipped++
+      if (out.skippedCases.length < MAX_SKIPPED_CASES) {
+        out.skippedCases.push({ name: current.name, classname: current.classname, ...(file ? { file } : {}) })
+      }
+    } else if (current.outcome === 'passed') out.passed++
     else {
       out.failed++
       if (out.failures.length < MAX_FAILURES) {
@@ -231,11 +253,12 @@ export function parseJUnitXml(xml: string): TestSummary {
           type: current.outcome === 'error' ? 'error' : 'failure',
           message: clamp(current.message || `${current.name} ${current.outcome}`),
           durationMs: current.durationMs,
+          ...(file ? { file } : {}),
         })
       }
     }
     if (!suiteDurationSeen) out.durationMs += current.durationMs
-    addTiming(out.fileTimings, current.file ? timingKey(current.file) : (current.classname ?? ''), current.durationMs)
+    addTiming(out.fileTimings, file || (current.classname ?? ''), current.durationMs)
     current = null
   }
 
@@ -322,6 +345,9 @@ export function mergeSummaries(parts: TestSummary[]): TestSummary {
       if (out.failures.length < MAX_FAILURES) out.failures.push(failure)
     }
     for (const [file, ms] of Object.entries(part.fileTimings)) addTiming(out.fileTimings, file, ms)
+    for (const skipped of part.skippedCases) {
+      if (out.skippedCases.length < MAX_SKIPPED_CASES) out.skippedCases.push(skipped)
+    }
   }
   return out
 }

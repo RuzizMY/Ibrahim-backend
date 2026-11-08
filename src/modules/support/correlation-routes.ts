@@ -14,6 +14,7 @@ import type { CommitInfo } from '../pipelines/providers.js'
 import { getLogById } from '../telemetry/search.js'
 import { getTrace } from '../telemetry/traces.js'
 import { parseCommitTokens } from './commit-tokens.js'
+import { whatShipped } from '../ci-insights/what-shipped.js'
 import { correlateCase, linkedResources, technicalTimeline, type LinkTargetType } from './correlation.js'
 import { LINK_KINDS } from './schemas.js'
 import { loadCase, recordCaseEvent, userName } from './service.js'
@@ -180,6 +181,18 @@ export async function supportCorrelationRoutes(app: FastifyInstance): Promise<vo
     const { id } = req.params as { id: string }
     await loadCase(req.workspaceId!, id)
     return { items: await linkedResources(req.workspaceId!, id) }
+  })
+
+  /**
+   * docs/CI_GAPS.md B3 — the build behind the deployment this case links (or the
+   * last one before its first symptom): skipped tests, retries, tolerated
+   * failures, test files the change deleted. Read on demand, nothing stored. The
+   * build is pipeline data, so a token without `read:pipelines` gets nothing.
+   */
+  app.get('/support/cases/:id/what-shipped', { preHandler: [...read, app.requireScope('read:pipelines')] }, async (req) => {
+    const { id } = req.params as { id: string }
+    const row = await loadCase(req.workspaceId!, id)
+    return whatShipped(req.workspaceId!, row)
   })
 
   /** Case events, evidence and linked resources in one time-ordered stream. */

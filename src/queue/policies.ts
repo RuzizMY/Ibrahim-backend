@@ -74,6 +74,8 @@ export const QUEUE_POLICIES: Partial<Record<QueueName, QueuePolicy>> = {
   'shedding-ticks': TICK,
   'k8s-sync': TICK,
   'app-domain-checks': TICK,
+  // a preview deploy watches a rollout; never retried — a second attempt is a second deploy
+  'app-previews': { attempts: 1, timeoutMs: 20 * MIN },
   // enqueuer sets attempts 6 + backoff on every job; this is only the fallback
   'telemetry-ingest': { attempts: config.TELEMETRY_JOB_ATTEMPTS, backoffMs: config.TELEMETRY_JOB_BACKOFF_MS, timeoutMs: 5 * MIN },
   'telemetry-discovery': TICK,

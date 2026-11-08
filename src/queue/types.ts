@@ -113,6 +113,11 @@ export interface QueuePayloads {
    */
   'app-domain-checks': { meta: JobMeta; task?: 'domains' | 'metrics' }
   /**
+   * docs/CI_GAPS.md B6 — PR preview environments. `deploy` / `remove` act on one
+   * `app_previews` row; `sweep` is the repeatable expiry pass.
+   */
+  'app-previews': { meta: JobMeta; task: 'deploy' | 'remove' | 'sweep'; previewId?: string; reason?: string }
+  /**
    * PLAN_7 T0: one bulk-write of already-normalized telemetry documents. The HTTP
    * ingest path normalizes and enqueues; this job is the only thing that talks to
    * Elasticsearch, so an ES outage is a queue backlog rather than a 5xx at the door.
@@ -225,6 +230,7 @@ export const QUEUE_NAMES: QueueName[] = [
   'shedding-ticks',
   'k8s-sync',
   'app-domain-checks',
+  'app-previews',
   'telemetry-ingest',
   'telemetry-discovery',
   'assistant-jobs',

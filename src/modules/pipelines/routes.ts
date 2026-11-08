@@ -15,6 +15,8 @@ import { openStream } from '../realtime/routes.js'
 import { listArtifacts } from './artifacts.js'
 import { expandLibraryRefs } from './library.js'
 import { libraryRoutes } from './library-routes.js'
+import { oidcIssuer } from './oidc.js'
+import { approvePlacement, placementApproval, placementHash, revokePlacement } from './placement.js'
 import { debugTicket, endDebugSession, loadDebugSession, serializeDebugSession, startDebugSession } from './debug.js'
 import { listScanRunsForRun, rollUpScans, serializeScanRun } from './scan.js'
 import { removeSigningKey, signingConfigured, storeSigningKey } from './signing.js'
@@ -36,6 +38,7 @@ import { retryPipelineRun } from './retry.js'
 import {
   detectFramework,
   driverForProject,
+  resolvePipelineDef,
   latestRunsBySha,
   loadConnection,
   loadProject,
@@ -498,6 +501,93 @@ export async function pipelineRoutes(app: FastifyInstance): Promise<void> {
     )
     return reply.status(202).send(serializeRun(retried))
   })
+
+  // ---- docs/CI_GAPS.md G11 — what a cloud trust policy needs -------------------------
+
+  app.get('/pipelines/oidc', { preHandler: read }, async () => ({
+    enabled: config.PIPELINE_OIDC_ENABLED,
+    issuer: oidcIssuer(),
+    /** the host part, which is what AWS asks for as the provider URL */
+    providerUrl: oidcIssuer().replace(/^https?:\/\//, ''),
+    defaultAudience: config.PIPELINE_OIDC_DEFAULT_AUDIENCE,
+    ttlSeconds: config.PIPELINE_OIDC_TTL_SECONDS,
+    /** a cloud fetches the keys over the internet — a localhost issuer cannot be trusted by one */
+    publiclyReachable: !/^https?:\/\/(localhost|127\.|0\.0\.0\.0|\[::1\])/.test(oidcIssuer()) && oidcIssuer().startsWith('https://'),
+  }))
+
+  // ---- docs/CI_GAPS.md G10 — jobs that run on the workspace's own hosts ---------------
+
+  /** The placed jobs in the pipeline as it stands on the default branch, and whether each is approved as written. */
+  const placedJobs = async (workspaceId: string, projectId: string) => {
+    const project = await loadProject(workspaceId, projectId)
+    // a stored definition needs no git call — only a repository file does
+    const source = project.pipelineSource as PipelineSource
+    const def =
+      source.type === 'visual'
+        ? await expandLibraryRefs(project.workspaceId, normalizePipelineDef(source.definition))
+        : await resolvePipelineDef(project, await driverForProject(project), project.defaultBranch)
+    return {
+      project,
+      jobs: await Promise.all(
+        def.jobs
+          .filter((j) => j.placement)
+          .map(async (job) => {
+            const hash = placementHash(job)
+            const approval = await placementApproval(project.id, job.id)
+            return {
+              jobId: job.id,
+              name: job.name ?? job.id,
+              runsOn: job.runsOn,
+              placement: job.placement!,
+              steps: job.steps.map((st) => st.name ?? st.uses ?? (st.run ?? '').split('\n')[0]!.slice(0, 80)),
+              hash,
+              approval: approval
+                ? { approvedBy: approval.approvedBy, approvedAt: approval.approvedAt, current: approval.jobHash === hash }
+                : null,
+            }
+          }),
+      ),
+    }
+  }
+
+  app.get('/projects/:id/placements', { preHandler: read }, async (req) => {
+    const { id } = req.params as { id: string }
+    return { data: (await placedJobs(req.workspaceId!, id)).jobs }
+  })
+
+  /**
+   * `run-script` is dual control: the approver must be an admin and not the
+   * person who created the pipeline. The hash is computed HERE, from what is on
+   * the default branch now — an approval is for what the approver could read.
+   */
+  app.post(
+    '/projects/:id/placements/:jobId/approve',
+    { preHandler: [app.requireRole('admin'), app.requireScope('write:pipelines')] },
+    async (req) => {
+      const { id, jobId } = req.params as { id: string; jobId: string }
+      const { project, jobs } = await placedJobs(req.workspaceId!, id)
+      const job = jobs.find((j) => j.jobId === jobId)
+      if (!job) throw errors.notFound('Placed job', jobId)
+      if (project.createdBy && project.createdBy === req.auth!.userId) {
+        throw errors.conflict('approval_self', 'The approver must be a different admin than the person who created this pipeline')
+      }
+      const row = await approvePlacement({ workspaceId: req.workspaceId!, projectId: project.id, jobId, jobHash: job.hash, approvedBy: req.auth!.userId })
+      await audit(req, 'pipeline.placement_approve', project.id, { jobId, jobHash: job.hash, placement: job.placement })
+      return { ...job, approval: { approvedBy: row.approvedBy, approvedAt: row.approvedAt, current: true } }
+    },
+  )
+
+  app.delete(
+    '/projects/:id/placements/:jobId/approve',
+    { preHandler: [app.requireRole('admin'), app.requireScope('write:pipelines')] },
+    async (req, reply) => {
+      const { id, jobId } = req.params as { id: string; jobId: string }
+      const project = await loadProject(req.workspaceId!, id)
+      await revokePlacement(project.id, jobId)
+      await audit(req, 'pipeline.placement_revoke', project.id, { jobId })
+      return reply.status(204).send()
+    },
+  )
 
   // ---- docs/CI_GAPS.md G7 — debug a failed job -------------------------------------
 

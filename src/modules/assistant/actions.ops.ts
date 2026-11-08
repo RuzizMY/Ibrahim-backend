@@ -8,7 +8,9 @@ import { loadAlert } from '../alerts/service.js'
 import { previewRollback, rollbackDeployment } from '../deployments/rollback.js'
 import { loadNode } from '../infra/service.js'
 import { retryPipelineRun } from '../pipelines/retry.js'
-import { loadRun as loadPipelineRun } from '../pipelines/service.js'
+import { loadProject, loadRun as loadPipelineRun } from '../pipelines/service.js'
+import { applySuggestion, pipelineSuggestions } from '../ci-insights/suggestions.js'
+import { resolveProject } from './tools.pipelines.js'
 import { runPolicyNow } from '../remediation/manual.js'
 import { getSettings as remediationSettings, loadPolicy } from '../remediation/service.js'
 import { compileWorkflow } from '../workflows/compile.js'
@@ -334,6 +336,68 @@ const retryBuildTool: AssistantActionTool<RetryBuildInput> = {
   },
 }
 
+// ---- docs/CI_GAPS.md B5 — apply one pipeline suggestion -----------------------------------------
+
+const proposePipelineChangeInput = z.object({
+  app: z.string().min(1).max(200),
+  suggestionId: z.string().min(1).max(200),
+  /** resolved by `prepare` — never supplied by the model */
+  projectId: z.string().uuid().optional(),
+  hash: z.string().max(64).optional(),
+  title: z.string().max(300).optional(),
+  evidence: z.string().max(1000).optional(),
+  diff: z.string().max(8000).optional(),
+})
+type ProposePipelineChangeInput = z.infer<typeof proposePipelineChangeInput>
+
+const proposePipelineChangeTool: AssistantActionTool<ProposePipelineChangeInput> = {
+  name: 'proposePipelineChange',
+  description:
+    'Propose ONE change from getPipelineSuggestions, by its suggestionId. The model never writes the change: the server recomputes the suggestion from the builds, ' +
+    'applies its typed patch, and stores it only if the validator accepts it (no step that ships or gates is ever touched). The approver sees the evidence and the YAML diff. ' +
+    'Refused when the pipeline lives in the repository or the suggestion is advisory. Requires human approval before it is applied.',
+  risk: 'write',
+  input: proposePipelineChangeInput,
+  parameters: objectSchema(
+    {
+      app: { type: 'string', description: 'application or project slug or id' },
+      suggestionId: { type: 'string', description: 'suggestionId from getPipelineSuggestions' },
+    },
+    ['app', 'suggestionId'],
+  ),
+  async prepare(ctx, input) {
+    const project = await resolveProject(ctx, input.app)
+    const report = await pipelineSuggestions(project)
+    if (!report.applicable) throw errors.conflict('yaml_pipeline', report.reason ?? 'This pipeline cannot be changed here')
+    const s = report.items.find((i) => i.id === input.suggestionId)
+    if (!s) throw errors.notFound('pipeline suggestion', input.suggestionId)
+    if (!s.patch || !s.diff) throw errors.badRequest('suggestion_advisory', 'That suggestion is advice to act on by hand — there is nothing to apply')
+    return {
+      ...input,
+      projectId: project.id,
+      hash: report.hash ?? undefined,
+      title: s.title,
+      evidence: s.why,
+      diff: s.diff.map((l) => `${l.op}${l.text}`).join('\n').slice(0, 8000),
+    }
+  },
+  propose: (input) => ({
+    title: `Pipeline: ${input.title ?? input.suggestionId}`,
+    description:
+      `${input.evidence ?? ''}\n\nThe change, as YAML:\n${input.diff ?? '(diff unavailable)'}\n\n` +
+      'Approving recomputes the suggestion from the builds and applies it only if the pipeline has not changed since and the validator accepts it.',
+  }),
+  run: needsApproval('proposePipelineChange'),
+  async execute(ctx, input) {
+    const project = await loadProject(ctx.workspaceId, input.projectId!)
+    const applied = await applySuggestion(project, input.suggestionId, input.hash ?? '')
+    return {
+      summary: `Applied "${applied.suggestion.title}" to the pipeline`,
+      result: { projectId: project.id, suggestionId: input.suggestionId, kind: applied.suggestion.kind, hash: applied.hash },
+    }
+  },
+}
+
 // ---- rollback ---------------------------------------------------------------------------------
 
 const rollbackDeploymentInput = z.object({
@@ -533,6 +597,7 @@ export const ASSISTANT_OPS_ACTION_TOOLS: AssistantActionTool<never>[] = [
   silenceAlertTool,
   retryWorkflowTaskTool,
   retryBuildTool,
+  proposePipelineChangeTool,
   rollbackDeploymentTool,
   runAutoFixPolicyTool,
 ] as unknown as AssistantActionTool<never>[]

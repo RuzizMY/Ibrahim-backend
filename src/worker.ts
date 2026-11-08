@@ -26,6 +26,7 @@ import { closePipelineRunner, processPipelineRun } from './modules/pipelines/run
 // handler. The worker is where pipeline deploys run, so without it a gated
 // environment would be gated in the API and wide open in the runner.
 import './modules/applications/approvals.js'
+import { processPreviewJob, reconcilePreviewScheduler } from './modules/applications/previews.js'
 import { runDomainCheckTick } from './modules/applications/domains.js'
 import { runAppMetricTick } from './modules/applications/metrics.js'
 import { reconcileApplicationSchedulers } from './modules/applications/scheduling.js'
@@ -250,6 +251,11 @@ if (has('deploy')) {
     ),
   )
 }
+if (has('deploy')) {
+  // docs/CI_GAPS.md B6 — PR previews: deploy / remove one, plus the 15-minute expiry sweep.
+  // A deploy watches a rollout, so a few at a time; they never touch each other's namespace.
+  workers.push(createWorker('app-previews', processPreviewJob, { concurrency: 3 }))
+}
 if (has('apps')) {
   // plan 14: app installer — DDL jobs into target SQL sources (§18). Low volume,
   // each job is a short schema-create burst.
@@ -336,6 +342,7 @@ if (schedulerRedis) {
     await reconcileSheddingSchedulers()
     await reconcileK8sSchedulers()
     await reconcileApplicationSchedulers()
+    await reconcilePreviewScheduler()
     // the Go telemetry worker flushes discovery on its own timer; a schedule nobody
     // consumes would leave one job waiting in the queue forever
     if (excluded.has('telemetry')) await removeTelemetrySchedulers()

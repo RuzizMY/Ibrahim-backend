@@ -236,6 +236,17 @@ const envSchema = z.object({
   PIPELINE_DEBUG_MAX_MINUTES: z.coerce.number().int().min(5).max(24 * 60).default(120),
   PIPELINE_DEBUG_IDLE_MINUTES: z.coerce.number().int().min(1).max(24 * 60).default(30),
   /** open debug containers per workspace — each is a full job container plus its services */
+  /**
+   * docs/CI_GAPS.md G11 — a job that says `oidc:` is handed a short-lived token
+   * signed by this deployment (`IBRAHIM_OIDC_TOKEN`), so AWS / GCP / Azure can
+   * trust the issuer instead of a stored key. The issuer is `PUBLIC_URL/oidc`,
+   * which must be reachable by the cloud — off = `oidc:` fails the job, by name.
+   */
+  PIPELINE_OIDC_ENABLED: envFlag(true),
+  /** the `aud` a job gets when it names none — AWS STS's, the common case */
+  PIPELINE_OIDC_DEFAULT_AUDIENCE: z.string().min(1).default('sts.amazonaws.com'),
+  /** token lifetime; never longer than the job may run */
+  PIPELINE_OIDC_TTL_SECONDS: z.coerce.number().int().min(60).max(3600).default(900),
   PIPELINE_DEBUG_MAX_PER_WORKSPACE: z.coerce.number().int().min(1).max(50).default(3),
   /** named docker volume for the vuln DB — a download per host, not per build */
   PIPELINE_SCAN_CACHE_VOLUME: z.string().default('ibrahim-scan-cache'),
