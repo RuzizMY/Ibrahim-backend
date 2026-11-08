@@ -6,7 +6,7 @@ import { applications } from '../../db/schema/applications.js'
 import { gitConnections, pipelineRuns, projects } from '../../db/schema/pipelines.js'
 import { errors } from '../../lib/errors.js'
 import { matchesPattern, type BranchRule } from './schemas.js'
-import { enqueuePipelineRun, pipelineCancelKey } from './scheduling.js'
+import { enqueuePipelineRun, PIPELINE_CANCEL_SUPERSEDED, pipelineCancelKey } from './scheduling.js'
 import type { CommitRef, ProjectRow } from './service.js'
 
 /**
@@ -14,7 +14,8 @@ import type { CommitRef, ProjectRow } from './service.js'
  * HMAC-verified against the project's webhook token (github/bitbucket
  * `X-Hub-Signature-256`; gitlab constant-time `X-Gitlab-Token` compare).
  * push/PR/tag events match project branchRules → run enqueued; superseded PR
- * runs auto-cancel when the project opts in.
+ * runs — and pushes to a branch that deploys nowhere — auto-cancel when the
+ * project opts in.
  */
 
 export interface ParsedGitEvent {
@@ -56,6 +57,22 @@ export function verifyGitWebhook(provider: string, req: FastifyRequest, rawBody:
 const prRef = (n: unknown, url: unknown): Pick<CommitRef, 'pr'> =>
   Number.isInteger(n) && (n as number) > 0 ? { pr: { number: n as number, url: typeof url === 'string' && url ? url : null } } : {}
 
+/** A push's starting sha — absent for a branch that did not exist before (all zeros). */
+const pushBase = (sha: unknown): Pick<CommitRef, 'compareBase'> =>
+  typeof sha === 'string' && /^[0-9a-f]{7,64}$/i.test(sha) && !/^0+$/.test(sha) ? { compareBase: sha } : {}
+
+/** The branch a pull request merges into. */
+const prBase = (branch: unknown): Pick<CommitRef, 'compareBase'> =>
+  typeof branch === 'string' && branch ? { compareBase: branch } : {}
+
+/**
+ * docs/CI_GAPS.md G7 — whether a pull request comes from another repository.
+ * Unknown (a provider that omitted either side) is NOT a fork claim, it is
+ * absent, and everything that cares refuses on absent.
+ */
+const forkOf = (head: unknown, base: unknown): Pick<CommitRef, 'fork'> =>
+  head === undefined || head === null || base === undefined || base === null ? {} : { fork: String(head) !== String(base) }
+
 /** Provider payload → normalized event; null = event kind we don't run on. */
 export function parseGitEvent(provider: string, req: FastifyRequest, body: Record<string, any>): ParsedGitEvent | null {
   switch (provider) {
@@ -72,6 +89,7 @@ export function parseGitEvent(provider: string, req: FastifyRequest, body: Recor
           author: head.author?.name ?? body.pusher?.name ?? 'unknown',
           authorAvatar: body.sender?.avatar_url ?? null,
           branch: null,
+          ...pushBase(body.before),
         }
         if (ref.startsWith('refs/tags/')) {
           const tag = ref.slice('refs/tags/'.length)
@@ -96,6 +114,9 @@ export function parseGitEvent(provider: string, req: FastifyRequest, body: Recor
             authorAvatar: pr.user?.avatar_url ?? null,
             branch,
             ...prRef(pr.number, pr.html_url),
+            ...prBase(pr.base?.ref),
+            // a deleted fork arrives as `head.repo: null` — still not ours
+            ...forkOf(pr.head?.repo === null ? '(deleted fork)' : pr.head?.repo?.full_name, pr.base?.repo?.full_name),
           },
         }
       }
@@ -119,6 +140,7 @@ export function parseGitEvent(provider: string, req: FastifyRequest, body: Recor
             author: last?.author?.name ?? body.user_name ?? 'unknown',
             authorAvatar: body.user_avatar ?? null,
             branch: ref,
+            ...pushBase(body.before),
           },
         }
       }
@@ -139,6 +161,8 @@ export function parseGitEvent(provider: string, req: FastifyRequest, body: Recor
             branch: attrs.source_branch,
             // GitLab's API addresses a merge request by its per-project `iid`, not its global `id`
             ...prRef(attrs.iid, attrs.url),
+            ...prBase(attrs.target_branch),
+            ...forkOf(attrs.source_project_id, attrs.target_project_id),
           },
         }
       }
@@ -148,6 +172,7 @@ export function parseGitEvent(provider: string, req: FastifyRequest, body: Recor
       const event = req.headers['x-event-key']
       if (event === 'repo:push') {
         const change = body.push?.changes?.[0]?.new
+        const previous = body.push?.changes?.[0]?.old
         if (!change?.target?.hash) return null
         const isTag = change.type === 'tag'
         return {
@@ -160,6 +185,7 @@ export function parseGitEvent(provider: string, req: FastifyRequest, body: Recor
             author: change.target.author?.user?.display_name ?? 'unknown',
             authorAvatar: null,
             branch: change.name,
+            ...pushBase(previous?.target?.hash),
           },
         }
       }
@@ -178,6 +204,8 @@ export function parseGitEvent(provider: string, req: FastifyRequest, body: Recor
             authorAvatar: null,
             branch: pr.source?.branch?.name ?? null,
             ...prRef(pr.id, pr.links?.html?.href),
+            ...prBase(pr.destination?.branch?.name),
+            ...forkOf(pr.source?.repository?.full_name, pr.destination?.repository?.full_name),
           },
         }
       }
@@ -188,8 +216,34 @@ export function parseGitEvent(provider: string, req: FastifyRequest, body: Recor
   }
 }
 
-/** §12.3 auto-cancel: newer PR run supersedes queued/building ones on the same branch. */
-async function cancelSuperseded(app: FastifyInstance, project: ProjectRow, branch: string): Promise<void> {
+/**
+ * §12.3 auto-cancel: a newer run supersedes queued/building ones of the same
+ * trigger on the same branch.
+ *
+ * docs/CI_GAPS.md G3 widened it from pull requests to pushes — but only to a
+ * branch that deploys NOWHERE (not the default branch, no branch rule). A build
+ * of a branch that ships is a release somebody may roll back to, so each one is
+ * kept. A building run is flagged rather than killed outright, so the runner can
+ * refuse once a deploy has started (see PIPELINE_CANCEL_SUPERSEDED).
+ */
+export function supersedes(
+  trigger: ParsedGitEvent['trigger'],
+  branch: string,
+  project: Pick<ProjectRow, 'autoCancelSuperseded' | 'defaultBranch'>,
+  matchedRule: BranchRule | undefined,
+): boolean {
+  if (!project.autoCancelSuperseded) return false
+  if (trigger === 'pr') return true
+  if (trigger === 'push') return !matchedRule && branch !== project.defaultBranch
+  return false
+}
+
+async function cancelSuperseded(
+  app: FastifyInstance,
+  project: ProjectRow,
+  trigger: ParsedGitEvent['trigger'],
+  branch: string,
+): Promise<void> {
   const stale = await db
     .select({ id: pipelineRuns.id, status: pipelineRuns.status })
     .from(pipelineRuns)
@@ -197,13 +251,14 @@ async function cancelSuperseded(app: FastifyInstance, project: ProjectRow, branc
       and(
         eq(pipelineRuns.projectId, project.id),
         inArray(pipelineRuns.status, ['queued', 'building']),
-        eq(pipelineRuns.trigger, 'pr'),
+        eq(pipelineRuns.trigger, trigger),
         sql`${pipelineRuns.commit}->>'branch' = ${branch}`,
       ),
     )
     .orderBy(desc(pipelineRuns.createdAt))
   for (const run of stale) {
-    await app.redis.set(pipelineCancelKey(run.id), '1', 'EX', 3600)
+    // never overwrite a person's cancel with the weaker superseded flag
+    await app.redis.set(pipelineCancelKey(run.id), PIPELINE_CANCEL_SUPERSEDED, 'EX', 3600, 'NX')
     if (run.status === 'queued') {
       await db
         .update(pipelineRuns)
@@ -272,8 +327,8 @@ export async function gitWebhookRoutes(app: FastifyInstance): Promise<void> {
           .send({ ignored: true, reason: `automatic deploys are off for ${matched.environment} (${event.ref})` })
       }
 
-      if (event.trigger === 'pr' && project.autoCancelSuperseded) {
-        await cancelSuperseded(app, project, event.ref)
+      if (supersedes(event.trigger, event.ref, project, matched)) {
+        await cancelSuperseded(app, project, event.trigger, event.ref)
       }
 
       // the matched rule says where this branch deploys — a push to `staging`

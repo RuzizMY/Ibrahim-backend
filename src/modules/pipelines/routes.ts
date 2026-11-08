@@ -13,6 +13,9 @@ import { followDefaultBranch } from '../applications/branch-sync.js'
 import { emitForProject } from '../applications/timeline.js'
 import { openStream } from '../realtime/routes.js'
 import { listArtifacts } from './artifacts.js'
+import { expandLibraryRefs } from './library.js'
+import { libraryRoutes } from './library-routes.js'
+import { debugTicket, endDebugSession, loadDebugSession, serializeDebugSession, startDebugSession } from './debug.js'
 import { listScanRunsForRun, rollUpScans, serializeScanRun } from './scan.js'
 import { removeSigningKey, signingConfigured, storeSigningKey } from './signing.js'
 import { listReleases, loadRelease, releaseForRun, revokeRelease, serializeRelease } from './releases.js'
@@ -103,8 +106,8 @@ const serializeRun = (row: PipelineRunRow) => ({
 })
 
 /** Visual pipeline sources are validated (zod + DAG) at write time (§12.1). */
-function validatePipelineSource(source: PipelineSource): void {
-  if (source.type === 'visual') normalizePipelineDef(source.definition)
+async function validatePipelineSource(workspaceId: string, source: PipelineSource): Promise<void> {
+  if (source.type === 'visual') await expandLibraryRefs(workspaceId, normalizePipelineDef(source.definition))
 }
 
 const BADGE_COLORS: Record<string, string> = {
@@ -141,6 +144,8 @@ export async function pipelineRoutes(app: FastifyInstance): Promise<void> {
   await app.register(gitConnectionRoutes)
   await app.register(gitWebhookRoutes) // own scope: raw-body parser for HMAC (§22.8)
   await app.register(edgeRoutes)
+  // docs/CI_GAPS.md G8 — private, versioned steps and job templates
+  await app.register(libraryRoutes)
 
   // §20: run log/status channel — any workspace member may subscribe
   app.realtime.registerAuthorizer('pipeline-run', async (channel, ctx) => {
@@ -194,7 +199,7 @@ export async function pipelineRoutes(app: FastifyInstance): Promise<void> {
   app.post('/projects', { preHandler: write }, async (req, reply) => {
     const body = createProjectSchema.parse(req.body)
     const conn = await loadConnection(req.workspaceId!, body.gitConnectionId)
-    validatePipelineSource(body.pipelineSource)
+    await validatePipelineSource(req.workspaceId!, body.pipelineSource)
     const token = newProjectToken()
 
     const [row] = await db
@@ -272,7 +277,7 @@ export async function pipelineRoutes(app: FastifyInstance): Promise<void> {
     const body = patchProjectSchema.parse(req.body)
     const existing = await loadProject(req.workspaceId!, id)
     if (body.gitConnectionId) await loadConnection(req.workspaceId!, body.gitConnectionId)
-    if (body.pipelineSource) validatePipelineSource(body.pipelineSource)
+    if (body.pipelineSource) await validatePipelineSource(req.workspaceId!, body.pipelineSource)
 
     const patch: Partial<typeof projects.$inferInsert> = { ...body }
     if (body.name && body.name !== existing.name) {
@@ -492,6 +497,56 @@ export async function pipelineRoutes(app: FastifyInstance): Promise<void> {
       runId,
     )
     return reply.status(202).send(serializeRun(retried))
+  })
+
+  // ---- docs/CI_GAPS.md G7 — debug a failed job -------------------------------------
+
+  app.post('/runs/:runId/jobs/:jobId/debug', { preHandler: write }, async (req, reply) => {
+    const { runId, jobId } = req.params as { runId: string; jobId: string }
+    const run = await loadRun(req.workspaceId!, runId)
+    const project = await loadProject(req.workspaceId!, run.projectId)
+    const session = await startDebugSession({
+      app,
+      project,
+      run,
+      jobId,
+      userId: req.auth!.userId,
+      role: req.memberRole ?? 'viewer',
+    })
+    await audit(req, 'pipeline_debug.start', project.id, {
+      sessionId: session.id,
+      runId,
+      jobId,
+      failingStep: session.failingStep.name,
+      withSecrets: session.withSecrets,
+    })
+    return reply.status(201).send({ ...serializeDebugSession(session), ...debugTicket(app, session) })
+  })
+
+  app.get('/debug-sessions/:id', { preHandler: read }, async (req) => {
+    const { id } = req.params as { id: string }
+    return serializeDebugSession(await loadDebugSession(app.redis, req.workspaceId!, id))
+  })
+
+  /** a fresh ticket to reconnect — the shell is its requester's alone */
+  app.post('/debug-sessions/:id/ticket', { preHandler: write }, async (req) => {
+    const { id } = req.params as { id: string }
+    const session = await loadDebugSession(app.redis, req.workspaceId!, id)
+    if (session.userId !== req.auth!.userId) throw errors.forbidden('Only the person who opened this debug session can use its terminal')
+    if (session.status === 'ended' || session.status === 'failed') {
+      throw errors.conflict('debug_session_over', session.endedReason ?? session.error ?? 'This debug session is over')
+    }
+    return debugTicket(app, session)
+  })
+
+  /** the requester ends their own; an admin may end anyone's */
+  app.delete('/debug-sessions/:id', { preHandler: write }, async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const session = await loadDebugSession(app.redis, req.workspaceId!, id)
+    const admin = req.memberRole === 'admin' || req.memberRole === 'owner'
+    if (session.userId !== req.auth!.userId && !admin) throw errors.forbidden('Only its owner or an admin can end a debug session')
+    await endDebugSession(app.redis, session, session.userId === req.auth!.userId ? 'ended by its owner' : 'ended by an admin', req.auth!.userId)
+    return reply.status(204).send()
   })
 
   // SSE live logs (§12.2) — replays the whole buffered log by default

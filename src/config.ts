@@ -210,6 +210,33 @@ const envSchema = z.object({
    */
   PIPELINE_DEP_CACHE: envFlag(true),
   PIPELINE_DEP_CACHE_VOLUME_PREFIX: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/).default('ibrahim-deps'),
+  /**
+   * docs/CI_GAPS.md G1 — a pull-request build starts from a COPY of the default
+   * branch's dependency cache (package downloads only, never tool config), and
+   * its writes are thrown away with the container. Off = pull requests build
+   * cold, as before. GitHub Actions lets a PR restore the base branch's cache the
+   * same way; turn this off where a fork contributor must not be able to read
+   * private packages a release build downloaded.
+   */
+  PIPELINE_DEP_CACHE_PR_SEED: envFlag(true),
+  /**
+   * docs/CI_GAPS.md G2 — `docker-build` to a registry tag builds with BuildKit,
+   * pulls `<repo>:buildcache` as its layer cache and (outside pull requests)
+   * pushes it back beside the image. Off = every image builds the way it did
+   * before: the classic builder, whatever this daemon happens to hold locally.
+   */
+  PIPELINE_DOCKER_LAYER_CACHE: envFlag(true),
+  /**
+   * docs/CI_GAPS.md G7 — "Debug this job": a re-run of a failed job's container,
+   * stopped before the failing step, with a browser terminal into it. Off = the
+   * route answers `debug_disabled`. The limits are the container's whole life
+   * and how long it may sit with nobody typing; both end it, audited.
+   */
+  PIPELINE_DEBUG_ENABLED: envFlag(true),
+  PIPELINE_DEBUG_MAX_MINUTES: z.coerce.number().int().min(5).max(24 * 60).default(120),
+  PIPELINE_DEBUG_IDLE_MINUTES: z.coerce.number().int().min(1).max(24 * 60).default(30),
+  /** open debug containers per workspace — each is a full job container plus its services */
+  PIPELINE_DEBUG_MAX_PER_WORKSPACE: z.coerce.number().int().min(1).max(50).default(3),
   /** named docker volume for the vuln DB — a download per host, not per build */
   PIPELINE_SCAN_CACHE_VOLUME: z.string().default('ibrahim-scan-cache'),
   PIPELINE_SCAN_TIMEOUT_SECONDS: z.coerce.number().int().min(30).max(3600).default(600),

@@ -5,6 +5,7 @@ import { db } from '../../db/index.js'
 import { appEnvironments } from '../../db/schema/applications.js'
 import { pipelineRuns, projects } from '../../db/schema/pipelines.js'
 import { errors } from '../../lib/errors.js'
+import { expandLibraryRefs } from '../pipelines/library.js'
 import { pipelineDefSchema, validateDag, type PipelineDef } from '../pipelines/schemas.js'
 import { definitionHash, readPipelineSource, shownSource, type SourceIssue } from './pipeline-source.js'
 import type { CommitDiff } from '../pipelines/providers.js'
@@ -81,6 +82,12 @@ export interface PipelineJobView {
   resources: { cpus?: number; memoryMb?: number; diskMb?: number } | null
   steps: PipelineStepView[]
   status: string | null
+  /**
+   * docs/CI_GAPS.md G5/G6 — a job written once and run as several copies (matrix
+   * cells, parallel nodes): each copy's last-run status. The card's own `status`
+   * and steps are the worst copy's, so a red cell is never hidden by a green one.
+   */
+  copies?: { id: string; name: string; status: string | null }[]
 }
 
 export interface PipelineView {
@@ -121,8 +128,21 @@ interface RunJob {
   id?: string
   name?: string
   status?: string
+  /** G5/G6 — set on a matrix cell or parallel node: the job id as written */
+  group?: { of?: string }
   steps?: RunStep[]
 }
+
+/** Worst first: what a card made of several copies shows. */
+const COPY_STATUS_RANK = ['error', 'canceled', 'running', 'queued', 'skipped', 'success']
+const worstCopy = (copies: RunJob[]): RunJob | null =>
+  [...copies].sort((a, b) => {
+    const rank = (s?: string) => {
+      const i = COPY_STATUS_RANK.indexOf(s ?? '')
+      return i === -1 ? COPY_STATUS_RANK.length : i
+    }
+    return rank(a.status) - rank(b.status)
+  })[0] ?? null
 
 const templateOf = (app: ApplicationRow): PipelineTemplate | null => {
   const configured = (app.config as AppConfig | null)?.template
@@ -147,7 +167,8 @@ async function latestRun(project: ProjectRow) {
 function overlayRun(definition: GeneratedPipeline, runJobs: RunJob[]): PipelineJobView[] {
   const byId = new Map(runJobs.map((job) => [job.id ?? job.name ?? '', job]))
   return definition.jobs.map((job) => {
-    const executed = byId.get(job.id) ?? byId.get(job.name) ?? null
+    const copies = runJobs.filter((r) => r.group?.of === job.id)
+    const executed = copies.length > 0 ? worstCopy(copies) : (byId.get(job.id) ?? byId.get(job.name) ?? null)
     const steps = new Map((executed?.steps ?? []).map((s) => [s.name ?? '', s]))
     return {
       id: job.id,
@@ -161,6 +182,9 @@ function overlayRun(definition: GeneratedPipeline, runJobs: RunJob[]): PipelineJ
       })),
       resources: job.resources ?? null,
       status: executed?.status ?? null,
+      ...(copies.length > 0
+        ? { copies: copies.map((c) => ({ id: c.id ?? '', name: c.name ?? c.id ?? '', status: c.status ?? null })) }
+        : {}),
       steps: job.steps.map((step) => {
         const label = step.name ?? step.uses ?? 'step'
         const ran = steps.get(label)
@@ -374,6 +398,8 @@ export async function saveDefinition(app: ApplicationRow, definition: unknown): 
   }
   const parsed = pipelineDefSchema.parse(definition)
   validateDag(parsed)
+  // G8 — every `ws/…@N` must exist, and what it expands into must be a valid pipeline
+  await expandLibraryRefs(app.workspaceId, parsed)
   // keep the YAML tier's text and take-over record: the text is only shown
   // while it still matches (see `shownSource`), and the record is what lets a
   // taken-over pipeline go back to its repository file
@@ -476,6 +502,7 @@ export async function savePipelineSource(
     )
   }
   const { definition, warnings } = readPipelineSource(body.source)
+  await expandLibraryRefs(app.workspaceId, definition)
   const current = definitionHash(stored.definition)
   if (body.dryRun) return { definition, warnings, saved: false, hash: current }
   if (body.hash !== current) {

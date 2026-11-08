@@ -19,6 +19,7 @@ import { createRedis } from './redis.js'
 import { RealtimeHub } from './realtime/hub.js'
 import { setupTerminalWebSocket } from './modules/infra/terminal.js'
 import { setupK8sExecWebSocket } from './modules/k8s/exec.js'
+import { setupPipelineDebug } from './modules/pipelines/debug.js'
 import { setupAgentWebSocket } from './modules/infra/agent-ws.js'
 import { apiModules, rootModules } from './modules/index.js'
 import { runtimeModules } from './modules/runtime-modules.js'
@@ -138,6 +139,8 @@ export async function buildApp(opts: BuildAppOptions = {}): Promise<FastifyInsta
   setupAgentWebSocket(app)
   // PLAN_5 K2: pod exec + kubectl interpreter — third handler on the same event
   setupK8sExecWebSocket(app)
+  // docs/CI_GAPS.md G7 — the "Debug this job" terminal and its reaper
+  setupPipelineDebug(app)
 
   return app
 }

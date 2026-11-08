@@ -12,6 +12,13 @@ const log = pino({ name: 'pipeline-scheduler', level: config.LOG_LEVEL })
 /** Cooperative cancel flag — checked between steps, kills the job container. */
 export const pipelineCancelKey = (runId: string) => `pl:cancel:${runId}`
 /**
+ * docs/CI_GAPS.md G3 — the cancel flag's value when a NEWER run asked for it,
+ * rather than a person. The runner honours it only until a `deploy` step
+ * starts: superseding is about wasted minutes, and a half-finished release is
+ * worse than a slow one. A person's cancel (any other value) always wins.
+ */
+export const PIPELINE_CANCEL_SUPERSEDED = 'superseded'
+/**
  * "A worker is running this build right now" — refreshed while the run is in a
  * worker's hands and left to expire when it is not. A worker that was killed
  * mid-build leaves a `building` row behind that nothing will ever finish; this

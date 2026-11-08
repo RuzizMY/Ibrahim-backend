@@ -31,9 +31,16 @@ export interface TestSummary {
   skipped: number
   durationMs: number
   failures: TestFailure[]
+  /**
+   * docs/CI_GAPS.md G6 — milliseconds per test file (or per classname when the
+   * tool writes no file), summed over its cases. What `test-split` balances by.
+   */
+  fileTimings: Record<string, number>
 }
 
 export const MAX_FAILURES = 50
+/** files per report kept for splitting — a monorepo's worth, not a fuzzer's */
+export const MAX_TIMED_FILES = 5000
 const MAX_MESSAGE = 2000
 
 export const emptySummary = (): TestSummary => ({
@@ -44,7 +51,24 @@ export const emptySummary = (): TestSummary => ({
   skipped: 0,
   durationMs: 0,
   failures: [],
+  fileTimings: {},
 })
+
+/**
+ * A report's file attribute as a checkout path: jest and vitest write absolute
+ * paths inside the job container, pytest writes them relative.
+ */
+export function timingKey(raw: string): string {
+  const path = raw.trim().replace(/\\/g, '/')
+  const inWorkspace = path.indexOf('/workspace/')
+  return (inWorkspace >= 0 ? path.slice(inWorkspace + '/workspace/'.length) : path).replace(/^\.?\//, '')
+}
+
+function addTiming(into: Record<string, number>, key: string, ms: number): void {
+  if (!key) return
+  if (into[key] === undefined && Object.keys(into).length >= MAX_TIMED_FILES) return
+  into[key] = (into[key] ?? 0) + ms
+}
 
 // ---- minimal, entity-safe XML scanning -------------------------------------------
 
@@ -169,12 +193,13 @@ const clamp = (text: string): string =>
 export function parseJUnitXml(xml: string): TestSummary {
   const out = emptySummary()
   let suiteName = ''
+  let suiteFile = ''
   let suiteDurationSeen = false
   let caseCountInSuite = 0
   // suite-attribute fallback, only applied when a suite reported no <testcase>
   let pendingAttrs: { tests: number | null; failures: number | null; errors: number | null; skipped: number | null } | null = null
 
-  let current: { name: string; classname: string | null; durationMs: number; outcome: 'passed' | 'failed' | 'error' | 'skipped'; message: string } | null = null
+  let current: { name: string; classname: string | null; file: string; durationMs: number; outcome: 'passed' | 'failed' | 'error' | 'skipped'; message: string } | null = null
 
   const flushSuiteFallback = (): void => {
     if (caseCountInSuite > 0 || !pendingAttrs) {
@@ -210,6 +235,7 @@ export function parseJUnitXml(xml: string): TestSummary {
       }
     }
     if (!suiteDurationSeen) out.durationMs += current.durationMs
+    addTiming(out.fileTimings, current.file ? timingKey(current.file) : (current.classname ?? ''), current.durationMs)
     current = null
   }
 
@@ -225,6 +251,7 @@ export function parseJUnitXml(xml: string): TestSummary {
         flushSuiteFallback()
         out.suites++
         suiteName = tag.attrs.name ?? ''
+        suiteFile = tag.attrs.file ?? tag.attrs.filepath ?? ''
         caseCountInSuite = 0
         pendingAttrs = {
           tests: toInt(tag.attrs.tests),
@@ -250,6 +277,7 @@ export function parseJUnitXml(xml: string): TestSummary {
         current = {
           name: tag.attrs.name ?? '(unnamed)',
           classname: tag.attrs.classname ?? tag.attrs.class ?? null,
+          file: tag.attrs.file ?? tag.attrs.filepath ?? suiteFile,
           durationMs: toMs(tag.attrs.time),
           outcome: 'passed',
           message: '',
@@ -293,6 +321,7 @@ export function mergeSummaries(parts: TestSummary[]): TestSummary {
     for (const failure of part.failures) {
       if (out.failures.length < MAX_FAILURES) out.failures.push(failure)
     }
+    for (const [file, ms] of Object.entries(part.fileTimings)) addTiming(out.fileTimings, file, ms)
   }
   return out
 }

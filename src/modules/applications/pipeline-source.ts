@@ -100,9 +100,16 @@ export function pipelineToYaml(definition: unknown): string {
       ...(job.resources && nonEmpty(pick(job.resources as Loose, ['cpus', 'memoryMb', 'diskMb']))
         ? { resources: pick(job.resources as Loose, ['cpus', 'memoryMb', 'diskMb']) }
         : {}),
+      ...(job.persist.length ? { persist: job.persist } : {}),
+      ...(job.attach ? { attach: true } : {}),
+      ...(job.matrix ? { matrix: job.matrix } : {}),
+      ...(job.parallelism && job.parallelism > 1 ? { parallelism: job.parallelism } : {}),
+      ...(job.if ? { if: job.if } : {}),
+      ...(job.uses ? { uses: job.uses, ...(job.with ? { with: job.with } : {}) } : {}),
       steps: job.steps.map((step) => {
         const out = pick(step as unknown as Loose, ['name', 'uses', 'run', 'with', 'env'])
         if (step.always) out.always = true
+        if (step.if) out.if = step.if
         if (step.timeoutSeconds !== undefined) out.timeoutSeconds = step.timeoutSeconds
         if (step.retry && step.retry.attempts > 1) {
           out.retry = step.retry.backoffSeconds > 0 ? { attempts: step.retry.attempts, backoffSeconds: step.retry.backoffSeconds } : { attempts: step.retry.attempts }
@@ -123,7 +130,7 @@ export function pipelineToYaml(definition: unknown): string {
 // ---- YAML → definition --------------------------------------------------------------------
 
 const TOP_KEYS = new Set(['triggers', 'on', 'jobs'])
-const JOB_KEYS = new Set(['id', 'name', 'runsOn', 'runs-on', 'needs', 'services', 'resources', 'steps'])
+const JOB_KEYS = new Set(['id', 'name', 'runsOn', 'runs-on', 'needs', 'services', 'resources', 'persist', 'attach', 'matrix', 'strategy', 'parallelism', 'if', 'uses', 'with', 'steps'])
 const STEP_KEYS = new Set([
   'name', 'uses', 'run', 'env', 'with', 'always', 'if',
   'timeoutSeconds', 'timeout-minutes', 'retry', 'continueOnError', 'continue-on-error',
@@ -191,18 +198,8 @@ function unknownKeys(root: Node | null | undefined, counter: LineCounter): Sourc
     for (const service of serviceNodes) flag(service, SERVICE_KEYS, 'service')
     const steps = job.get('steps', true)
     if (!isSeq(steps)) continue
-    for (const step of steps.items) {
-      flag(step, STEP_KEYS, 'step')
-      if (!isMap(step)) continue
-      const cond = step.get('if', true)
-      if (isScalar(cond) && !/^\s*always\(\s*\)\s*$/.test(String(cond.value ?? ''))) {
-        out.push({
-          message: 'only `if: always()` is understood — any other condition is ignored and the step always runs in order',
-          path: null,
-          ...position(cond as Node, counter),
-        })
-      }
-    }
+    // G9 — `if:` is understood now; a condition that does not parse is a refusal, not a warning
+    for (const step of steps.items) flag(step, STEP_KEYS, 'step')
   }
   return out
 }

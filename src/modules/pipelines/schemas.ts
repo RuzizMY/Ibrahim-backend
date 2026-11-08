@@ -1,6 +1,8 @@
 import { parse as parseYaml } from 'yaml'
 import { z } from 'zod'
 import { errors } from '../../lib/errors.js'
+import { checkCondition, isAlwaysOnly } from './conditions.js'
+import { expandJobs } from './fanout.js'
 
 /**
  * Pipeline definition (§12.1): GitHub-Actions-compatible subset. YAML files
@@ -33,6 +35,8 @@ export const BUILTIN_STEPS = [
   'load-test',
   // BURPSUITE Phase 7 — scan an approved security target and fail the job on the gate's verdict
   'security-gate',
+  // docs/CI_GAPS.md G6 — this node's share of the test files, balanced by last-known duration
+  'test-split',
 ] as const
 
 /**
@@ -62,10 +66,22 @@ export const stepRetrySchema = z.object({
   backoffSeconds: z.number().int().min(0).max(3600).default(0),
 })
 
+/**
+ * docs/CI_GAPS.md G8 — a workspace library reference, always pinned:
+ * `ws/lint-node@2`. Expanded before a run (`library.ts`); the runner never sees one.
+ */
+export const LIBRARY_REF_RE = /^ws\/([a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?)@([1-9][0-9]{0,5})$/
+export const isLibraryRef = (uses: unknown): boolean => typeof uses === 'string' && LIBRARY_REF_RE.test(uses)
+
 export const stepSchema = z
   .object({
     name: z.string().max(200).optional(),
-    uses: z.enum(BUILTIN_STEPS).optional(),
+    uses: z
+      .union([
+        z.enum(BUILTIN_STEPS),
+        z.string().regex(LIBRARY_REF_RE, 'a library step is `ws/<name>@<version>` — the version is required'),
+      ])
+      .optional(),
     run: z.string().max(10_000).optional(),
     env: z.record(z.string()).optional(),
     with: z.record(z.unknown()).optional(),
@@ -87,6 +103,12 @@ export const stepSchema = z
      * is still recorded `error`; the difference is only that the job keeps going.
      */
     continueOnError: z.boolean().default(false),
+    /**
+     * docs/CI_GAPS.md G9 — run only when this holds (`conditions.ts`). Without a
+     * status function it is ANDed with success(); `if: always()` alone is stored
+     * as `always: true`, which is what it always meant.
+     */
+    if: z.string().min(1).max(500).optional(),
   })
   .refine((s) => Boolean(s.uses) !== Boolean(s.run), {
     message: 'step must have exactly one of `uses` or `run`',
@@ -104,6 +126,15 @@ export const stepSchema = z
   })
   .refine((s) => !((s.continueOnError || s.always) && isGatingScan(s)), {
     message: 'a `scan` step that gates cannot be marked `always` or `continueOnError` — set `with.failOn: "none"` for an advisory scan',
+  })
+  // G9 — a gate that a condition can switch off is a gate in name only
+  .refine((s) => !(s.if && isGatingScan(s)), {
+    message: 'a `scan` step that gates cannot carry an `if` — set `with.failOn: "none"` for an advisory scan',
+  })
+  .superRefine((s, ctx) => {
+    if (!s.if) return
+    const problem = checkCondition(s.if, s.uses !== undefined && SHIPPING_STEPS.has(s.uses) ? 'shipping' : false)
+    if (problem) ctx.addIssue({ code: 'custom', message: problem, path: ['if'] })
   })
 
 /**
@@ -143,6 +174,48 @@ export const jobServiceSchema = z.object({
     .optional(),
 })
 
+/**
+ * docs/CI_GAPS.md G12 — a path inside the checkout that a job hands to the jobs
+ * after it. Relative, no `..`, and a conservative alphabet: it is written into
+ * the copy script, and a path that needs quoting is a path nobody meant.
+ */
+export const workspacePathSchema = z
+  .string()
+  .min(1)
+  .max(300)
+  .regex(/^[A-Za-z0-9._@+-]+(\/[A-Za-z0-9._@+-]+)*\/?$/, 'a workspace path is relative and uses letters, digits and . _ @ + -')
+  .refine((p) => !p.split('/').some((seg) => seg === '..' || seg === '.'), 'a workspace path must stay inside the checkout')
+
+/**
+ * docs/CI_GAPS.md G5 — one job × N values. GitHub's shape: each key is an axis
+ * with its values, and `exclude` lists combinations to drop. Expanded into
+ * ordinary jobs when the run starts (`fanout.ts`), never in the stored definition,
+ * so the YAML a person wrote is the YAML they get back.
+ */
+const matrixScalar = z.union([z.string().max(100), z.number(), z.boolean()])
+export const MATRIX_AXIS_RE = /^[a-zA-Z_][a-zA-Z0-9_]{0,31}$/
+export const jobMatrixSchema = z
+  .record(z.array(z.union([matrixScalar, z.record(matrixScalar)])).min(1).max(16))
+  .superRefine((m, ctx) => {
+    const axes = Object.keys(m).filter((k) => k !== 'exclude')
+    if (axes.length === 0) ctx.addIssue({ code: 'custom', message: 'a matrix needs at least one axis' })
+    if (axes.length > 4) ctx.addIssue({ code: 'custom', message: 'a matrix has at most 4 axes' })
+    for (const axis of axes) {
+      if (!MATRIX_AXIS_RE.test(axis)) ctx.addIssue({ code: 'custom', message: `matrix axis "${axis}" must be an identifier` })
+      if (m[axis]!.some((v) => typeof v === 'object')) ctx.addIssue({ code: 'custom', message: `matrix axis "${axis}" takes plain values` })
+    }
+    for (const ex of m.exclude ?? []) {
+      if (typeof ex !== 'object' || ex === null) {
+        ctx.addIssue({ code: 'custom', message: 'each matrix `exclude` entry is a map of axis → value' })
+        continue
+      }
+      for (const key of Object.keys(ex)) {
+        if (!axes.includes(key)) ctx.addIssue({ code: 'custom', message: `matrix \`exclude\` names unknown axis "${key}"` })
+      }
+    }
+  })
+export type JobMatrix = z.infer<typeof jobMatrixSchema>
+
 export const jobSchema = z.object({
   id: z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/),
   name: z.string().max(200).optional(),
@@ -150,20 +223,66 @@ export const jobSchema = z.object({
   needs: z.array(z.string()).default([]),
   services: z.array(jobServiceSchema).max(8).default([]),
   resources: jobResourcesSchema.optional(),
-  steps: z.array(stepSchema).min(1).max(50),
+  /** G12 — paths (from the checkout root) kept for the jobs that need this one */
+  persist: z.array(workspacePathSchema).max(20).default([]),
+  /** G12 — start with everything the jobs before this one persisted */
+  attach: z.boolean().default(false),
+  /** G5 — run this job once per combination of values */
+  matrix: jobMatrixSchema.optional(),
+  /** G6 — run N copies; each gets `IBRAHIM_NODE_INDEX` / `IBRAHIM_NODE_TOTAL` and a `test-split` slice */
+  parallelism: z.number().int().min(1).max(16).optional(),
+  /**
+   * G9 — run this job only when this holds. failure() reads "a job it needs
+   * failed"; without a status function a failed or skipped dependency skips it.
+   */
+  if: z.string().min(1).max(500).optional(),
+  /** G8 — a job template from the workspace library (`ws/node-ci@1`); the template supplies the steps */
+  uses: z.string().regex(LIBRARY_REF_RE, 'a job template is `ws/<name>@<version>` — the version is required').optional(),
+  /** G8 — the template's inputs */
+  with: z.record(z.unknown()).optional(),
+  steps: z.array(stepSchema).max(50).default([]),
 })
+
+/**
+ * docs/CI_GAPS.md G4 — which changed files make a push or pull request worth a
+ * build. Globs over repository paths: `*` inside one segment, `**` across any
+ * number, `?` one character. `paths` and `pathsIgnore` are exclusive, as they
+ * are in GitHub Actions: combined, nobody can say which one wins.
+ */
+const pathFilterFields = {
+  paths: z.array(z.string().min(1).max(300)).max(50).optional(),
+  pathsIgnore: z.array(z.string().min(1).max(300)).max(50).optional(),
+}
+const exclusivePaths = (f: { paths?: string[]; pathsIgnore?: string[] }) => !(f.paths && f.pathsIgnore)
+const exclusivePathsMessage = { message: 'use `paths` or `pathsIgnore`, not both', path: ['pathsIgnore'] }
 
 export const pipelineDefSchema = z.object({
   triggers: z
     .object({
-      push: z.object({ branches: z.array(z.string()).default(['*']) }).optional(),
-      pullRequest: z.object({}).passthrough().optional(),
+      push: z
+        .object({ branches: z.array(z.string()).default(['*']), ...pathFilterFields })
+        .refine(exclusivePaths, exclusivePathsMessage)
+        .optional(),
+      pullRequest: z.object(pathFilterFields).passthrough().refine(exclusivePaths, exclusivePathsMessage).optional(),
       tags: z.array(z.string()).optional(),
       schedule: z.array(z.object({ cron: z.string() })).optional(),
       manual: z.boolean().default(true),
     })
     .default({ manual: true }),
-  jobs: z.array(jobSchema).min(1).max(20),
+  jobs: z
+    .array(jobSchema)
+    .min(1)
+    .max(20)
+    .superRefine((jobs, ctx) => {
+      jobs.forEach((job, i) => {
+        if (job.uses && job.steps.length > 0) {
+          ctx.addIssue({ code: 'custom', message: `job "${job.id}" uses a template, so it cannot also list steps`, path: [i, 'steps'] })
+        }
+        if (!job.uses && job.steps.length === 0) {
+          ctx.addIssue({ code: 'custom', message: `job "${job.id}" needs at least one step`, path: [i, 'steps'] })
+        }
+      })
+    }),
 })
 
 export type PipelineDef = z.infer<typeof pipelineDefSchema>
@@ -172,8 +291,13 @@ export type PipelineStep = z.infer<typeof stepSchema>
 export type JobService = z.infer<typeof jobServiceSchema>
 export type JobResources = z.infer<typeof jobResourcesSchema>
 
-/** Unique ids, resolvable `needs`, and no cycles (Kahn). Throws AppError. */
-export function validateDag(def: PipelineDef): void {
+/**
+ * Unique ids, resolvable `needs`, and no cycles (Kahn). Throws AppError.
+ * G5/G6: checked over the EXPANDED graph — a matrix cell is a job like any other,
+ * and `needs: test` has to resolve to every one of them.
+ */
+export function validateDag(stored: PipelineDef): void {
+  const def = expandJobs(stored)
   const ids = new Set<string>()
   for (const job of def.jobs) {
     if (ids.has(job.id)) throw errors.badRequest('duplicate_job', `Duplicate job id "${job.id}"`)
@@ -192,6 +316,23 @@ export function validateDag(def: PipelineDef): void {
         throw errors.badRequest('duplicate_service', `Job "${job.id}" declares service "${service.id}" twice`)
       }
       serviceIds.add(service.id)
+    }
+  }
+  // G9 — a job that ships (or gates) may only be narrowed by branch, tag or trigger
+  for (const job of stored.jobs) {
+    if (!job.if) continue
+    const restricted = job.steps.some((s) => (s.uses !== undefined && SHIPPING_STEPS.has(s.uses)) || isGatingScan(s))
+    const problem = checkCondition(job.if, restricted ? 'shipping' : false)
+    if (problem) throw errors.badRequest('invalid_condition', `Job "${job.id}": ${problem}`)
+  }
+  // G12 — `attach` with nothing upstream to attach is a pipeline that LOOKS like
+  // it hands files along and does not
+  for (const job of def.jobs) {
+    if (job.attach && upstreamJobs(def, job.id).every((id) => def.jobs.find((j) => j.id === id)!.persist.length === 0)) {
+      throw errors.badRequest(
+        'attach_nothing',
+        `Job "${job.id}" attaches a workspace, but no job it needs persists anything`,
+      )
     }
   }
   const indegree = new Map(def.jobs.map((j) => [j.id, j.needs.length]))
@@ -215,14 +356,41 @@ export function validateDag(def: PipelineDef): void {
   }
 }
 
+/**
+ * Every job `jobId` transitively needs, nearest first, each once. Assumes the
+ * graph's ids resolve (`validateDag` checks that before it asks); a cycle
+ * terminates because each id is visited once.
+ */
+export function upstreamJobs(def: Pick<PipelineDef, 'jobs'>, jobId: string): string[] {
+  const byId = new Map(def.jobs.map((j) => [j.id, j]))
+  const out: string[] = []
+  const seen = new Set<string>([jobId])
+  let frontier = [...(byId.get(jobId)?.needs ?? [])]
+  while (frontier.length > 0) {
+    const next: string[] = []
+    for (const id of frontier) {
+      if (seen.has(id)) continue
+      seen.add(id)
+      out.push(id)
+      next.push(...(byId.get(id)?.needs ?? []))
+    }
+    frontier = next
+  }
+  return out
+}
+
 /** GH-Actions spellings → canonical PipelineDef, validated + DAG-checked. */
 export function normalizePipelineDef(raw: unknown): PipelineDef {
   const doc = (raw ?? {}) as Record<string, any>
 
   const trig = doc.triggers ?? doc.on ?? {}
   const triggers: Record<string, unknown> = {}
-  if (trig.push) triggers.push = { branches: trig.push.branches ?? ['*'] }
-  if (trig.pullRequest ?? trig.pull_request) triggers.pullRequest = trig.pullRequest ?? trig.pull_request ?? {}
+  if (trig.push) triggers.push = { branches: trig.push.branches ?? ['*'], ...normalizePathFilter(trig.push) }
+  const pr = trig.pullRequest ?? trig.pull_request
+  if (pr) {
+    const { 'paths-ignore': _ignored, ...rest } = pr as Record<string, unknown>
+    triggers.pullRequest = { ...rest, ...normalizePathFilter(pr) }
+  }
   if (trig.tags) triggers.tags = trig.tags
   // GH spelling: on.push.tags
   if (trig.push?.tags) triggers.tags = trig.push.tags
@@ -240,6 +408,17 @@ export function normalizePipelineDef(raw: unknown): PipelineDef {
   return def
 }
 
+/** GH spells it `paths-ignore`; absent stays absent so a stored definition round-trips unchanged. */
+function normalizePathFilter(t: unknown): Record<string, unknown> {
+  if (!t || typeof t !== 'object') return {}
+  const f = t as Record<string, unknown>
+  const out: Record<string, unknown> = {}
+  if (f.paths !== undefined) out.paths = f.paths
+  const ignore = f.pathsIgnore ?? f['paths-ignore']
+  if (ignore !== undefined) out.pathsIgnore = ignore
+  return out
+}
+
 function normalizeJob(id: string | undefined, j: Record<string, any>): Record<string, unknown> {
   const needs = j.needs === undefined ? [] : Array.isArray(j.needs) ? j.needs : [j.needs]
   // GH Actions spells services as a map keyed by id; a list is also accepted
@@ -254,14 +433,23 @@ function normalizeJob(id: string | undefined, j: Record<string, any>): Record<st
     needs,
     services,
     resources: normalizeResources(j.resources),
+    persist: j.persist,
+    attach: j.attach,
+    // GH spelling: `strategy.matrix`
+    matrix: j.matrix ?? j.strategy?.matrix,
+    parallelism: j.parallelism,
+    if: j.if === undefined || j.if === null ? undefined : String(j.if),
+    uses: j.uses,
+    with: j.with,
     steps: (j.steps ?? []).map((s: Record<string, any>) => ({
       name: s.name,
       uses: s.uses,
       run: s.run,
       env: s.env,
       with: s.with,
-      // GH spelling: `if: always()`
-      always: s.always ?? /^\s*always\(\s*\)\s*$/.test(String(s.if ?? '')),
+      // GH spelling: `if: always()` — the shipped flag; any other `if` is G9's condition
+      always: s.always ?? isAlwaysOnly(s.if),
+      if: s.if === undefined || s.if === null || isAlwaysOnly(s.if) ? undefined : String(s.if),
       // GH spells the cap in minutes and has no retry of its own
       timeoutSeconds:
         s.timeoutSeconds ??

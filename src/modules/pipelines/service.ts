@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto'
 import { and, desc, eq, inArray, sql } from 'drizzle-orm'
 import { db } from '../../db/index.js'
 import { gitConnections, pipelineRuns, projects } from '../../db/schema/pipelines.js'
+import { expandLibraryRefs } from './library.js'
 import { errors } from '../../lib/errors.js'
 import { slugify } from '../../lib/ids.js'
 import { vault } from '../../lib/vault.js'
@@ -138,12 +139,13 @@ export async function resolvePipelineDef(
   ref: string,
 ): Promise<PipelineDef> {
   const source = project.pipelineSource as PipelineSource
-  if (source.type === 'visual') return normalizePipelineDef(source.definition)
+  // docs/CI_GAPS.md G8 — library references expand here, so the runner never sees one
+  if (source.type === 'visual') return expandLibraryRefs(project.workspaceId, normalizePipelineDef(source.definition))
   const text = await driver.fetchFile(project.repo, ref, source.path)
   if (text === null) {
     throw errors.badRequest('pipeline_file_missing', `${source.path} not found in ${project.repo}@${ref}`)
   }
-  return parsePipelineYaml(text)
+  return expandLibraryRefs(project.workspaceId, parsePipelineYaml(text))
 }
 
 export interface CommitRef {
@@ -160,6 +162,19 @@ export interface CommitRef {
    * no column.
    */
   pr?: { number: number; url: string | null }
+  /**
+   * docs/CI_GAPS.md G4 — what this commit's changes are measured against: the
+   * sha a push moved the branch FROM, or the branch a pull request merges INTO.
+   * Absent where the provider sent neither (a new branch, a manual run); path
+   * filters then fall back to the default branch or simply build.
+   */
+  compareBase?: string
+  /**
+   * docs/CI_GAPS.md G7 — a pull request from another repository. Absent on
+   * everything that is not a PR and on PRs recorded before the field existed;
+   * "Debug this job" refuses unless it is explicitly false.
+   */
+  fork?: boolean
 }
 
 /**

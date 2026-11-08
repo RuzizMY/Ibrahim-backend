@@ -139,8 +139,8 @@ jobs:
     expect(err.code).toBe('invalid_pipeline_yaml')
   })
 
-  it('warns about keys it would drop, and conditions it cannot honour', () => {
-    const { warnings } = readPipelineSource(`name: CI
+  it('warns about keys it would drop, and keeps a G9 condition', () => {
+    const { warnings, definition } = readPipelineSource(`name: CI
 jobs:
   build:
     env:
@@ -155,8 +155,8 @@ jobs:
       [1, '`name`'],
       [4, '`env`'],
       [8, '`timeoutSecond`'],
-      [10, 'only'],
     ])
+    expect(definition.jobs[0]!.steps[1]!.if).toBe("github.ref == 'refs/heads/main'")
   })
 })
 

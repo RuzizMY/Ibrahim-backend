@@ -216,6 +216,8 @@ export const testRuns = dbSchema.table(
     durationMs: integer('duration_ms').notNull().default(0),
     /** [{ suite, name, classname, type, message, durationMs }] — failures/errors only, clamped */
     failures: jsonb('failures').notNull().default([]),
+    /** docs/CI_GAPS.md G6 — { "<file or classname>": ms } over every case, clamped; what `test-split` balances by */
+    fileTimings: jsonb('file_timings').notNull().default({}),
     createdAt: timestamp('created_at', { withTimezone: true, mode: 'string' }).notNull().defaultNow(),
   },
   (t) => [index('test_runs_run_idx').on(t.runId), index('test_runs_project_created_idx').on(t.projectId, t.createdAt)],
@@ -363,4 +365,47 @@ export const analyticsEvents = dbSchema.table(
     country: text('country'),
   },
   (t) => [index('analytics_events_project_ts_idx').on(t.projectId, t.ts), index('analytics_events_ts_idx').on(t.ts)],
+)
+
+/**
+ * docs/CI_GAPS.md G8 — the workspace step library: private, versioned steps
+ * (`uses: ws/lint-node@2`) and job templates. The safe version of orbs — reuse
+ * without third-party code: an item is shell + built-ins composed, expanded
+ * into the pipeline before it runs, so the runner never sees a reference and
+ * the shipping / gating invariants are checked on what actually runs.
+ */
+export const pipelineLibraryItems = dbSchema.table(
+  'pipeline_library_items',
+  {
+    id: uuid('id').primaryKey().$defaultFn(newId),
+    workspaceId: uuid('workspace_id').notNull(),
+    /** the `ws/<name>` a pipeline writes — immutable once created */
+    name: text('name').notNull(),
+    /** step | job */
+    kind: text('kind').notNull(),
+    description: text('description').notNull().default(''),
+    createdBy: uuid('created_by'),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'string' }).notNull().defaultNow(),
+    updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'string' }).notNull().defaultNow(),
+  },
+  (t) => [uniqueIndex('pipeline_library_items_ws_name_idx').on(t.workspaceId, t.name)],
+)
+
+/** One immutable version of a library item. A pipeline pins `@<version>`; editing means a new row. */
+export const pipelineLibraryVersions = dbSchema.table(
+  'pipeline_library_versions',
+  {
+    id: uuid('id').primaryKey().$defaultFn(newId),
+    itemId: uuid('item_id').notNull(),
+    workspaceId: uuid('workspace_id').notNull(),
+    version: integer('version').notNull(),
+    /** [{ name, type: string|number|boolean, required, default?, description? }] */
+    inputs: jsonb('inputs').notNull().default([]),
+    /** kind step → { steps: [...] }; kind job → { job: { runsOn?, services?, resources?, steps, ... } } */
+    definition: jsonb('definition').notNull(),
+    changelog: text('changelog').notNull().default(''),
+    createdBy: uuid('created_by'),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'string' }).notNull().defaultNow(),
+  },
+  (t) => [uniqueIndex('pipeline_library_versions_item_version_idx').on(t.itemId, t.version)],
 )

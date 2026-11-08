@@ -64,34 +64,187 @@ export function resolveImage(runsOn: string): string {
 
 /** Where a project's dependency cache is mounted in a job container. */
 export const DEP_CACHE_DIR = '/ibrahim-cache'
+/** Where a pull-request job sees the default branch's cache, read-only, to copy from. */
+export const DEP_CACHE_SEED_DIR = '/ibrahim-cache-seed'
 
 /**
- * A project's build-tool cache: the mount, and the environment that points each
- * tool at it.
+ * docs/CI_GAPS.md G1 — every package manager the runner images ship, aimed at
+ * the cache by environment. A variable nothing reads costs nothing.
+ *
+ * Content caches only: package tarballs, wheels, module zips, compiled build
+ * outputs. `node_modules` and virtualenvs are deliberately NOT cached — they are
+ * built from the lockfile in seconds once the downloads are local, and a stale
+ * one is the classic "works on CI, not on my machine" bug.
+ *
+ * `XDG_CACHE_HOME` covers pip, uv, poetry, Go's build cache, pnpm's metadata and
+ * the browser downloads Cypress and Puppeteer keep under `~/.cache`. Cargo is
+ * absent on purpose: `CARGO_HOME` in the official rust image also holds the
+ * toolchain proxies, and moving it takes `cargo` off the PATH.
+ */
+const CACHE_ENV: ReadonlyArray<[string, string]> = [
+  // the local repository, for `mvn` and `./mvnw` alike
+  ['MAVEN_OPTS', `-Dmaven.repo.local=${DEP_CACHE_DIR}/m2/repository`],
+  // where `./mvnw` unpacks the Maven it downloads
+  ['MAVEN_USER_HOME', `${DEP_CACHE_DIR}/m2`],
+  // dependencies AND the distribution `./gradlew` downloads
+  ['GRADLE_USER_HOME', `${DEP_CACHE_DIR}/gradle`],
+  ['npm_config_cache', `${DEP_CACHE_DIR}/npm`],
+  // pnpm keeps its store under PNPM_HOME/store when PNPM_HOME is set
+  ['PNPM_HOME', `${DEP_CACHE_DIR}/pnpm`],
+  // yarn 1 reads the cache folder; yarn berry's global cache lives under the global folder
+  ['YARN_CACHE_FOLDER', `${DEP_CACHE_DIR}/yarn`],
+  ['YARN_GLOBAL_FOLDER', `${DEP_CACHE_DIR}/yarn-berry`],
+  ['BUN_INSTALL_CACHE_DIR', `${DEP_CACHE_DIR}/bun`],
+  ['GOMODCACHE', `${DEP_CACHE_DIR}/go/mod`],
+  ['XDG_CACHE_HOME', `${DEP_CACHE_DIR}/xdg`],
+]
+
+/**
+ * What a pull-request job may copy out of the default branch's cache: download
+ * caches, never the tool HOMES around them. `gradle/` holds `gradle.properties`
+ * and `m2/` holds `settings.xml`, which is where a build that writes credentials
+ * writes them — so only the subfolders that are pure downloads cross over.
+ */
+export const DEP_CACHE_SEED_PATHS = [
+  'm2/repository',
+  'm2/wrapper',
+  'gradle/caches',
+  'gradle/wrapper',
+  'npm',
+  'pnpm/store',
+  'yarn',
+  'yarn-berry/cache',
+  'bun',
+  'go/mod',
+  'xdg',
+] as const
+
+export interface DependencyCache {
+  binds: string[]
+  env: string[]
+  /** shell run as root before the first step; null = nothing to prepare */
+  prepare: string | null
+  /** one line for the job log saying what the job gets */
+  describe: string | null
+}
+
+const NO_CACHE: DependencyCache = { binds: [], env: [], prepare: null, describe: null }
+
+/**
+ * A project's build-tool cache: the mount, the environment that points each
+ * tool at it, and the script that readies it.
  *
  * Tools are aimed at the mount by environment rather than by mounting over
  * their home directories, because those differ per image (`gradle:*` keeps its
  * home under `/home/gradle` and symlinks root's to it) and a job may name any
- * image at all. A variable nothing reads costs nothing.
+ * image at all.
  *
  * One volume per PROJECT, never shared wider: a cache is something a build can
  * write into and a later build executes from. For the same reason a
- * pull-request run gets none — code nobody has reviewed must not be able to
- * leave a jar behind for the next release build to pick up.
+ * pull-request run never WRITES it — code nobody has reviewed must not be able
+ * to leave a jar behind for the next release build to pick up. It may start
+ * from a copy of it (G1), mounted read-only and copied into the container's own
+ * filesystem, which is thrown away with the container.
+ *
+ * An image that runs as somebody other than root gets no cache: the volume is
+ * root's, and pointing npm at a folder it cannot write fails the install
+ * outright rather than merely running slow.
  */
-export function dependencyCache(projectId: string, trigger: string): { binds: string[]; env: string[] } {
-  if (!config.PIPELINE_DEP_CACHE || trigger === 'pr') return { binds: [], env: [] }
-  return {
-    binds: [`${config.PIPELINE_DEP_CACHE_VOLUME_PREFIX}-${projectId}:${DEP_CACHE_DIR}`],
-    env: [
-      // the local repository, for `mvn` and `./mvnw` alike
-      `MAVEN_OPTS=-Dmaven.repo.local=${DEP_CACHE_DIR}/m2/repository`,
-      // where `./mvnw` unpacks the Maven it downloads
-      `MAVEN_USER_HOME=${DEP_CACHE_DIR}/m2`,
-      // dependencies AND the distribution `./gradlew` downloads
-      `GRADLE_USER_HOME=${DEP_CACHE_DIR}/gradle`,
-    ],
+export function dependencyCache(projectId: string, trigger: string, imageUser: string | null): DependencyCache {
+  if (!config.PIPELINE_DEP_CACHE) return NO_CACHE
+  if (!runsAsRoot(imageUser)) {
+    return { ...NO_CACHE, describe: `dependency cache: off — the image runs as ${imageUser}, and the cache belongs to root` }
   }
+  const volume = `${config.PIPELINE_DEP_CACHE_VOLUME_PREFIX}-${projectId}`
+  const env = CACHE_ENV.map(([k, v]) => `${k}=${v}`)
+  if (trigger !== 'pr') {
+    return { binds: [`${volume}:${DEP_CACHE_DIR}`], env, prepare: null, describe: 'dependency cache: this project’s, read and written' }
+  }
+  if (!config.PIPELINE_DEP_CACHE_PR_SEED) return NO_CACHE
+  // `cp -a` of what exists; a cache nobody has filled yet is simply empty
+  const prepare = [
+    `mkdir -p ${DEP_CACHE_DIR}`,
+    ...DEP_CACHE_SEED_PATHS.map(
+      (p) => `if [ -d ${DEP_CACHE_SEED_DIR}/${p} ]; then mkdir -p "$(dirname ${DEP_CACHE_DIR}/${p})" && cp -a ${DEP_CACHE_SEED_DIR}/${p} ${DEP_CACHE_DIR}/${p}; fi`,
+    ),
+  ].join('\n')
+  return {
+    binds: [`${volume}:${DEP_CACHE_SEED_DIR}:ro`],
+    env,
+    prepare,
+    describe: 'dependency cache: a copy of the default branch’s — this pull request’s downloads are not kept',
+  }
+}
+
+/** Docker's `User`: empty means the image's default, which is root. */
+export function runsAsRoot(user: string | null): boolean {
+  if (!user) return true
+  const name = user.split(':')[0]!.trim()
+  return name === '' || name === 'root' || name === '0'
+}
+
+/** The user an image runs as (`Config.User`), '' for root. */
+export async function imageUser(image: string): Promise<string> {
+  const info = await docker().getImage(image).inspect()
+  return info.Config?.User ?? ''
+}
+
+/**
+ * Run a setup script inside a job container (cache seeding, workspace copies):
+ * not a step, so no step log of its own — the output comes back for the caller
+ * to report when it fails.
+ */
+export async function execSetup(
+  container: Docker.Container,
+  script: string,
+  opts: { user?: string; maxOutput?: number } = {},
+): Promise<{ exitCode: number; output: string }> {
+  const cap = opts.maxOutput ?? 16_384
+  const exec = await container.exec({
+    Cmd: ['/bin/sh', '-c', script],
+    ...(opts.user ? { User: opts.user } : {}),
+    WorkingDir: '/workspace',
+    AttachStdout: true,
+    AttachStderr: true,
+  })
+  const stream = await exec.start({})
+  const chunks: Buffer[] = []
+  let size = 0
+  const sink = {
+    write(chunk: Buffer) {
+      // keep the head: the first error is the one worth reading
+      if (size < cap) chunks.push(chunk)
+      size += chunk.length
+      return true
+    },
+  }
+  docker().modem.demuxStream(stream, sink as unknown as NodeJS.WritableStream, sink as unknown as NodeJS.WritableStream)
+  await new Promise<void>((resolve) => {
+    stream.on('end', resolve)
+    stream.on('close', resolve)
+    stream.on('error', resolve)
+  })
+  const { ExitCode } = await exec.inspect()
+  return { exitCode: ExitCode ?? -1, output: Buffer.concat(chunks).toString('utf8').slice(0, cap).trim() }
+}
+
+/**
+ * docs/CI_GAPS.md G2 — whether the build daemon speaks BuildKit over the Engine
+ * API (1.39, Docker 18.09). Asked once per process; a daemon does not downgrade.
+ */
+let buildKitProbe: Promise<boolean> | null = null
+export function daemonHasBuildKit(): Promise<boolean> {
+  buildKitProbe ??= docker()
+    .version()
+    .then((v) => {
+      const [major, minor] = String(v.ApiVersion ?? '0.0').split('.').map(Number)
+      return (major ?? 0) > 1 || ((major ?? 0) === 1 && (minor ?? 0) >= 39)
+    })
+    .catch(() => {
+      buildKitProbe = null
+      return false
+    })
+  return buildKitProbe
 }
 
 export async function ensureImage(image: string): Promise<void> {
@@ -121,10 +274,16 @@ export interface DockerStreamEvent {
 export function followDockerStream(
   stream: NodeJS.ReadableStream,
   onEvent?: (event: DockerStreamEvent) => void,
+  opts: { buildkit?: boolean } = {},
 ): Promise<void> {
+  // a BuildKit build reports through base64 protobuf `aux` records; dockerode's
+  // own follower decodes them into the `stream` lines a classic build writes
+  const follower = opts.buildkit
+    ? (docker() as unknown as { followProgress: Docker['modem']['followProgress'] })
+    : docker().modem
   return new Promise<void>((resolve, reject) => {
     let failure: string | null = null
-    docker().modem.followProgress(
+    follower.followProgress(
       stream,
       (err: Error | null) => (err ? reject(err) : failure ? reject(new Error(failure)) : resolve()),
       (event: DockerStreamEvent) => {

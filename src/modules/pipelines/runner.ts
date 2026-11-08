@@ -25,13 +25,25 @@ import { notifyUser, publishRealtimeEvent } from '../../realtime/hub.js'
 import { vault } from '../../lib/vault.js'
 import { recordArtifact, uploadArtifact } from './artifacts.js'
 import {
+  daemonHasBuildKit,
   dependencyCache,
   docker,
   ensureImage,
+  execSetup,
   followDockerStream,
+  imageUser,
   resolveImage,
   stripTarPrefix,
 } from './dockerhost.js'
+import { changedFiles, compareBaseFor, pathFilterFor, pathFilterVerdict } from './path-filters.js'
+import {
+  attachScript,
+  persistScript,
+  removeRunWorkspace,
+  runWorkspaceFor,
+  workspacePrepareScript,
+  type RunWorkspace,
+} from './workspaces.js'
 import { parseHttpTestConfig, runHttpChecks, waitForHealthy } from './httptest.js'
 import { describeSummary } from './junit.js'
 import { noServices, startJobServices, type RunningServices } from './jobservices.js'
@@ -46,11 +58,31 @@ import {
   SHIPPING_STEPS,
   type BranchRule,
   type JobResources,
+  isLibraryRef,
   type PipelineDef,
   type PipelineJob,
   type PipelineStep,
 } from './schemas.js'
-import { pipelineActiveKey, pipelineAliveKey, pipelineCancelKey, requeuePipelineRun } from './scheduling.js'
+import { conditionHasStatus, conditionHolds, type ConditionContext } from './conditions.js'
+import { expandJobs, groupEnv, type JobGroup, type RunDef, type RunJob } from './fanout.js'
+import { cacheRefFor, layerCacheEnabled, splitRef } from './layercache.js'
+import {
+  describeMs,
+  LIST_FILES_SCRIPT,
+  loadFileTimings,
+  parseFileListing,
+  parseTestSplitConfig,
+  planSplit,
+  sliceArchive,
+  TEST_FILES_PATH,
+} from './testsplit.js'
+import {
+  PIPELINE_CANCEL_SUPERSEDED,
+  pipelineActiveKey,
+  pipelineAliveKey,
+  pipelineCancelKey,
+  requeuePipelineRun,
+} from './scheduling.js'
 import {
   createRun,
   driverForProject,
@@ -211,6 +243,22 @@ function lineSink(onLine: (line: string) => void): Writable {
   })
 }
 
+/**
+ * The secrets a job of this project is given — group, managed-registry and
+ * project secrets, project winning. Shared with G7's debug sessions, which
+ * re-check the requester's role before using it.
+ */
+export async function loadRunSecrets(workspaceId: string, projectId: string): Promise<Record<string, string>> {
+  const groupSecrets = extraSecretsProvider
+    ? await extraSecretsProvider(workspaceId, projectId).catch(() => ({}) as Record<string, string>)
+    : {}
+  const projectSecrets = await vault.getAll('pipeline', projectId).catch(() => ({}) as Record<string, string>)
+  const baseSecrets = baseSecretsProvider
+    ? await baseSecretsProvider(workspaceId, projectId).catch(() => ({}) as Record<string, string>)
+    : {}
+  return { ...baseSecrets, ...groupSecrets, ...projectSecrets }
+}
+
 // ---- job/step state recorded into pipeline_runs.jobs (§12.1) ---------------------
 
 type StepState = {
@@ -235,6 +283,8 @@ type StepState = {
   loadTest?: { runId: string; number: number; status: string; requests: number | null; p95Ms: number | null; errorRate: number | null; vusMax: number | null }
   /** BURPSUITE Phase 7 — set by `security-gate`: the verdict and the run behind it */
   securityGate?: { gateId: string; runId: string | null; status: string; blocking: number; considered: number }
+  /** docs/CI_GAPS.md G6 — set by `test-split`: this node's share and what it should take (null = no timings yet) */
+  split?: { node: number; total: number; files: number; expectedMs: number | null }
   /** PLAN_11 R2 §12 — set by `scan` */
   scan?: { kind: string; critical: number; high: number; medium: number; low: number; unknown: number }
 }
@@ -246,6 +296,8 @@ type JobState = {
   finishedAt?: string
   /** docs/CI.md — where the job container ran, so CI health can answer per runner */
   runner?: { host: string; label: string; image: string; worker: string }
+  /** docs/CI_GAPS.md G5/G6 — this job is one copy of a matrix or parallel job */
+  group?: JobGroup
   steps: StepState[]
 }
 
@@ -271,7 +323,7 @@ const nowIso = (): string => new Date().toISOString()
 
 /** PLAN_6 §33 phase a builtin step belongs to — anything else is still "building". */
 function phaseForStep(uses: string | undefined): AppEventPhase {
-  if (uses === 'test' || uses === 'test-report' || uses === 'scan' || uses === 'load-test' || uses === 'security-gate') return 'testing'
+  if (uses === 'test' || uses === 'test-report' || uses === 'scan' || uses === 'load-test' || uses === 'security-gate' || uses === 'test-split') return 'testing'
   if (uses === 'http-test') return 'health_check'
   if (uses === 'docker-build' || uses === 'docker-push' || uses === 'upload-artifact' || uses === 'publish-static')
     return 'packaging'
@@ -374,12 +426,35 @@ async function executeRun(data: QueuePayloads['pipeline-jobs']): Promise<void> {
   const started = Date.now()
   const startedAt = nowIso()
   const containers = new Map<string, Docker.Container>()
+  // the cancel check runs before the run log exists; it reports through this once it does
+  let noteCancel: (line: string) => void = () => {}
+  // docs/CI_GAPS.md G12 — the run's shared volume, when any job persists files
+  let workspace: RunWorkspace | null = null
   let cancelRequested = false
+  let cancelReason = 'canceled by user'
+  // docs/CI_GAPS.md G3 — set when a `deploy` step starts; from then on a newer
+  // run can no longer supersede this one (a person's cancel still can)
+  let shipping = false
+  let supersedeRefused = false
 
   const isCanceled = async (): Promise<boolean> => {
     if (cancelRequested) return true
-    cancelRequested = (await r.exists(pipelineCancelKey(run.id))) === 1
-    return cancelRequested
+    const flag = await r.get(pipelineCancelKey(run.id))
+    if (flag === null) return false
+    if (flag === PIPELINE_CANCEL_SUPERSEDED) {
+      if (shipping) {
+        if (!supersedeRefused) {
+          supersedeRefused = true
+          noteCancel('a newer run superseded this one, but a deploy has started — finishing it')
+        }
+        return false
+      }
+      cancelReason = 'superseded by a newer run'
+    } else {
+      cancelReason = 'canceled by user'
+    }
+    cancelRequested = true
+    return true
   }
   // cancel poller: kills every live job container so `docker exec` streams end (§12.2 cancel)
   const cancelPoller = setInterval(() => {
@@ -406,6 +481,7 @@ async function executeRun(data: QueuePayloads['pipeline-jobs']): Promise<void> {
     : {}
   const secrets = { ...baseSecrets, ...groupSecrets, ...projectSecrets }
   const logger = new RunLog(r, run.id, makeMasker(Object.values(secrets)))
+  noteCancel = (line) => logger.write('', '', 'system', line)
 
   const jobStates: JobState[] = []
   const artifactRefs: string[] = [...((run.artifactRefs as string[] | null) ?? [])]
@@ -532,9 +608,13 @@ async function executeRun(data: QueuePayloads['pipeline-jobs']): Promise<void> {
     }
     const ref = commit.sha
 
-    let def: PipelineDef
+    let stored: PipelineDef
+    let def: RunDef
     try {
-      def = await resolvePipelineDef(project, driver, ref)
+      stored = await resolvePipelineDef(project, driver, ref)
+      // docs/CI_GAPS.md G5/G6 — matrix cells and parallel nodes become ordinary
+      // jobs here; everything below this line only ever sees jobs
+      def = expandJobs(stored)
     } catch (err) {
       return await finish('error', (err as Error).message)
     }
@@ -543,10 +623,42 @@ async function executeRun(data: QueuePayloads['pipeline-jobs']): Promise<void> {
     const triggerBlock = triggerMismatch(def, run.trigger, commit.branch)
     if (triggerBlock) return await finish('canceled', triggerBlock)
 
+    // docs/CI_GAPS.md G4 — path filters. Skipped only when the changed-file list
+    // is known in FULL and nothing in it is relevant; anything less builds.
+    const filter = pathFilterFor(def, run.trigger)
+    if (filter) {
+      const base = compareBaseFor(commit, run.trigger, project.defaultBranch)
+      const listed = base
+        ? await changedFiles(driver, project.repo, commit, base)
+        : { files: null, note: 'nothing to compare this commit with' }
+      const skip = pathFilterVerdict(filter, listed.files)
+      if (skip) return await finish('canceled', `skipped: ${skip}`)
+      logger.write(
+        '',
+        '',
+        'system',
+        listed.files ? `path filter: ${listed.files.length} changed file(s), at least one relevant` : `path filter not applied — ${listed.note}; building`,
+      )
+    }
+
+    workspace = runWorkspaceFor(def, run.id)
+
+    // G9 — `changed('…')` reads the same compare the path filter uses, once per
+    // run and only when a condition asks; an unknown list reads as "changed"
+    let changedMemo: Promise<string[] | null> | null = null
+    const changedList = (): Promise<string[] | null> => {
+      changedMemo ??= (async () => {
+        const base = compareBaseFor(commit!, run.trigger, project.defaultBranch)
+        return base ? (await changedFiles(driver, project.repo, commit!, base)).files : null
+      })().catch(() => null)
+      return changedMemo
+    }
+
     for (const jobDef of def.jobs) {
       jobStates.push({
         id: jobDef.id,
         name: jobDef.name ?? jobDef.id,
+        ...(jobDef.group ? { group: jobDef.group } : {}),
         status: 'queued',
         steps: jobDef.steps.map((s, i) => ({ name: s.name ?? s.uses ?? `step-${i + 1}`, status: 'queued' })),
       })
@@ -567,9 +679,16 @@ async function executeRun(data: QueuePayloads['pipeline-jobs']): Promise<void> {
       images,
       signature,
       isCanceled,
+      markShipping: () => {
+        shipping = true
+      },
+      def,
+      workspace,
       ensureRelease: () => ensureRelease(),
+      layerCache: { ref: null },
       target: deployTargetFor(def, run.environment, (project.branchRules as BranchRule[] | null) ?? [], commit.branch),
       deployedEnvironments: new Set(),
+      changedList,
     }
     if (ctx.target) logger.write('', '', 'system', `deploy target: ${ctx.target.environment} (chosen for this run)`)
 
@@ -577,7 +696,7 @@ async function executeRun(data: QueuePayloads['pipeline-jobs']): Promise<void> {
     // with a failed/skipped dependency are skipped. Independent jobs run in
     // parallel — wall-clock is the critical path, not the job sum.
     const running = new Map<string, Promise<void>>()
-    const launch = (jobDef: PipelineJob): void => {
+    const launch = (jobDef: RunJob): void => {
       const state = stateOf(jobDef.id)
       state.status = 'running'
       state.startedAt = nowIso()
@@ -604,6 +723,21 @@ async function executeRun(data: QueuePayloads['pipeline-jobs']): Promise<void> {
         const state = stateOf(jobDef.id)
         if (state.status !== 'queued') continue
         const needs = jobDef.needs.map(stateOf)
+        // G9 — a job condition is decided once every job it needs has finished
+        if (jobDef.if) {
+          if (needs.some((n) => n.status === 'queued' || n.status === 'running')) continue
+          const failedNeed = needs.some((n) => n.status === 'error' || n.status === 'canceled')
+          const skippedNeed = needs.some((n) => n.status === 'skipped')
+          const cond = await conditionContext(ctx, jobDef, jobEnvFor(ctx, jobDef), jobDef.if, failedNeed || (skippedNeed && !conditionHasStatus(jobDef.if)))
+          if (conditionHolds(jobDef.if, cond)) {
+            launch(jobDef)
+          } else {
+            state.status = 'skipped'
+            state.steps.forEach((s) => (s.status = 'skipped'))
+            logger.write(jobDef.id, '', 'system', `skipped — if: ${jobDef.if}`)
+          }
+          continue
+        }
         if (needs.some((n) => n.status === 'error' || n.status === 'skipped' || n.status === 'canceled')) {
           state.status = 'skipped'
           state.steps.forEach((s) => (s.status = 'skipped'))
@@ -621,7 +755,7 @@ async function executeRun(data: QueuePayloads['pipeline-jobs']): Promise<void> {
       for (const j of jobStates) {
         if (j.status === 'queued' || j.status === 'running') j.status = 'canceled'
       }
-      return await finish('canceled', 'canceled by user')
+      return await finish('canceled', cancelReason)
     }
     const failed = jobStates.filter((j) => j.status === 'error')
     if (failed.length > 0) {
@@ -673,6 +807,7 @@ async function executeRun(data: QueuePayloads['pipeline-jobs']): Promise<void> {
     }
     await r.decr(semaphore).catch(() => {})
     await r.del(pipelineCancelKey(run.id)).catch(() => {})
+    await removeRunWorkspace(workspace)
   }
 }
 
@@ -720,6 +855,16 @@ interface JobContext {
   /** PLAN_11 R2 §42 — the cosign record, when a push was signed */
   signature: { value: ReleaseSignature | null }
   isCanceled: () => Promise<boolean>
+  /** G3 — a deploy step is starting: a newer run may no longer supersede this one */
+  markShipping: () => void
+  /** the whole definition, expanded (G5/G6) — G12 needs to know what the jobs upstream persisted */
+  def: RunDef
+  /** G2 — the `:buildcache` tag `docker-build` left for `docker-push` to publish, when this build may write the cache */
+  layerCache: { ref: string | null }
+  /** G9 — files this push / PR changed, for `changed('…')`; null when unknown */
+  changedList: () => Promise<string[] | null>
+  /** G12 — the run's shared volume, or null when no job persists anything */
+  workspace: RunWorkspace | null
   /** PLAN_11 §22 — create-or-return this run's release (a deploy step needs one) */
   ensureRelease: () => Promise<ReleaseRow | null>
   /** the environment this run was asked to deploy to (`run.environment`) — see `deployTargetFor` */
@@ -853,7 +998,7 @@ export function withStepWatchdog(script: string, timeoutSeconds: number): string
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
 
-async function runJob(ctx: JobContext, jobDef: PipelineJob, state: JobState): Promise<void> {
+async function runJob(ctx: JobContext, jobDef: RunJob, state: JobState): Promise<void> {
   const { logger } = ctx
   const image = resolveImage(jobDef.runsOn)
   logger.write(jobDef.id, '', 'system', `job ${jobDef.id}: image ${image}`)
@@ -867,9 +1012,14 @@ async function runJob(ctx: JobContext, jobDef: PipelineJob, state: JobState): Pr
   }
 
   // ahead of the secrets, so a project that sets its own MAVEN_OPTS keeps it
-  const cache = dependencyCache(ctx.project.id, ctx.run.trigger)
+  const user = await imageUser(image).catch(() => '')
+  const cache = dependencyCache(ctx.project.id, ctx.run.trigger, user)
+  if (cache.describe) logger.write(jobDef.id, '', 'system', cache.describe)
   const env = [...cache.env, ...Object.entries(ctx.secrets).map(([k, v]) => `${k}=${v}`)]
   env.push(`CI=true`, `IBRAHIM_RUN_ID=${ctx.run.id}`, `IBRAHIM_SHA=${ctx.ref}`, `IBRAHIM_BRANCH=${ctx.branch ?? ''}`)
+  // G5/G6 — which copy this is; G6 — where `test-split` leaves this node's files
+  env.push(...groupEnv(jobDef.group))
+  if (jobDef.steps.some((s) => s.uses === 'test-split')) env.push(`IBRAHIM_TEST_FILES=${TEST_FILES_PATH}`)
 
   const labels = { 'ibrahim.pipeline-run': ctx.run.id, 'ibrahim.job': jobDef.id }
 
@@ -899,9 +1049,10 @@ async function runJob(ctx: JobContext, jobDef: PipelineJob, state: JobState): Pr
 
   // PLAN_11 R1 §16 — cpu/memory/disk limits, clamped against the host ceiling
   const resources = clampJobResources(jobDef.resources, (line) => logger.write(jobDef.id, '', 'system', `job ${jobDef.id}: ${line}`))
+  const binds = [...cache.binds, ...(ctx.workspace ? [ctx.workspace.bind] : [])]
   const baseHostConfig = {
     AutoRemove: false,
-    ...(cache.binds.length > 0 ? { Binds: cache.binds } : {}),
+    ...(binds.length > 0 ? { Binds: binds } : {}),
     ...(services.networkName ? { NetworkMode: services.networkName } : {}),
   }
   const createArgs = {
@@ -939,13 +1090,30 @@ async function runJob(ctx: JobContext, jobDef: PipelineJob, state: JobState): Pr
   }, config.PIPELINE_JOB_TIMEOUT_MS)
 
   try {
+    if (!(await prepareJobContainer(ctx, jobDef, container, cache.prepare))) {
+      state.status = 'error'
+      state.steps.forEach((step) => (step.status = 'skipped'))
+      return
+    }
     // PLAN_11 §17: once a step fails the job has failed, but `always` steps
     // still run — a report step that is skipped exactly when the tests broke is
     // a report step that does not do its job. `failed` latches; it never clears.
     let failed = false
+    const jobEnv = Object.fromEntries(env.map((e) => [e.slice(0, e.indexOf('=')), e.slice(e.indexOf('=') + 1)]))
     for (const [index, stepDef] of jobDef.steps.entries()) {
       const step = state.steps[index]!
-      if (failed && !runsAfterFailure(stepDef)) {
+      if (stepDef.if) {
+        // G9 — a step that ships never runs after a failure, whatever it says
+        const blocked = failed && (ships(stepDef) || gatingScan(stepDef))
+        const cond = blocked
+          ? null
+          : await conditionContext(ctx, jobDef, { ...jobEnv, ...(stepDef.env ?? {}) }, stepDef.if, failed && !stepDef.always)
+        if (!cond || !conditionHolds(stepDef.if, cond)) {
+          step.status = 'skipped'
+          if (cond) ctx.logger.write(jobDef.id, step.name, 'system', `skipped — if: ${stepDef.if}`)
+          continue
+        }
+      } else if (failed && !runsAfterFailure(stepDef)) {
         step.status = 'skipped'
         continue
       }
@@ -954,6 +1122,8 @@ async function runJob(ctx: JobContext, jobDef: PipelineJob, state: JobState): Pr
         state.status = 'canceled'
         return
       }
+      // G3 — from the first deploy on, this run finishes even if a newer one lands
+      if (stepDef.uses === 'deploy') ctx.markShipping()
       step.status = 'running'
       step.startedAt = nowIso()
       const stepId = step.name
@@ -1000,7 +1170,11 @@ async function runJob(ctx: JobContext, jobDef: PipelineJob, state: JobState): Pr
         continue
       }
     }
-    if (!failed) state.status = 'success'
+    if (!failed) {
+      // G12 — a job's persisted paths are part of its success: a dependant that
+      // attaches expects them, so a missing one fails THIS job, where it is fixable
+      state.status = (await persistJobWorkspace(ctx, jobDef, container)) ? 'success' : 'error'
+    }
   } finally {
     clearTimeout(deadline)
     ctx.containers.delete(jobDef.id)
@@ -1010,6 +1184,90 @@ async function runJob(ctx: JobContext, jobDef: PipelineJob, state: JobState): Pr
     for (const serviceId of services.containers.keys()) ctx.containers.delete(`${jobDef.id}:${serviceId}`)
     await services.stop()
   }
+}
+
+/** G9 — the job's env as a condition reads it: secrets, CI vars, matrix / node values. */
+function jobEnvFor(ctx: JobContext, jobDef: RunJob): Record<string, string> {
+  const out: Record<string, string> = { ...ctx.secrets, CI: 'true', IBRAHIM_RUN_ID: ctx.run.id, IBRAHIM_SHA: ctx.ref, IBRAHIM_BRANCH: ctx.branch ?? '' }
+  for (const e of groupEnv(jobDef.group)) out[e.slice(0, e.indexOf('='))] = e.slice(e.indexOf('=') + 1)
+  return out
+}
+
+async function conditionContext(
+  ctx: JobContext,
+  _jobDef: RunJob,
+  env: Record<string, string>,
+  text: string,
+  failed: boolean,
+): Promise<ConditionContext> {
+  const tagBuild = ctx.run.trigger === 'tag'
+  return {
+    branch: tagBuild ? null : ctx.branch,
+    tag: tagBuild ? ctx.branch : null,
+    trigger: ctx.run.trigger,
+    env,
+    changedFiles: text.includes('changed(') ? await ctx.changedList() : null,
+    failed,
+  }
+}
+
+/**
+ * Everything a job container needs before its first step: the PR cache seed
+ * (G1), this job's workspace slot, and the files upstream jobs persisted
+ * (G12). False = the job cannot start; the reason is already logged.
+ */
+async function prepareJobContainer(
+  ctx: JobContext,
+  jobDef: PipelineJob,
+  container: Docker.Container,
+  cachePrepare: string | null,
+): Promise<boolean> {
+  const { logger } = ctx
+  if (cachePrepare) {
+    const started = Date.now()
+    const res = await execSetup(container, cachePrepare, { user: '0' })
+    // a seed that could not be copied is a slower build, never a failed one
+    logger.write(
+      jobDef.id,
+      '',
+      'system',
+      res.exitCode === 0
+        ? `dependency cache: seeded in ${((Date.now() - started) / 1000).toFixed(1)}s`
+        : `dependency cache: could not seed (${res.output || `exit ${res.exitCode}`}) — building cold`,
+    )
+  }
+  if (!ctx.workspace) return true
+  const prepare = workspacePrepareScript(jobDef)
+  if (prepare) {
+    const res = await execSetup(container, prepare, { user: '0' })
+    if (res.exitCode !== 0) {
+      logger.write(jobDef.id, '', 'stderr', `workspace: could not prepare (${res.output || `exit ${res.exitCode}`})`)
+      return false
+    }
+  }
+  const attach = attachScript(ctx.def, jobDef)
+  if (attach) {
+    const res = await execSetup(container, attach.script)
+    if (res.exitCode !== 0) {
+      logger.write(jobDef.id, '', 'stderr', `workspace: could not attach (${res.output || `exit ${res.exitCode}`})`)
+      return false
+    }
+    logger.write(jobDef.id, '', 'system', `workspace: attached files persisted by ${attach.from.join(', ')}`)
+  }
+  return true
+}
+
+/** G12 — copy this job's `persist` paths into the run's workspace. */
+async function persistJobWorkspace(ctx: JobContext, jobDef: PipelineJob, container: Docker.Container): Promise<boolean> {
+  const script = persistScript(jobDef)
+  if (!script || !ctx.workspace) return true
+  const res = await execSetup(container, script)
+  if (res.exitCode !== 0) {
+    ctx.logger.write(jobDef.id, '', 'stderr', `workspace: ${res.output || `could not persist (exit ${res.exitCode})`}`)
+    return false
+  }
+  ctx.logger.write(jobDef.id, '', 'system', `workspace: persisted ${jobDef.persist.join(', ')}`)
+  return true
 }
 
 /**
@@ -1047,7 +1305,7 @@ async function emitStepEvent(
  * container. They get no in-container watchdog, so their timeout is the
  * host-side race alone.
  */
-const HOST_SIDE_STEPS = new Set([
+export const HOST_SIDE_STEPS: ReadonlySet<string> = new Set([
   'checkout',
   'upload-artifact',
   'docker-build',
@@ -1059,6 +1317,7 @@ const HOST_SIDE_STEPS = new Set([
   'publish-static',
   'load-test',
   'security-gate',
+  'test-split',
 ])
 const runsInShell = (step: PipelineStep): boolean => step.uses === undefined || !HOST_SIDE_STEPS.has(step.uses)
 
@@ -1069,7 +1328,7 @@ const runsInShell = (step: PipelineStep): boolean => step.uses === undefined || 
  */
 async function runStepWithPolicy(
   ctx: JobContext,
-  jobDef: PipelineJob,
+  jobDef: RunJob,
   container: Docker.Container,
   stepDef: PipelineStep,
   stepId: string,
@@ -1107,7 +1366,7 @@ async function runStepWithPolicy(
  */
 async function runStepAttempt(
   ctx: JobContext,
-  jobDef: PipelineJob,
+  jobDef: RunJob,
   container: Docker.Container,
   stepDef: PipelineStep,
   stepId: string,
@@ -1147,7 +1406,7 @@ const BUILD_CONTEXT_STALL_MS = 5 * 60_000
 /** Returns false on nonzero exit. */
 async function runStep(
   ctx: JobContext,
-  jobDef: PipelineJob,
+  jobDef: RunJob,
   container: Docker.Container,
   rawStep: PipelineStep,
   stepId: string,
@@ -1159,6 +1418,13 @@ async function runStep(
   const stepDef: PipelineStep = {
     ...rawStep,
     with: expandStepTemplates(rawStep.with, { sha: ctx.ref, branch: ctx.branch }),
+  }
+
+  // G8 — `resolvePipelineDef` expands library references; one reaching here
+  // would otherwise run as an empty shell script and pass
+  if (isLibraryRef(stepDef.uses)) {
+    logger.write(jobDef.id, stepId, 'stderr', `${stepDef.uses} was not expanded — this is a platform bug, not your pipeline`)
+    return false
   }
 
   // host-side built-ins: no shell involved
@@ -1217,6 +1483,26 @@ async function runStep(
         return false
       }
       if (sub.length > 0) logger.write(jobDef.id, stepId, 'system', `build context: ${sub.join('/')}`)
+      // docs/CI_GAPS.md G2 — layer cache in the image's own registry. A pull
+      // request reads it and never writes it: a PR must not be able to plant
+      // layers a release build will then start from.
+      const cacheRef = layerCacheEnabled(w) ? cacheRefFor(tag, w.cacheRef) : null
+      const writesCache = cacheRef !== null && ctx.run.trigger !== 'pr'
+      const buildkit = cacheRef !== null && (await daemonHasBuildKit())
+      if (cacheRef && !buildkit) {
+        logger.write(jobDef.id, stepId, 'system', 'layer cache: this Docker host predates BuildKit (API < 1.39) — building without one')
+      } else if (cacheRef) {
+        logger.write(jobDef.id, stepId, 'system', `layer cache: from ${cacheRef}${writesCache ? '' : ' (read only — pull request)'}`)
+      } else if (layerCacheEnabled(w)) {
+        logger.write(jobDef.id, stepId, 'system', `layer cache: ${tag} names no registry — only this Docker host's own cache applies`)
+      }
+      const registryAuth = ctx.secrets.REGISTRY_PASSWORD
+        ? {
+            username: ctx.secrets.REGISTRY_USERNAME ?? (w.username as string | undefined) ?? '',
+            password: ctx.secrets.REGISTRY_PASSWORD,
+            serveraddress: ctx.secrets.REGISTRY_SERVER ?? (w.registry as string | undefined) ?? '',
+          }
+        : undefined
       const workspace = (await container.getArchive({
         path: ['/workspace', ...sub].join('/'),
       })) as unknown as Readable
@@ -1288,14 +1574,27 @@ async function runStep(
             t: tag,
             dockerfile: typeof w.dockerfile === 'string' ? w.dockerfile : 'Dockerfile',
             abortSignal: abort.signal,
-          }),
+            ...(buildkit && cacheRef
+              ? {
+                  version: '2',
+                  cachefrom: [cacheRef],
+                  // the cache metadata rides inside the image, so pushing the image IS pushing the cache
+                  buildargs: { BUILDKIT_INLINE_CACHE: '1' },
+                  ...(registryAuth ? { authconfig: registryAuth } : {}),
+                }
+              : {}),
+          } as Docker.ImageBuildOptions),
           stopped,
         ])
         await Promise.race([
-          followDockerStream(stream, (event) => {
-            daemonAnswered = true
-            if (event.stream?.trim()) logger.write(jobDef.id, stepId, 'stdout', event.stream.trim())
-          }),
+          followDockerStream(
+            stream,
+            (event) => {
+              daemonAnswered = true
+              if (event.stream?.trim()) logger.write(jobDef.id, stepId, 'stdout', event.stream.trim())
+            },
+            { buildkit },
+          ),
           stopped,
         ])
       } catch (err) {
@@ -1308,6 +1607,16 @@ async function runStep(
       // a built-but-unpushed tag is still the best reference we have; a push
       // below will overwrite it with one another machine can actually pull
       ctx.images.ref = tag
+      if (buildkit && cacheRef && writesCache) {
+        // a cache that could not be named is a slower next build, never a failed one
+        await docker()
+          .getImage(tag)
+          .tag(splitRef(cacheRef))
+          .then(() => {
+            ctx.layerCache.ref = cacheRef
+          })
+          .catch((err) => logger.write(jobDef.id, stepId, 'system', `layer cache: could not tag ${cacheRef} (${(err as Error).message})`))
+      }
       state.exitCode = 0
       return true
     }
@@ -1360,6 +1669,18 @@ async function runStep(
         onLog: (stream, line) => logger.write(jobDef.id, stepId, stream, line),
       })
       if (ctx.signature.value) logger.write(jobDef.id, stepId, 'system', `signed ${ctx.signature.value.digest}`)
+      // G2 — the layer cache goes up after the image it came from, best-effort:
+      // a registry that refuses the cache tag has still received the release
+      if (ctx.layerCache.ref) {
+        const cacheRef = ctx.layerCache.ref
+        ctx.layerCache.ref = null
+        try {
+          await followDockerStream(await docker().getImage(cacheRef).push(authconfig ? { authconfig } : {}))
+          logger.write(jobDef.id, stepId, 'system', `layer cache: pushed ${cacheRef}`)
+        } catch (err) {
+          logger.write(jobDef.id, stepId, 'system', `layer cache: could not push ${cacheRef} (${(err as Error).message}) — the next build starts colder`)
+        }
+      }
       state.exitCode = 0
       return true
     }
@@ -1424,6 +1745,60 @@ async function runStep(
       const failing = cfg.failOnError && summary.failed > 0
       state.exitCode = failing ? 1 : 0
       return !failing
+    }
+
+    // docs/CI_GAPS.md G6 — this node's share of the test files. Host-side so it
+    // needs nothing installed in the runner image; the next step reads the list
+    // from $IBRAHIM_TEST_FILES (`npx jest $(cat $IBRAHIM_TEST_FILES)`).
+    case 'test-split': {
+      const cfg = parseTestSplitConfig(stepDef.with as Record<string, unknown> | undefined)
+      if ('error' in cfg) {
+        logger.write(jobDef.id, stepId, 'stderr', cfg.error)
+        return false
+      }
+      const node = jobDef.group?.node ?? { index: 0, total: 1 }
+      const listing = await execSetup(container, LIST_FILES_SCRIPT, { maxOutput: 8 * 1024 * 1024 })
+      const files = parseFileListing(listing.output, cfg.globs)
+      // zero files is a typo in the glob, and a green build that ran no tests
+      if (files.length === 0) {
+        logger.write(jobDef.id, stepId, 'stderr', `test-split: no file in the checkout matches ${cfg.globs.join(', ')}`)
+        state.exitCode = 1
+        return false
+      }
+      // timings recorded BEFORE this run: a sibling node's report from this run
+      // may or may not have landed yet, and every node must split identically
+      const timings = await loadFileTimings(ctx.project.id, ctx.run.id, ctx.run.createdAt).catch(() => ({}))
+      const plan = planSplit(files, timings, node.total)
+      const mine = plan.nodes[node.index]!
+      await container.putArchive(sliceArchive(mine.files), { path: '/workspace' })
+      const expected = plan.basis === 'size' ? null : mine.expectedMs
+      logger.write(
+        jobDef.id,
+        stepId,
+        'system',
+        `node ${node.index + 1}/${node.total}: ${mine.files.length} of ${files.length} file(s)` +
+          (expected !== null ? `, ~${describeMs(expected)} expected` : '') +
+          (plan.basis === 'size'
+            ? ' — no recorded timings yet, balanced by file size (a `test-report` step records them)'
+            : plan.basis === 'timings+size'
+              ? ` — ${mine.estimated} file(s) without a recorded time, weighed by size`
+              : ''),
+      )
+      if (node.total > 1 && plan.basis !== 'size') {
+        const loads = plan.nodes.map((n) => n.expectedMs)
+        logger.write(jobDef.id, stepId, 'system', `split across ${node.total} nodes: slowest ~${describeMs(Math.max(...loads))}, fastest ~${describeMs(Math.min(...loads))}`)
+      }
+      if (mine.files.length === 0) {
+        logger.write(
+          jobDef.id,
+          stepId,
+          'system',
+          'this node got no files — a test command handed an empty list may run EVERYTHING; guard it with `[ -s "$IBRAHIM_TEST_FILES" ]`',
+        )
+      }
+      state.split = { node: node.index, total: node.total, files: mine.files.length, expectedMs: expected }
+      state.exitCode = 0
+      return true
     }
 
     // PLAN_11 R2 §12/§42 — vulnerability, secret and dependency scanning. Runs
