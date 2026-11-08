@@ -673,6 +673,13 @@
 			"when": 1791061200000,
 			"tag": "0095_k8s_insights",
 			"breakpoints": true
+		},
+		{
+			"idx": 96,
+			"version": "7",
+			"when": 1791147600000,
+			"tag": "0096_app_relations",
+			"breakpoints": true
 		}
 	]
 }

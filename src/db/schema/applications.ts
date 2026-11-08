@@ -409,3 +409,49 @@ export const appDeployEvents = dbSchema.table(
     index('app_deploy_events_at_idx').on(t.at),
   ],
 )
+
+/**
+ * docs/APPS.md "application identity contract" — a relationship an operator
+ * stated or overrode by hand. Most relationships are DERIVED on read from rows
+ * other modules already own (the environment's deploy target, the cluster that
+ * holds its credential, a domain's Cloudflare binding, a security target made
+ * from the environment, a load test watching the app …), so they can never drift
+ * from those rows. This table only holds what no row says:
+ *   state `confirmed` — a relationship somebody added (manual source)
+ *   state `rejected`  — a derived relationship somebody said is wrong; `derivedKey`
+ *                       names it, and the derivation is hidden rather than deleted
+ */
+export const appRelations = dbSchema.table(
+  'app_relations',
+  {
+    id: id(),
+    workspaceId: uuid('workspace_id').notNull(),
+    appId: uuid('app_id').notNull(),
+    /** null = every environment */
+    environmentId: uuid('environment_id'),
+    /** runs_on · routes_through · depends_on · tests · scans · observed_as · built_by */
+    kind: text('kind').notNull(),
+    /** what the other end is — see applications/relations.ts ENTITY_TYPES */
+    entityType: text('entity_type').notNull(),
+    /** the other end's stable id (a row id, a zone id, a `service.name`) */
+    entityId: text('entity_id').notNull(),
+    entityName: text('entity_name').notNull().default(''),
+    /** extra coordinates the deep link needs (cluster + namespace, region, hostname) */
+    ref: jsonb('ref').notNull().default({}),
+    /** confirmed · rejected */
+    state: text('state').notNull().default('confirmed'),
+    /** for `rejected`: the derived relationship's key */
+    derivedKey: text('derived_key'),
+    evidence: text('evidence').notNull().default(''),
+    validFrom: timestamp('valid_from', { withTimezone: true, mode: 'string' }),
+    validTo: timestamp('valid_to', { withTimezone: true, mode: 'string' }),
+    createdBy: uuid('created_by'),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    index('app_relations_app_idx').on(t.workspaceId, t.appId),
+    uniqueIndex('app_relations_derived_idx')
+      .on(t.appId, t.derivedKey)
+      .where(sql`${t.derivedKey} IS NOT NULL`),
+  ],
+)

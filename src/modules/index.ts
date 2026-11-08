@@ -6,6 +6,7 @@ import { apiCatalogRoutes } from './api-catalog/routes.js'
 import { apiEnvironmentRoutes } from './api-builder/environments.js'
 import { mockServerRoutes } from './api-builder/mock-servers.js'
 import { applicationRoutes } from './applications/routes.js'
+import { appStoryRoutes } from './applications/story-routes.js'
 import { appsRoutes } from './apps/routes.js'
 import { assistantRoutes } from './assistant/routes.js'
 import { mcpRoutes } from './mcp/routes.js'
@@ -96,6 +97,8 @@ export const apiModules: RoutePlugin[] = [
   apiCatalogRoutes,
   k8sRoutes,
   applicationRoutes,
+  // docs/APPS.md — overview, unified timeline and the identity contract
+  appStoryRoutes,
   telemetryRoutes,
   cloudflareRoutes,
   assistantRoutes,
