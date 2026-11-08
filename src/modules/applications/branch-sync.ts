@@ -89,6 +89,8 @@ export async function syncEnvironmentBranches(app: ApplicationRow, before: Envir
     const next = mergePushBranches(branches as string[], desired.map((r) => r.pattern), dropped)
     if (JSON.stringify(next) !== JSON.stringify(branches)) {
       set.pipelineSource = {
+        // keep the YAML tier's text + take-over record (applications/pipeline-source.ts)
+        ...(source as Record<string, unknown>),
         type: 'visual',
         definition: { ...def, triggers: { ...def.triggers, push: { ...def.triggers!.push, branches: next } } },
       }

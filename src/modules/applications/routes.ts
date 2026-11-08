@@ -72,8 +72,12 @@ import {
   environmentUrl,
   commitDiff,
   latestChanges,
+  pipelineSourceView,
   pipelineView,
+  returnToRepositoryPipeline,
   saveDefinition,
+  savePipelineSource,
+  takeOverRepositoryPipeline,
   syncImageStep,
   switchTemplate,
   templateInputFor,
@@ -132,6 +136,8 @@ import {
   generatePipelineSchema,
   listApplicationsQuerySchema,
   pipelineQuerySchema,
+  savePipelineSourceSchema,
+  takeOverPipelineSchema,
   savePipelineSchema,
   switchTemplateSchema,
   scalingPutSchema,
@@ -1258,6 +1264,53 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
     const definition = await saveDefinition(row, body.definition)
     await audit(req, 'application.pipeline_update', id, { jobs: definition.jobs.length })
     return { definition }
+  })
+
+  /**
+   * The YAML tier: the same stored definition as the canvas, rendered by the
+   * server (or the user's own text while it still matches). A repository file is
+   * returned read-only, read from the default branch.
+   */
+  app.get('/applications/:id/pipeline/source', { preHandler: read }, async (req) => {
+    const { id } = req.params as { id: string }
+    const row = await loadApplication(req.workspaceId!, id)
+    return pipelineSourceView(row)
+  })
+
+  /** Save — or with `dryRun`, only check — the YAML editor's text. 409 `pipeline_changed` on a stale `hash`. */
+  app.put('/applications/:id/pipeline/source', { preHandler: write }, async (req) => {
+    const { id } = req.params as { id: string }
+    const body = savePipelineSourceSchema.parse(req.body)
+    const row = await loadApplication(req.workspaceId!, id)
+    if (!body.dryRun) assertAppWritable(row)
+    const result = await savePipelineSource(row, body)
+    if (result.saved) {
+      await audit(req, 'application.pipeline_update', id, { jobs: result.definition.jobs.length, via: 'yaml' })
+    }
+    return result
+  })
+
+  /** "Manage in Ibrahim" — take a repository pipeline file over. Previews unless `apply`. */
+  app.post('/applications/:id/pipeline/take-over', { preHandler: write }, async (req) => {
+    const { id } = req.params as { id: string }
+    const body = takeOverPipelineSchema.parse(req.body ?? {})
+    const row = await loadApplication(req.workspaceId!, id)
+    if (body.apply) assertAppWritable(row)
+    const result = await takeOverRepositoryPipeline(row, body)
+    if (result.applied) {
+      await audit(req, 'application.pipeline_take_over', id, { path: result.path, branch: result.branch })
+    }
+    return result
+  })
+
+  /** Undo a take-over: builds read the repository file again; edits made here are dropped. */
+  app.post('/applications/:id/pipeline/return-to-repository', { preHandler: write }, async (req) => {
+    const { id } = req.params as { id: string }
+    const row = await loadApplication(req.workspaceId!, id)
+    assertAppWritable(row)
+    const result = await returnToRepositoryPipeline(row)
+    await audit(req, 'application.pipeline_return_to_repository', id, result)
+    return result
   })
 
   /**

@@ -558,6 +558,19 @@ export const savePipelineSchema = z.object({
   definition: z.unknown(),
 })
 
+/** The YAML tier — text, the version it was loaded at, and whether to only check it. */
+export const savePipelineSourceSchema = z.object({
+  source: z.string().max(256 * 1024),
+  hash: z.string().max(64).optional(),
+  dryRun: z.boolean().default(false),
+})
+
+/** "Manage in Ibrahim" — previews unless `apply`; `expectedSourceHash` pins the file the preview showed. */
+export const takeOverPipelineSchema = z.object({
+  apply: z.boolean().default(false),
+  expectedSourceHash: z.string().max(64).optional(),
+})
+
 export const changesQuerySchema = z.object({
   environmentId: z.string().uuid().optional(),
   limit: z.coerce.number().int().min(1).max(50).default(10),

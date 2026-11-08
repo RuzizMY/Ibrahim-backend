@@ -441,8 +441,11 @@ export async function provisionApplication(
   // ---- pipeline definition + webhook
   if (app.projectId) {
     const project = await loadProject(app.workspaceId, app.projectId)
-    const source = project.pipelineSource as { type: string }
-    if (source.type !== 'visual') {
+    const source = project.pipelineSource as { type: string; chosen?: boolean }
+    // `yaml` is also the default every project is created with, and that one is
+    // replaced. A repository file somebody deliberately went back to (`chosen`,
+    // written by returnToRepositoryPipeline) is theirs and is never regenerated.
+    if (source.type !== 'visual' && !source.chosen) {
       const template: PipelineTemplate = PIPELINE_TEMPLATES.includes(cfg.template as PipelineTemplate)
         ? (cfg.template as PipelineTemplate)
         : 'simple'

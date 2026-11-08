@@ -1,10 +1,12 @@
+import { createHash } from 'node:crypto'
 import { and, desc, eq } from 'drizzle-orm'
 import { syncEnvironmentBranches } from './branch-sync.js'
 import { db } from '../../db/index.js'
 import { appEnvironments } from '../../db/schema/applications.js'
 import { pipelineRuns, projects } from '../../db/schema/pipelines.js'
 import { errors } from '../../lib/errors.js'
-import { pipelineDefSchema, validateDag } from '../pipelines/schemas.js'
+import { pipelineDefSchema, validateDag, type PipelineDef } from '../pipelines/schemas.js'
+import { definitionHash, readPipelineSource, shownSource, type SourceIssue } from './pipeline-source.js'
 import type { CommitDiff } from '../pipelines/providers.js'
 import { driverForProject, loadProject } from '../pipelines/service.js'
 import { staticAssetBaseUrl } from '../pipelines/staticassets.js'
@@ -372,11 +374,195 @@ export async function saveDefinition(app: ApplicationRow, definition: unknown): 
   }
   const parsed = pipelineDefSchema.parse(definition)
   validateDag(parsed)
+  // keep the YAML tier's text and take-over record: the text is only shown
+  // while it still matches (see `shownSource`), and the record is what lets a
+  // taken-over pipeline go back to its repository file
   await db
     .update(projects)
-    .set({ pipelineSource: { type: 'visual', definition: parsed } })
+    .set({ pipelineSource: { ...(source as Record<string, unknown>), type: 'visual', definition: parsed } })
     .where(and(eq(projects.id, project.id), eq(projects.workspaceId, app.workspaceId)))
   return parsed as GeneratedPipeline
+}
+
+// ---- YAML tier (pipeline-source.ts) ------------------------------------------------------------
+
+interface StoredSource {
+  type?: string
+  path?: string
+  definition?: unknown
+  /** the YAML the user last saved, comments and all */
+  source?: string
+  /** set when a repository file was taken over — the way back */
+  adoptedFrom?: { path: string; branch: string; at: string }
+}
+
+const DEFAULT_YAML_PATH = '.ibrahim/pipeline.yml'
+
+export interface PipelineSourceView {
+  /** false for a repository file (read it here, edit it there) and for an app with no repository */
+  editable: boolean
+  source: string | null
+  /** `yours` = the text last saved here · `generated` = rendered from the definition · `repository` = the file */
+  origin: 'yours' | 'generated' | 'repository' | null
+  /** the user's own text exists but the definition was changed elsewhere since */
+  setAside: boolean
+  /** version token a save must send back — moves on every definition change, canvas included */
+  hash: string
+  /** a repository-file pipeline: where it lives, and why it could not be read */
+  repository: { path: string; branch: string; error: string | null } | null
+  adoptedFrom: { path: string; branch: string; at: string } | null
+}
+
+async function readRepositoryFile(project: ProjectRow, path: string): Promise<{ text: string | null; error: string | null }> {
+  try {
+    const driver = await driverForProject(project)
+    const text = await driver.fetchFile(project.repo, project.defaultBranch, path)
+    return text === null
+      ? { text: null, error: `${path} was not found on ${project.defaultBranch}` }
+      : { text, error: null }
+  } catch (err) {
+    return { text: null, error: `Could not read ${path} from ${project.repo}: ${(err as Error).message}` }
+  }
+}
+
+export async function pipelineSourceView(app: ApplicationRow): Promise<PipelineSourceView> {
+  if (!app.projectId) {
+    return { editable: false, source: null, origin: null, setAside: false, hash: definitionHash(null), repository: null, adoptedFrom: null }
+  }
+  const project = await loadProject(app.workspaceId, app.projectId)
+  const stored = (project.pipelineSource ?? {}) as StoredSource
+  if (stored.type === 'visual') {
+    const shown = shownSource(stored)
+    return {
+      editable: true,
+      ...shown,
+      hash: definitionHash(stored.definition),
+      repository: null,
+      adoptedFrom: stored.adoptedFrom ?? null,
+    }
+  }
+  const path = stored.path ?? DEFAULT_YAML_PATH
+  const file = await readRepositoryFile(project, path)
+  return {
+    editable: false,
+    source: file.text,
+    origin: file.text === null ? null : 'repository',
+    setAside: false,
+    hash: definitionHash(null),
+    repository: { path, branch: project.defaultBranch, error: file.error },
+    adoptedFrom: null,
+  }
+}
+
+/**
+ * Save (or, with `dryRun`, only check) the YAML editor's text. The same
+ * refusals as the canvas apply — a repository file is never overwritten from
+ * here — plus a version check, because the canvas and the YAML pane edit one
+ * definition and a stale pane must not undo a canvas save it never saw.
+ */
+export async function savePipelineSource(
+  app: ApplicationRow,
+  body: { source: string; hash?: string; dryRun: boolean },
+): Promise<{ definition: PipelineDef; warnings: SourceIssue[]; saved: boolean; hash: string }> {
+  if (!app.projectId) {
+    throw errors.conflict('no_repository', 'This application has no repository to store a pipeline for')
+  }
+  const project = await loadProject(app.workspaceId, app.projectId)
+  const stored = (project.pipelineSource ?? {}) as StoredSource
+  if (stored.type !== 'visual') {
+    throw errors.conflict(
+      'yaml_pipeline',
+      `This pipeline is defined in ${stored.path ?? DEFAULT_YAML_PATH}. Edit the file in the repository, or use "Manage in Ibrahim" to edit it here.`,
+    )
+  }
+  const { definition, warnings } = readPipelineSource(body.source)
+  const current = definitionHash(stored.definition)
+  if (body.dryRun) return { definition, warnings, saved: false, hash: current }
+  if (body.hash !== current) {
+    throw errors.conflict('pipeline_changed', 'The pipeline was changed since this YAML was loaded — reload it before saving')
+  }
+  await db
+    .update(projects)
+    .set({ pipelineSource: { ...stored, type: 'visual', definition, source: body.source } })
+    .where(and(eq(projects.id, project.id), eq(projects.workspaceId, app.workspaceId)))
+  return { definition, warnings, saved: true, hash: definitionHash(definition) }
+}
+
+export interface TakeOver {
+  path: string
+  branch: string
+  source: string
+  /** of the file text read — `apply` may name it so a file pushed after the preview is not taken silently */
+  sourceHash: string
+  definition: PipelineDef
+  warnings: SourceIssue[]
+  applied: boolean
+}
+
+/**
+ * "Manage in Ibrahim": copy a repository pipeline file into the stored
+ * definition, comments included, so both editors can change it. Previews by
+ * default, like a template switch. From then on the runner reads the stored
+ * copy for EVERY branch — the file in the repository is no longer read, which
+ * is the one thing the preview has to say out loud.
+ */
+export async function takeOverRepositoryPipeline(
+  app: ApplicationRow,
+  opts: { apply: boolean; expectedSourceHash?: string },
+): Promise<TakeOver> {
+  if (!app.projectId) {
+    throw errors.conflict('no_repository', 'This application has no repository to store a pipeline for')
+  }
+  const project = await loadProject(app.workspaceId, app.projectId)
+  const stored = (project.pipelineSource ?? {}) as StoredSource
+  if (stored.type === 'visual') {
+    throw errors.conflict('already_managed', 'This pipeline is already managed in Ibrahim')
+  }
+  const path = stored.path ?? DEFAULT_YAML_PATH
+  const file = await readRepositoryFile(project, path)
+  if (file.text === null) throw errors.badRequest('pipeline_file_missing', file.error ?? `${path} not found`)
+  const { definition, warnings } = readPipelineSource(file.text)
+  const sourceHash = createHash('sha256').update(file.text).digest('hex').slice(0, 16)
+  const result = { path, branch: project.defaultBranch, source: file.text, sourceHash, definition, warnings, applied: false }
+  if (!opts.apply) return result
+  if (opts.expectedSourceHash && opts.expectedSourceHash !== sourceHash) {
+    throw errors.conflict('pipeline_file_changed', `${path} changed on ${project.defaultBranch} since the preview — review it again`)
+  }
+  await db
+    .update(projects)
+    .set({
+      pipelineSource: {
+        type: 'visual',
+        definition,
+        source: file.text,
+        adoptedFrom: { path, branch: project.defaultBranch, at: new Date().toISOString() },
+      },
+    })
+    .where(and(eq(projects.id, project.id), eq(projects.workspaceId, app.workspaceId)))
+  return { ...result, applied: true }
+}
+
+/**
+ * Undo a take-over: the runner reads the repository file again. Whatever was
+ * edited here since is dropped — the caller confirms that — and only a pipeline
+ * that came FROM a file can go back to one; pointing a template-made pipeline at
+ * a file nobody wrote would make every build fail on `pipeline_file_missing`.
+ */
+export async function returnToRepositoryPipeline(app: ApplicationRow): Promise<{ path: string }> {
+  if (!app.projectId) {
+    throw errors.conflict('no_repository', 'This application has no repository to store a pipeline for')
+  }
+  const project = await loadProject(app.workspaceId, app.projectId)
+  const stored = (project.pipelineSource ?? {}) as StoredSource
+  if (stored.type !== 'visual' || !stored.adoptedFrom) {
+    throw errors.conflict('not_adopted', 'This pipeline did not come from a repository file, so there is no file to return to')
+  }
+  await db
+    .update(projects)
+    // `chosen`: provisioning replaces the never-used `yaml` default on Deploy — this one is deliberate
+    .set({ pipelineSource: { type: 'yaml', path: stored.adoptedFrom.path, chosen: true } })
+    .where(and(eq(projects.id, project.id), eq(projects.workspaceId, app.workspaceId)))
+  return { path: stored.adoptedFrom.path }
 }
 
 /**
