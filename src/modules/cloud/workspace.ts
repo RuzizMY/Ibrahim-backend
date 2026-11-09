@@ -108,6 +108,11 @@ export const reviewBodySchema = z
     note: z.string().max(2000).optional(),
     /** dismiss for N days; absent with `dismissed` = for good */
     snoozeDays: z.number().int().min(1).max(365).optional(),
+    /** Schedule is a plan, not proof a cloud change has happened. */
+    scheduledFor: z.string().datetime({ offset: true }).nullable().optional(),
+    estimatedMonthlySaving: z.number().nonnegative().nullable().optional(),
+    realizedMonthlySaving: z.number().nonnegative().nullable().optional(),
+    savingCurrency: z.string().trim().length(3).toUpperCase().nullable().optional(),
     // snapshot labels — what the decision was about, as it read at the time
     kind: z.string().min(1).max(60),
     title: z.string().min(1).max(500),
@@ -121,6 +126,15 @@ export const reviewBodySchema = z
     }
     if (b.snoozeDays && b.state !== 'dismissed') {
       ctx.addIssue({ code: 'custom', path: ['snoozeDays'], message: 'Only a dismissal can be snoozed' })
+    }
+    if (b.state === 'scheduled' && !b.scheduledFor) {
+      ctx.addIssue({ code: 'custom', path: ['scheduledFor'], message: 'Scheduling needs a date and time' })
+    }
+    if (b.state === 'verified' && b.realizedMonthlySaving == null) {
+      ctx.addIssue({ code: 'custom', path: ['realizedMonthlySaving'], message: 'Verification needs a measured monthly saving' })
+    }
+    if ((b.estimatedMonthlySaving != null || b.realizedMonthlySaving != null) && !b.savingCurrency) {
+      ctx.addIssue({ code: 'custom', path: ['savingCurrency'], message: 'A saving needs its currency' })
     }
   })
 
@@ -143,6 +157,12 @@ export async function reviewMap(workspaceId: string): Promise<Map<string, Review
         snoozedUntil: r.snoozedUntil,
         decidedBy: r.decidedBy,
         decidedAt: r.decidedAt,
+        scheduledFor: r.scheduledFor,
+        implementedAt: r.implementedAt,
+        verifiedAt: r.verifiedAt,
+        estimatedMonthlySaving: r.estimatedMonthlySaving,
+        realizedMonthlySaving: r.realizedMonthlySaving,
+        savingCurrency: r.savingCurrency,
       },
     ]),
   )
@@ -165,6 +185,11 @@ export async function setReview(
 ) {
   if (body.accountId) await assertAccountsInWorkspace(workspaceId, [body.accountId])
   if (body.assigneeId) await assertMember(workspaceId, body.assigneeId)
+  const [previous] = await db
+    .select()
+    .from(cloudRecommendationStates)
+    .where(and(eq(cloudRecommendationStates.workspaceId, workspaceId), eq(cloudRecommendationStates.fingerprint, fingerprint)))
+    .limit(1)
   const now = new Date()
   const values = {
     workspaceId,
@@ -181,6 +206,12 @@ export async function setReview(
       body.state === 'dismissed' && body.snoozeDays ? new Date(now.getTime() + body.snoozeDays * 86_400_000).toISOString() : null,
     decidedBy: actorId,
     decidedAt: now.toISOString(),
+    scheduledFor: body.state === 'scheduled' ? body.scheduledFor! : (previous?.scheduledFor ?? null),
+    implementedAt: body.state === 'implemented' ? now.toISOString() : (previous?.implementedAt ?? null),
+    verifiedAt: body.state === 'verified' ? now.toISOString() : (previous?.verifiedAt ?? null),
+    estimatedMonthlySaving: body.estimatedMonthlySaving ?? previous?.estimatedMonthlySaving ?? null,
+    realizedMonthlySaving: body.realizedMonthlySaving ?? previous?.realizedMonthlySaving ?? null,
+    savingCurrency: body.savingCurrency ?? previous?.savingCurrency ?? null,
   }
   const [row] = await db
     .insert(cloudRecommendationStates)

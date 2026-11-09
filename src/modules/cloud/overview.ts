@@ -61,7 +61,7 @@ export function statusTone(status: string | null | undefined): Tone {
 
 export type FindingArea = 'reliability' | 'cost' | 'optimisation' | 'freshness' | 'connection'
 
-export const REVIEW_STATES = ['open', 'approved', 'assigned', 'dismissed'] as const
+export const REVIEW_STATES = ['open', 'approved', 'assigned', 'scheduled', 'implemented', 'verified', 'dismissed'] as const
 export type ReviewStateName = (typeof REVIEW_STATES)[number]
 
 export interface ReviewState {
@@ -71,6 +71,12 @@ export interface ReviewState {
   snoozedUntil: string | null
   decidedBy: string | null
   decidedAt: string | null
+  scheduledFor: string | null
+  implementedAt: string | null
+  verifiedAt: string | null
+  estimatedMonthlySaving: number | null
+  realizedMonthlySaving: number | null
+  savingCurrency: string | null
 }
 
 export interface OverviewFinding {

@@ -1,4 +1,4 @@
-import { boolean, index, jsonb, pgSchema, text, timestamp, uniqueIndex, uuid } from 'drizzle-orm/pg-core'
+import { boolean, doublePrecision, index, jsonb, pgSchema, text, timestamp, uniqueIndex, uuid } from 'drizzle-orm/pg-core'
 // bare-package import only: drizzle-kit loads schema files via CJS require and
 // cannot resolve relative ".js" ESM specifiers — do not import app code here
 import { v7 as newId } from 'uuid'
@@ -67,6 +67,14 @@ export const cloudRecommendationStates = dbSchema.table(
     snoozedUntil: timestamp('snoozed_until', { withTimezone: true, mode: 'string' }),
     decidedBy: uuid('decided_by'),
     decidedAt: timestamp('decided_at', { withTimezone: true, mode: 'string' }),
+    /** A reviewed change is planned, implemented, then verified — never implied by a dismissal. */
+    scheduledFor: timestamp('scheduled_for', { withTimezone: true, mode: 'string' }),
+    implementedAt: timestamp('implemented_at', { withTimezone: true, mode: 'string' }),
+    verifiedAt: timestamp('verified_at', { withTimezone: true, mode: 'string' }),
+    /** Snapshot what was expected and what the provider bill later proved. */
+    estimatedMonthlySaving: doublePrecision('estimated_monthly_saving'),
+    realizedMonthlySaving: doublePrecision('realized_monthly_saving'),
+    savingCurrency: text('saving_currency'),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
   },

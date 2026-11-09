@@ -202,7 +202,7 @@ export async function cloudRoutes(app: FastifyInstance): Promise<void> {
 
   app.get('/cloud/recommendations', { preHandler: read }, async (req) => {
     const q = z
-      .object({ state: z.enum(['open', 'approved', 'assigned', 'dismissed']).optional(), assignee: z.string().optional() })
+      .object({ state: z.enum(['open', 'approved', 'assigned', 'scheduled', 'implemented', 'verified', 'dismissed']).optional(), assignee: z.string().optional() })
       .parse(req.query)
     const assigneeId = q.assignee === 'me' ? req.auth!.userId : q.assignee
     return { items: await listReviews(req.workspaceId!, { state: q.state, assigneeId }) }
