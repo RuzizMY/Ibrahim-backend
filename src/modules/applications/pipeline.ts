@@ -441,6 +441,18 @@ export interface PipelineSourceView {
   /** a repository-file pipeline: where it lives, and why it could not be read */
   repository: { path: string; branch: string; error: string | null } | null
   adoptedFrom: { path: string; branch: string; at: string } | null
+  /** GitHub Actions spellings in the text shown, and what they are read as */
+  spellings: SourceIssue[]
+}
+
+/** The text's GH spellings; a file that does not parse has none to report (its errors are elsewhere). */
+function spellingsOf(text: string | null): SourceIssue[] {
+  if (!text) return []
+  try {
+    return readPipelineSource(text).spellings
+  } catch {
+    return []
+  }
 }
 
 async function readRepositoryFile(project: ProjectRow, path: string): Promise<{ text: string | null; error: string | null }> {
@@ -457,7 +469,7 @@ async function readRepositoryFile(project: ProjectRow, path: string): Promise<{ 
 
 export async function pipelineSourceView(app: ApplicationRow): Promise<PipelineSourceView> {
   if (!app.projectId) {
-    return { editable: false, source: null, origin: null, setAside: false, hash: definitionHash(null), repository: null, adoptedFrom: null }
+    return { editable: false, source: null, origin: null, setAside: false, hash: definitionHash(null), repository: null, adoptedFrom: null, spellings: [] }
   }
   const project = await loadProject(app.workspaceId, app.projectId)
   const stored = (project.pipelineSource ?? {}) as StoredSource
@@ -469,6 +481,7 @@ export async function pipelineSourceView(app: ApplicationRow): Promise<PipelineS
       hash: definitionHash(stored.definition),
       repository: null,
       adoptedFrom: stored.adoptedFrom ?? null,
+      spellings: shown.origin === 'yours' ? spellingsOf(shown.source) : [],
     }
   }
   const path = stored.path ?? DEFAULT_YAML_PATH
@@ -481,6 +494,7 @@ export async function pipelineSourceView(app: ApplicationRow): Promise<PipelineS
     hash: definitionHash(null),
     repository: { path, branch: project.defaultBranch, error: file.error },
     adoptedFrom: null,
+    spellings: spellingsOf(file.text),
   }
 }
 
@@ -493,7 +507,7 @@ export async function pipelineSourceView(app: ApplicationRow): Promise<PipelineS
 export async function savePipelineSource(
   app: ApplicationRow,
   body: { source: string; hash?: string; dryRun: boolean },
-): Promise<{ definition: PipelineDef; warnings: SourceIssue[]; saved: boolean; hash: string }> {
+): Promise<{ definition: PipelineDef; warnings: SourceIssue[]; spellings: SourceIssue[]; saved: boolean; hash: string }> {
   if (!app.projectId) {
     throw errors.conflict('no_repository', 'This application has no repository to store a pipeline for')
   }
@@ -505,10 +519,10 @@ export async function savePipelineSource(
       `This pipeline is defined in ${stored.path ?? DEFAULT_YAML_PATH}. Edit the file in the repository, or use "Manage in Ibrahim" to edit it here.`,
     )
   }
-  const { definition, warnings } = readPipelineSource(body.source)
+  const { definition, warnings, spellings } = readPipelineSource(body.source)
   await expandLibraryRefs(app.workspaceId, definition)
   const current = definitionHash(stored.definition)
-  if (body.dryRun) return { definition, warnings, saved: false, hash: current }
+  if (body.dryRun) return { definition, warnings, spellings, saved: false, hash: current }
   if (body.hash !== current) {
     throw errors.conflict('pipeline_changed', 'The pipeline was changed since this YAML was loaded — reload it before saving')
   }
@@ -516,7 +530,7 @@ export async function savePipelineSource(
     .update(projects)
     .set({ pipelineSource: { ...stored, type: 'visual', definition, source: body.source } })
     .where(and(eq(projects.id, project.id), eq(projects.workspaceId, app.workspaceId)))
-  return { definition, warnings, saved: true, hash: definitionHash(definition) }
+  return { definition, warnings, spellings, saved: true, hash: definitionHash(definition) }
 }
 
 export interface TakeOver {
@@ -527,6 +541,8 @@ export interface TakeOver {
   sourceHash: string
   definition: PipelineDef
   warnings: SourceIssue[]
+  /** GitHub Actions spellings understood in the file — most taken-over files are workflows */
+  spellings: SourceIssue[]
   applied: boolean
 }
 
@@ -552,9 +568,9 @@ export async function takeOverRepositoryPipeline(
   const path = stored.path ?? DEFAULT_YAML_PATH
   const file = await readRepositoryFile(project, path)
   if (file.text === null) throw errors.badRequest('pipeline_file_missing', file.error ?? `${path} not found`)
-  const { definition, warnings } = readPipelineSource(file.text)
+  const { definition, warnings, spellings } = readPipelineSource(file.text)
   const sourceHash = createHash('sha256').update(file.text).digest('hex').slice(0, 16)
-  const result = { path, branch: project.defaultBranch, source: file.text, sourceHash, definition, warnings, applied: false }
+  const result = { path, branch: project.defaultBranch, source: file.text, sourceHash, definition, warnings, spellings, applied: false }
   if (!opts.apply) return result
   if (opts.expectedSourceHash && opts.expectedSourceHash !== sourceHash) {
     throw errors.conflict('pipeline_file_changed', `${path} changed on ${project.defaultBranch} since the preview — review it again`)

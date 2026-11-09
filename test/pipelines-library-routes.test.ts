@@ -189,3 +189,98 @@ describe('/runs/:runId/jobs/:jobId/debug', () => {
     expect(res.json().error.code).toBe('debug_run_not_failed')
   })
 })
+
+describe('/pipeline-library/starters', () => {
+  it('lists starters, adds one as an ordinary workspace item, and refuses adding it twice', async () => {
+    const list = await app.inject(as({ method: 'GET', url: '/api/v1/pipeline-library/starters' }))
+    expect(list.statusCode).toBe(200)
+    const starter = list.json().data.find((s: { id: string }) => s.id === 'node-check')
+    expect(starter).toMatchObject({ kind: 'step', installed: false })
+    expect(starter.inputs.map((i: { name: string }) => i.name)).toEqual(['dir', 'testScript'])
+
+    const name = `node-check-${stamp}`
+    const add = await app.inject(as({ method: 'POST', url: '/api/v1/pipeline-library/starters/node-check/add', payload: { name } }))
+    expect(add.statusCode).toBe(201)
+    expect(add.json()).toMatchObject({ name, ref: `ws/${name}`, latestVersion: 1, kind: 'step' })
+
+    // it is an ordinary item now: listed, versioned, and named by the starter in its changelog
+    const item = await app.inject(as({ method: 'GET', url: `/api/v1/pipeline-library/${add.json().id}` }))
+    expect(item.json().versions[0].changelog).toMatch(/starter library \(node-check\)/)
+
+    const again = await app.inject(as({ method: 'POST', url: '/api/v1/pipeline-library/starters/node-check/add', payload: { name } }))
+    expect(again.statusCode).toBe(409)
+
+    const missing = await app.inject(as({ method: 'POST', url: '/api/v1/pipeline-library/starters/nope/add', payload: {} }))
+    expect(missing.statusCode).toBe(404)
+  })
+})
+
+describe('library for pipelines that already exist', () => {
+  it('moves a pin to the latest version, and says when there is nothing to move', async () => {
+    const up = await app.inject(as({ method: 'POST', url: `/api/v1/pipeline-library/${itemId}/upgrade`, payload: { projectIds: [projectId] } }))
+    expect(up.statusCode).toBe(200)
+    expect(up.json()).toMatchObject({ to: 2, results: [{ projectId, from: [1], status: 'updated' }] })
+    const usage = await app.inject(as({ method: 'GET', url: `/api/v1/pipeline-library/${itemId}/usage` }))
+    expect(usage.json().data).toEqual([expect.objectContaining({ projectId, version: 2, behind: 0 })])
+    const again = await app.inject(as({ method: 'POST', url: `/api/v1/pipeline-library/${itemId}/upgrade`, payload: { projectIds: [projectId] } }))
+    expect(again.json().results[0].status).toBe('unchanged')
+  })
+
+  it('finds steps two pipelines repeat, makes one item, and swaps it in only where asked', async () => {
+    const [conn] = await db.select().from(gitConnections).where(eq(gitConnections.workspaceId, owner.workspaceId)).limit(1)
+    const steps = (dir: string) => [
+      { uses: 'checkout' },
+      { name: 'Install', run: `cd ${dir} && npm ci` },
+      { name: 'Test', run: `cd ${dir} && npm test -- --ci` },
+    ]
+    const make = async (slug: string, dir: string) =>
+      (
+        await db
+          .insert(projects)
+          .values({
+            workspaceId: owner.workspaceId,
+            slug: `${slug}-${stamp}`,
+            name: `${slug}-${stamp}`,
+            gitConnectionId: conn!.id,
+            repo: `acme/${slug}`,
+            webhookToken: `tok-${slug}-${stamp}`,
+            pipelineSource: { type: 'visual', definition: { jobs: [{ id: 'test', steps: steps(dir) }] } },
+          })
+          .returning()
+      )[0]!
+    const web = await make('dup-web', 'apps/web')
+    const api = await make('dup-api', 'apps/api')
+
+    const list = await app.inject(as({ method: 'GET', url: '/api/v1/pipeline-library/duplicates' }))
+    expect(list.statusCode).toBe(200)
+    const dup = list.json().data.find((d: { occurrences: { projectId: string }[] }) => d.occurrences.some((o) => o.projectId === web.id))
+    expect(dup).toMatchObject({ pipelines: 2, inputs: [expect.objectContaining({ name: 'dir' })] })
+    expect(dup.key).toBeUndefined()
+
+    const name = `node-ci-${stamp}`
+    const applied = await app.inject(
+      as({ method: 'POST', url: `/api/v1/pipeline-library/duplicates/${dup.id}/apply`, payload: { name, replace: [web.id] } }),
+    )
+    expect(applied.statusCode).toBe(201)
+    expect(applied.json().results).toEqual([expect.objectContaining({ projectId: web.id, replaced: 1, status: 'updated' })])
+    const [webNow] = await db.select().from(projects).where(eq(projects.id, web.id))
+    expect((webNow!.pipelineSource as { definition: { jobs: { steps: { uses?: string; with?: unknown }[] }[] } }).definition.jobs[0]!.steps).toEqual([
+      expect.objectContaining({ uses: `ws/${name}@1`, with: { dir: 'apps/web' } }),
+    ])
+    const [apiNow] = await db.select().from(projects).where(eq(projects.id, api.id))
+    expect((apiNow!.pipelineSource as { definition: { jobs: { steps: unknown[] }[] } }).definition.jobs[0]!.steps).toHaveLength(3)
+
+    // the same suggestion again is gone: one of its two copies is a reference now
+    const stale = await app.inject(as({ method: 'POST', url: `/api/v1/pipeline-library/duplicates/${dup.id}/apply`, payload: { name: `${name}-2` } }))
+    expect(stale.json().error.code).toBe('duplicate_changed')
+
+    // extract: the copy still in `api`, selected on its canvas, against the rest
+    const extract = await app.inject(
+      as({ method: 'POST', url: '/api/v1/pipeline-library/extract', payload: { steps: steps('apps/api').slice(1), projectId: api.id } }),
+    )
+    expect(extract.statusCode).toBe(200)
+    expect(extract.json()).toMatchObject({ values: { dir: 'apps/api' }, problem: null })
+    const nested = await app.inject(as({ method: 'POST', url: '/api/v1/pipeline-library/extract', payload: { steps: [{ uses: `ws/${name}@1` }] } }))
+    expect(nested.json().error.code).toBe('library_nested')
+  })
+})

@@ -3,7 +3,7 @@ import { isMap, isPair, isScalar, isSeq, LineCounter, parseDocument, stringify, 
 import { z } from 'zod'
 import { stableStringify } from '../../lib/cache.js'
 import { AppError } from '../../lib/errors.js'
-import { normalizePipelineDef, type PipelineDef } from '../pipelines/schemas.js'
+import { GH_ACTION_BUILTINS, normalizePipelineDef, type PipelineDef } from '../pipelines/schemas.js'
 
 /**
  * The YAML tier of the pipeline builder — the WORKFLOW_DAG W7 shape applied to
@@ -40,6 +40,8 @@ export interface ParsedSource {
   definition: PipelineDef
   /** things that parsed but will be ignored — never a reason to refuse */
   warnings: SourceIssue[]
+  /** GitHub Actions spellings that were understood, and what they were read as */
+  spellings: SourceIssue[]
 }
 
 const sha = (value: string): string => createHash('sha256').update(value).digest('hex').slice(0, 16)
@@ -206,6 +208,75 @@ function unknownKeys(root: Node | null | undefined, counter: LineCounter): Sourc
   return out
 }
 
+/**
+ * GitHub Actions spellings the normalizer understands, said out loud. Somebody
+ * arriving from a workflow file writes `runs-on` and `timeout-minutes`; those
+ * work, and this tells them what they turned into so the canvas and the YAML
+ * we render back (which use our spelling) are not a surprise. Notes, never
+ * warnings — nothing here is ignored.
+ */
+function ghSpellings(root: Node | null | undefined, counter: LineCounter): SourceIssue[] {
+  const out: SourceIssue[] = []
+  const note = (node: unknown, message: string) => out.push({ message, path: null, ...position(node as Node, counter) })
+  const keyOf = (map: unknown, key: string) =>
+    isMap(map) ? map.items.find((p) => isPair(p) && isScalar(p.key) && p.key.value === key) : undefined
+  if (!isMap(root)) return out
+
+  const on = keyOf(root, 'on')
+  if (on) note(on.key, '`on` is GitHub Actions spelling — read as `triggers`')
+  const triggers = (on ?? keyOf(root, 'triggers'))?.value
+  const pr = keyOf(triggers, 'pull_request')
+  if (pr) note(pr.key, '`pull_request` — read as `pullRequest`')
+  const dispatch = keyOf(triggers, 'workflow_dispatch')
+  if (dispatch) note(dispatch.key, '`workflow_dispatch` — nothing to set here: every pipeline can be started by hand with Run build')
+  for (const t of [keyOf(triggers, 'push')?.value, (pr ?? keyOf(triggers, 'pullRequest'))?.value]) {
+    const ignore = keyOf(t, 'paths-ignore')
+    if (ignore) note(ignore.key, '`paths-ignore` — read as `pathsIgnore`')
+  }
+
+  const jobs = root.get('jobs', true)
+  const jobNodes = isMap(jobs) ? jobs.items.map((p) => p.value) : isSeq(jobs) ? jobs.items : []
+  for (const job of jobNodes) {
+    if (!isMap(job)) continue
+    const runsOn = keyOf(job, 'runs-on')
+    if (runsOn) {
+      const labels = isSeq(runsOn.value) ? runsOn.value.items.map((i) => (isScalar(i) ? String(i.value) : '')) : []
+      note(
+        runsOn.key,
+        labels[0] === 'self-hosted'
+          ? `\`runs-on: [self-hosted${labels.slice(1).map((l) => `, ${l}`).join('')}]\` — read as \`placement\`: runs on one of your own Fleet Agent hosts${labels[1] ? ` tagged “${labels[1]}”` : ''}`
+          : '`runs-on` — read as `runsOn`, the image the job runs in (`ubuntu-latest`, `node-20`, …), not a machine',
+      )
+    }
+    const strategy = keyOf(job, 'strategy')
+    if (strategy) note(strategy.key, '`strategy.matrix` — read as `matrix`')
+    const permissions = keyOf(job, 'permissions')
+    if (permissions && isMap(permissions.value) && keyOf(permissions.value, 'id-token')) {
+      note(permissions.key, '`permissions: { id-token: write }` — read as `oidc: true`; other permissions mean nothing here')
+    }
+    const steps = job.get('steps', true)
+    if (!isSeq(steps)) continue
+    for (const step of steps.items) {
+      if (!isMap(step)) continue
+      const timeout = keyOf(step, 'timeout-minutes')
+      if (timeout) note(timeout.key, `\`timeout-minutes: ${isScalar(timeout.value) ? timeout.value.value : '…'}\` — read as \`timeoutSeconds\` (minutes × 60)`)
+      const coe = keyOf(step, 'continue-on-error')
+      if (coe) note(coe.key, '`continue-on-error` — read as `continueOnError`')
+      const cond = keyOf(step, 'if')
+      if (cond && isScalar(cond.value) && /^\s*(\$\{\{\s*)?always\(\)(\s*\}\})?\s*$/.test(String(cond.value.value))) {
+        note(cond.key, '`if: always()` — read as `always: true`')
+      }
+      const uses = keyOf(step, 'uses')
+      if (uses && isScalar(uses.value)) {
+        const bare = String(uses.value.value).split('@')[0]!
+        const builtin = GH_ACTION_BUILTINS[bare]
+        if (builtin) note(uses.value, `\`${uses.value.value}\` — read as our built-in \`${builtin}\`; its \`with:\` options are not GitHub's`)
+      }
+    }
+  }
+  return out
+}
+
 const refuse = (code: string, message: string, issues: SourceIssue[]) =>
   new AppError(code, message, 400, { issues: issues.slice(0, 10) })
 
@@ -251,7 +322,11 @@ export function readPipelineSource(text: string): ParsedSource {
     throw err
   }
 
-  return { definition, warnings: unknownKeys(doc.contents as Node, counter) }
+  return {
+    definition,
+    warnings: unknownKeys(doc.contents as Node, counter),
+    spellings: ghSpellings(doc.contents as Node, counter),
+  }
 }
 
 /**

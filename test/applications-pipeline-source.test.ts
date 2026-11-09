@@ -104,7 +104,7 @@ jobs:
     needs: first
     steps:
       - run: echo ok
-      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
 `)
     expect(err.code).toBe('invalid_pipeline_def')
     expect(err.details.issues[0]!.path).toBe('jobs.1.steps.1.uses')

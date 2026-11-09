@@ -73,6 +73,27 @@ export const stepRetrySchema = z.object({
 export const LIBRARY_REF_RE = /^ws\/([a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?)@([1-9][0-9]{0,5})$/
 export const isLibraryRef = (uses: unknown): boolean => typeof uses === 'string' && LIBRARY_REF_RE.test(uses)
 
+/**
+ * GitHub Actions' own actions that do what one of our built-ins does, so a
+ * pasted workflow reads instead of failing on line 1. Only the ones that are the
+ * SAME act: `docker/build-push-action` both builds and pushes, which is two of
+ * ours, so it is not here (the generator maps it for its own narrower purpose).
+ */
+export const GH_ACTION_BUILTINS: Readonly<Record<string, (typeof BUILTIN_STEPS)[number]>> = {
+  'actions/checkout': 'checkout',
+  'actions/setup-node': 'setup-node',
+  'actions/setup-python': 'setup-python',
+  'actions/setup-java': 'setup-java',
+  'actions/upload-artifact': 'upload-artifact',
+}
+
+/** `actions/checkout@v4` → `checkout`; anything else as written. */
+export function ghActionBuiltin(uses: unknown): unknown {
+  if (typeof uses !== 'string') return uses
+  const bare = uses.split('@')[0]!.trim()
+  return GH_ACTION_BUILTINS[bare] ?? uses
+}
+
 export const stepSchema = z
   .object({
     name: z.string().max(200).optional(),
@@ -505,7 +526,7 @@ function normalizeJob(id: string | undefined, j: Record<string, any>): Record<st
     oidc: j.oidc ?? (j.permissions?.['id-token'] === 'write' ? true : undefined),
     steps: (j.steps ?? []).map((s: Record<string, any>) => ({
       name: s.name,
-      uses: s.uses,
+      uses: ghActionBuiltin(s.uses),
       run: s.run,
       env: s.env,
       with: s.with,

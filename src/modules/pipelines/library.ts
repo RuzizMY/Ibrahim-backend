@@ -473,3 +473,82 @@ export const serializeVersion = (v: LibraryVersionRow) => ({
   createdBy: v.createdBy,
   createdAt: v.createdAt,
 })
+
+// ---- writes into pipelines that use the library ------------------------------------------
+
+type StoredVisualSource = { type: 'visual'; definition: unknown; source?: string } & Record<string, unknown>
+
+/**
+ * Change one stored visual pipeline, then put the result through the same
+ * check every save path runs (expansion + the normalizer's invariants). A
+ * refusal is returned as a reason rather than thrown, so a bulk action can
+ * report which pipelines moved and which did not.
+ */
+export async function rewriteVisualPipeline(
+  workspaceId: string,
+  projectId: string,
+  change: (def: PipelineDef, source: StoredVisualSource) => { def: PipelineDef; text?: string } | null,
+): Promise<{ status: 'updated' | 'unchanged' | 'refused'; reason?: string }> {
+  const [row] = await db
+    .select({ source: projects.pipelineSource })
+    .from(projects)
+    .where(and(eq(projects.id, projectId), eq(projects.workspaceId, workspaceId)))
+    .limit(1)
+  if (!row) return { status: 'refused', reason: 'not found in this workspace' }
+  const source = row.source as StoredVisualSource | null
+  if (source?.type !== 'visual') return { status: 'refused', reason: 'its pipeline lives in the repository — change the file there' }
+  let current: PipelineDef
+  try {
+    current = normalizePipelineDef(source.definition)
+  } catch {
+    return { status: 'refused', reason: 'its stored pipeline does not parse' }
+  }
+  const next = change(current, source)
+  if (!next) return { status: 'unchanged' }
+  try {
+    await expandLibraryRefs(workspaceId, next.def)
+  } catch (err) {
+    if (err instanceof AppError || err instanceof z.ZodError) return { status: 'refused', reason: err instanceof AppError ? err.message : (err.errors[0]?.message ?? 'invalid') }
+    throw err
+  }
+  const stored: StoredVisualSource = { ...source, definition: next.def }
+  if (next.text !== undefined) stored.source = next.text
+  await db.update(projects).set({ pipelineSource: stored }).where(and(eq(projects.id, projectId), eq(projects.workspaceId, workspaceId)))
+  return { status: 'updated' }
+}
+
+/**
+ * "2 pipelines are on @1 — upgrade to @3." Moves every pin of this item in the
+ * named pipelines to `to`. The YAML text a person saved is patched too, by the
+ * reference alone, so their comments survive and the pane keeps showing it.
+ * Each pipeline is re-checked against the NEW version — an input the new
+ * version requires and the pipeline does not give is that pipeline's refusal.
+ */
+export async function upgradePins(item: LibraryItemRow, to: number, projectIds: string[]) {
+  const versions = await itemVersions(item.id)
+  if (!versions.some((v) => v.version === to)) throw errors.badRequest('unknown_library_version', `ws/${item.name} has no version ${to}`)
+  const pin = new RegExp(`^ws/${item.name}@(\\d+)$`)
+  const textPin = new RegExp(`ws/${item.name}@\\d+\\b`, 'g')
+  const { usage } = await libraryUsage(item.workspaceId, item.name)
+  const results: { projectId: string; projectName: string; from: number[]; status: 'updated' | 'unchanged' | 'refused'; reason?: string }[] = []
+  for (const projectId of [...new Set(projectIds)]) {
+    const rows = usage.filter((u) => u.projectId === projectId)
+    const from = rows.map((r) => r.version).filter((v) => v !== to)
+    const result = await rewriteVisualPipeline(item.workspaceId, projectId, (def, source) => {
+      let changed = false
+      const move = (uses: string | undefined) => {
+        if (!uses || !pin.test(uses) || uses === `ws/${item.name}@${to}`) return uses
+        changed = true
+        return `ws/${item.name}@${to}`
+      }
+      const jobs = def.jobs.map((job) => ({ ...job, uses: move(job.uses), steps: job.steps.map((s) => ({ ...s, uses: move(s.uses) as PipelineStep['uses'] })) }))
+      if (!changed) return null
+      return {
+        def: { ...def, jobs } as PipelineDef,
+        text: typeof source.source === 'string' ? source.source.replace(textPin, `ws/${item.name}@${to}`) : undefined,
+      }
+    })
+    results.push({ projectId, projectName: rows[0]?.projectName ?? projectId, from, ...result })
+  }
+  return results
+}

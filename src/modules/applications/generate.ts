@@ -1,6 +1,6 @@
 import { z } from 'zod'
 import { runOneShotJson } from '../assistant/oneshot.js'
-import { BUILTIN_STEPS, normalizePipelineDef, SHIPPING_STEPS } from '../pipelines/schemas.js'
+import { BUILTIN_STEPS, GH_ACTION_BUILTINS, normalizePipelineDef, SHIPPING_STEPS } from '../pipelines/schemas.js'
 import type { AppKind } from './schemas.js'
 import {
   diffPipelines,
@@ -88,11 +88,7 @@ const modelPipelineSchema = z.object({
 
 /** GH-Actions spellings a model reaches for, mapped onto what we actually run. */
 const USES_ALIASES: Record<string, string> = {
-  'actions/checkout': 'checkout',
-  'actions/setup-node': 'setup-node',
-  'actions/setup-python': 'setup-python',
-  'actions/setup-java': 'setup-java',
-  'actions/upload-artifact': 'upload-artifact',
+  ...GH_ACTION_BUILTINS,
   'docker/build-push-action': 'docker-build',
 }
 
