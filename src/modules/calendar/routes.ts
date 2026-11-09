@@ -1,7 +1,7 @@
 import type { FastifyInstance } from 'fastify'
 import { z } from 'zod'
 import { errors } from '../../lib/errors.js'
-import { hasScope } from '../../plugins/auth.js'
+import { canRead } from '../teams/gate.js'
 import { CALENDAR_KINDS, loadCalendar, type CalendarKind } from './service.js'
 
 /**
@@ -47,7 +47,8 @@ export async function calendarRoutes(app: FastifyInstance): Promise<void> {
     return loadCalendar(
       { workspaceId: req.workspaceId!, from: from.toISOString(), to: to.toISOString() },
       query.kinds,
-      (kind) => hasScope(req, KIND_SCOPE[kind]),
+      // docs/TEAMS.md §6.2 — a kind the caller's modules exclude is left out and reported, like a missing scope
+      (kind) => canRead(req, KIND_SCOPE[kind]),
     )
   })
 }

@@ -20,6 +20,12 @@ export const users = dbSchema.table('users', {
   name: text('name').notNull(),
   avatarUrl: text('avatar_url'),
   preferences: jsonb('preferences').notNull().default({}),
+  /**
+   * docs/TEAMS.md TM4 — set on a team's SERVICE ACCOUNT: a user row that cannot
+   * sign in (no password, an `.invalid` address no identity provider issues),
+   * exists so a team-owned API token has an owner that outlives any one person.
+   */
+  serviceTeamId: uuid('service_team_id'),
   createdAt: createdAt(),
 })
 

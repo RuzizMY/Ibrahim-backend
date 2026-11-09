@@ -28,7 +28,7 @@ import { buildShipVerdict } from './ship-verdict.js'
 import { buildCost } from './build-cost.js'
 import { applySuggestion, pipelineSuggestions } from './suggestions.js'
 import { applications } from '../../db/schema/applications.js'
-import { hasScope } from '../../plugins/auth.js'
+import { canRead } from '../teams/gate.js'
 import { buildRunSummary, getSettings, loadRuns, loadTestRuns, MAX_WINDOW_DAYS, projectNames, type Scope } from './service.js'
 
 /**
@@ -219,8 +219,8 @@ export async function ciInsightsRoutes(app: FastifyInstance): Promise<void> {
   app.get('/ci/runs/:runId/verdict', { preHandler: read }, async (req) => {
     const { runId } = req.params as { runId: string }
     return buildShipVerdict(await loadRun(req.workspaceId!, runId), {
-      support: hasScope(req, 'read:support'),
-      observe: hasScope(req, 'read:observe'),
+      support: canRead(req, 'read:support', 'support'),
+      observe: canRead(req, 'read:observe', 'observe'),
     })
   })
 

@@ -21,7 +21,8 @@ import { setupTerminalWebSocket } from './modules/infra/terminal.js'
 import { setupK8sExecWebSocket } from './modules/k8s/exec.js'
 import { setupPipelineDebug } from './modules/pipelines/debug.js'
 import { setupAgentWebSocket } from './modules/infra/agent-ws.js'
-import { apiModules, rootModules } from './modules/index.js'
+import { apiModules, pluginModules, rootModules } from './modules/index.js'
+import { installAccessGate } from './modules/teams/gate.js'
 import { runtimeModules } from './modules/runtime-modules.js'
 import { telemetryIngestRoutes } from './modules/telemetry/ingest-routes.js'
 
@@ -127,7 +128,13 @@ export async function buildApp(opts: BuildAppOptions = {}): Promise<FastifyInsta
   if (config.INGEST_INLINE) await app.register(telemetryIngestRoutes, { prefix: '/api/v1' })
   await app.register(
     async (scoped) => {
-      for (const plugin of apiModules) await scoped.register(plugin)
+      // docs/TEAMS.md §6.2 — each plugin gets its own scope carrying the module gate
+      for (const plugin of apiModules) {
+        await scoped.register(async (gated) => {
+          installAccessGate(gated, pluginModules.get(plugin) ?? null)
+          await gated.register(plugin)
+        })
+      }
     },
     { prefix: '/api/v1' },
   )

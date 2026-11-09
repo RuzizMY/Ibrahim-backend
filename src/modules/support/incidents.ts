@@ -6,6 +6,7 @@ import { errors } from '../../lib/errors.js'
 import { OPEN_STATUSES, type CasePriority } from './schemas.js'
 import { defaultSlaPolicy, nextCaseNumber, recordCaseEvent, slaDueTimes } from './service.js'
 import { caseEventPayload, fireSupportWorkflows } from './workflow-triggers.js'
+import { onCallForService } from '../teams/oncall.js'
 
 /**
  * DATADOG_IMPLT_2 O4 — incidents ARE support cases of `type: 'incident'` (D10).
@@ -98,6 +99,8 @@ export async function openOrAppendIncident(
   const policy = await defaultSlaPolicy(alert.workspaceId)
   const anchor = new Date().toISOString()
   const number = await nextCaseNumber(alert.workspaceId)
+  // docs/TEAMS.md TM4 — a service its team owns goes to whoever is on call for that team now
+  const onCall = alert.serviceId ? await onCallForService(alert.workspaceId, alert.serviceId) : null
   const [row] = await db
     .insert(supportCases)
     .values({
@@ -114,6 +117,7 @@ export async function openOrAppendIncident(
       severity: impact.severity,
       channel: 'alert',
       serviceId: alert.serviceId,
+      assigneeId: onCall?.userId ?? null,
       slaPolicyId: policy?.id ?? null,
       ...slaDueTimes(policy, impact.priority, anchor),
       metadata: { source: 'alert', alert: { ruleId: alert.ruleId, ruleName: alert.ruleName, alertId: alert.alertId } },
@@ -130,6 +134,16 @@ export async function openOrAppendIncident(
     message: `Incident opened by alert rule "${alert.ruleName}"`,
     data: { priority: row.priority, type: row.type, status: row.status, alertId: alert.alertId },
   })
+  if (onCall) {
+    await recordCaseEvent({
+      workspaceId: alert.workspaceId,
+      caseId: row.id,
+      type: 'case.assigned',
+      actorName: ACTOR,
+      message: `Assigned to ${onCall.userName}, on call for ${onCall.teamName}`,
+      data: { assigneeId: onCall.userId, teamId: onCall.teamId, reason: 'oncall' },
+    })
+  }
   await linkAlert(row.id, alert)
   // the same fan-out a hand-made case gets, so "page on-call when a P1 incident opens" is
   // one workflow over both

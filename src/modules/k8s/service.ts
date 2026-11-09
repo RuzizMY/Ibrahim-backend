@@ -1,5 +1,5 @@
 import { DescribeClusterCommand, EKSClient, ListClustersCommand } from '@aws-sdk/client-eks'
-import { and, desc, eq, inArray, isNotNull, lt, sql } from 'drizzle-orm'
+import { and, desc, eq, inArray, isNotNull, lt, sql, type SQL } from 'drizzle-orm'
 import { config } from '../../config.js'
 import { db } from '../../db/index.js'
 import { deployTargets } from '../../db/schema/deployments.js'
@@ -95,8 +95,10 @@ export function serializeHealth(row: ClusterHealthRow): Record<string, unknown> 
 export async function listClusters(
   workspaceId: string,
   filter: { status?: K8sClusterStatus; provider?: string; q?: string } = {},
+  /** docs/TEAMS.md — the caller's owner filter and hidden clusters, from `listScope` */
+  extra: SQL[] = [],
 ): Promise<Array<{ cluster: ClusterRow; health: ClusterHealthRow | null }>> {
-  const where = [eq(k8sClusters.workspaceId, workspaceId)]
+  const where = [eq(k8sClusters.workspaceId, workspaceId), ...extra]
   if (filter.status) where.push(eq(k8sClusters.status, filter.status))
   if (filter.provider) where.push(eq(k8sClusters.provider, filter.provider))
   if (filter.q) where.push(sql`${k8sClusters.name} ilike ${'%' + filter.q + '%'}`)

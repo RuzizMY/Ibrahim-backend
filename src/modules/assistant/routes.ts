@@ -1,4 +1,5 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest, preHandlerHookHandler } from 'fastify'
+import { filterToolsByAccess } from './tool-modules.js'
 import { and, asc, desc, eq, ilike, or, sql } from 'drizzle-orm'
 import { v7 as newId } from 'uuid'
 import { config } from '../../config.js'
@@ -250,7 +251,7 @@ export async function assistantRoutes(app: FastifyInstance): Promise<void> {
     // a viewer is shown exactly the tools a turn would offer them: reads only.
     // N7: with a scope, the same narrowing a scoped turn applies — so a drawer can
     // tell the user what it can actually reach, not what the page assistant can
-    return { items: toolDefinitions(scope ? scopeTools({ kind: scope }, role) : toolsFor(role)) }
+    return { items: toolDefinitions(filterToolsByAccess(scope ? scopeTools({ kind: scope }, role) : toolsFor(role), req.access)) }
   })
 
   /**

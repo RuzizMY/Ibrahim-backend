@@ -1,4 +1,5 @@
 import type { FastifyInstance, preHandlerHookHandler } from 'fastify'
+import { listScope } from '../teams/list-scope.js'
 import { and, desc, eq, lt, or } from 'drizzle-orm'
 import { z } from 'zod'
 import { db } from '../../db/index.js'
@@ -117,7 +118,7 @@ export async function observeRoutes(app: FastifyInstance): Promise<void> {
 
   app.get('/services', { preHandler: read }, async (req) => {
     const query = listQuerySchema.parse(req.query)
-    const conds = [eq(monitoredServices.workspaceId, req.workspaceId!)]
+    const conds = [eq(monitoredServices.workspaceId, req.workspaceId!), ...(await listScope(req, 'monitored_service', monitoredServices.id))]
     if (query.cursor) {
       const c = decodeCursor(query.cursor)
       conds.push(

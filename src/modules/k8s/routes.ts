@@ -1,5 +1,7 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest, preHandlerHookHandler } from 'fastify'
-import { count, eq } from 'drizzle-orm'
+import { listScope } from '../teams/list-scope.js'
+import { teams } from '../../db/schema/teams.js'
+import { and, count, eq } from 'drizzle-orm'
 import { v7 as newId } from 'uuid'
 import { config } from '../../config.js'
 import { db } from '../../db/index.js'
@@ -245,7 +247,7 @@ export async function k8sRoutes(app: FastifyInstance): Promise<void> {
 
   app.get('/k8s/clusters', { preHandler: read }, async (req) => {
     const query = clusterListQuerySchema.parse(req.query)
-    const rows = await listClusters(req.workspaceId!, query)
+    const rows = await listClusters(req.workspaceId!, query, await listScope(req, 'k8s_cluster', k8sClusters.id))
     return { items: rows.map(({ cluster, health }) => serializeCluster(cluster, health)) }
   })
 
@@ -783,6 +785,15 @@ export async function k8sRoutes(app: FastifyInstance): Promise<void> {
   app.post('/k8s/rbac/bindings', { preHandler: admin }, async (req, reply) => {
     const body = createBindingSchema.parse(req.body)
     if (body.clusterId) await loadCluster(req.workspaceId!, body.clusterId)
+    // docs/TEAMS.md TM3 — a team binding must name a team of THIS workspace
+    if (body.subjectType === 'team') {
+      const [team] = await db
+        .select({ id: teams.id })
+        .from(teams)
+        .where(and(eq(teams.id, body.subjectId), eq(teams.workspaceId, req.workspaceId!)))
+        .limit(1)
+      if (!team) throw errors.notFound('team')
+    }
     const row = await createBinding(req.workspaceId!, req.auth!.userId, body)
     await audit(req, 'k8s.binding_create', body.clusterId ?? 'all', {
       bindingId: row.id,

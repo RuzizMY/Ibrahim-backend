@@ -36,6 +36,9 @@ export const TOKEN_SCOPES = [
   // PLAN_10 Phase 2 — browser SDK problem reports. Write-only by design: the token
   // lives in customer-site JavaScript and grants no read over anything stored.
   'ingest:support',
+  // docs/TEAMS.md TM4 — an identity provider provisioning users and syncing groups into teams
+  // over SCIM 2.0. Only valid on a token whose owner is a workspace admin, re-checked per call.
+  'write:scim',
 ] as const
 
 const createSchema = z.object({

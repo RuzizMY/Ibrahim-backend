@@ -1,4 +1,6 @@
 import type { FastifyInstance, preHandlerHookHandler } from 'fastify'
+import { listScope } from '../teams/list-scope.js'
+import { assertObjectAccess } from '../teams/gate.js'
 import { syncEnvironmentBranches } from './branch-sync.js'
 import { and, desc, eq, ilike, isNull, lt, or, sql } from 'drizzle-orm'
 import { z } from 'zod'
@@ -364,7 +366,7 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
 
   app.get('/applications', { preHandler: read }, async (req) => {
     const query = listApplicationsQuerySchema.parse(req.query ?? {})
-    const conds = [eq(applications.workspaceId, req.workspaceId!)]
+    const conds = [eq(applications.workspaceId, req.workspaceId!), ...(await listScope(req, 'application', applications.id))]
     if (!query.includeArchived) conds.push(isNull(applications.archivedAt))
     if (query.kind) conds.push(eq(applications.kind, query.kind))
     if (query.q) conds.push(ilike(applications.name, `%${query.q}%`))
@@ -750,6 +752,9 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
     if (row.archivedAt) throw errors.conflict('application_archived', 'Un-archive the application before deploying')
 
     const environment = await resolveEnvironment(req.workspaceId!, row.id, body.environmentId)
+    // docs/TEAMS.md TM3 — a protected environment (one with grants) needs "operate" on it to deploy,
+    // whichever environment the body named or the default resolved to
+    await assertObjectAccess(req, 'environment', environment.id, 'operate')
 
     // A7 §11 — a gated environment turns the Deploy button into a request. The
     // same gate covers pipeline deploys and branch rules, so there is no path

@@ -4,6 +4,8 @@ import { config } from '../../config.js'
 import { ZodError } from 'zod'
 import { AppError } from '../../lib/errors.js'
 import type { ChatMessage, ChatResult, ChatToolCall, PredictionDriver } from '../models/drivers.js'
+import { getAccess } from '../teams/access.js'
+import { filterToolsByAccess, toolAllowed } from './tool-modules.js'
 import { ALL_TOOLS, toolByName, toolsFor, type AssistantTool, type ToolCitation, type ToolContext, type ToolRisk } from './tools.js'
 
 /**
@@ -346,8 +348,10 @@ export async function runToolLoop(opts: ToolLoopOptions): Promise<ToolLoopResult
   let degraded = false
   let retried = false
 
-  // N7: the scope's subset when the session has one, the role's full set otherwise
-  const offered = opts.tools ?? toolsFor(opts.ctx.role)
+  // N7: the scope's subset when the session has one, the role's full set otherwise —
+  // then narrowed to the modules this caller may use (docs/TEAMS.md §6.3)
+  const access = await getAccess(opts.ctx.workspaceId, opts.ctx.userId)
+  const offered = filterToolsByAccess(opts.tools ?? toolsFor(opts.ctx.role), access)
   const definitions = opts.nativeTools
     ? offered.map((tool) => ({ name: tool.name, description: tool.description, parameters: tool.parameters }))
     : undefined
@@ -469,7 +473,9 @@ export async function runTool(
   const startedAt = new Date().toISOString()
   const started = Date.now()
   const offered = opts.tools ?? toolsFor(opts.ctx.role)
-  const tool = offered.find((candidate) => candidate.name === call.name)
+  const found = offered.find((candidate) => candidate.name === call.name)
+  // re-checked here, not only when offering: the model can name a tool it was never shown
+  const tool = found && toolAllowed(found, await getAccess(opts.ctx.workspaceId, opts.ctx.userId)) ? found : undefined
 
   const fail = (message: string, risk: ToolRisk = 'read'): ExecutedTool => ({
     run: {

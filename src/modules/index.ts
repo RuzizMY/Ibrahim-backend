@@ -1,5 +1,6 @@
 import { oidcRoutes } from './pipelines/oidc.js'
 import type { FastifyInstance } from 'fastify'
+import type { ModuleKey } from '../lib/modules.js'
 import { alertRoutes } from './alerts/routes.js'
 import { analyticsRoutes } from './analytics/routes.js'
 import { apiBuilderRoutes } from './api-builder/routes.js'
@@ -55,6 +56,9 @@ import { trackerRoutes } from './trackers/routes.js'
 import { visualizationRoutes } from './visualizations/routes.js'
 import { workflowRoutes } from './workflows/routes.js'
 import { workspaceRoutes } from './workspaces/routes.js'
+import { teamRoutes } from './teams/routes.js'
+import { scimRoutes } from './teams/scim.js'
+import { oncallRoutes } from './teams/oncall.js'
 
 type RoutePlugin = (app: FastifyInstance) => Promise<void>
 
@@ -121,7 +125,64 @@ export const apiModules: RoutePlugin[] = [
   calendarRoutes,
   // docs/CI.md — CI health: job health, flakiness, queue, runners, cost, approved auto-retry
   ciInsightsRoutes,
+  // docs/TEAMS.md — teams, module access, ownership, per-object grants (TM1-TM3)
+  teamRoutes,
+  // docs/TEAMS.md TM4 — on-call rotations; SCIM 2.0 group/user sync for identity providers
+  oncallRoutes,
+  scimRoutes,
 ]
+
+/**
+ * docs/TEAMS.md §5 — which MODULE each route plugin belongs to. The access gate
+ * (`teams/gate.ts`) is installed per plugin from this map; a plugin absent from
+ * it is core (auth, workspaces, tokens, secrets, realtime, overview, calendar,
+ * teams) and is gated by role only, as before.
+ */
+export const pluginModules = new Map<RoutePlugin, ModuleKey>([
+  [observeRoutes, 'observe'],
+  [sloRoutes, 'observe'],
+  [telemetryRoutes, 'observe'],
+  [alertRoutes, 'alerts'],
+  [remediationRoutes, 'remediation'],
+  [infraRoutes, 'fleet'],
+  [sheddingRoutes, 'fleet'],
+  [k8sRoutes, 'kubernetes'],
+  [cloudAccountRoutes, 'cloud'],
+  [cloudRoutes, 'cloud'],
+  [topologyRoutes, 'cloud'],
+  [cloudflareRoutes, 'cloudflare'],
+  [workflowRoutes, 'workflows'],
+  [stateMachineRoutes, 'workflows'],
+  [dataSourceRoutes, 'data'],
+  [queryProxyRoutes, 'data'],
+  [savedSearchRoutes, 'data'],
+  [sqlScriptRoutes, 'data'],
+  [datasetRoutes, 'data'],
+  [analyticsRoutes, 'data'],
+  [dashboardRoutes, 'dashboards'],
+  [visualizationRoutes, 'dashboards'],
+  [apiBuilderRoutes, 'api'],
+  [apiEnvironmentRoutes, 'api'],
+  [mockServerRoutes, 'api'],
+  [apiCatalogRoutes, 'api'],
+  [modelRoutes, 'models'],
+  [assistantRoutes, 'assistant'],
+  [mcpRoutes, 'assistant'],
+  [supportRoutes, 'support'],
+  [trackerRoutes, 'support'],
+  [pageRoutes, 'pages'],
+  [pageTemplateRoutes, 'pages'],
+  [pageDatabaseRoutes, 'pages'],
+  [pentestRoutes, 'security'],
+  [loadTestRoutes, 'testing'],
+  [applicationRoutes, 'apps'],
+  [appStoryRoutes, 'apps'],
+  [previewRoutes, 'apps'],
+  [appsRoutes, 'data'],
+  [deploymentRoutes, 'apps'],
+  [pipelineRoutes, 'apps'],
+  [ciInsightsRoutes, 'apps'],
+])
 
 export const rootModules: RoutePlugin[] = [
   healthRoutes,

@@ -2,7 +2,8 @@ import type { FastifyInstance, FastifyRequest, preHandlerHookHandler } from 'fas
 import { z } from 'zod'
 import { writeAudit } from '../../lib/audit.js'
 import { errors } from '../../lib/errors.js'
-import { hasScope } from '../../plugins/auth.js'
+import type { ModuleKey } from '../../lib/modules.js'
+import { canRead } from '../teams/gate.js'
 import { rangeSchema } from '../observe/schemas.js'
 import {
   addRelation,
@@ -31,29 +32,30 @@ import { appOverview, appStory, storyWindow, type EvidenceLink } from './story.j
  * a deploy story, and what was left out is said, never silently dropped.
  */
 
-const LINK_SCOPE: Partial<Record<EvidenceLink['to'], string>> = {
-  build: 'read:pipelines',
-  release: 'read:pipelines',
-  ci: 'read:pipelines',
-  load_test: 'read:pipelines',
-  load_test_run: 'read:pipelines',
-  alert: 'read:alerts',
-  security_target: 'read:security',
-  security_finding: 'read:security',
+/** [token scope, module] — docs/TEAMS.md §6.2: an item is shown only when both allow it */
+const LINK_SCOPE: Partial<Record<EvidenceLink['to'], [string, ModuleKey]>> = {
+  build: ['read:pipelines', 'apps'],
+  release: ['read:pipelines', 'apps'],
+  ci: ['read:pipelines', 'apps'],
+  load_test: ['read:pipelines', 'testing'],
+  load_test_run: ['read:pipelines', 'testing'],
+  alert: ['read:alerts', 'alerts'],
+  security_target: ['read:security', 'security'],
+  security_finding: ['read:security', 'security'],
 }
 
-const STORY_SCOPE: Record<string, string | undefined> = {
-  build: 'read:pipelines',
-  tests: 'read:pipelines',
-  scan: 'read:pipelines',
-  release: 'read:pipelines',
-  load_test: 'read:pipelines',
-  alert: 'read:alerts',
-  security: 'read:security',
+const STORY_SCOPE: Record<string, [string, ModuleKey] | undefined> = {
+  build: ['read:pipelines', 'apps'],
+  tests: ['read:pipelines', 'apps'],
+  scan: ['read:pipelines', 'apps'],
+  release: ['read:pipelines', 'apps'],
+  load_test: ['read:pipelines', 'testing'],
+  alert: ['read:alerts', 'alerts'],
+  security: ['read:security', 'security'],
   // the Kubernetes and Cloudflare modules both read under read:infra
-  k8s_operation: 'read:infra',
-  k8s_event: 'read:infra',
-  edge_change: 'read:infra',
+  k8s_operation: ['read:infra', 'kubernetes'],
+  k8s_event: ['read:infra', 'kubernetes'],
+  edge_change: ['read:infra', 'cloudflare'],
 }
 
 const MAX_STORY_MS = 31 * 24 * 60 * 60 * 1000
@@ -73,7 +75,7 @@ export async function appStoryRoutes(app: FastifyInstance): Promise<void> {
 
   const allowed = (req: FastifyRequest, link: EvidenceLink | null) => {
     const scope = link ? LINK_SCOPE[link.to] : undefined
-    return !scope || hasScope(req, scope)
+    return !scope || canRead(req, scope[0], scope[1])
   }
 
   app.get('/applications/:id/overview', { preHandler: read }, async (req) => {
@@ -94,7 +96,7 @@ export async function appStoryRoutes(app: FastifyInstance): Promise<void> {
       attention,
       confidence,
       recommendations,
-      gaps: hidden ? [...out.gaps, `${hidden} item${hidden === 1 ? '' : 's'} hidden: this token lacks the scope to read them`] : out.gaps,
+      gaps: hidden ? [...out.gaps, `${hidden} item${hidden === 1 ? '' : 's'} hidden: your access does not include them`] : out.gaps,
     }
   })
 
@@ -109,7 +111,7 @@ export async function appStoryRoutes(app: FastifyInstance): Promise<void> {
     const row = await loadApplication(req.workspaceId!, id)
     const envs = await listEnvironments(req.workspaceId!, row.id)
     const out = await appStory(row, envs, { ...window, ...(q.environmentId ? { environmentId: q.environmentId } : {}) })
-    const denied = new Set(Object.entries(STORY_SCOPE).filter(([, s]) => s && !hasScope(req, s)).map(([k]) => k))
+    const denied = new Set(Object.entries(STORY_SCOPE).filter(([, s]) => s && !canRead(req, s[0], s[1])).map(([k]) => k))
     const entries = out.entries.filter((e) => !denied.has(e.kind))
     return {
       ...out,

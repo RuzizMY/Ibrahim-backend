@@ -1,4 +1,6 @@
 import type { Redis } from 'ioredis'
+import { MODULES, type Level, type ModuleKey } from '../../lib/modules.js'
+import { canUse, getAccess } from '../teams/access.js'
 import { errors } from '../../lib/errors.js'
 import { config } from '../../config.js'
 import { guardedFetch } from '../../lib/ssrf.js'
@@ -191,12 +193,43 @@ export function closeActionRedis(): void {
   actionRedis = null
 }
 
+/**
+ * docs/TEAMS.md §6.3 — an action that reaches into another module runs within the
+ * AUTHOR's module access as it is today, re-read at send time (the `report` /
+ * `investigate` precedent). A workflow whose author has left the workspace keeps
+ * its pre-teams behaviour: membership was never a condition for these actions, and
+ * teams must not quietly stop someone's automation.
+ */
+const ACTION_MODULE: Partial<Record<WorkflowAction['type'], [ModuleKey, Level]>> = {
+  index: ['data', 'operate'],
+  k8s: ['kubernetes', 'operate'],
+  'node-command': ['fleet', 'operate'],
+  support: ['support', 'operate'],
+  support_ai: ['support', 'operate'],
+  tracker: ['support', 'operate'],
+  report: ['dashboards', 'view'],
+  loadtest: ['testing', 'operate'],
+}
+
+async function assertAuthorModule(workspaceId: string, action: WorkflowAction, workflowId: string): Promise<void> {
+  const need = ACTION_MODULE[action.type]
+  if (!need) return
+  const [row] = await db.select({ createdBy: workflows.createdBy }).from(workflows).where(eq(workflows.id, workflowId)).limit(1)
+  if (!row?.createdBy) return
+  const access = await getAccess(workspaceId, row.createdBy)
+  if (!access || canUse(access, need[0], need[1])) return
+  throw errors.forbidden(
+    `This workflow runs as its author, who no longer has "${need[1]}" access to ${MODULES[need[0]].name} — a ${action.type} action needs it`,
+  )
+}
+
 export async function dispatchAction(
   workspaceId: string,
   action: WorkflowAction,
   rendered: RenderedAction,
   tpl: TemplateContext,
 ): Promise<ActionResult> {
+  await assertAuthorModule(workspaceId, action, tpl.workflow.id)
   switch (action.type) {
     case 'telegram': {
       const source = await loadSource(workspaceId, action.sourceId)

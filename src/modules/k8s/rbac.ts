@@ -1,8 +1,9 @@
-import { and, eq, isNull, or } from 'drizzle-orm'
+import { and, eq, inArray, isNull, or } from 'drizzle-orm'
 import { db } from '../../db/index.js'
 import { k8sRoleBindings } from '../../db/schema/k8s.js'
 import { errors } from '../../lib/errors.js'
 import type { CreateBindingInput, K8sBindingVerb } from './schemas.js'
+import { teamsOfUser } from '../teams/access.js'
 
 /**
  * PLAN_5 K2 — additive RBAC.
@@ -58,11 +59,25 @@ export function bindingCovers(
   return namespaceMatches(binding.namespacePattern, target.namespace)
 }
 
+/**
+ * A user's bindings: their own, plus every binding on a team they belong to
+ * (docs/TEAMS.md TM3 — the `team` subject reserved in K2). Bindings only ever add
+ * verbs, so a team binding can widen what a member may do, never narrow it.
+ */
 export async function listBindingsForSubject(workspaceId: string, subjectId: string): Promise<BindingRow[]> {
+  const myTeams = (await teamsOfUser(workspaceId, subjectId)).map((t) => t.id)
   return db
     .select()
     .from(k8sRoleBindings)
-    .where(and(eq(k8sRoleBindings.workspaceId, workspaceId), eq(k8sRoleBindings.subjectId, subjectId)))
+    .where(
+      and(
+        eq(k8sRoleBindings.workspaceId, workspaceId),
+        or(
+          and(eq(k8sRoleBindings.subjectType, 'user'), eq(k8sRoleBindings.subjectId, subjectId)),
+          myTeams.length ? and(eq(k8sRoleBindings.subjectType, 'team'), inArray(k8sRoleBindings.subjectId, myTeams)) : undefined,
+        ),
+      ),
+    )
 }
 
 export interface OperationTarget {

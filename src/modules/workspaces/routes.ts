@@ -10,6 +10,8 @@ import { writeAudit } from '../../lib/audit.js'
 import { ROLE_ORDER, getMemberRole, type Role } from '../../plugins/auth.js'
 import { createWorkspaceWithOwner } from '../auth/routes.js'
 import { revokeUserSessions } from '../auth/sessions.js'
+import { invalidateAccess } from '../teams/access.js'
+import { forgetWorkspaceMember } from '../teams/lifecycle.js'
 
 const roleSchema = z.enum(['owner', 'admin', 'editor', 'viewer'])
 const createSchema = z.object({ name: z.string().min(1).max(120) })
@@ -184,6 +186,7 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
         email: users.email,
         name: users.name,
         role: workspaceMembers.role,
+        serviceTeamId: users.serviceTeamId,
         createdAt: workspaceMembers.createdAt,
       })
       .from(workspaceMembers)
@@ -278,10 +281,18 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
       throw errors.conflict('last_owner', 'Workspace must keep at least one owner')
     }
 
+    // docs/TEAMS.md TM4 — a team service account is an editor and stays one: its tokens are
+    // minted by maintainers, so letting it become admin would hand them the admin routes
+    if (body.role === 'admin' || body.role === 'owner') {
+      const [target] = await db.select({ serviceTeamId: users.serviceTeamId }).from(users).where(eq(users.id, userId)).limit(1)
+      if (target?.serviceTeamId) throw errors.badRequest('service_account', 'A team service account cannot be an admin or owner')
+    }
+
     await db
       .update(workspaceMembers)
       .set({ role: body.role })
       .where(and(eq(workspaceMembers.workspaceId, id), eq(workspaceMembers.userId, userId)))
+    await invalidateAccess(id)
     await writeAudit({
       workspaceId: id,
       actorId: req.auth!.userId,
@@ -338,6 +349,7 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
     await db
       .delete(workspaceMembers)
       .where(and(eq(workspaceMembers.workspaceId, id), eq(workspaceMembers.userId, userId)))
+    await forgetWorkspaceMember(id, userId)
     await writeAudit({
       workspaceId: id,
       actorId: req.auth.userId,

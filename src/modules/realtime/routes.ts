@@ -5,6 +5,37 @@ import { errors } from '../../lib/errors.js'
 import { getMemberRole } from '../../plugins/auth.js'
 import { writeSseHead } from '../../lib/sse.js'
 import { isIdAfter, type RealtimeMessage, type SubscribeContext } from '../../realtime/hub.js'
+import type { ModuleKey } from '../../lib/modules.js'
+import { hasModule, loadRequestAccess, moduleRestricted } from '../teams/gate.js'
+import { moduleLevelOf } from '../teams/access.js'
+
+/**
+ * docs/TEAMS.md §6.2 — which module a channel streams. A ticket is refused for a
+ * module the caller may not view, so a restricted module cannot be watched live
+ * through the back door of the hub.
+ */
+const CHANNEL_MODULE: Record<string, ModuleKey> = {
+  'node-logs': 'fleet',
+  'node-commands': 'fleet',
+  k8s: 'kubernetes',
+  'workflow-run': 'workflows',
+  'pipeline-run': 'apps',
+  app: 'apps',
+  deployment: 'apps',
+  'loadtest-run': 'testing',
+  alerts: 'alerts',
+  'telemetry-logs': 'observe',
+  page: 'pages',
+  'page-tree': 'pages',
+  remediation: 'remediation',
+}
+
+async function assertChannelModule(req: FastifyRequest, channel: string): Promise<void> {
+  const module = CHANNEL_MODULE[channel.split(':')[0] ?? '']
+  if (!module) return
+  const access = await loadRequestAccess(req)
+  if (access && !hasModule(req, module, 'view')) throw moduleRestricted(module, 'view', moduleLevelOf(access, module))
+}
 
 /**
  * Realtime hub routes (§20, plan 05): SSE stream endpoint, ticket issuance,
@@ -45,6 +76,7 @@ export async function openStream(
     ctx = { userId: ticket.userId }
   } else if (req.auth) {
     ctx = { userId: req.auth.userId }
+    await assertChannelModule(req, channel)
     if (!(await app.realtime.authorize(channel, ctx))) {
       throw errors.forbidden('Not authorized for this channel')
     }
@@ -111,6 +143,7 @@ export async function realtimeRoutes(app: FastifyInstance): Promise<void> {
     const { channels } = ticketBodySchema.parse(req.body)
     const ctx: SubscribeContext = { userId: req.auth!.userId }
     for (const channel of channels) {
+      await assertChannelModule(req, channel)
       if (!(await app.realtime.authorize(channel, ctx))) {
         throw errors.forbidden(`Not authorized for channel ${channel}`)
       }

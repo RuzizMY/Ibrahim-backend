@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { filterToolsByAccess } from '../assistant/tool-modules.js'
 import type { FastifyInstance, FastifyRequest, preHandlerHookHandler } from 'fastify'
 import { z } from 'zod'
 import { writeAudit } from '../../lib/audit.js'
@@ -42,7 +43,8 @@ const tokenHasScope = (req: FastifyRequest, scope: string): boolean => {
 
 const mcpTools = (req: FastifyRequest): AssistantTool<never>[] => {
   const canWrite = tokenHasScope(req, 'write:assistant')
-  return toolsFor(req.memberRole ?? 'viewer').filter((tool) => tool.risk === 'read' || canWrite)
+  // docs/TEAMS.md §6.3 — and only the modules this caller may use
+  return filterToolsByAccess(toolsFor(req.memberRole ?? 'viewer'), req.access).filter((tool) => tool.risk === 'read' || canWrite)
 }
 
 const rpcResult = (id: JsonRpcId | undefined, result: unknown) => ({ jsonrpc: '2.0', id: id ?? null, result })

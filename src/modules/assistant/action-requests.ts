@@ -1,4 +1,7 @@
 import { and, desc, eq } from 'drizzle-orm'
+import { MODULES } from '../../lib/modules.js'
+import { getAccess } from '../teams/access.js'
+import { toolAllowed, toolModule } from './tool-modules.js'
 import { db } from '../../db/index.js'
 import { assistantActionRequests } from '../../db/schema.js'
 import { writeAudit } from '../../lib/audit.js'
@@ -125,6 +128,11 @@ export async function approveActionRequest(
   // the approver's own role, re-read now — not the requester's, and not whatever
   // it was when the assistant proposed this
   await requireMemberRole(workspaceId, approver.userId, minRoleFor(request.risk))
+  // docs/TEAMS.md §6.3 — and the approver's module access, re-read now too
+  if (!toolAllowed(tool, await getAccess(workspaceId, approver.userId))) {
+    const module = toolModule(tool.name)
+    throw errors.forbidden(`Approving this needs "operate" access to ${module ? MODULES[module].name : 'its module'}`)
+  }
 
   const started = Date.now()
   const ctx: ToolContext = {

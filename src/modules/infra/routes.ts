@@ -1,4 +1,5 @@
 import type { FastifyInstance, FastifyRequest, preHandlerHookHandler } from 'fastify'
+import { listScope } from '../teams/list-scope.js'
 import { and, desc, eq, lt, or } from 'drizzle-orm'
 import { z } from 'zod'
 import { config } from '../../config.js'
@@ -478,7 +479,7 @@ export async function infraRoutes(app: FastifyInstance): Promise<void> {
 
   app.get('/infra/nodes', { preHandler: read }, async (req) => {
     const query = listQuerySchema.parse(req.query)
-    const conds = [eq(infraNodes.workspaceId, req.workspaceId!)]
+    const conds = [eq(infraNodes.workspaceId, req.workspaceId!), ...(await listScope(req, 'infra_node', infraNodes.id))]
     if (query.cursor) {
       const c = decodeCursor(query.cursor)
       conds.push(
