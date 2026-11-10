@@ -13,7 +13,7 @@ import { pipelineRuns } from '../../db/schema/pipelines.js'
 // PLAN_6 A2 timeline seam — additive emits only; `timeline.ts` imports nothing
 // from this module, so there is no cycle and no control flow depends on it
 import { emitForProject, type AppEventPhase } from '../applications/timeline.js'
-import { esClient } from '../../events/index.js'
+import { runArchive } from '../../telemetry-store/index.js'
 import { maybeAutoRetry } from '../ci-insights/autoretry.js'
 import { autoRetriedFrom, publishPrSummary } from '../ci-insights/pr-comments.js'
 import type { QueuePayloads } from '../../queue/types.js'
@@ -40,7 +40,6 @@ import {
 } from './placement.js'
 import { recordArtifact, uploadArtifact } from './artifacts.js'
 import {
-  daemonHasBuildKit,
   dependencyCache,
   docker,
   ensureImage,
@@ -1794,12 +1793,7 @@ async function runStep(
       // layers a release build will then start from.
       const cacheRef = layerCacheEnabled(w) ? cacheRefFor(tag, w.cacheRef) : null
       const writesCache = cacheRef !== null && ctx.run.trigger !== 'pr'
-      const buildkit = cacheRef !== null && (await daemonHasBuildKit())
-      if (cacheRef && !buildkit) {
-        logger.write(jobDef.id, stepId, 'system', 'layer cache: this Docker host predates BuildKit (API < 1.39) — building without one')
-      } else if (cacheRef) {
-        logger.write(jobDef.id, stepId, 'system', `layer cache: from ${cacheRef}${writesCache ? '' : ' (read only — pull request)'}`)
-      } else if (layerCacheEnabled(w)) {
+      if (!cacheRef && layerCacheEnabled(w)) {
         logger.write(jobDef.id, stepId, 'system', `layer cache: ${tag} names no registry — only this Docker host's own cache applies`)
       }
       const registryAuth = ctx.secrets.REGISTRY_PASSWORD
@@ -1809,6 +1803,26 @@ async function runStep(
             serveraddress: ctx.secrets.REGISTRY_SERVER ?? (w.registry as string | undefined) ?? '',
           }
         : undefined
+      // The classic builder, never BuildKit (`version: '2'`): over the Engine API
+      // BuildKit resolves base images through a client gRPC session (`/session`)
+      // that dockerode never opens, so every FROM failed with "no active session
+      // … context deadline exceeded". The classic builder reuses layers from a
+      // `cachefrom` image only when it is present locally, so the cache is
+      // pulled first — a missing or unreadable one is a slower build, never a
+      // failed one.
+      let cacheReady = false
+      if (cacheRef) {
+        try {
+          const { repo, tag: cacheTag } = splitRef(cacheRef)
+          await followDockerStream(
+            await docker().pull(`${repo}:${cacheTag}`, registryAuth ? { authconfig: registryAuth } : {}),
+          )
+          cacheReady = true
+          logger.write(jobDef.id, stepId, 'system', `layer cache: from ${cacheRef}${writesCache ? '' : ' (read only — pull request)'}`)
+        } catch (err) {
+          logger.write(jobDef.id, stepId, 'system', `layer cache: ${cacheRef} not available yet (${(err as Error).message.split('\n')[0]}) — building without it`)
+        }
+      }
       const workspace = (await container.getArchive({
         path: ['/workspace', ...sub].join('/'),
       })) as unknown as Readable
@@ -1880,15 +1894,7 @@ async function runStep(
             t: tag,
             dockerfile: typeof w.dockerfile === 'string' ? w.dockerfile : 'Dockerfile',
             abortSignal: abort.signal,
-            ...(buildkit && cacheRef
-              ? {
-                  version: '2',
-                  cachefrom: [cacheRef],
-                  // the cache metadata rides inside the image, so pushing the image IS pushing the cache
-                  buildargs: { BUILDKIT_INLINE_CACHE: '1' },
-                  ...(registryAuth ? { authconfig: registryAuth } : {}),
-                }
-              : {}),
+            ...(cacheReady && cacheRef ? { cachefrom: [cacheRef] } : {}),
           } as Docker.ImageBuildOptions),
           stopped,
         ])
@@ -1899,7 +1905,6 @@ async function runStep(
               daemonAnswered = true
               if (event.stream?.trim()) logger.write(jobDef.id, stepId, 'stdout', event.stream.trim())
             },
-            { buildkit },
           ),
           stopped,
         ])
@@ -1913,7 +1918,7 @@ async function runStep(
       // a built-but-unpushed tag is still the best reference we have; a push
       // below will overwrite it with one another machine can actually pull
       ctx.images.ref = tag
-      if (buildkit && cacheRef && writesCache) {
+      if (cacheRef && writesCache) {
         // a cache that could not be named is a slower next build, never a failed one
         await docker()
           .getImage(tag)
@@ -2433,7 +2438,7 @@ async function patchRun(runId: string, patch: Partial<typeof pipelineRuns.$infer
   await db.update(pipelineRuns).set(patch).where(eq(pipelineRuns.id, runId))
 }
 
-/** Archive the finished run (jobs + scrubbed logs) to the event store (§12.3). */
+/** Archive the finished run (jobs + scrubbed logs) to the run archive (§12.3). */
 async function archiveRun(
   project: ProjectRow,
   run: PipelineRunRow,
@@ -2443,25 +2448,20 @@ async function archiveRun(
   durationMs: number,
 ): Promise<string | null> {
   try {
-    const res = await esClient.index({
-      index: 'ibrahim-pipeline-runs',
-      op_type: 'create',
-      document: {
-        '@timestamp': nowIso(),
-        workspaceId: project.workspaceId,
-        kind: 'pipeline.run',
-        resourceType: 'project',
-        resourceId: project.id,
-        runId: run.id,
-        number: run.number,
-        projectName: project.name,
-        status,
-        durationMs,
-        jobs,
-        logs: lines,
-      },
+    return await runArchive.put('pipeline', {
+      '@timestamp': nowIso(),
+      workspaceId: project.workspaceId,
+      kind: 'pipeline.run',
+      resourceType: 'project',
+      resourceId: project.id,
+      runId: run.id,
+      number: run.number,
+      projectName: project.name,
+      status,
+      durationMs,
+      jobs,
+      logs: lines,
     })
-    return `ibrahim-pipeline-runs/${res._id}`
   } catch (err) {
     log.warn({ err: (err as Error).message, runId: run.id }, 'run archive drop: es unreachable')
     return null
