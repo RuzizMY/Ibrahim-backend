@@ -1,7 +1,4 @@
-import type { estypes } from '@elastic/elasticsearch'
-import { esClient } from '../../events/index.js'
-import { buildQuery, searchOrInvalidQuery } from './search.js'
-import { LOG_READ_INDEX, TRACE_READ_INDEX } from './store.js'
+import { telemetryReader, type Measure, type TelemetryReader } from '../../telemetry-store/index.js'
 import type { LogsAlertQuery, TracesAlertQuery } from '../alerts/schemas.js'
 import { parseDuration } from '../alerts/schemas.js'
 
@@ -16,21 +13,22 @@ import { parseDuration } from '../alerts/schemas.js'
  * second alerting engine — the notification fan-out, escalation timer, silencing
  * and Auto-Fix triggers are all already attached to `fireAlert`.
  *
- * The query half is assembled by `buildQuery`, the same function `/logs` and
- * `/traces` search through, so a rule created from a log search evaluates the
+ * The query half is the same store scope `/logs` and `/traces` search through, so a rule created from a log search evaluates the
  * search the person was actually looking at — `workspaceId` is stamped there and
  * is never taken from the rule.
  */
+
+/**
+ * The window held nothing a rate or a latency can be computed over. That is an ANSWER about the
+ * data ("no spans arrived"), not a failure of the store, which is why the alert-state shadow
+ * (docs/CLICKHOUSE.md C7) compares it as a state rather than counting it as a ClickHouse error.
+ */
+export class NoAnswerError extends Error {}
 
 /** Window bounds as ISO instants. `now` is resolved once so both ends agree. */
 function windowRange(window: string): { from: string; to: string } {
   const now = Date.now()
   return { from: new Date(now - parseDuration(window)).toISOString(), to: new Date(now).toISOString() }
-}
-
-function totalOf(res: { hits: { total?: estypes.SearchTotalHits | number } }): number {
-  const total = res.hits.total
-  return typeof total === 'number' ? total : (total?.value ?? 0)
 }
 
 /**
@@ -43,39 +41,19 @@ function totalOf(res: { hits: { total?: estypes.SearchTotalHits | number } }): n
  * the right trade for "more than 50 hosts logged this" and the wrong one for an
  * exact accounting, so it is named for what it is.
  */
-export async function evaluateLogsCheck(workspaceId: string, query: LogsAlertQuery): Promise<number> {
+export async function evaluateLogsCheck(workspaceId: string, query: LogsAlertQuery, reader: TelemetryReader = telemetryReader): Promise<number> {
   const { from, to } = windowRange(query.window)
-  const esQuery = buildQuery({ workspaceId, q: query.q, filters: query.filters, from, to })
+  const scope = { signal: 'logs' as const, workspaceId, q: query.q, filters: query.filters, from, to }
 
   if (query.agg === 'count') {
-    const res = await searchOrInvalidQuery(
-      () =>
-        esClient.search({
-          index: LOG_READ_INDEX,
-          size: 0,
-          // an exact count past 10k costs a full scan; a rule whose threshold sits
-          // above that should be counting something narrower
-          track_total_hits: 10_000,
-          query: esQuery,
-          ignore_unavailable: true,
-        }),
-      query.q,
-    )
-    return totalOf(res)
+    // an exact count past 10k costs a full scan; a rule whose threshold sits
+    // above that should be counting something narrower
+    const res = await reader.aggregate(scope, { measures: {}, countLimit: 10_000 })
+    return res.rows[0]?.count ?? 0
   }
 
-  const res = await searchOrInvalidQuery(
-    () =>
-      esClient.search({
-        index: LOG_READ_INDEX,
-        size: 0,
-        query: esQuery,
-        ignore_unavailable: true,
-        aggregations: { v: { cardinality: { field: query.field! } } },
-      }),
-    query.q,
-  )
-  return (res.aggregations?.v as { value?: number } | undefined)?.value ?? 0
+  const res = await reader.aggregate(scope, { measures: { v: { fn: 'uniq', field: query.field! } } })
+  return (res.rows[0]?.values.v as number | null) ?? 0
 }
 
 /**
@@ -89,61 +67,46 @@ export async function evaluateLogsCheck(workspaceId: string, query: LogsAlertQue
  * as our errors or our latency lets a noisy dependency fire our alert, so a rule
  * that means "our service is failing" says `kind: 'server'`.
  */
-export async function evaluateTracesCheck(workspaceId: string, query: TracesAlertQuery): Promise<number> {
+export async function evaluateTracesCheck(workspaceId: string, query: TracesAlertQuery, reader: TelemetryReader = telemetryReader): Promise<number> {
   const { from, to } = windowRange(query.window)
   const filters = [...(query.filters ?? [])]
   if (query.service) filters.push({ field: 'service.name', op: 'eq', value: query.service })
   if (query.operation) filters.push({ field: 'name', op: 'eq', value: query.operation })
   if (query.spanKind) filters.push({ field: 'kind', op: 'eq', value: query.spanKind })
 
-  const esQuery = buildQuery({ workspaceId, q: query.q, filters, from, to })
+  if (query.check === 'error-spans') filters.push({ field: 'status', op: 'eq', value: 'error' })
+  const scope = { signal: 'traces' as const, workspaceId, q: query.q, filters, from, to }
 
-  const aggregations: Record<string, estypes.AggregationsAggregationContainer> =
+  const measure: Measure | null =
     query.check === 'error-spans' || query.check === 'span-count'
-      ? {}
+      ? null
       : query.check === 'error-rate'
-        ? { errors: { filter: { term: { status: 'error' } } } }
+        ? { fn: 'count', where: [{ field: 'status', op: 'eq', value: 'error' }] }
         : query.check === 'trace-count'
-          ? { v: { cardinality: { field: 'trace_id' } } }
+          ? { fn: 'uniq', field: 'trace_id' }
           : query.check === 'latency-avg'
-            ? { v: { avg: { field: 'durationMs' } } }
-            : { v: { percentiles: { field: 'durationMs', percents: [query.check === 'latency-p99' ? 99 : 95] } } }
+            ? { fn: 'avg', field: 'durationMs' }
+            : { fn: 'percentile', field: 'durationMs', p: query.check === 'latency-p99' ? 99 : 95 }
 
-  const res = await searchOrInvalidQuery(
-    () =>
-      esClient.search({
-        index: TRACE_READ_INDEX,
-        size: 0,
-        track_total_hits: 10_000,
-        query:
-          query.check === 'error-spans'
-            ? { bool: { filter: [esQuery, { term: { status: 'error' } }] } }
-            : esQuery,
-        ignore_unavailable: true,
-        ...(Object.keys(aggregations).length > 0 ? { aggregations } : {}),
-      }),
-    query.q,
-  )
-
-  const matched = totalOf(res)
+  const res = await reader.aggregate(scope, { measures: measure ? { v: measure } : {}, countLimit: 10_000 })
+  const row = res.rows[0]
+  const matched = row?.count ?? 0
+  const value = row?.values.v as number | null | undefined
 
   // counts are valid at zero — "no spans arrived" is itself a signal
   if (query.check === 'error-spans' || query.check === 'span-count') return matched
-  if (query.check === 'trace-count') return (res.aggregations?.v as { value?: number } | undefined)?.value ?? 0
+  if (query.check === 'trace-count') return value ?? 0
 
   if (query.check === 'error-rate') {
     // a rate over nothing is not 0% — it is unknown, and reporting 0 would mean a
     // service that stopped serving entirely looks perfectly healthy
-    if (matched === 0) throw new Error(`no spans matched in the last ${query.window}`)
-    const errors = (res.aggregations?.errors as { doc_count?: number } | undefined)?.doc_count ?? 0
-    return (errors / matched) * 100
+    if (matched === 0) throw new NoAnswerError(`no spans matched in the last ${query.window}`)
+    return ((value ?? 0) / matched) * 100
   }
 
-  if (matched === 0) throw new Error(`no spans matched in the last ${query.window}`)
-  const agg = res.aggregations?.v as { value?: number | null; values?: Record<string, number | null> } | undefined
-  const raw = query.check === 'latency-avg' ? agg?.value : (Object.values(agg?.values ?? {})[0] ?? null)
-  if (typeof raw !== 'number' || !Number.isFinite(raw)) {
-    throw new Error(`${query.check} produced no value in the last ${query.window}`)
+  if (matched === 0) throw new NoAnswerError(`no spans matched in the last ${query.window}`)
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new NoAnswerError(`${query.check} produced no value in the last ${query.window}`)
   }
-  return raw
+  return value
 }

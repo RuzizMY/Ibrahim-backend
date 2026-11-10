@@ -1,6 +1,4 @@
-import { esClient } from '../../events/index.js'
-import { METRIC_INDEX } from '../observe/service.js'
-import { TRACE_READ_INDEX } from '../telemetry/store.js'
+import { telemetryReader, type TelemetryFilter } from '../../telemetry-store/index.js'
 import type { CanaryAnalysisConfig } from './schemas.js'
 
 /**
@@ -45,11 +43,6 @@ export interface ObserveWindow {
   to: Date
 }
 
-interface TraceAggs {
-  errors?: { doc_count: number }
-  latency?: { values?: Record<string, number | null> }
-}
-
 /**
  * Server spans only. A client span is this service calling something else, and
  * counting those would let a noisy dependency fail our canary — or, worse, let a
@@ -57,31 +50,30 @@ interface TraceAggs {
  */
 async function observeTraces(window: ObserveWindow): Promise<CanaryObservation | null> {
   try {
-    const res = await esClient.search({
-      index: TRACE_READ_INDEX,
-      size: 0,
-      track_total_hits: true,
-      query: {
-        bool: {
-          filter: [
-            { term: { workspaceId: window.workspaceId } },
-            { term: { 'service.name': window.service } },
-            ...(window.environment ? [{ term: { environment: window.environment } }] : []),
-            { terms: { kind: ['server', 'SERVER', 'SPAN_KIND_SERVER', 'consumer', 'CONSUMER'] } },
-            { range: { '@timestamp': { gte: window.from.toISOString(), lte: window.to.toISOString() } } },
-          ],
+    const { rows } = await telemetryReader.aggregate(
+      {
+        signal: 'traces',
+        workspaceId: window.workspaceId,
+        filters: [
+          { field: 'service.name', op: 'eq', value: window.service },
+          ...(window.environment ? [{ field: 'environment', op: 'eq', value: window.environment } as TelemetryFilter] : []),
+          { field: 'kind', op: 'in', value: 'server,SERVER,SPAN_KIND_SERVER,consumer,CONSUMER' },
+        ],
+        from: window.from.toISOString(),
+        to: window.to.toISOString(),
+      },
+      {
+        measures: {
+          errors: { fn: 'count', where: [{ field: 'status', op: 'eq', value: 'error' }] },
+          latency: { fn: 'percentile', field: 'durationMs', p: 95 },
         },
       },
-      aggregations: {
-        errors: { filter: { term: { status: 'error' } } },
-        latency: { percentiles: { field: 'durationMs', percents: [95] } },
-      },
-    })
-    const samples = typeof res.hits.total === 'number' ? res.hits.total : (res.hits.total?.value ?? 0)
+    )
+    const row = rows[0]
+    const samples = row?.count ?? 0
     if (samples === 0) return null
-    const aggs = res.aggregations as unknown as TraceAggs
-    const errors = aggs.errors?.doc_count ?? 0
-    const p95 = aggs.latency?.values?.['95.0'] ?? null
+    const errors = (row!.values.errors as number | null) ?? 0
+    const p95 = row!.values.latency as number | null
     return {
       samples,
       errors,
@@ -95,12 +87,6 @@ async function observeTraces(window: ObserveWindow): Promise<CanaryObservation |
   }
 }
 
-interface MetricAggs {
-  requests?: { v?: { value: number | null } }
-  errors?: { v?: { value: number | null } }
-  latency?: { p?: { values?: Record<string, number | null> } }
-}
-
 /**
  * The shipped reserved keys, summed over the window. `requests`/`errors` are
  * counters sampled per scrape, so a sum over the window is the closest thing to
@@ -108,33 +94,30 @@ interface MetricAggs {
  */
 async function observeMetrics(window: ObserveWindow): Promise<CanaryObservation | null> {
   try {
-    const res = await esClient.search({
-      index: METRIC_INDEX,
-      size: 0,
-      query: {
-        bool: {
-          filter: [
-            { term: { workspaceId: window.workspaceId } },
-            { term: { 'labels.service': window.service } },
-            ...(window.environment ? [{ term: { 'labels.environment': window.environment } }] : []),
-            { range: { '@timestamp': { gte: window.from.toISOString(), lte: window.to.toISOString() } } },
-          ],
+    const { rows } = await telemetryReader.aggregate(
+      {
+        signal: 'metrics',
+        workspaceId: window.workspaceId,
+        filters: [
+          { field: 'labels.service', op: 'eq', value: window.service },
+          ...(window.environment ? [{ field: 'labels.environment', op: 'eq', value: window.environment } as TelemetryFilter] : []),
+        ],
+        from: window.from.toISOString(),
+        to: window.to.toISOString(),
+      },
+      {
+        measures: {
+          requests: { fn: 'sum', field: 'value', where: [{ field: 'metric', op: 'eq', value: 'requests' }] },
+          errors: { fn: 'sum', field: 'value', where: [{ field: 'metric', op: 'eq', value: 'errors' }] },
+          latency: { fn: 'percentile', field: 'value', p: 95, where: [{ field: 'metric', op: 'eq', value: 'latency' }] },
         },
       },
-      aggregations: {
-        requests: { filter: { term: { metric: 'requests' } }, aggregations: { v: { sum: { field: 'value' } } } },
-        errors: { filter: { term: { metric: 'errors' } }, aggregations: { v: { sum: { field: 'value' } } } },
-        latency: {
-          filter: { term: { metric: 'latency' } },
-          aggregations: { p: { percentiles: { field: 'value', percents: [95] } } },
-        },
-      },
-    })
-    const aggs = res.aggregations as unknown as MetricAggs
-    const samples = Math.round(aggs.requests?.v?.value ?? 0)
+    )
+    const values = rows[0]?.values ?? {}
+    const samples = Math.round((values.requests as number | null) ?? 0)
     if (samples <= 0) return null
-    const errors = Math.round(aggs.errors?.v?.value ?? 0)
-    const p95 = aggs.latency?.p?.values?.['95.0'] ?? null
+    const errors = Math.round((values.errors as number | null) ?? 0)
+    const p95 = (values.latency as number | null) ?? null
     return {
       samples,
       errors,

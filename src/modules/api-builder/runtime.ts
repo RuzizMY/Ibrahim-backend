@@ -2,7 +2,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import { and, eq } from 'drizzle-orm'
 import { db } from '../../db/index.js'
 import { deployedEndpoints, workspaces } from '../../db/schema.js'
-import { esClient } from '../../events/index.js'
+import { telemetryWriter } from '../../telemetry-store/index.js'
 import { AppError, errors } from '../../lib/errors.js'
 import { loadSource } from '../data-sources/service.js'
 import { SQL_SOURCE_TYPES, sqlDialectOf, type SqlSourceDialect } from '../data-sources/registry.js'
@@ -97,22 +97,16 @@ function applyCors(reply: FastifyReply, cors: EndpointCors, origin: string | und
 
 /** Metrics → event store (ibrahim-metrics), aggregated on read by /endpoints/:id/stats. */
 function recordMetric(endpoint: DeployedEndpointRow, status: number, durationMs: number, cacheHit: boolean): void {
-  void esClient
-    .index({
-      index: 'ibrahim-metrics',
-      op_type: 'create',
-      document: {
-        '@timestamp': new Date().toISOString(),
-        workspaceId: endpoint.workspaceId,
-        kind: 'endpoint.request',
-        resourceType: 'deployed_endpoint',
-        resourceId: endpoint.id,
-        status,
-        durationMs,
-        cacheHit,
-      },
-    })
-    .catch(() => {})
+  telemetryWriter.emit('metrics', {
+    '@timestamp': new Date().toISOString(),
+    workspaceId: endpoint.workspaceId,
+    kind: 'endpoint.request',
+    resourceType: 'deployed_endpoint',
+    resourceId: endpoint.id,
+    status,
+    durationMs,
+    cacheHit,
+  })
 }
 
 /** Per-endpoint, default 100 rps (§15.2, §22.8). */

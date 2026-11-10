@@ -3,11 +3,11 @@ import { z } from 'zod'
 import { config } from '../../config.js'
 import { db } from '../../db/index.js'
 import { monitoredServices } from '../../db/schema.js'
-import { esClient } from '../../events/index.js'
 import { AppError } from '../../lib/errors.js'
 import { normalizeMapping, RANGES, type RangeKey } from '../observe/schemas.js'
 import { getEvents, loadService, METRIC_INDEX, type MonitoredServiceRow } from '../observe/service.js'
-import { esTimeout, esTransport, resolveAnchor } from '../telemetry/query-guard.js'
+import { resolveAnchor } from '../telemetry/query-guard.js'
+import { telemetryReader, type Measure, type Scope, type TelemetryFilter } from '../../telemetry-store/index.js'
 import type { AssistantTool, ToolContext } from './tools.js'
 
 /**
@@ -127,10 +127,17 @@ async function resolveSource(
     : { serviceId: ref, resolvedAs: 'literal', name: ref }
 }
 
-const baseFilter = (ctx: ToolContext, window: Window): Record<string, unknown>[] => [
-  { term: { workspaceId: ctx.workspaceId } },
-  { range: { '@timestamp': { gte: window.from, lte: window.to } } },
-]
+/**
+ * The metric scope every read here shares. The store writes the workspace predicate itself, so
+ * it is not something a filter could widen; the window is always bounded (resolveWindow).
+ */
+const metricScope = (ctx: ToolContext, window: Window, filters: TelemetryFilter[]): Scope => ({
+  signal: 'metrics',
+  workspaceId: ctx.workspaceId,
+  filters,
+  from: window.from,
+  to: window.to,
+})
 
 const round = (n: number | null | undefined, digits = 4): number | null =>
   typeof n === 'number' && Number.isFinite(n) ? Number(n.toFixed(digits)) : null
@@ -144,12 +151,10 @@ const listMetricNamesInput = z.object({
   limit: limitSchema,
 })
 
-interface NameBucket {
-  key: string
-  doc_count: number
-  sources?: { value?: number }
-  last?: { value_as_string?: string; value?: number | null }
-}
+/** Distinct metric names read in one call; more than this is a cardinality problem. */
+const MAX_NAMES = 1_000
+
+const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null)
 
 const listMetricNames: AssistantTool<z.infer<typeof listMetricNamesInput>> = {
   name: 'listMetricNames',
@@ -168,31 +173,23 @@ const listMetricNames: AssistantTool<z.infer<typeof listMetricNamesInput>> = {
   async run(ctx, input) {
     const window = resolveWindow(input.from, undefined, 'now-24h')
     const source = await resolveSource(ctx, input.service)
-    const filter = baseFilter(ctx, window)
-    if (source) filter.push({ term: { serviceId: source.serviceId } })
-    const res = await esClient.search(
-      {
-        index: `${METRIC_INDEX}*`,
-        size: 0,
-        timeout: esTimeout(),
-        query: { bool: { filter } },
-        aggregations: {
-          names: {
-            // read wide and filter here: a substring match is a regexp over every term in
-            // Elasticsearch, and case-insensitivity there is a second one
-            terms: { field: 'metric', size: 1_000 },
-            aggregations: {
-              sources: { cardinality: { field: 'serviceId' } },
-              last: { max: { field: '@timestamp' } },
-            },
-          },
-        },
+    const filters: TelemetryFilter[] = source ? [{ field: 'serviceId', op: 'eq', value: source.serviceId }] : []
+    // read wide and filter here: a substring match is a scan over every name in the store, and
+    // case-insensitivity a second one. One past the cap says whether the list was cut.
+    const res = await telemetryReader.aggregate(metricScope(ctx, window, filters), {
+      by: [{ kind: 'terms', field: 'metric', size: MAX_NAMES + 1 }],
+      measures: {
+        sources: { fn: 'uniq', field: 'serviceId' },
+        last: { fn: 'max', field: '@timestamp' },
       },
-      esTransport(),
-    )
-    const agg = res.aggregations?.names as { buckets?: NameBucket[]; sum_other_doc_count?: number } | undefined
+      guarded: true,
+    })
+    const capped = res.rows.length > MAX_NAMES
     const needle = input.q?.trim().toLowerCase()
-    const all = (agg?.buckets ?? []).filter((b) => !needle || b.key.toLowerCase().includes(needle))
+    const all = res.rows
+      .slice(0, MAX_NAMES)
+      .map((row) => ({ key: row.key.metric ?? '', points: row.count, sources: num(row.values.sources), last: num(row.values.last) }))
+      .filter((b) => b.key && (!needle || b.key.toLowerCase().includes(needle)))
     const limit = clampLimit(input.limit, 50)
     return {
       window: { from: window.from, to: window.to },
@@ -200,14 +197,14 @@ const listMetricNames: AssistantTool<z.infer<typeof listMetricNamesInput>> = {
       total: all.length,
       items: all.slice(0, limit).map((b) => ({
         metric: b.key,
-        points: b.doc_count,
-        sources: b.sources?.value ?? null,
-        lastSeen: b.last?.value_as_string ?? null,
+        points: b.points,
+        sources: b.sources,
+        lastSeen: b.last != null ? new Date(b.last).toISOString() : null,
       })),
       ...(all.length > limit ? { truncated: true } : {}),
       // more than a thousand distinct names is a cardinality problem, and the answer must
       // not be read as the whole list
-      ...((agg?.sum_other_doc_count ?? 0) > 0
+      ...(capped
         ? { note: 'This workspace stores more than 1000 metric names; only the busiest were read. Narrow with a service, or see getMetricCardinality.' }
         : all.length === 0
           ? {
@@ -236,26 +233,14 @@ const queryMetricInput = z.object({
   to: timeSchema,
 })
 
-const valueAgg = (agg: Agg): Record<string, unknown> =>
+const valueMeasure = (agg: Agg): Measure =>
   agg === 'p95'
-    ? { percentiles: { field: 'value', percents: [95] } }
+    ? { fn: 'percentile', field: 'value', p: 95 }
     : agg === 'count'
-      ? { value_count: { field: 'value' } }
-      : { [agg]: { field: 'value' } }
+      ? { fn: 'valueCount', field: 'value' }
+      : { fn: agg, field: 'value' }
 
-const readValue = (agg: Agg, raw: unknown): number | null => {
-  if (!raw || typeof raw !== 'object') return null
-  if (agg === 'p95') return round((raw as { values?: Record<string, number | null> }).values?.['95.0'])
-  return round((raw as { value?: number | null }).value)
-}
-
-interface StatsAgg {
-  count?: number
-  min?: number | null
-  max?: number | null
-  avg?: number | null
-  sum?: number | null
-}
+const readValue = (raw: unknown): number | null => round(num(raw))
 
 const queryMetric: AssistantTool<z.infer<typeof queryMetricInput>> = {
   name: 'queryMetric',
@@ -285,64 +270,60 @@ const queryMetric: AssistantTool<z.infer<typeof queryMetricInput>> = {
   async run(ctx, input) {
     const window = resolveWindow(input.from, input.to, 'now-1h')
     const source = await resolveSource(ctx, input.service)
-    const filter = baseFilter(ctx, window)
-    filter.push({ term: { metric: input.metric } })
-    if (source) filter.push({ term: { serviceId: source.serviceId } })
-    for (const [key, value] of Object.entries(input.labels ?? {})) filter.push({ term: { [`labels.${key}`]: value } })
+    const filters: TelemetryFilter[] = [{ field: 'metric', op: 'eq', value: input.metric }]
+    if (source) filters.push({ field: 'serviceId', op: 'eq', value: source.serviceId })
+    for (const [key, value] of Object.entries(input.labels ?? {})) filters.push({ field: `labels.${key}`, op: 'eq', value })
+    const scope = metricScope(ctx, window, filters)
 
     const stepSeconds = Math.max(1, Math.ceil((window.toMs - window.fromMs) / SERIES_BUCKETS / 1000))
-    const res = await esClient.search(
-      {
-        index: `${METRIC_INDEX}*`,
-        size: 0,
-        timeout: esTimeout(),
-        query: { bool: { filter } },
-        aggregations: {
-          stats: { stats: { field: 'value' } },
-          p95: { percentiles: { field: 'value', percents: [95] } },
-          latest: {
-            top_hits: { size: 1, sort: [{ '@timestamp': 'desc' }], _source: ['@timestamp', 'value'] },
-          },
-          sources: { terms: { field: 'serviceId', size: 6 } },
-          series: {
-            // min_doc_count 1: an interval with no reading is LEFT OUT rather than filled
-            // with 0 — "nothing reported for ten minutes" and "it read zero" are different
-            // facts, and only the second belongs in an average
-            date_histogram: { field: '@timestamp', fixed_interval: `${stepSeconds}s`, min_doc_count: 1 },
-            aggregations: { v: valueAgg(input.agg) },
-          },
-          ...(input.groupBy
-            ? {
-                groups: {
-                  terms: { field: `labels.${input.groupBy}`, size: MAX_GROUPS },
-                  aggregations: { v: valueAgg(input.agg), stats: { stats: { field: 'value' } } },
-                },
-              }
-            : {}),
+    const [totals, bySource, bySeries, byGroup] = await Promise.all([
+      telemetryReader.aggregate(scope, {
+        measures: {
+          count: { fn: 'valueCount', field: 'value' },
+          avg: { fn: 'avg', field: 'value' },
+          min: { fn: 'min', field: 'value' },
+          max: { fn: 'max', field: 'value' },
+          sum: { fn: 'sum', field: 'value' },
+          p95: { fn: 'percentile', field: 'value', p: 95 },
+          latest: { fn: 'docs', fields: ['@timestamp', 'value'], size: 1 },
         },
-      },
-      esTransport(),
-    )
+        guarded: true,
+      }),
+      telemetryReader.aggregate(scope, {
+        by: [{ kind: 'terms', field: 'serviceId', size: 6 }],
+        measures: {},
+        guarded: true,
+      }),
+      // minCount 1: an interval with no reading is LEFT OUT rather than filled with 0 —
+      // "nothing reported for ten minutes" and "it read zero" are different facts, and only
+      // the second belongs in an average
+      telemetryReader.aggregate(scope, {
+        by: [{ kind: 'time', every: `${stepSeconds}s`, minCount: 1 }],
+        measures: { v: valueMeasure(input.agg) },
+        guarded: true,
+      }),
+      input.groupBy
+        ? telemetryReader.aggregate(scope, {
+            // one past the cap says whether the list was cut
+            by: [{ kind: 'terms', field: `labels.${input.groupBy}`, size: MAX_GROUPS + 1 }],
+            measures: { v: valueMeasure(input.agg), min: { fn: 'min', field: 'value' }, max: { fn: 'max', field: 'value' } },
+            guarded: true,
+          })
+        : null,
+    ])
 
-    const aggs = (res.aggregations ?? {}) as Record<string, unknown>
-    const stats = (aggs.stats ?? {}) as StatsAgg
-    const latestHit = (aggs.latest as { hits?: { hits?: Array<{ _source?: { '@timestamp'?: string; value?: number } }> } })?.hits
-      ?.hits?.[0]?._source
-    const sources = ((aggs.sources as { buckets?: Array<{ key: string; doc_count: number }> })?.buckets ?? []).map((b) => ({
-      id: b.key,
-      points: b.doc_count,
+    const stats = totals.rows[0]?.values ?? {}
+    const latestHit = (Array.isArray(stats.latest) ? (stats.latest[0] as { '@timestamp'?: string; value?: number } | undefined) : undefined)
+    const sources = bySource.rows.map((row) => ({ id: row.key.serviceId ?? '', points: row.count }))
+    const series = bySeries.rows.map((row) => ({
+      time: row.bucketAsString ?? new Date(row.bucket ?? 0).toISOString(),
+      value: readValue(row.values.v),
+      points: row.count,
     }))
-    const series = (
-      (aggs.series as { buckets?: Array<{ key: number; key_as_string?: string; doc_count: number; v?: unknown }> })?.buckets ?? []
-    ).map((b) => ({
-      time: b.key_as_string ?? new Date(b.key).toISOString(),
-      value: readValue(input.agg, b.v),
-      points: b.doc_count,
-    }))
-    const groupAgg = aggs.groups as
-      | { buckets?: Array<{ key: string; doc_count: number; v?: unknown; stats?: StatsAgg }>; sum_other_doc_count?: number }
-      | undefined
-    const points = stats.count ?? 0
+    const groupKey = input.groupBy ? `labels.${input.groupBy}` : ''
+    const groupRows = byGroup?.rows ?? []
+    const timedOut = [totals, bySource, bySeries, byGroup].some((r) => r?.timedOut)
+    const points = num(stats.count) ?? 0
 
     return {
       metric: input.metric,
@@ -355,31 +336,31 @@ const queryMetric: AssistantTool<z.infer<typeof queryMetricInput>> = {
       summary:
         points > 0
           ? {
-              avg: round(stats.avg),
-              min: round(stats.min),
-              max: round(stats.max),
-              sum: round(stats.sum),
-              p95: readValue('p95', aggs.p95),
+              avg: readValue(stats.avg),
+              min: readValue(stats.min),
+              max: readValue(stats.max),
+              sum: readValue(stats.sum),
+              p95: readValue(stats.p95),
             }
           : null,
       series,
       // every bucket in the window had a reading, or some had none — gaps are not zeros
       gaps: Math.max(0, SERIES_BUCKETS - series.length),
       sources,
-      ...(groupAgg
+      ...(byGroup
         ? {
             groupBy: input.groupBy,
-            groups: (groupAgg.buckets ?? []).map((b) => ({
-              value: b.key,
-              points: b.doc_count,
-              [input.agg]: readValue(input.agg, b.v),
-              min: round(b.stats?.min),
-              max: round(b.stats?.max),
+            groups: groupRows.slice(0, MAX_GROUPS).map((row) => ({
+              value: row.key[groupKey] ?? '',
+              points: row.count,
+              [input.agg]: readValue(row.values.v),
+              min: readValue(row.values.min),
+              max: readValue(row.values.max),
             })),
-            ...((groupAgg.sum_other_doc_count ?? 0) > 0 ? { groupsTruncated: true } : {}),
+            ...(groupRows.length > MAX_GROUPS ? { groupsTruncated: true } : {}),
           }
         : {}),
-      ...(res.timed_out ? { timedOut: true } : {}),
+      ...(timedOut ? { timedOut: true } : {}),
       note:
         points === 0
           ? 'No points for this metric in the window. A name that does not exist and a metric that stopped reporting look identical here — ' +
@@ -387,7 +368,7 @@ const queryMetric: AssistantTool<z.infer<typeof queryMetricInput>> = {
           : !source && sources.length > 1
             ? `This mixes ${sources.length}${sources.length >= 6 ? '+' : ''} sources that report a metric of the same name. The summary is over all of them; ` +
               'name a service to read one, since averaging unrelated sources rarely means anything.'
-            : input.groupBy && (groupAgg?.buckets ?? []).length === 0
+            : input.groupBy && groupRows.length === 0
               ? `No point carries a "${input.groupBy}" label, so there is nothing to break down by. The ungrouped figures above are still valid.`
               : `Summary figures are over the raw points; the series is ${input.agg} per ${stepSeconds}s bucket, and a bucket with no reading is omitted rather than shown as 0.`,
     }

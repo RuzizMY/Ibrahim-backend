@@ -4,7 +4,6 @@ import { and, desc, eq, inArray, lt, or } from 'drizzle-orm'
 import { z } from 'zod'
 import { db } from '../../db/index.js'
 import { apiCollections, deployedEndpoints, users, workspaceMembers } from '../../db/schema.js'
-import { esClient } from '../../events/index.js'
 import { writeAudit } from '../../lib/audit.js'
 import { errors } from '../../lib/errors.js'
 import { DEFAULT_LIMIT, MAX_LIMIT, decodeCursor, toPage } from '../../lib/pagination.js'
@@ -12,6 +11,7 @@ import { guardedFetch } from '../../lib/ssrf.js'
 import { vault } from '../../lib/vault.js'
 import { loadSource } from '../data-sources/service.js'
 import { SQL_SOURCE_TYPES, sqlDialectOf } from '../data-sources/registry.js'
+import { telemetryReader } from '../../telemetry-store/index.js'
 import { queryProxy } from '../query-proxy/service.js'
 import { checkSource, deployEndpoint, isUniqueViolation, pathConflict, prepareAuth } from './deploy.js'
 import { importPostman } from './postman.js'
@@ -56,14 +56,6 @@ import {
 const listQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(MAX_LIMIT).default(DEFAULT_LIMIT),
   cursor: z.string().optional(),
-})
-
-/** term/terms on both `field` and `field.keyword` — unmapped variants simply never match. */
-const exactFilter = (field: string, value: string): Record<string, unknown> => ({
-  bool: {
-    should: [field, `${field}.keyword`].map((f) => ({ term: { [f]: value } })),
-    minimum_should_match: 1,
-  },
 })
 
 /** Apply `{{var}}` substitution to every string field of an item auth (§15.4). */
@@ -568,39 +560,31 @@ export async function apiBuilderRoutes(app: FastifyInstance): Promise<void> {
     const { id } = req.params as { id: string }
     await loadEndpoint(req.workspaceId!, id)
     try {
-      const res = await esClient.search({
-        index: 'ibrahim-metrics*',
-        size: 0,
-        track_total_hits: true,
-        query: {
-          bool: {
-            filter: [
-              exactFilter('workspaceId', req.workspaceId!),
-              exactFilter('resourceId', id),
-              { range: { '@timestamp': { gte: 'now-24h' } } },
-            ],
+      const { rows } = await telemetryReader.aggregate(
+        {
+          signal: 'metrics',
+          workspaceId: req.workspaceId!,
+          tolerant: true,
+          filters: [{ field: 'resourceId', op: 'eq', value: id }],
+          from: 'now-24h',
+        },
+        {
+          measures: {
+            p95: { fn: 'percentile', field: 'durationMs', p: 95 },
+            cacheHits: { fn: 'count', where: [{ field: 'cacheHit', op: 'eq', value: 'true' }] },
+            errors: { fn: 'count', where: [{ field: 'status', op: 'gte', value: '400' }] },
           },
         },
-        aggregations: {
-          p95: { percentiles: { field: 'durationMs', percents: [95] } },
-          cacheHits: { filter: { term: { cacheHit: true } } },
-          errors: { filter: { range: { status: { gte: 400 } } } },
-        },
-      })
-      const total = typeof res.hits.total === 'number' ? res.hits.total : (res.hits.total?.value ?? 0)
-      const aggs = res.aggregations as
-        | {
-            p95?: { values?: Record<string, number | null> }
-            cacheHits?: { doc_count?: number }
-            errors?: { doc_count?: number }
-          }
-        | undefined
-      const hits = aggs?.cacheHits?.doc_count ?? 0
+      )
+      const row = rows[0]
+      const total = row?.count ?? 0
+      const values = row?.values ?? {}
+      const hits = (values.cacheHits as number | null) ?? 0
       return {
         requests24h: total,
-        p95Ms: Math.round(aggs?.p95?.values?.['95.0'] ?? 0),
+        p95Ms: Math.round((values.p95 as number | null) ?? 0),
         cacheHitPct: total > 0 ? Math.round((hits / total) * 100) : 0,
-        errors: aggs?.errors?.doc_count ?? 0,
+        errors: (values.errors as number | null) ?? 0,
       }
     } catch {
       // §21/NFR 7.3: event store down degrades stats, never the API

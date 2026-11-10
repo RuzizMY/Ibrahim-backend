@@ -1,5 +1,3 @@
-import { esClient } from '../../events/index.js'
-import { esTransport } from './query-guard.js'
 import { facetsIndex, histogramIndex, sampledKeys, searchIndex, type ReadTarget } from './search.js'
 import type { LogSearchInput } from './schemas.js'
 
@@ -17,47 +15,14 @@ import type { LogSearchInput } from './schemas.js'
  * keys are still offered as filter fields, sampled from recent documents.
  */
 
-export const EVENT_INDEX = 'ibrahim-events'
+export { EVENT_INDEX } from '../../telemetry-store/index.js'
 
 /**
- * `ibrahim-events` is older than its index template on some clusters: an index created by the
- * first `emitEvent` before `bootstrapEventStore()` ran got dynamic mappings — `text` with a
- * `.keyword` subfield — and keeps them for life. Every shipped reader of this store already
- * copes (`exactFilter`); the explorer does too. Field caps are cached briefly per field, since
- * a mapping does not change under a running index.
+ * `ibrahim-events` is older than its index template on some clusters (dynamic `text` +
+ * `.keyword` mappings). The store knows that about the events signal and matches and
+ * aggregates tolerantly; nothing here has to.
  */
-const ALIAS_TTL_MS = 60_000
-const aliasCache = new Map<string, { value: string; at: number }>()
-
-async function resolveEventFields(fields: string[]): Promise<(field: string) => string> {
-  const now = Date.now()
-  const unknown = [...new Set(fields)].filter((f) => {
-    const hit = aliasCache.get(f)
-    return f !== '@timestamp' && !(hit && now - hit.at < ALIAS_TTL_MS)
-  })
-  if (unknown.length > 0) {
-    try {
-      const res = await esClient.fieldCaps(
-        { index: EVENT_INDEX, fields: unknown.flatMap((f) => [f, `${f}.keyword`]), ignore_unavailable: true },
-        esTransport(),
-      )
-      for (const f of unknown) {
-        const caps = res.fields[f] ?? {}
-        const keyword = res.fields[`${f}.keyword`] ?? {}
-        aliasCache.set(f, { value: 'text' in caps && 'keyword' in keyword ? `${f}.keyword` : f, at: now })
-      }
-    } catch {
-      // unresolvable → the names as given; an aggregation on a text field then fails loudly
-    }
-  }
-  return (field) => aliasCache.get(field)?.value ?? field
-}
-
-const EVENTS: ReadTarget = {
-  index: EVENT_INDEX,
-  textFields: ['kind', 'resourceType', 'resourceId', 'actor'],
-  tolerant: { resolve: resolveEventFields },
-}
+const EVENTS: ReadTarget = { signal: 'events' }
 
 const EVENT_FIELDS = ['@timestamp', 'kind', 'resourceType', 'resourceId', 'actor'] as const
 
@@ -74,7 +39,7 @@ export const eventFacets = (workspaceId: string, input: LogSearchInput, size = 1
 export async function eventFields(
   workspaceId: string,
 ): Promise<{ items: Array<{ name: string; type: string; sampled?: boolean }> }> {
-  const payloadKeys = await sampledKeys(EVENT_INDEX, workspaceId, 'payload', true)
+  const payloadKeys = await sampledKeys(EVENTS, workspaceId, 'payload')
   return {
     items: [
       ...EVENT_FIELDS.map((name) => ({ name, type: name === '@timestamp' ? 'date' : 'string' })),

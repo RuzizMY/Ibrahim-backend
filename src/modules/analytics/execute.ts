@@ -1,10 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto'
 import type { Redis } from 'ioredis'
-import { emitEvent, esClient } from '../../events/index.js'
+import { emitEvent } from '../../events/index.js'
 import { errors } from '../../lib/errors.js'
 import { loadSource } from '../data-sources/service.js'
 import { SQL_SOURCE_DIALECTS } from '../data-sources/registry.js'
 import { TABULAR_SOURCE_TYPES, datasetSourceOf, type DatasetRow } from '../datasets/service.js'
+import { telemetryWriter } from '../../telemetry-store/index.js'
 import { queryProxy } from '../query-proxy/service.js'
 import { compileEs, flattenEs } from './es.js'
 import { explainFederated, loadJoinTargets, needsBroker, runFederated } from './federate.js'
@@ -117,26 +118,20 @@ function recordExecution(entry: {
       policies: entry.policies ?? [],
     },
   })
-  void esClient
-    .index({
-      index: 'ibrahim-metrics',
-      op_type: 'create',
-      document: {
-        '@timestamp': new Date().toISOString(),
-        kind: 'analytics.query',
-        resourceType: 'dataset',
-        resourceId: entry.datasetId,
-        workspaceId: entry.workspaceId,
-        service: { name: 'ibrahim-analytics' },
-        metric: 'latency',
-        value: entry.elapsedMs,
-        status: entry.status,
-        rows: entry.rows,
-        fromCache: entry.fromCache,
-        dashboardId: entry.dashboardId ?? null,
-      },
-    })
-    .catch(() => {})
+  telemetryWriter.emit('metrics', {
+    '@timestamp': new Date().toISOString(),
+    kind: 'analytics.query',
+    resourceType: 'dataset',
+    resourceId: entry.datasetId,
+    workspaceId: entry.workspaceId,
+    service: { name: 'ibrahim-analytics' },
+    metric: 'latency',
+    value: entry.elapsedMs,
+    status: entry.status,
+    rows: entry.rows,
+    fromCache: entry.fromCache,
+    dashboardId: entry.dashboardId ?? null,
+  })
 }
 
 /**

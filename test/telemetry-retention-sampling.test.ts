@@ -7,7 +7,8 @@ import { buildApp } from '../src/app.js'
 import { config } from '../src/config.js'
 import { closeDb, db } from '../src/db/index.js'
 import { workspaceLimits } from '../src/db/schema/workspace-limits.js'
-import { bootstrapEventStore, esClient } from '../src/events/index.js'
+import { bootstrapEventStore } from '../src/events/index.js'
+import { esClient } from '../src/telemetry-store/es/client.js'
 import {
   ilmDeleteAfter,
   ilmRetentionPolicy,

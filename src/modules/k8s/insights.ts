@@ -6,10 +6,8 @@ import { k8sOperations } from '../../db/schema/k8s.js'
 import { loadTestRuns, loadTests } from '../../db/schema/loadtests.js'
 import { pentestFindings, pentestTargets } from '../../db/schema/pentest.js'
 import { pipelineRuns, releases } from '../../db/schema/pipelines.js'
-import type { estypes } from '@elastic/elasticsearch'
-import { esClient } from '../../events/index.js'
+import { telemetryReader, type Row, type Scope } from '../../telemetry-store/index.js'
 import { APP_ENV_LABEL, APP_ID_LABEL } from '../applications/telemetry.js'
-import { LOG_READ_INDEX, TRACE_READ_INDEX } from '../telemetry/store.js'
 import { ownerRulesFor, resolveOwner, type ResolvedOwner } from './ownership.js'
 import { listResources } from './reader.js'
 import type { ResourceSummary } from './schemas.js'
@@ -145,10 +143,6 @@ interface TermBucket {
   p95?: { values?: Record<string, number | null> }
 }
 
-export function bucketsOf(raw: unknown): TermBucket[] {
-  return ((raw as { buckets?: TermBucket[] } | undefined)?.buckets ?? []) as TermBucket[]
-}
-
 const p95Of = (b: TermBucket): number | null => {
   const v = b.p95?.values?.['95.0']
   return typeof v === 'number' && Number.isFinite(v) ? v : null
@@ -262,46 +256,50 @@ async function telemetryAggs(
   appIds: string[],
   from: Date,
 ): Promise<{ traces: { byPod: Map<string, TermBucket>; byApp: Map<string, TermBucket> }; logs: Map<string, number> }> {
-  const window: estypes.QueryDslQueryContainer = { range: { '@timestamp': { gte: from.toISOString() } } }
-  const should: estypes.QueryDslQueryContainer[] = []
-  if (pods.length) should.push({ terms: { 'k8s.pod.name': pods } })
-  if (appIds.length) should.push({ terms: { appId: appIds } })
-  const scope: estypes.QueryDslQueryContainer = { bool: { should, minimum_should_match: 1 } }
-  const sub = {
-    errors: { filter: { term: { status: 'error' } } },
-    p95: { percentiles: { field: 'durationMs', percents: [95] } },
+  const since = from.toISOString()
+  const pods_ = pods.join(',')
+  const apps_ = appIds.join(',')
+  // an empty `in` compiles to nothing, so an empty side drops out of `anyOf` and both empty match nothing
+  const traceScope: Scope = {
+    signal: 'traces',
+    workspaceId,
+    from: since,
+    filters: [{ field: 'kind', op: 'in', value: SERVER_KINDS.join(',') }],
+    anyOf: [[{ field: 'k8s.pod.name', op: 'in', value: pods_ }], [{ field: 'appId', op: 'in', value: apps_ }]],
   }
-  const [traces, logs] = await Promise.all([
-    esClient.search({
-      index: TRACE_READ_INDEX,
-      size: 0,
-      timeout: '10s',
-      query: { bool: { filter: [{ term: { workspaceId } }, { terms: { kind: SERVER_KINDS } }, window, scope] } },
-      aggregations: {
-        byPod: { terms: { field: 'k8s.pod.name', size: Math.min(2000, pods.length || 1) }, aggregations: sub },
-        byApp: { terms: { field: 'appId', size: Math.min(500, appIds.length || 1) }, aggregations: sub },
+  const measures = {
+    errors: { fn: 'count' as const, where: [{ field: 'status', op: 'eq' as const, value: 'error' }] },
+    p95: { fn: 'percentile' as const, field: 'durationMs', p: 95 },
+  }
+  const byTerm = (field: string, size: number) =>
+    telemetryReader.aggregate(traceScope, { by: [{ kind: 'terms', field, size }], measures, guarded: true })
+  const [byPod, byApp, logs] = await Promise.all([
+    byTerm('k8s.pod.name', Math.min(2000, pods.length || 1)),
+    byTerm('appId', Math.min(500, appIds.length || 1)),
+    telemetryReader.aggregate(
+      {
+        signal: 'logs',
+        workspaceId,
+        from: since,
+        filters: [{ field: 'severity', op: 'in', value: 'ERROR,FATAL' }],
+        // a single group: no pods means no match, not "every pod"
+        anyOf: [[{ field: 'k8s.pod.name', op: 'in', value: pods_ }]],
       },
-    }),
-    esClient.search({
-      index: LOG_READ_INDEX,
-      size: 0,
-      timeout: '10s',
-      query: {
-        bool: {
-          filter: [{ term: { workspaceId } }, { terms: { severity: ['ERROR', 'FATAL'] } }, window, ...(pods.length ? [{ terms: { 'k8s.pod.name': pods } }] : [{ match_none: {} }])],
-        },
-      },
-      aggregations: { byPod: { terms: { field: 'k8s.pod.name', size: Math.min(2000, pods.length || 1) } } },
-    }),
+      { by: [{ kind: 'terms', field: 'k8s.pod.name', size: Math.min(2000, pods.length || 1) }], measures: {}, guarded: true },
+    ),
   ])
-  const t = traces.aggregations as Record<string, unknown> | undefined
-  const l = logs.aggregations as Record<string, unknown> | undefined
+  const toBucket = (field: string) => (r: Row): TermBucket => ({
+    key: r.key[field] ?? '',
+    doc_count: r.count,
+    errors: { doc_count: (r.values.errors as number | null) ?? 0 },
+    p95: { values: { '95.0': r.values.p95 as number | null } },
+  })
   return {
     traces: {
-      byPod: new Map(bucketsOf(t?.byPod).map((b) => [b.key, b])),
-      byApp: new Map(bucketsOf(t?.byApp).map((b) => [b.key, b])),
+      byPod: new Map(byPod.rows.map(toBucket('k8s.pod.name')).map((b) => [b.key, b])),
+      byApp: new Map(byApp.rows.map(toBucket('appId')).map((b) => [b.key, b])),
     },
-    logs: new Map(bucketsOf(l?.byPod).map((b) => [b.key, b.doc_count])),
+    logs: new Map(logs.rows.map((r) => [r.key['k8s.pod.name'] ?? '', r.count])),
   }
 }
 

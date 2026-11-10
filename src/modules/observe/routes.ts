@@ -303,6 +303,7 @@ export async function observeRoutes(app: FastifyInstance): Promise<void> {
     }
 
     const { series, step } = await getMetricSeriesMulti(
+      req.workspaceId!,
       id,
       keys.map((key) => ({ key, agg: mapping[key]!.agg })),
       query.range,
@@ -323,7 +324,7 @@ export async function observeRoutes(app: FastifyInstance): Promise<void> {
     const query = metricsQuerySchema.parse(req.query)
     const row = await loadService(req.workspaceId!, id)
     const def = normalizeMapping((row.scrape as ScrapeConfig).mapping)[parsedMetric.data]
-    const { points, step } = await getMetricSeries(id, parsedMetric.data, query.range, query.step, def?.agg ?? 'avg')
+    const { points, step } = await getMetricSeries(req.workspaceId!, id, parsedMetric.data, query.range, query.step, def?.agg ?? 'avg')
     return { metric: parsedMetric.data, range: query.range, step, points, definition: def ?? null }
   })
 

@@ -1,9 +1,8 @@
-import type { estypes } from '@elastic/elasticsearch'
 import type { Redis } from 'ioredis'
 import { and, desc, eq, inArray } from 'drizzle-orm'
 import { db } from '../../db/index.js'
 import { alertRules, alerts } from '../../db/schema/alerts.js'
-import { esClient } from '../../events/index.js'
+import { telemetryReader, type Measure } from '../../telemetry-store/index.js'
 import { errors } from '../../lib/errors.js'
 import { registerDependentCheck } from '../data-sources/dependents.js'
 import { evaluateK8sCheck } from '../k8s/alerts.js'
@@ -12,7 +11,6 @@ import { evaluateLoadTestCheck } from '../loadtests/alerts.js'
 import { evaluateCiCheck } from '../ci-insights/alerts.js'
 import { evaluateSloCheck } from '../slos/alerts.js'
 import { evaluateLogsCheck, evaluateTracesCheck } from '../telemetry/alerts.js'
-import { METRIC_INDEX } from '../observe/service.js'
 import { registerRecentAlertsProvider } from '../overview/registry.js'
 import { queryProxy } from '../query-proxy/service.js'
 import { createRedis } from '../../redis.js'
@@ -133,49 +131,38 @@ async function extractMetricValue(
 ): Promise<number> {
   const now = Date.now()
   const from = now - parseDuration(query.window)
-  const aggregations: Record<string, estypes.AggregationsAggregationContainer> =
+  const measures: Record<string, Measure> =
     query.agg === 'last'
-      ? { v: { top_hits: { size: 1, sort: [{ '@timestamp': { order: 'desc' } }], _source: ['value'] } } }
+      ? { v: { fn: 'docs', fields: ['value'], size: 1, sort: [{ field: '@timestamp', direction: 'desc' }] } }
       : query.agg === 'p95'
-        ? { v: { percentiles: { field: 'value', percents: [95] } } }
+        ? { v: { fn: 'percentile', field: 'value', p: 95 } }
         : query.agg === 'count'
           ? {}
-          : { v: { [query.agg]: { field: 'value' } } as estypes.AggregationsAggregationContainer }
+          : { v: { fn: query.agg, field: 'value' } }
 
-  const res = await esClient.search({
-    index: METRIC_INDEX,
-    size: 0,
-    track_total_hits: true,
-    query: {
-      bool: {
-        filter: [
-          { term: { workspaceId } },
-          { term: { serviceId: query.serviceId } },
-          { term: { metric: query.metric } },
-          { range: { '@timestamp': { gte: new Date(from).toISOString(), lte: new Date(now).toISOString() } } },
-        ],
-      },
+  const { rows } = await telemetryReader.aggregate(
+    {
+      signal: 'metrics',
+      workspaceId,
+      filters: [
+        { field: 'serviceId', op: 'eq', value: query.serviceId },
+        { field: 'metric', op: 'eq', value: query.metric },
+      ],
+      from: new Date(from).toISOString(),
+      to: new Date(now).toISOString(),
     },
-    ...(Object.keys(aggregations).length > 0 ? { aggregations } : {}),
-  })
+    { measures },
+  )
 
-  const total = res.hits.total
-  const samples = typeof total === 'number' ? total : (total?.value ?? 0)
+  const samples = rows[0]?.count ?? 0
   // sample count is a valid answer at zero — "nothing arrived" is the signal
   if (query.agg === 'count') return samples
   if (samples === 0) {
     throw new Error(`no "${query.metric}" samples in the last ${query.window}`)
   }
 
-  const agg = res.aggregations?.v as
-    | { value?: number | null; values?: Record<string, number | null>; hits?: { hits?: Array<{ _source?: { value?: number } }> } }
-    | undefined
-  const raw =
-    query.agg === 'last'
-      ? agg?.hits?.hits?.[0]?._source?.value
-      : query.agg === 'p95'
-        ? (agg?.values?.['95.0'] ?? Object.values(agg?.values ?? {})[0])
-        : agg?.value
+  const v = rows[0]?.values.v
+  const raw = query.agg === 'last' ? (v as Array<{ value?: number }> | undefined)?.[0]?.value : v
   return toNumber(raw, `metric "${query.metric}" (${query.agg})`)
 }
 

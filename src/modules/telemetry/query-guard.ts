@@ -2,10 +2,9 @@ import type { FastifyReply } from 'fastify'
 import type { Redis } from 'ioredis'
 import { pino } from 'pino'
 import { config } from '../../config.js'
-import { esClient } from '../../events/index.js'
 import { AppError } from '../../lib/errors.js'
 import { newId } from '../../lib/ids.js'
-import { METRIC_INDEX } from '../observe/service.js'
+import { telemetryWriter } from '../../telemetry-store/index.js'
 
 /**
  * DATADOG_IMPLT_2 O7 — the guard in front of every telemetry read route.
@@ -134,10 +133,7 @@ const rangeLabel = (signal: QuerySignal): string =>
  * stop when the cluster does not answer at all, a little past the body one so the partial
  * answer wins when there is one.
  */
-export const esTimeout = (): string => `${config.TELEMETRY_QUERY_TIMEOUT_MS}ms`
-export const esTransport = (): { requestTimeout: number } => ({
-  requestTimeout: config.TELEMETRY_QUERY_TIMEOUT_MS + 5_000,
-})
+export { esTimeout, esTransport } from '../../telemetry-store/es/guard.js'
 
 // ---- concurrency --------------------------------------------------------------------------------
 
@@ -189,14 +185,13 @@ export function recordQueryMetric(
   const labels = { kind: 'query', signal: point.signal, op: point.op, outcome: point.outcome }
   const docs: Array<[string, number]> = [['telemetry.query.latency_ms', point.latencyMs]]
   if (point.hits !== null) docs.push(['telemetry.query.hits', point.hits])
-  const operations = docs.flatMap(([metric, value]) => [
-    { create: {} },
-    { '@timestamp': ts, workspaceId, serviceId: 'telemetry-query', metric, value, labels },
-  ])
-  void esClient
-    .bulk({ index: METRIC_INDEX, refresh: false, operations })
-    .catch((err: Error) => log.debug({ err: err.message }, 'query self-metric dropped'))
+  for (const [metric, value] of docs) {
+    telemetryWriter.emit('metrics', { '@timestamp': ts, workspaceId, serviceId: 'telemetry-query', metric, value, labels })
+  }
 }
+
+// §5.5's refused-query counter is the store's (its compiler is the one that falls back)
+export { recordIqlUnsupported } from '../../telemetry-store/index.js'
 
 // ---- the guard ---------------------------------------------------------------------------------
 

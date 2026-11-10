@@ -243,6 +243,26 @@ interface BuiltStatement {
   params: unknown[]
 }
 
+const BASE64_RE = /^[A-Za-z0-9+/]*={0,2}$/
+
+/**
+ * A binary cell edited in the row editor arrives as `{ $binary: "<base64>" }`.
+ * A bare string bound to a BLOB/bytea column is not the same write — postgres-js
+ * would parse it as bytea text format, so a backslash becomes an escape — and the
+ * browser cannot send a Buffer. Only this exact one-key shape is decoded; any
+ * other value is bound as it came.
+ */
+export function decodeBinaryParam(value: unknown): unknown {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return value
+  const keys = Object.keys(value)
+  if (keys.length !== 1 || keys[0] !== '$binary') return value
+  const b64 = (value as { $binary: unknown }).$binary
+  if (typeof b64 !== 'string' || b64.length % 4 !== 0 || !BASE64_RE.test(b64)) {
+    throw errors.badRequest('invalid_binary', '$binary must be a base64 string')
+  }
+  return Buffer.from(b64, 'base64')
+}
+
 /** Statement builder — identifiers escaped, every value bound (§22.5, no DDL by construction). */
 function buildStatement(st: MutateStatement, dialect: 'postgresql' | 'mysql'): BuiltStatement {
   const q = dialect === 'postgresql' ? quotePg : quoteMysql
@@ -251,7 +271,7 @@ function buildStatement(st: MutateStatement, dialect: 'postgresql' | 'mysql'): B
   const placeholder = (): string => (dialect === 'postgresql' ? `$${params.length}` : '?')
 
   const bind = (value: unknown): string => {
-    params.push(value)
+    params.push(decodeBinaryParam(value))
     return placeholder()
   }
 

@@ -1,4 +1,3 @@
-import type { estypes } from '@elastic/elasticsearch'
 import { SEVERITIES } from '../telemetry/schemas.js'
 
 /**

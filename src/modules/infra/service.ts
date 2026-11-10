@@ -4,11 +4,10 @@ import { config } from '../../config.js'
 import { db } from '../../db/index.js'
 import { infraFleetTokens, infraNodes } from '../../db/schema/infra.js'
 import { publishTokenRevocation } from '../telemetry/token-cache.js'
-import { esClient } from '../../events/index.js'
+import { telemetryReader, telemetryWriter, type Row } from '../../telemetry-store/index.js'
 import { errors } from '../../lib/errors.js'
 import { registerCountProvider } from '../overview/registry.js'
 import { RANGES, type RangeKey } from '../observe/schemas.js'
-import { METRIC_INDEX } from '../observe/service.js'
 import type { CloudInfo, ContainerStat, HostReport, NodeMetricKey, ProcessStat } from './schemas.js'
 import { markAgentLink, noteHeartbeat } from './agent-events.js'
 
@@ -268,17 +267,13 @@ export async function applyHeartbeat(
 /** Bulk-write node metric points to the shared metric datastream (serviceId = node id). */
 export async function writeNodeMetrics(node: InfraNodeRow, metrics: Partial<Record<NodeMetricKey, number>>): Promise<void> {
   const ts = new Date().toISOString()
-  const operations = Object.entries(metrics)
+  const docs = Object.entries(metrics)
     .filter(([, v]) => typeof v === 'number' && Number.isFinite(v))
-    .flatMap(([metric, value]) => [
-      { create: {} },
-      { '@timestamp': ts, workspaceId: node.workspaceId, serviceId: node.id, metric, value, labels: { kind: 'node' } },
-    ])
-  if (operations.length === 0) return
-  const res = await esClient.bulk({ index: METRIC_INDEX, refresh: 'wait_for', operations })
-  if (res.errors) {
-    const first = res.items.find((i) => i.create?.error)?.create?.error
-    throw new Error(`node metric bulk write failed: ${first?.reason ?? 'unknown'}`)
+    .map(([metric, value]) => ({ '@timestamp': ts, workspaceId: node.workspaceId, serviceId: node.id, metric, value, labels: { kind: 'node' } }))
+  if (docs.length === 0) return
+  const res = await telemetryWriter.write('metrics', docs, { visible: true })
+  if (res.failed > 0) {
+    throw new Error(`node metric bulk write failed: ${res.firstError ?? 'unknown'}`)
   }
 }
 
@@ -290,6 +285,7 @@ export interface SeriesPoint {
 }
 
 export async function getNodeMetricSeries(
+  workspaceId: string,
   nodeId: string,
   metric: NodeMetricKey,
   range: RangeKey,
@@ -301,40 +297,31 @@ export async function getNodeMetricSeries(
   const minStep = Math.ceil(windowMs / MAX_BUCKETS / 1000)
   const effStep = Math.max(step ?? DEFAULT_STEP_S, minStep)
 
-  let buckets: Array<{ key: number; key_as_string?: string; v?: { value: number | null } }> = []
+  let rows: Row[] = []
   try {
-    const res = await esClient.search({
-      index: METRIC_INDEX,
-      size: 0,
-      query: {
-        bool: {
-          filter: [
-            { term: { serviceId: nodeId } },
-            { term: { metric } },
-            { range: { '@timestamp': { gte: new Date(from).toISOString(), lte: new Date(now).toISOString() } } },
-          ],
-        },
+    ;({ rows } = await telemetryReader.aggregate(
+      {
+        signal: 'metrics',
+        workspaceId,
+        filters: [
+          { field: 'serviceId', op: 'eq', value: nodeId },
+          { field: 'metric', op: 'eq', value: metric },
+        ],
+        from: new Date(from).toISOString(),
+        to: new Date(now).toISOString(),
       },
-      aggregations: {
-        series: {
-          date_histogram: {
-            field: '@timestamp',
-            fixed_interval: `${effStep}s`,
-            min_doc_count: 0,
-            extended_bounds: { min: from, max: now },
-          },
-          aggregations: { v: { avg: { field: 'value' } } },
-        },
+      {
+        by: [{ kind: 'time', every: `${effStep}s`, bounds: { min: from, max: now } }],
+        measures: { v: { fn: 'avg', field: 'value' } },
       },
-    })
-    buckets = (res.aggregations?.series as { buckets?: typeof buckets })?.buckets ?? []
+    ))
   } catch {
-    buckets = [] // ES unreachable degrades to empty (NFR 7.3)
+    rows = [] // ES unreachable degrades to empty (NFR 7.3)
   }
 
-  const points = buckets.map((b): SeriesPoint => ({
-    time: b.key_as_string ?? new Date(b.key).toISOString(),
-    value: round(b.v?.value ?? 0),
+  const points = rows.map((b): SeriesPoint => ({
+    time: b.bucketAsString ?? new Date(b.bucket!).toISOString(),
+    value: round((b.values.v as number | null) ?? 0),
   }))
   return { points, step: effStep }
 }
@@ -346,26 +333,25 @@ export async function getNodeMetricSeries(
  * zero. Actuating on a monitoring outage is how one outage becomes two.
  */
 export async function latestNodeMetric(
+  workspaceId: string,
   nodeId: string,
   metric: NodeMetricKey,
   withinMs = 5 * 60_000,
 ): Promise<SeriesPoint | null> {
   try {
-    const res = await esClient.search<{ '@timestamp': string; value: number }>({
-      index: METRIC_INDEX,
-      size: 1,
-      sort: [{ '@timestamp': 'desc' }],
-      query: {
-        bool: {
-          filter: [
-            { term: { serviceId: nodeId } },
-            { term: { metric } },
-            { range: { '@timestamp': { gte: new Date(Date.now() - withinMs).toISOString() } } },
-          ],
-        },
+    const res = await telemetryReader.search(
+      {
+        signal: 'metrics',
+        workspaceId,
+        filters: [
+          { field: 'serviceId', op: 'eq', value: nodeId },
+          { field: 'metric', op: 'eq', value: metric },
+        ],
+        from: new Date(Date.now() - withinMs).toISOString(),
       },
-    })
-    const hit = res.hits.hits[0]?._source
+      { limit: 1, sorts: [{ field: '@timestamp', direction: 'desc' }] },
+    )
+    const hit = res.items[0]?.source as { '@timestamp': string; value: number } | undefined
     if (!hit || typeof hit.value !== 'number') return null
     return { time: hit['@timestamp'], value: round(hit.value) }
   } catch {
@@ -394,32 +380,24 @@ export interface CostReport {
 const UPTIME_BUCKETS = 60
 
 /** Fraction of the range the node reported metrics, × range hours. */
-async function nodeUptimeHours(nodeId: string, range: RangeKey): Promise<number> {
+async function nodeUptimeHours(workspaceId: string, nodeId: string, range: RangeKey): Promise<number> {
   const windowMs = RANGES[range]
   const now = Date.now()
   const from = now - windowMs
   const interval = Math.max(1, Math.floor(windowMs / UPTIME_BUCKETS / 1000))
   try {
-    const res = await esClient.search({
-      index: METRIC_INDEX,
-      size: 0,
-      query: {
-        bool: {
-          filter: [
-            { term: { serviceId: nodeId } },
-            { range: { '@timestamp': { gte: new Date(from).toISOString(), lte: new Date(now).toISOString() } } },
-          ],
-        },
+    const { rows: buckets } = await telemetryReader.aggregate(
+      {
+        signal: 'metrics',
+        workspaceId,
+        filters: [{ field: 'serviceId', op: 'eq', value: nodeId }],
+        from: new Date(from).toISOString(),
+        to: new Date(now).toISOString(),
       },
-      aggregations: {
-        uptime: {
-          date_histogram: { field: '@timestamp', fixed_interval: `${interval}s`, min_doc_count: 0, extended_bounds: { min: from, max: now } },
-        },
-      },
-    })
-    const buckets = (res.aggregations?.uptime as { buckets?: Array<{ doc_count: number }> })?.buckets ?? []
+      { by: [{ kind: 'time', every: `${interval}s`, bounds: { min: from, max: now } }], measures: {} },
+    )
     if (buckets.length === 0) return 0
-    const present = buckets.filter((b) => b.doc_count > 0).length
+    const present = buckets.filter((b) => b.count > 0).length
     return round((present / buckets.length) * (windowMs / 3_600_000), 4)
   } catch {
     return 0
@@ -437,7 +415,7 @@ export async function estimateCost(workspaceId: string, range: RangeKey): Promis
       excluded.push({ nodeId: row.id, name: row.name, reason: 'no cloud.hourlyCostUsd' })
       continue
     }
-    const uptimeHours = await nodeUptimeHours(row.id, range)
+    const uptimeHours = await nodeUptimeHours(workspaceId, row.id, range)
     const estimatedCostUsd = round(cloud.hourlyCostUsd * uptimeHours, 4)
     totalUsd += estimatedCostUsd
     nodes.push({ nodeId: row.id, name: row.name, hourlyCostUsd: cloud.hourlyCostUsd, uptimeHours, estimatedCostUsd })

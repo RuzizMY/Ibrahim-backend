@@ -9,7 +9,8 @@ import { db } from '../../db/index.js'
 import { deployments, servicesDeploy } from '../../db/schema/deployments.js'
 import { artifacts as artifactRows, releases } from '../../db/schema/pipelines.js'
 import { s3Configured, signedGetUrl } from '../../lib/storage.js'
-import { emitEvent, esClient } from '../../events/index.js'
+import { emitEvent } from '../../events/index.js'
+import { runArchive } from '../../telemetry-store/index.js'
 import { vault } from '../../lib/vault.js'
 import type { QueuePayloads } from '../../queue/types.js'
 import { publishRealtimeEvent } from '../../realtime/hub.js'
@@ -657,7 +658,7 @@ async function runExternalRouterCanary(
   }
 }
 
-/** Archive the finished deployment (scrubbed logs) to the event store → logRef. */
+/** Archive the finished deployment (scrubbed logs) to the run archive → logRef. */
 async function archiveDeployment(
   deployment: DeploymentRow,
   service: ServiceDeployRow,
@@ -667,26 +668,21 @@ async function archiveDeployment(
   finishedAt: string,
 ): Promise<string | null> {
   try {
-    const res = await esClient.index({
-      index: 'ibrahim-deployments',
-      op_type: 'create',
-      document: {
-        '@timestamp': finishedAt,
-        workspaceId: deployment.workspaceId,
-        kind: 'deployment.log',
-        resourceType: 'deployment',
-        resourceId: deployment.id,
-        serviceId: service.id,
-        serviceName: service.name,
-        environment: deployment.environment,
-        version: deployment.version,
-        status,
-        startedAt,
-        finishedAt,
-        logs: lines,
-      },
+    return await runArchive.put('deployment', {
+      '@timestamp': finishedAt,
+      workspaceId: deployment.workspaceId,
+      kind: 'deployment.log',
+      resourceType: 'deployment',
+      resourceId: deployment.id,
+      serviceId: service.id,
+      serviceName: service.name,
+      environment: deployment.environment,
+      version: deployment.version,
+      status,
+      startedAt,
+      finishedAt,
+      logs: lines,
     })
-    return `ibrahim-deployments/${res._id}`
   } catch (err) {
     log.warn({ err: (err as Error).message, deploymentId: deployment.id }, 'deployment archive drop: es unreachable')
     return null

@@ -1,22 +1,28 @@
 import type { FastifyInstance, preHandlerHookHandler } from 'fastify'
-import type { estypes } from '@elastic/elasticsearch'
 import { eq } from 'drizzle-orm'
 import { db } from '../../db/index.js'
 import { telemetrySampling } from '../../db/schema/workspace-limits.js'
-import { esClient } from '../../events/index.js'
+import { MISSING, readRetentionState } from '../../telemetry-store/index.js'
 import {
   configuredLogTiers,
   ilmDeleteAfter,
   MIN_LIFECYCLE_VERSION,
+  platformIlmTiers,
+  platformTieringEnabled,
   RETENTION_STREAMS,
   retentionForStream,
+  SLM_POLICY_ID,
   supportsLifecycle,
 } from '../../events/retention.js'
+import { config } from '../../config.js'
 import { writeAudit } from '../../lib/audit.js'
 import { telemetryLimits } from './guards.js'
 import { invalidateTraceSampling } from './sampling.js'
 import { putTelemetrySamplingSchema } from './schemas.js'
 import { logStreamFor, logTierStream } from './store.js'
+import { storeStatus } from '../../telemetry-store/clickhouse/routing.js'
+import { pingClickHouse } from '../../lib/clickhouse.js'
+import { platformEsInUse } from '../../telemetry-store/modes.js'
 
 /**
  * DATADOG_IMPLT_2 O3 — what the settings page reads about retention and sampling.
@@ -31,62 +37,6 @@ import { logStreamFor, logTierStream } from './store.js'
  * write it — the drop-rules precedent.
  */
 
-interface AppliedLifecycle {
-  /** the stream exists in the cluster */
-  exists: boolean
-  /** data stream lifecycle manages it */
-  managed: boolean
-  /** retention as ES reports it; null = managed but kept forever, or not managed */
-  retention: string | null
-  /** the ILM policy managing it, on a cluster below 8.14 */
-  policy?: string | null
-}
-
-const MISSING: AppliedLifecycle = { exists: false, managed: false, retention: null }
-
-async function readLifecycles(): Promise<Map<string, AppliedLifecycle>> {
-  const res = (await esClient.indices.getDataLifecycle({ name: 'ibrahim-*' }, { ignore: [404] })) as
-    | estypes.IndicesGetDataLifecycleResponse
-    | Record<string, unknown>
-  const out = new Map<string, AppliedLifecycle>()
-  for (const ds of (res as estypes.IndicesGetDataLifecycleResponse).data_streams ?? []) {
-    const lifecycle = ds.lifecycle
-    out.set(ds.name, {
-      exists: true,
-      managed: !!lifecycle && lifecycle.enabled !== false,
-      retention: lifecycle?.data_retention !== undefined ? String(lifecycle.data_retention) : null,
-    })
-  }
-  return out
-}
-
-/**
- * Below 8.14: which ILM policy each stream's template names, and what that policy deletes.
- * `_data_stream` reports the policy the stream's template sets, which is the one every
- * backing index created from here on gets.
- */
-async function readIlmLifecycles(): Promise<Map<string, AppliedLifecycle>> {
-  const res = (await esClient.indices.getDataStream({ name: 'ibrahim-*' }, { ignore: [404] })) as
-    | estypes.IndicesGetDataStreamResponse
-    | Record<string, unknown>
-  const streams = (res as estypes.IndicesGetDataStreamResponse).data_streams ?? []
-  const names = [...new Set(streams.map((ds) => ds.ilm_policy).filter((p): p is string => !!p))]
-  const policies = names.length
-    ? ((await esClient.ilm.getLifecycle({ name: names.join(',') }, { ignore: [404] })) as estypes.IlmGetLifecycleResponse)
-    : {}
-  const out = new Map<string, AppliedLifecycle>()
-  for (const ds of streams) {
-    const policy = ds.ilm_policy ?? null
-    out.set(ds.name, {
-      exists: true,
-      managed: !!policy && !!policies[policy],
-      retention: policy ? ilmDeleteAfter(policies[policy]?.policy) : null,
-      policy,
-    })
-  }
-  return out
-}
-
 export function registerTelemetryRetentionRoutes(
   app: FastifyInstance,
   guards: { read: preHandlerHookHandler[]; admin: preHandlerHookHandler[] },
@@ -96,28 +46,34 @@ export function registerTelemetryRetentionRoutes(
     const limits = await telemetryLimits(workspaceId, { fresh: true })
     const placement = logStreamFor(limits.logRetentionTier)
 
-    let reachable = true
-    let version: string | null = null
-    let supported = false
-    let applied = new Map<string, AppliedLifecycle>()
-    try {
-      const info = await esClient.info()
-      version = info.version?.number ?? null
-      supported = supportsLifecycle(version, info.version?.build_flavor)
-      // an old cluster has no lifecycle API to read; retention there is ILM's
-      applied = supported ? await readLifecycles() : await readIlmLifecycles()
-    } catch {
-      reachable = false
-    }
+    // configured warm/cold tiers move the event store onto ILM even where DSL exists
+    const tiering = platformTieringEnabled()
+    // TELEMETRY_STORE=clickhouse: retention is the ClickHouse tables' TTL (§8.1), and the platform
+    // ES is not dialled at all — `esInUse: false` tells the page to stop asking about it
+    const esInUse = platformEsInUse()
+    const { reachable, version, supported, applied, backup } = esInUse
+      ? await readRetentionState()
+      : { reachable: false, version: null, supported: false, applied: new Map<string, never>(), backup: null }
+    const storageTiers = platformIlmTiers()
 
     const tiers = configuredLogTiers()
     return {
+      esInUse,
       reachable,
       esVersion: version,
       supported,
       minVersion: MIN_LIFECYCLE_VERSION,
       /** what enforces retention on this cluster: data stream lifecycle, or ILM below 8.14 */
-      mechanism: !reachable ? null : supported ? ('dsl' as const) : ('ilm' as const),
+      mechanism: !reachable ? null : supported && !tiering ? ('dsl' as const) : ('ilm' as const),
+      /** warm/cold ILM phases as configured (the cold phase needs an Enterprise licence) */
+      storage: {
+        enabled: tiering,
+        warmAfter: storageTiers.warmAfter ?? null,
+        coldAfter: storageTiers.snapshotRepo ? (storageTiers.coldAfter ?? null) : null,
+        snapshotRepo: storageTiers.snapshotRepo ?? null,
+      },
+      /** the SLM backup into object storage; null = unreachable or no snapshot API */
+      backup,
       signals: RETENTION_STREAMS.map(({ stream, signal }) => ({
         signal,
         stream,
@@ -177,5 +133,15 @@ export function registerTelemetryRetentionRoutes(
       ip: req.ip,
     })
     return readSampling(workspaceId)
+  })
+
+  /**
+   * docs/CLICKHOUSE.md §2.2 / §9 — which store holds each signal: the live write/read pair, and
+   * since when ClickHouse has been collecting it. Deployment configuration, the same for every
+   * workspace; read-only, like the retention it sits beside.
+   */
+  app.get('/telemetry/store', { preHandler: guards.read }, async () => {
+    const [signals, clickhouse] = await Promise.all([storeStatus(app.redis), pingClickHouse()])
+    return { signals, clickhouse: { configured: clickhouse !== null, reachable: clickhouse === true } }
   })
 }

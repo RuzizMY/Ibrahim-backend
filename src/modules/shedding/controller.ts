@@ -134,7 +134,7 @@ export async function evaluateNode(
   if (!settings.enabled && !opts.force) return { action: 'none', reason: 'disabled', value: null }
   if (effectiveStatus(node) === 'offline') return { action: 'none', reason: 'node_offline', value: null }
 
-  const point = await latestNodeMetric(node.id, settings.metric, config.SHEDDING_METRIC_STALE_MS)
+  const point = await latestNodeMetric(workspaceId, node.id, settings.metric, config.SHEDDING_METRIC_STALE_MS)
   const state = await getSheddingState(workspaceId, node.id)
   const stack = (state.shed as ShedEntry[]) ?? []
 

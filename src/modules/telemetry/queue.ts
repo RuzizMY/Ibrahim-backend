@@ -1,6 +1,7 @@
 import type { Job } from 'bullmq'
 import { pino } from 'pino'
 import { config } from '../../config.js'
+import { newId } from '../../lib/ids.js'
 import { CAPPED_EXPONENTIAL } from '../../queue/backoff.js'
 import { getQueue } from '../../queue/index.js'
 import type { QueuePayloads } from '../../queue/types.js'
@@ -43,6 +44,11 @@ export async function enqueueTelemetry(
   stream?: string,
 ): Promise<number> {
   if (docs.length === 0) return 0
+  // docs/CLICKHOUSE.md C1: every document gets its id HERE, before it is durable in the job, so a
+  // retried job writes the same ids (a duplicate, not a second copy) and a `/logs?doc=<id>` link
+  // made during the ES → ClickHouse dual write still resolves after the cutover. Not in the
+  // normalizer, which stays a pure function of its input (JSON and protobuf must agree).
+  docs = docs.map((doc) => (doc.id ? doc : { ...doc, id: newId() }))
   const queue = getQueue('telemetry-ingest')
   const enqueuedAt = new Date().toISOString()
   const jobs: Array<{ name: string; data: QueuePayloads['telemetry-ingest']; opts: Record<string, unknown> }> = []

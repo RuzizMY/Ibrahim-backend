@@ -44,6 +44,8 @@ export interface TelemetryIdentity {
 }
 
 export interface LogDocument extends TelemetryIdentity {
+  /** UUIDv7, stamped when the batch is enqueued (docs/CLICKHOUSE.md C1); the store's document id */
+  id?: string
   '@timestamp': string
   workspaceId: string
   nodeId: string | null
@@ -57,6 +59,8 @@ export interface LogDocument extends TelemetryIdentity {
 }
 
 export interface TraceDocument extends TelemetryIdentity {
+  /** UUIDv7, stamped when the batch is enqueued (docs/CLICKHOUSE.md C1); the store's document id */
+  id?: string
   '@timestamp': string
   workspaceId: string
   nodeId: string | null
@@ -77,6 +81,8 @@ export interface TraceDocument extends TelemetryIdentity {
 
 /** The shipped `ibrahim-metrics` shape — OTel metric points are mapped ONTO it (D2). */
 export interface MetricDocument {
+  /** UUIDv7, stamped when the batch is enqueued (docs/CLICKHOUSE.md C1); the store's document id */
+  id?: string
   '@timestamp': string
   workspaceId: string
   serviceId: string

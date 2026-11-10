@@ -6,6 +6,9 @@ import { pino } from 'pino'
 import type { Job, Worker } from 'bullmq'
 import { config } from './config.js'
 import { closeDb, pingDb } from './db/index.js'
+import { bootstrapTelemetryStore } from './clickhouse/bootstrap.js'
+import { closeClickHouse } from './lib/clickhouse.js'
+import { recordStoreModes, startClickHouseLagReplay } from './telemetry-store/clickhouse/routing.js'
 import { bootstrapEventStore, emitEvent } from './events/index.js'
 import { closeAlertEvaluator, processAlertEval } from './modules/alerts/evaluator.js'
 import { processAppInstall } from './modules/apps/installer.js'
@@ -114,12 +117,18 @@ const has = (r: string) => (role === 'all' || role === r) && !excluded.has(r)
 
 await bootstrapEventStore()
 
+await bootstrapTelemetryStore()
+// docs/CLICKHOUSE.md §6.4: replays dual-write batches ClickHouse missed; a no-op while every signal is `es`
+startClickHouseLagReplay()
+
 const workers: Worker[] = []
 let scheduler: { stop: () => Promise<void> } | null = null
 const schedulerRedis = has('scheduler') ? createRedis('scheduler') : null
 // P1: failed-set monitor — every replica runs the timer, a Redis lock picks one per pass
 const monitorRedis = createRedis('queue-monitor')
 const failedMonitor = startFailedSetMonitor(monitorRedis, log)
+// docs/CLICKHOUSE.md §2.2: when each signal started dual-writing, for GET /telemetry/store
+await recordStoreModes(monitorRedis)
 
 // system-test processor proves the queue → worker → event-store path end to end
 workers.push(
@@ -415,6 +424,7 @@ installGracefulShutdown({
     closeBeaconDrainRedis()
     await closeAllPools()
     await closeQueues()
+    await closeClickHouse()
     await closeDb()
   },
 })

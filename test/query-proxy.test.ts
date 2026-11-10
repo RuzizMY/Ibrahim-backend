@@ -452,6 +452,25 @@ describe('SQL proxy (§6.2, §22.5)', () => {
     expect(res.json().error.code).toBe('unbounded_mutation')
   })
 
+  it('a $binary value writes exact bytes into a bytea column', async () => {
+    await platformSql`DROP TABLE IF EXISTS qp_blobs`
+    await platformSql`CREATE TABLE qp_blobs (id int PRIMARY KEY, payload bytea)`
+    await platformSql`INSERT INTO qp_blobs (id, payload) VALUES (1, '\\x00'::bytea)`
+    // A backslash is what bytea text format would have mangled.
+    const text = '{"path":"C:\\\\tmp","n":1}'
+    const res = await mutate({
+      statements: [{
+        type: 'update', schema: 'public', table: 'qp_blobs',
+        values: { payload: { $binary: Buffer.from(text, 'utf8').toString('base64') } },
+        where: { id: 1 },
+      }],
+    })
+    expect(res.statusCode, res.body).toBe(200)
+    const [row] = await platformSql<{ payload: Buffer }[]>`SELECT payload FROM qp_blobs WHERE id = 1`
+    expect(Buffer.from(row!.payload).toString('utf8')).toBe(text)
+    await platformSql`DROP TABLE qp_blobs`
+  })
+
   it('proxy overhead vs direct driver call < 50ms (§23)', async () => {
     await execute({ query: 'SELECT 1 AS one' }) // warm pool + session caches
     const N = 5

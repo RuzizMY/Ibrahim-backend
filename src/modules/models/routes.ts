@@ -5,7 +5,7 @@ import { z } from 'zod'
 import { config } from '../../config.js'
 import { db } from '../../db/index.js'
 import { models, modelVersions } from '../../db/schema.js'
-import { esClient } from '../../events/index.js'
+import { telemetryWriter } from '../../telemetry-store/index.js'
 import { writeAudit } from '../../lib/audit.js'
 import { AppError, errors } from '../../lib/errors.js'
 import { DEFAULT_LIMIT, MAX_LIMIT, decodeCursor, toPage } from '../../lib/pagination.js'
@@ -70,22 +70,16 @@ let predictionSeq = 0
 function recordPrediction(model: ModelRow, status: number, durationMs: number, inputs: Record<string, unknown>): void {
   predictionSeq++
   const sampled = predictionSeq % config.MODEL_LOG_SAMPLE_EVERY === 1 || config.MODEL_LOG_SAMPLE_EVERY === 1
-  void esClient
-    .index({
-      index: 'ibrahim-metrics',
-      op_type: 'create',
-      document: {
-        '@timestamp': new Date().toISOString(),
-        workspaceId: model.workspaceId,
-        kind: 'model.predict',
-        resourceType: 'model',
-        resourceId: model.id,
-        status,
-        durationMs,
-        ...(sampled ? { sampled: true, inputsSample: JSON.stringify(inputs).slice(0, 2_048) } : {}),
-      },
-    })
-    .catch(() => {})
+  telemetryWriter.emit('metrics', {
+    '@timestamp': new Date().toISOString(),
+    workspaceId: model.workspaceId,
+    kind: 'model.predict',
+    resourceType: 'model',
+    resourceId: model.id,
+    status,
+    durationMs,
+    ...(sampled ? { sampled: true, inputsSample: JSON.stringify(inputs).slice(0, 2_048) } : {}),
+  })
 }
 
 /** Fixed 1s window in redis — per-model rps (§16.2, §22.8), fail open when redis is down. */

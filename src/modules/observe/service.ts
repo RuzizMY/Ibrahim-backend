@@ -1,12 +1,11 @@
-import type { estypes } from '@elastic/elasticsearch'
 import { and, eq, inArray, sql } from 'drizzle-orm'
 import { db } from '../../db/index.js'
 import { dataSources } from '../../db/schema/data-sources.js'
 import { monitoredServices } from '../../db/schema/observe.js'
-import { esClient } from '../../events/index.js'
 import { errors } from '../../lib/errors.js'
 import { slugify } from '../../lib/ids.js'
 import { vault } from '../../lib/vault.js'
+import { telemetryReader, type Measure, type MeasureValue, type Row, type TelemetryFilter } from '../../telemetry-store/index.js'
 import { registerCountProvider } from '../overview/registry.js'
 import {
   RANGES,
@@ -23,7 +22,7 @@ import { computeStatus, errorBudget, type ErrorBudget, type ServiceStatus } from
 export type MonitoredServiceRow = typeof monitoredServices.$inferSelect
 
 /** ES datastream holding normalized metric points (§11.2). */
-export const METRIC_INDEX = 'ibrahim-metrics'
+export { METRIC_INDEX } from '../../telemetry-store/index.js'
 
 /** timeseries downsampling ceiling (§11.2) — 7d+ requests widen the bucket to stay under it. */
 export const MAX_BUCKETS = 200
@@ -158,19 +157,18 @@ const round = (n: number, dp = 4): number => {
   return Math.round(n * f) / f
 }
 
-interface AvgAgg {
-  v: { value: number | null }
-  doc_count: number
-}
+const metricIs = (metric: string): TelemetryFilter[] => [{ field: 'metric', op: 'eq', value: metric }]
 
-/** Every member optional: this is a cast over an untyped ES response, not a promise it made. */
+const num = (v: MeasureValue | undefined): number | null => (typeof v === 'number' ? v : null)
+
+/** Every member optional: a store that answers but omits a measure must degrade, not throw. */
 interface SummaryAggs {
-  requests?: Partial<AvgAgg>
-  errors?: Partial<AvgAgg>
-  latency?: { doc_count?: number; p?: { values?: Record<string, number | null> } }
-  cpu?: Partial<AvgAgg>
-  memory?: Partial<AvgAgg>
-  uptime?: { buckets?: Array<{ key?: number; reqs?: { doc_count?: number } }> }
+  requests?: number | null
+  errors?: number | null
+  p95?: number | null
+  cpu?: number | null
+  memory?: number | null
+  uptime?: Array<{ key?: number; reqs?: number }>
 }
 
 /** SLO thresholds a service is judged against when its own row carries none. */
@@ -207,44 +205,48 @@ export async function getSummary(
   let total = 0
 
   try {
-    const res = await esClient.search({
-      index: METRIC_INDEX,
-      size: 0,
-      track_total_hits: true,
-      query: {
-        bool: {
-          filter: [
-            { term: { serviceId: row.id } },
-            { range: { '@timestamp': { gte: new Date(from).toISOString(), lte: new Date(now).toISOString() } } },
-          ],
+    const scope = {
+      signal: 'metrics' as const,
+      workspaceId: row.workspaceId,
+      filters: [{ field: 'serviceId', op: 'eq' as const, value: row.id }],
+      from: new Date(from).toISOString(),
+      to: new Date(now).toISOString(),
+    }
+    const [overall, uptime] = await Promise.all([
+      telemetryReader.aggregate(scope, {
+        measures: {
+          requests: { fn: 'avg', field: 'value', where: metricIs('requests') },
+          errors: { fn: 'avg', field: 'value', where: metricIs('errors') },
+          p95: { fn: 'percentile', field: 'value', p: 95, where: metricIs('latency') },
+          cpu: { fn: 'avg', field: 'value', where: metricIs('cpu') },
+          memory: { fn: 'avg', field: 'value', where: metricIs('memory') },
         },
-      },
-      aggregations: {
-        requests: { filter: { term: { metric: 'requests' } }, aggregations: { v: { avg: { field: 'value' } } } },
-        errors: { filter: { term: { metric: 'errors' } }, aggregations: { v: { avg: { field: 'value' } } } },
-        latency: {
-          filter: { term: { metric: 'latency' } },
-          aggregations: { p: { percentiles: { field: 'value', percents: [50, 95, 99] } } },
-        },
-        cpu: { filter: { term: { metric: 'cpu' } }, aggregations: { v: { avg: { field: 'value' } } } },
-        memory: { filter: { term: { metric: 'memory' } }, aggregations: { v: { avg: { field: 'value' } } } },
-        uptime: {
-          date_histogram: {
-            field: '@timestamp',
-            fixed_interval: `${uptimeInterval}s`,
+      }),
+      telemetryReader.aggregate(scope, {
+        by: [
+          {
+            kind: 'time',
+            every: `${uptimeInterval}s`,
             // boundaries anchored on `now`, not on the epoch: an epoch-aligned oldest
             // bucket is only partly inside the window, and whenever that slice held
             // no scrape it read as downtime — the status flapped every bucket width
             offset: `${now % uptimeIntervalMs}ms`,
-            min_doc_count: 0,
-            extended_bounds: { min: uptimeFrom, max: now },
+            bounds: { min: uptimeFrom, max: now },
           },
-          aggregations: { reqs: { filter: { term: { metric: 'requests' } } } },
-        },
-      },
-    })
-    agg = res.aggregations as unknown as SummaryAggs
-    total = typeof res.hits.total === 'number' ? res.hits.total : (res.hits.total?.value ?? 0)
+        ],
+        measures: { reqs: { fn: 'count', where: metricIs('requests') } },
+      }),
+    ])
+    const v = overall.rows[0]?.values ?? {}
+    agg = {
+      requests: num(v.requests),
+      errors: num(v.errors),
+      p95: num(v.p95),
+      cpu: num(v.cpu),
+      memory: num(v.memory),
+      uptime: uptime.rows.map((r) => ({ key: r.bucket, reqs: num(r.values.reqs) ?? 0 })),
+    }
+    total = overall.rows[0]?.count ?? 0
   } catch {
     // ES unreachable — degrade to a scrape-status-only view (NFR 7.3)
     agg = null
@@ -252,20 +254,20 @@ export async function getSummary(
 
   // every hop optional: a cluster that answers the search but omits an aggregation
   // (a mapping change, a partial-shard result) must degrade to zero, not throw
-  const avgRequests = agg?.requests?.v?.value ?? 0
-  const avgErrors = agg?.errors?.v?.value ?? 0
-  const p95 = agg?.latency?.p?.values?.['95.0'] ?? 0
-  const cpuPct = agg?.cpu?.v?.value ?? 0
-  const memPct = agg?.memory?.v?.value ?? 0
+  const avgRequests = agg?.requests ?? 0
+  const avgErrors = agg?.errors ?? 0
+  const p95 = agg?.p95 ?? 0
+  const cpuPct = agg?.cpu ?? 0
+  const memPct = agg?.memory ?? 0
 
   const errorRate = avgRequests > 0 ? Math.min(100, (avgErrors / avgRequests) * 100) : 0
 
   // only buckets the window covers whole — a partial one at either edge is empty by
   // construction as often as it is empty because the service was down
-  const uptimeBuckets = (agg?.uptime?.buckets ?? []).filter(
+  const uptimeBuckets = (agg?.uptime ?? []).filter(
     (b) => typeof b.key !== 'number' || (b.key >= uptimeFrom && b.key + uptimeIntervalMs <= now + 1),
   )
-  const present = uptimeBuckets.filter((b) => (b.reqs?.doc_count ?? 0) > 0).length
+  const present = uptimeBuckets.filter((b) => (b.reqs ?? 0) > 0).length
   const uptime = uptimeBuckets.length > 0 ? round((present / uptimeBuckets.length) * 100, 2) : scrapeFailing ? 0 : 100
 
   const hasData = total > 0
@@ -283,7 +285,7 @@ export async function getSummary(
       ? {
           uptimeBuckets: uptimeBuckets
             .filter((b): b is typeof b & { key: number } => typeof b.key === 'number')
-            .map((b) => ({ time: new Date(b.key).toISOString(), up: (b.reqs?.doc_count ?? 0) > 0 })),
+            .map((b) => ({ time: new Date(b.key).toISOString(), up: (b.reqs ?? 0) > 0 })),
         }
       : {}),
   }
@@ -307,33 +309,32 @@ export interface SeriesPoint {
 
 const DEFAULT_STEP_S = 60
 
-/** Bucket sub-agg for a metric's configured collapse function. */
-function bucketAggregation(agg: MetricAgg): Record<string, estypes.AggregationsAggregationContainer> {
+/**
+ * The measures for a metric's configured collapse function, named `<prefix>v` (or
+ * `<prefix>p50|p95|p99`), plus `<prefix>n` — the documents behind them. `sum` still
+ * reports 0 over an empty bucket, so the count is the only reliable empty signal.
+ */
+function bucketMeasures(agg: MetricAgg, prefix = '', where?: TelemetryFilter[]): Record<string, Measure> {
+  const w = where ? { where } : {}
+  const n: Record<string, Measure> = where ? { [`${prefix}n`]: { fn: 'count', where } } : {}
   switch (agg) {
     case 'sum':
-      return { v: { sum: { field: 'value' } } }
     case 'min':
-      return { v: { min: { field: 'value' } } }
     case 'max':
-      return { v: { max: { field: 'value' } } }
+      return { ...n, [`${prefix}v`]: { fn: agg, field: 'value', ...w } }
     case 'last':
       // newest sample in the bucket rather than a statistic over it
-      return { v: { top_hits: { size: 1, sort: [{ '@timestamp': 'desc' }], _source: ['value'] } } }
+      return { ...n, [`${prefix}v`]: { fn: 'docs', fields: ['value'], size: 1, ...w } }
     case 'p95':
-      return { p: { percentiles: { field: 'value', percents: [50, 95, 99] } } }
+      return {
+        ...n,
+        [`${prefix}p50`]: { fn: 'percentile', field: 'value', p: 50, ...w },
+        [`${prefix}p95`]: { fn: 'percentile', field: 'value', p: 95, ...w },
+        [`${prefix}p99`]: { fn: 'percentile', field: 'value', p: 99, ...w },
+      }
     default:
-      return { v: { avg: { field: 'value' } } }
+      return { ...n, [`${prefix}v`]: { fn: 'avg', field: 'value', ...w } }
   }
-}
-
-interface RawBucket {
-  key: number
-  key_as_string?: string
-  /** 0 means the window had no sample — `sum` still reports 0, so this is the
-   * only reliable empty signal. */
-  doc_count?: number
-  v?: { value?: number | null; hits?: { hits?: Array<{ _source?: { value?: number } }> } }
-  p?: { values: Record<string, number | null> }
 }
 
 /** Percentile series carry p50/p95/p99 alongside `value` (= p95) so one panel can
@@ -344,25 +345,35 @@ const wantsPercentiles = (metric: MetricKey, agg: MetricAgg): boolean => agg ===
 const roundOrNull = (n: number | null | undefined): number | null =>
   n == null || !Number.isFinite(n) ? null : round(n)
 
-function readBucket(b: RawBucket | undefined, percentiles: boolean, agg: MetricAgg): Omit<SeriesPoint, 'time'> {
+function readBucket(
+  count: number,
+  values: Record<string, MeasureValue>,
+  percentiles: boolean,
+  agg: MetricAgg,
+  prefix = '',
+): Omit<SeriesPoint, 'time'> {
   // an empty bucket is a gap in coverage, never a measurement
-  const empty = !b || b.doc_count === 0
+  const empty = count === 0
   if (percentiles) {
     if (empty) return { value: null, p50: null, p95: null, p99: null }
-    const p95 = roundOrNull(b.p?.values['95.0'])
+    const p95 = roundOrNull(num(values[`${prefix}p95`]))
     return {
       value: p95,
-      p50: roundOrNull(b.p?.values['50.0']),
+      p50: roundOrNull(num(values[`${prefix}p50`])),
       p95,
-      p99: roundOrNull(b.p?.values['99.0']),
+      p99: roundOrNull(num(values[`${prefix}p99`])),
     }
   }
   if (empty) return { value: null }
+  const v = values[`${prefix}v`]
   if (agg === 'last') {
-    return { value: roundOrNull(b.v?.hits?.hits?.[0]?._source?.value) }
+    const doc = Array.isArray(v) ? (v[0] as { value?: unknown } | undefined) : undefined
+    return { value: roundOrNull(typeof doc?.value === 'number' ? doc.value : null) }
   }
-  return { value: roundOrNull(b.v?.value) }
+  return { value: roundOrNull(num(v)) }
 }
+
+const bucketTime = (r: Row): string => r.bucketAsString ?? new Date(r.bucket!).toISOString()
 
 /** Bucket width honouring the requested step but never exceeding MAX_BUCKETS (§11.2). */
 function effectiveStep(range: RangeKey, step?: number): { effStep: number; from: number; now: number } {
@@ -373,6 +384,7 @@ function effectiveStep(range: RangeKey, step?: number): { effStep: number; from:
 }
 
 export async function getMetricSeries(
+  workspaceId: string,
   serviceId: string,
   metric: MetricKey,
   range: RangeKey,
@@ -382,40 +394,32 @@ export async function getMetricSeries(
   const { effStep, from, now } = effectiveStep(range, step)
   const percentiles = wantsPercentiles(metric, agg)
 
-  let buckets: RawBucket[] = []
+  let rows: Row[] = []
   try {
-    const res = await esClient.search({
-      index: METRIC_INDEX,
-      size: 0,
-      query: {
-        bool: {
-          filter: [
-            { term: { serviceId } },
-            { term: { metric } },
-            { range: { '@timestamp': { gte: new Date(from).toISOString(), lte: new Date(now).toISOString() } } },
-          ],
-        },
+    const res = await telemetryReader.aggregate(
+      {
+        signal: 'metrics',
+        workspaceId,
+        filters: [
+          { field: 'serviceId', op: 'eq', value: serviceId },
+          { field: 'metric', op: 'eq', value: metric },
+        ],
+        from: new Date(from).toISOString(),
+        to: new Date(now).toISOString(),
       },
-      aggregations: {
-        series: {
-          date_histogram: {
-            field: '@timestamp',
-            fixed_interval: `${effStep}s`,
-            min_doc_count: 0,
-            extended_bounds: { min: from, max: now },
-          },
-          aggregations: bucketAggregation(percentiles ? 'p95' : agg),
-        },
+      {
+        by: [{ kind: 'time', every: `${effStep}s`, bounds: { min: from, max: now } }],
+        measures: bucketMeasures(percentiles ? 'p95' : agg),
       },
-    })
-    buckets = (res.aggregations?.series as { buckets?: RawBucket[] })?.buckets ?? []
+    )
+    rows = res.rows
   } catch {
-    buckets = [] // ES unreachable degrades to empty (NFR 7.3)
+    rows = [] // ES unreachable degrades to empty (NFR 7.3)
   }
 
-  const points = buckets.map((b): SeriesPoint => ({
-    time: b.key_as_string ?? new Date(b.key).toISOString(),
-    ...readBucket(b, percentiles, agg),
+  const points = rows.map((r): SeriesPoint => ({
+    time: bucketTime(r),
+    ...readBucket(r.count, r.values, percentiles, agg),
   }))
   return { points, step: effStep }
 }
@@ -427,6 +431,7 @@ export async function getMetricSeries(
  * becomes a filtered sub-agg under it.
  */
 export async function getMetricSeriesMulti(
+  workspaceId: string,
   serviceId: string,
   metrics: Array<{ key: MetricKey; agg: MetricAgg }>,
   range: RangeKey,
@@ -437,64 +442,44 @@ export async function getMetricSeriesMulti(
 
   const plan = metrics.map((mtr) => ({ ...mtr, percentiles: wantsPercentiles(mtr.key, mtr.agg) }))
 
-  let buckets: Array<{ key: number; key_as_string?: string } & Record<string, unknown>> = []
+  let rows: Row[] = []
   try {
-    const res = await esClient.search({
-      index: METRIC_INDEX,
-      size: 0,
-      query: {
-        bool: {
-          filter: [
-            { term: { serviceId } },
-            { terms: { metric: plan.map((p) => p.key) } },
-            { range: { '@timestamp': { gte: new Date(from).toISOString(), lte: new Date(now).toISOString() } } },
-          ],
-        },
+    const res = await telemetryReader.aggregate(
+      {
+        signal: 'metrics',
+        workspaceId,
+        filters: [
+          { field: 'serviceId', op: 'eq', value: serviceId },
+          { field: 'metric', op: 'in', value: plan.map((p) => p.key).join(',') },
+        ],
+        from: new Date(from).toISOString(),
+        to: new Date(now).toISOString(),
       },
-      aggregations: {
-        series: {
-          date_histogram: {
-            field: '@timestamp',
-            fixed_interval: `${effStep}s`,
-            min_doc_count: 0,
-            extended_bounds: { min: from, max: now },
-          },
-          // metric keys are `[a-z][a-z0-9_]*`, so they are safe as agg names
-          aggregations: Object.fromEntries(
-            plan.map((p) => [
-              p.key,
-              { filter: { term: { metric: p.key } }, aggregations: bucketAggregation(p.percentiles ? 'p95' : p.agg) },
-            ]),
-          ),
-        },
+      {
+        by: [{ kind: 'time', every: `${effStep}s`, bounds: { min: from, max: now } }],
+        // metric keys are `[a-z][a-z0-9_]*`, so `<key>.` is a safe measure prefix
+        measures: Object.assign(
+          {},
+          ...plan.map((p) => bucketMeasures(p.percentiles ? 'p95' : p.agg, `${p.key}.`, metricIs(p.key))),
+        ) as Record<string, Measure>,
       },
-    })
-    buckets = (res.aggregations?.series as { buckets?: typeof buckets })?.buckets ?? []
+    )
+    rows = res.rows
   } catch {
-    buckets = [] // ES unreachable degrades to empty (NFR 7.3)
+    rows = [] // ES unreachable degrades to empty (NFR 7.3)
   }
 
   const series: Record<string, SeriesPoint[]> = {}
   for (const p of plan) {
-    series[p.key] = buckets.map((b): SeriesPoint => ({
-      time: b.key_as_string ?? new Date(b.key).toISOString(),
-      ...readBucket(b[p.key] as RawBucket | undefined, p.percentiles, p.agg),
+    series[p.key] = rows.map((r): SeriesPoint => ({
+      time: bucketTime(r),
+      ...readBucket(num(r.values[`${p.key}.n`]) ?? 0, r.values, p.percentiles, p.agg, `${p.key}.`),
     }))
   }
   return { series, step: effStep }
 }
 
 // ---- events (§11.1) — the service's own timeline + deployments/alerts touching it ----
-
-/** term on both `field` and `field.keyword` so unmapped/dynamic variants still match. */
-const exactFilter = (field: string, value: string | string[]): Record<string, unknown> => ({
-  bool: {
-    should: [field, `${field}.keyword`].map((f) =>
-      Array.isArray(value) ? { terms: { [f]: value } } : { term: { [f]: value } },
-    ),
-    minimum_should_match: 1,
-  },
-})
 
 export type EventLevel = 'critical' | 'warning' | 'info'
 
@@ -554,55 +539,50 @@ export async function getEvents(row: MonitoredServiceRow, range: RangeKey): Prom
   const now = Date.now()
   const from = now - RANGES[range]
   try {
-    const res = await esClient.search<{
-      '@timestamp': string
-      kind: string
-      resourceType: string
-      resourceId: string
-      payload?: Record<string, unknown>
-    }>({
-      index: 'ibrahim-events',
-      size: 500,
-      // newest first — the timeline reads top-down
-      sort: [{ '@timestamp': 'desc' }],
-      query: {
-        bool: {
-          filter: [
-            exactFilter('workspaceId', row.workspaceId),
-            exactFilter('resourceType', ['deployment', 'alert', 'monitored_service']),
-            { range: { '@timestamp': { gte: new Date(from).toISOString(), lte: new Date(now).toISOString() } } },
-          ],
-          minimum_should_match: 1,
-          should: [
-            // the service's own events: scrape failures, status transitions, audit
-            {
-              bool: {
-                filter: [exactFilter('resourceType', 'monitored_service'), exactFilter('resourceId', row.id)],
-              },
-            },
-            exactFilter('payload.service', row.slug),
-            exactFilter('payload.serviceName', row.name),
-            exactFilter('payload.labels.service', row.slug),
-            exactFilter('payload.monitoredServiceId', row.id),
-          ],
-        },
+    const eq = (field: string, value: string): TelemetryFilter => ({ field, op: 'eq', value })
+    const res = await telemetryReader.search(
+      {
+        signal: 'events',
+        workspaceId: row.workspaceId,
+        // identity fields as `field` OR `field.keyword` so unmapped/dynamic variants still match
+        tolerant: true,
+        filters: [{ field: 'resourceType', op: 'in', value: 'deployment,alert,monitored_service' }],
+        from: new Date(from).toISOString(),
+        to: new Date(now).toISOString(),
+        anyOf: [
+          // the service's own events: scrape failures, status transitions, audit
+          [eq('resourceType', 'monitored_service'), eq('resourceId', row.id)],
+          [eq('payload.service', row.slug)],
+          [eq('payload.serviceName', row.name)],
+          [eq('payload.labels.service', row.slug)],
+          [eq('payload.monitoredServiceId', row.id)],
+        ],
       },
-    })
-    return res.hits.hits.flatMap((hit) =>
-      hit._source
+      // newest first — the timeline reads top-down
+      { limit: 500, sorts: [{ field: '@timestamp', direction: 'desc' }] },
+    )
+    return res.items.flatMap((hit) => {
+      const src = hit.source as {
+        '@timestamp': string
+        kind: string
+        resourceType: string
+        resourceId: string
+        payload?: Record<string, unknown>
+      }
+      return Object.keys(src).length > 0
         ? [
             {
-              time: hit._source['@timestamp'],
-              kind: hit._source.kind,
-              resourceType: hit._source.resourceType,
-              resourceId: hit._source.resourceId,
-              level: eventLevel(hit._source.kind, hit._source.payload),
-              message: eventMessage(hit._source.kind, hit._source.payload),
-              payload: hit._source.payload ?? null,
+              time: src['@timestamp'],
+              kind: src.kind,
+              resourceType: src.resourceType,
+              resourceId: src.resourceId,
+              level: eventLevel(src.kind, src.payload),
+              message: eventMessage(src.kind, src.payload),
+              payload: src.payload ?? null,
             },
           ]
-        : [],
-    )
+        : []
+    })
   } catch {
     return [] // event store unreachable degrades to empty (NFR 7.3)
   }

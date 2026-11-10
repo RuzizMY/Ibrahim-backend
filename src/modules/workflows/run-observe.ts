@@ -4,7 +4,7 @@ import { pino } from 'pino'
 import { config } from '../../config.js'
 import { db } from '../../db/index.js'
 import { workflowRuns, workflowTaskRuns } from '../../db/schema/workflows.js'
-import { esClient } from '../../events/index.js'
+import { runArchive } from '../../telemetry-store/index.js'
 import { errors } from '../../lib/errors.js'
 import { publishRealtimeEvent } from '../../realtime/hub.js'
 import type { TaskSpec } from './schemas.js'
@@ -39,17 +39,12 @@ export interface TaskLogs {
 
 const TERMINAL_RUN_STATUSES = ['success', 'error', 'skipped', 'canceled']
 
-/** Pull the archived run document written by the runner (`outputRef` = index/_id). */
+/** Pull the archived run document written by the runner (`outputRef` = what `runArchive.put` returned). */
 async function archivedLogs(outputRef: string | null): Promise<RunLogLine[] | null> {
   if (!outputRef) return null
-  const slash = outputRef.indexOf('/')
-  if (slash <= 0) return null
   try {
-    const res = await esClient.get<{ logs?: RunLogLine[] }>({
-      index: outputRef.slice(0, slash),
-      id: outputRef.slice(slash + 1),
-    })
-    return res._source?.logs ?? null
+    const doc = await runArchive.get(outputRef)
+    return (doc?.logs as RunLogLine[] | undefined) ?? null
   } catch (err) {
     log.warn({ err: (err as Error).message, outputRef }, 'archived run read failed')
     return null

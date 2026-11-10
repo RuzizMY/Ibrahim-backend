@@ -4,12 +4,13 @@ import { pino } from 'pino'
 import { config } from '../../config.js'
 import { db } from '../../db/index.js'
 import { monitoredServices } from '../../db/schema/observe.js'
-import { emitEvent, esClient } from '../../events/index.js'
+import { emitEvent } from '../../events/index.js'
 import type { QueuePayloads } from '../../queue/types.js'
+import { telemetryWriter } from '../../telemetry-store/index.js'
 import { runScrape, type MetricPoint } from './drivers.js'
 import type { ScrapeConfig } from './schemas.js'
 import { removeScrapeSchedule } from './scheduling.js'
-import { getSummary, loadService, METRIC_INDEX, type MonitoredServiceRow } from './service.js'
+import { getSummary, loadService, type MonitoredServiceRow } from './service.js'
 
 const log = pino({ name: 'metric-scrapes', level: config.LOG_LEVEL })
 
@@ -148,33 +149,28 @@ export async function processMetricScrape(job: Pick<Job<QueuePayloads['metric-sc
   }
 }
 
-/** Bulk-write points to the datastream (create op required). refresh:wait_for so
- * the status agg immediately after sees them. */
+/** Bulk-write points to the metric store, visible on return so the status agg
+ * immediately after sees them. */
 export async function writeMetricPoints(row: MonitoredServiceRow, points: MetricPoint[]): Promise<void> {
   if (points.length === 0) return
   const ts = new Date().toISOString()
-  const operations = points.flatMap((p) => [
-    { create: {} },
-    { '@timestamp': ts, workspaceId: row.workspaceId, serviceId: row.id, metric: p.metric, value: p.value, labels: p.labels },
-  ])
-  const res = await esClient.bulk({ index: METRIC_INDEX, refresh: 'wait_for', operations })
-  if (res.errors) {
-    const first = res.items.find((i) => i.create?.error)?.create?.error
-    throw new Error(`metric bulk write failed: ${first?.reason ?? 'unknown'}`)
-  }
+  const docs = points.map((p) => ({
+    '@timestamp': ts,
+    workspaceId: row.workspaceId,
+    serviceId: row.id,
+    metric: p.metric,
+    value: p.value,
+    labels: p.labels,
+  }))
+  const res = await telemetryWriter.write('metrics', docs, { visible: true })
+  if (res.failed) throw new Error(`metric bulk write failed: ${res.firstError ?? 'unknown'}`)
 }
 
 /** §11.2 retention (lean): delete points older than retentionDays for this service. */
 async function sweepRetention(row: MonitoredServiceRow): Promise<void> {
   const cutoff = new Date(Date.now() - row.retentionDays * 24 * 3600_000).toISOString()
-  await esClient.deleteByQuery({
-    index: METRIC_INDEX,
-    conflicts: 'proceed',
-    wait_for_completion: false,
-    query: {
-      bool: {
-        filter: [{ term: { serviceId: row.id } }, { range: { '@timestamp': { lt: cutoff } } }],
-      },
-    },
-  })
+  await telemetryWriter.purge(
+    { signal: 'metrics', workspaceId: row.workspaceId, filters: [{ field: 'serviceId', op: 'eq', value: row.id }] },
+    cutoff,
+  )
 }

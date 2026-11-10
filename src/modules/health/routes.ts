@@ -4,6 +4,7 @@ import { collectDefaultMetrics, register } from 'prom-client'
 import { config, isProd } from '../../config.js'
 import { pingDb } from '../../db/index.js'
 import { pingEventStore } from '../../events/index.js'
+import { pingClickHouse } from '../../lib/clickhouse.js'
 import { isShuttingDown } from '../../lib/shutdown.js'
 import { registerQueueDepthMetrics } from '../../queue/metrics.js'
 
@@ -30,19 +31,21 @@ export async function healthRoutes(app: FastifyInstance): Promise<void> {
   app.get('/readyz', async (req, reply) => {
     // SIGTERM received: fail readiness first so the load balancer drains us
     if (isShuttingDown()) return reply.status(503).send({ ready: false, shuttingDown: true })
-    const [dbOk, redisOk, esOk] = await Promise.all([
+    const [dbOk, redisOk, esOk, chOk] = await Promise.all([
       pingDb(),
       app.redis
         .ping()
         .then(() => true)
         .catch(() => false),
       pingEventStore(),
+      pingClickHouse(),
     ])
-    // ES is degraded-mode tolerable (events drop, NFR 7.3) — report but don't fail readiness on it
+    // ES is degraded-mode tolerable (events drop, NFR 7.3) — report but don't fail readiness on it.
+    // ClickHouse is reported the same way (docs/CLICKHOUSE.md); `null` = not configured.
     const ready = dbOk && redisOk
     return reply.status(ready ? 200 : 503).send({
       ready,
-      checks: { db: dbOk, redis: redisOk, queue: redisOk, eventStore: esOk },
+      checks: { db: dbOk, redis: redisOk, queue: redisOk, eventStore: esOk, telemetryStore: chOk },
     })
   })
 

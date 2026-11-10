@@ -3,7 +3,7 @@ import { eq } from 'drizzle-orm'
 import { config, runtimeSharesApiHost } from '../../config.js'
 import { db } from '../../db/index.js'
 import { mockServers } from '../../db/schema.js'
-import { esClient } from '../../events/index.js'
+import { telemetryWriter } from '../../telemetry-store/index.js'
 import { enforceFixedWindow } from './rate-limit.js'
 import { AppError, errors } from '../../lib/errors.js'
 import {
@@ -93,23 +93,17 @@ function decodeDataUrl(input: string): { mime: string | null; bytes: Buffer } {
 }
 
 function recordMetric(server: MockServerRow, route: MockRoute | null, status: number, durationMs: number): void {
-  void esClient
-    .index({
-      index: 'ibrahim-metrics',
-      op_type: 'create',
-      document: {
-        '@timestamp': new Date().toISOString(),
-        workspaceId: server.workspaceId,
-        kind: 'mock.request',
-        resourceType: 'mock_server',
-        resourceId: server.id,
-        routeId: route?.id ?? null,
-        status,
-        durationMs,
-        cacheHit: false,
-      },
-    })
-    .catch(() => {})
+  telemetryWriter.emit('metrics', {
+    '@timestamp': new Date().toISOString(),
+    workspaceId: server.workspaceId,
+    kind: 'mock.request',
+    resourceType: 'mock_server',
+    resourceId: server.id,
+    routeId: route?.id ?? null,
+    status,
+    durationMs,
+    cacheHit: false,
+  })
 }
 
 async function loadServerBySlug(slug: string): Promise<MockServerRow | null> {

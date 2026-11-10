@@ -5,7 +5,7 @@ import { buildApp } from '../src/app.js'
 import { config } from '../src/config.js'
 import { closeDb, db } from '../src/db/index.js'
 import { infraNodes } from '../src/db/schema/infra.js'
-import { esClient } from '../src/events/index.js'
+import { esClient } from '../src/telemetry-store/es/client.js'
 import { closeAgentEvents, detectReboot, diffContainers, NODE_EVENT } from '../src/modules/infra/agent-events.js'
 import { sweepStaleNodes } from '../src/modules/infra/service.js'
 import {
@@ -176,6 +176,47 @@ describe('query guard on the read routes', () => {
     expect(refused.headers['retry-after']).toBe('1')
     for (const t of held) await releaseQuerySlot(app.redis, owner.workspaceId, t)
     expect((await post('/telemetry/logs/search', { from: 'now-1h' })).statusCode).toBe(200)
+  })
+})
+
+describe('query bar is IQL (docs/CLICKHOUSE.md C2)', () => {
+  it('compiles supported queries, falls back in lint mode, refuses by name in strict mode', async () => {
+    const kind = `test.c2_iql_${run}`
+    await esClient.index({
+      index: 'ibrahim-events',
+      op_type: 'create',
+      refresh: 'wait_for',
+      document: { '@timestamp': new Date().toISOString(), workspaceId: owner.workspaceId, kind, resourceType: 'node', resourceId: 'iql' },
+    })
+    // a prefix and a contains, compiled by IQL rather than parsed by ES
+    const prefix = await post('/telemetry/events/search', { from: 'now-1h', q: `kind:test.c2_iql_${String(run).slice(0, 6)}*` })
+    expect(prefix.statusCode, prefix.body).toBe(200)
+    expect(prefix.json().total).toBeGreaterThanOrEqual(1)
+    expect(prefix.json().warnings).toBeUndefined()
+    const contains = await post('/telemetry/events/search', { from: 'now-1h', q: `resourceId:*IQ* AND kind:"${kind}"` })
+    expect(contains.json().total).toBe(1)
+    expect(contains.json().warnings).toEqual(['contains_unindexed:resourceId'])
+
+    // lint: a refused query still answers as before, and is flagged
+    const fuzzy = await post('/telemetry/logs/search', { from: 'now-1h', q: 'connection~' })
+    expect(fuzzy.statusCode, fuzzy.body).toBe(200)
+    expect(fuzzy.json().warnings).toEqual(['iql_fallback:fuzzy_unsupported'])
+
+    // a broken query is a 400 that says where, in either mode
+    const broken = await post('/telemetry/logs/search', { from: 'now-1h', q: 'severity:(((' })
+    expect(broken.statusCode).toBe(400)
+    expect(broken.json().error).toMatchObject({ code: 'invalid_query', details: { reason: 'syntax' } })
+
+    ;(config as { TELEMETRY_IQL_STRICT: boolean }).TELEMETRY_IQL_STRICT = true
+    try {
+      const strict = await post('/telemetry/logs/search', { from: 'now-1h', q: 'connection~' })
+      expect(strict.statusCode).toBe(400)
+      expect(strict.json().error).toMatchObject({ code: 'invalid_query', details: { reason: 'fuzzy_unsupported', position: 10 } })
+      const unknown = await post('/telemetry/traces/search', { from: 'now-1h', q: 'severity:error' })
+      expect(unknown.json().error.details).toMatchObject({ reason: 'unknown_field' })
+    } finally {
+      ;(config as { TELEMETRY_IQL_STRICT: boolean }).TELEMETRY_IQL_STRICT = false
+    }
   })
 })
 

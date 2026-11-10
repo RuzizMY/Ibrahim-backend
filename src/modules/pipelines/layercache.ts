@@ -3,16 +3,18 @@ import { config } from '../../config.js'
 /**
  * docs/CI_GAPS.md G2 — Docker layer cache in the app's own registry.
  *
- * `docker-build` builds with BuildKit and inline cache metadata, starting from
- * `<repository>:buildcache`; a build that is allowed to write the cache (not a
- * pull request) tags its result with that name and `docker-push` publishes it
- * after the image. No new storage, and it works across runner hosts — the cache
- * lives wherever the image does.
+ * `docker-build` pulls `<repository>:buildcache` and builds with it as
+ * `cachefrom`; a build that is allowed to write the cache (not a pull request)
+ * tags its result with that name and `docker-push` publishes it after the
+ * image. No new storage, and it works across runner hosts — the cache lives
+ * wherever the image does.
  *
- * Inline cache (`BUILDKIT_INLINE_CACHE=1`) rather than `--cache-to type=registry`:
- * the Engine API's `/build` takes `cachefrom` but has no cache export, which is a
- * buildx feature. The cost is that only the final stage of a multi-stage
- * Dockerfile is cached — builder stages rebuild unless their layers repeat.
+ * The classic builder, not BuildKit: over the Engine API, BuildKit (`version=2`)
+ * needs a client gRPC session for registry auth and base-image resolution, which
+ * dockerode does not provide — builds failed with "no active session … context
+ * deadline exceeded". The classic builder reuses a `cachefrom` image's layers
+ * once it is pulled locally; only the final stage of a multi-stage Dockerfile is
+ * cached, builder stages rebuild unless their layers repeat.
  */
 
 export const CACHE_TAG = 'buildcache'

@@ -5,6 +5,8 @@ import Fastify, { type FastifyInstance } from 'fastify'
 import { serializerCompiler, validatorCompiler } from 'fastify-type-provider-zod'
 import { bindHost, config, isTest } from './config.js'
 import { closeDb, pingDb } from './db/index.js'
+import { bootstrapTelemetryStore } from './clickhouse/bootstrap.js'
+import { closeClickHouse } from './lib/clickhouse.js'
 import { bootstrapEventStore } from './events/index.js'
 import { newId } from './lib/ids.js'
 import { logOptions, registerHttpMetrics } from './lib/observability.js'
@@ -74,6 +76,7 @@ async function main(): Promise<void> {
   const app = await buildIngestApp()
   installProcessErrorHandlers(app.log)
   await bootstrapEventStore()
+  await bootstrapTelemetryStore()
   await app.listen({ port: config.INGEST_PORT, host: bindHost })
   app.log.info(`ibrahim ingest listening on ${bindHost}:${config.INGEST_PORT}`)
 
@@ -93,6 +96,7 @@ async function main(): Promise<void> {
       closeTelemetryGuards()
       await closeFastify(app)
       await closeQueues()
+      await closeClickHouse()
       await closeDb()
     },
   })

@@ -62,6 +62,11 @@ export function s3(): S3Client {
       region: platformS3Region(),
       forcePathStyle: true, // minio
       credentials: { accessKeyId: config.S3_ACCESS_KEY!, secretAccessKey: config.S3_SECRET_KEY! },
+      // Since SDK 3.729 the default computes a flexible checksum for every request, and a
+      // PRESIGNED UploadPart/PutObject then bakes the checksum of an EMPTY body into the URL
+      // (`x-amz-checksum-crc32=AAAAAA==`). The host PUTs real bytes, and S3 answers BadDigest.
+      // MinIO ignored the parameter, which hid this; S3 and SeaweedFS enforce it.
+      requestChecksumCalculation: 'WHEN_REQUIRED',
     })
   }
   return client

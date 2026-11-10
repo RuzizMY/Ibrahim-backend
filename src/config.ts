@@ -118,6 +118,74 @@ const envSchema = z.object({
   SUPABASE_JWKS_URL: z.string().optional(),
   REDIS_URL: z.string().default('redis://localhost:6379'),
   ES_URL: z.string().default('http://localhost:9200'),
+  /**
+   * docs/CLICKHOUSE.md — the platform telemetry store. Blank = not configured: nothing is
+   * bootstrapped, /readyz reports `telemetryStore: null`, and every signal keeps reading and
+   * writing Elasticsearch. The three users are separate on purpose (§3): the admin only runs
+   * the schema bootstrap, the writer can only INSERT, the reader is readonly=2 behind a row policy.
+   */
+  CLICKHOUSE_URL: z.string().trim().default(''),
+  CLICKHOUSE_DATABASE: z
+    .string()
+    .trim()
+    .regex(/^[a-z_][a-z0-9_]*$/, 'a plain lowercase identifier')
+    .default('telemetry'),
+  CLICKHOUSE_ADMIN_USER: z.string().default('ibrahim_admin'),
+  CLICKHOUSE_ADMIN_PASSWORD: z.string().default(''),
+  CLICKHOUSE_WRITER_USER: z.string().regex(/^[a-z_][a-z0-9_]*$/).default('ibrahim_writer'),
+  CLICKHOUSE_WRITER_PASSWORD: z.string().default(''),
+  CLICKHOUSE_READER_USER: z.string().regex(/^[a-z_][a-z0-9_]*$/).default('ibrahim_reader'),
+  CLICKHOUSE_READER_PASSWORD: z.string().default(''),
+  /** client-side request timeout; the server-side cap for reads is CLICKHOUSE_READER_MAX_EXECUTION_S */
+  CLICKHOUSE_REQUEST_TIMEOUT_MS: z.coerce.number().int().min(1000).default(30_000),
+  /** the reader's settings profile (§3) — a ceiling no compiled query can raise */
+  CLICKHOUSE_READER_MAX_MEMORY_BYTES: z.coerce.number().int().min(64 * 1024 * 1024).default(2 * 1024 ** 3),
+  CLICKHOUSE_READER_MAX_EXECUTION_S: z.coerce.number().int().min(1).default(30),
+  CLICKHOUSE_READER_MAX_THREADS: z.coerce.number().int().min(1).default(4),
+  /** §8.2: parts older than this move to the S3 cold volume. Read by the C3 table migrations. */
+  CLICKHOUSE_COLD_AFTER: z.string().trim().regex(/^\d+(d|h)$/, 'a duration like 3d or 36h').default('3d'),
+  /**
+   * §2.2 — the deployment-wide telemetry store, for every signal at once:
+   *   es          Elasticsearch only (default)
+   *   dual        write both, read Elasticsearch (ES stays the source of truth)
+   *   clickhouse  ClickHouse only — the platform Elasticsearch is not touched
+   * A per-signal TELEMETRY_WRITE_<SIGNAL> / TELEMETRY_READ_<SIGNAL> that is set overrides it.
+   * Resolved in telemetry-store/modes.ts.
+   */
+  TELEMETRY_STORE: z.enum(['es', 'dual', 'clickhouse']).default('es'),
+  /**
+   * §2.2 — per-signal override of TELEMETRY_STORE: where the worker writes. Unset = follow
+   * TELEMETRY_STORE. `dual` writes Elasticsearch first (still the
+   * source of truth) and then ClickHouse, where a failure never fails the job (§6.4). Boot
+   * refuses a write mode no read mode pairs with (see TELEMETRY_READ_*).
+   */
+  TELEMETRY_WRITE_LOGS: z.enum(['es', 'dual', 'clickhouse']).optional(),
+  TELEMETRY_WRITE_TRACES: z.enum(['es', 'dual', 'clickhouse']).optional(),
+  TELEMETRY_WRITE_METRICS: z.enum(['es', 'dual', 'clickhouse']).optional(),
+  TELEMETRY_WRITE_EVENTS: z.enum(['es', 'dual', 'clickhouse']).optional(),
+  /**
+   * §2.2 / §7.2 — per-signal override of TELEMETRY_STORE: where readers read. Unset = follow
+   * TELEMETRY_STORE. `shadow` serves Elasticsearch and, on a
+   * TELEMETRY_SHADOW_SAMPLE share of calls, runs the same read on ClickHouse after the answer
+   * is sent and records how the two compare. Boot refuses a pair that would read a store
+   * nobody writes: `clickhouse`/`shadow` need WRITE `dual` (or `clickhouse` for `clickhouse`).
+   */
+  TELEMETRY_READ_LOGS: z.enum(['es', 'shadow', 'clickhouse']).optional(),
+  TELEMETRY_READ_TRACES: z.enum(['es', 'shadow', 'clickhouse']).optional(),
+  TELEMETRY_READ_METRICS: z.enum(['es', 'shadow', 'clickhouse']).optional(),
+  TELEMETRY_READ_EVENTS: z.enum(['es', 'shadow', 'clickhouse']).optional(),
+  /** §7.2 — the share of reads compared in shadow mode (0–1) */
+  TELEMETRY_SHADOW_SAMPLE: z.coerce.number().min(0).max(1).default(0.1),
+  /**
+   * §8.3 — rows one ClickHouse read may scan before it stops and answers `partial`
+   * (`read_overflow_mode = 'break'`). What bounds a contains search, which no index serves.
+   */
+  TELEMETRY_QUERY_MAX_ROWS: z.coerce.number().int().min(10_000).default(500_000_000),
+  /** §6.3 — the fire-and-forget emit buffer flushes at whichever comes first */
+  CLICKHOUSE_EMIT_FLUSH_MS: z.coerce.number().int().min(100).default(1_000),
+  CLICKHOUSE_EMIT_MAX_ROWS: z.coerce.number().int().min(1).default(1_000),
+  /** §6.4 — how often the dual-write lag DLQ is replayed into ClickHouse (0 = never, run the script) */
+  CLICKHOUSE_LAG_REPLAY_INTERVAL_MS: z.coerce.number().int().min(0).default(5 * 60_000),
   S3_ENDPOINT: z.string().optional(),
   S3_ACCESS_KEY: z.string().optional(),
   S3_SECRET_KEY: z.string().optional(),
@@ -748,6 +816,12 @@ const envSchema = z.object({
   TELEMETRY_QUERY_MAX_RANGE_EVENTS: z.string().regex(/^\d+(s|m|h|d|w)$/).default('90d'),
   TELEMETRY_QUERY_TIMEOUT_MS: z.coerce.number().int().min(1000).default(30_000),
   TELEMETRY_QUERY_CONCURRENCY: z.coerce.number().int().min(1).default(8),
+  /**
+   * docs/CLICKHOUSE.md §5.5 — off is lint mode: a query bar entry IQL refuses still runs through
+   * `query_string` and is counted (`telemetry.iql.unsupported`). On, it is a 400 `invalid_query`
+   * with a `reason`. Switch on only once `npm run iql:audit` reports nothing.
+   */
+  TELEMETRY_IQL_STRICT: envFlag(false),
   // ---- DATADOG_IMPLT_2 O3: retention + sampling -------------------------------------
   /**
    * Data stream lifecycle retention per signal (Elasticsearch ≥ 8.14). An ES duration —
@@ -996,6 +1070,26 @@ const envSchema = z.object({
   ES_ILM_SNAPSHOT_REPO: z.string().default(''),
   /** off → disable the implicit data-tier `migrate`, for clusters with no warm/cold nodes */
   ES_ILM_TIER_ALLOCATION: envFlag(true),
+  /**
+   * Snapshot repository for the platform event store, registered at boot when a bucket is
+   * set. The S3 CREDENTIALS are never here: they live in the Elasticsearch keystore
+   * (`s3.client.<client>.access_key` / `secret_key`), so they never cross the wire. Blank
+   * bucket = register nothing (an existing repository named ES_SNAPSHOT_REPO is still used).
+   */
+  ES_SNAPSHOT_REPO: z.string().default('ibrahim-s3'),
+  ES_SNAPSHOT_S3_BUCKET: z.string().default(''),
+  ES_SNAPSHOT_S3_BASE_PATH: z.string().default('ibrahim'),
+  /** the keystore client name: `s3.client.<this>.*` */
+  ES_SNAPSHOT_S3_CLIENT: z.string().default('default'),
+  /**
+   * SLM backup of every `ibrahim-*` stream into ES_SNAPSHOT_REPO. A Quartz cron
+   * (`0 30 1 * * ?` = 01:30 UTC nightly); blank = no backup policy. Works on a Basic licence.
+   */
+  ES_SLM_SCHEDULE: z.string().default(''),
+  /** how long a snapshot is kept (SLM requires one); max count still caps it */
+  ES_SLM_EXPIRE_AFTER: z.string().trim().regex(RETENTION_RE, 'an ES duration like 365d').default('365d'),
+  ES_SLM_MIN_COUNT: z.coerce.number().int().min(1).default(5),
+  ES_SLM_MAX_COUNT: z.coerce.number().int().min(1).default(400),
 })
 
 export type Config = z.infer<typeof envSchema>

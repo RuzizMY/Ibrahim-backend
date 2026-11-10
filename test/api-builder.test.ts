@@ -10,7 +10,7 @@ import { closeDb, db, sql as platformSql } from '../src/db/index.js'
 import { apiCollections, deployedEndpoints } from '../src/db/schema.js'
 import { auditLogs, workspaces } from '../src/db/schema/auth.js'
 import { egressAllowlist } from '../src/db/schema/query-proxy.js'
-import { esClient } from '../src/events/index.js'
+import { esClient } from '../src/telemetry-store/es/client.js'
 import { closeAllPools } from '../src/modules/data-sources/pools.js'
 import { closeQueues } from '../src/queue/index.js'
 

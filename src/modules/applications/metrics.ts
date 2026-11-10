@@ -8,8 +8,8 @@ import { loadTestRuns } from '../../db/schema/loadtests.js'
 import { k8sClusterHealth, k8sClusters } from '../../db/schema/k8s.js'
 import { monitoredServices } from '../../db/schema/observe.js'
 import { telemetryServices } from '../../db/schema/telemetry.js'
-import { esClient } from '../../events/index.js'
 import { vault } from '../../lib/vault.js'
+import { telemetryWriter } from '../../telemetry-store/index.js'
 import { kubeClientFor } from '../deployments/drivers.js'
 import type { DeployEnvironment, TargetSecrets } from '../deployments/schemas.js'
 import {
@@ -23,7 +23,7 @@ import {
 } from '../observe/schemas.js'
 import { defaultDashboardForScrape } from '../observe/templates.js'
 import { syncScrapeSchedule } from '../observe/scheduling.js'
-import { METRIC_INDEX, getMetricSeriesMulti, uniqueServiceSlug, type SeriesPoint } from '../observe/service.js'
+import { getMetricSeriesMulti, uniqueServiceSlug, type SeriesPoint } from '../observe/service.js'
 import { listDomains } from './domains.js'
 import {
   appIdentityForService,
@@ -197,22 +197,19 @@ export async function writeRuntimeSample(
   sample: RuntimeSample,
 ): Promise<void> {
   const ts = new Date().toISOString()
-  const operations = Object.entries(sample)
+  const docs = Object.entries(sample)
     .filter(([, v]) => typeof v === 'number' && Number.isFinite(v))
-    .flatMap(([metric, value]) => [
-      { create: {} },
-      {
-        '@timestamp': ts,
-        workspaceId: app.workspaceId,
-        // the environment IS the series: production and staging are not one number
-        serviceId: environment.id,
-        metric,
-        value,
-        labels: { kind: 'app', appId: app.id, environment: environment.slot },
-      },
-    ])
-  if (operations.length === 0) return
-  await esClient.bulk({ index: METRIC_INDEX, operations }).catch(() => undefined)
+    .map(([metric, value]) => ({
+      '@timestamp': ts,
+      workspaceId: app.workspaceId,
+      // the environment IS the series: production and staging are not one number
+      serviceId: environment.id,
+      metric,
+      value,
+      labels: { kind: 'app', appId: app.id, environment: environment.slot },
+    }))
+  if (docs.length === 0) return
+  await telemetryWriter.write('metrics', docs).catch(() => undefined)
 }
 
 /**
@@ -409,12 +406,14 @@ export async function appMetrics(
 
   const [runtime, probe, current, markers, loadTestMarkers] = await Promise.all([
     getMetricSeriesMulti(
+      app.workspaceId,
       environment.id,
       RUNTIME_KEYS.map((key) => ({ key, agg: key === 'restarts' ? ('max' as const) : ('avg' as const) })),
       range,
     ),
     monitored
       ? getMetricSeriesMulti(
+          app.workspaceId,
           monitored.id,
           [
             { key: 'requests', agg: 'sum' as const },

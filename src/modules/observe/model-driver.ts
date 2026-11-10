@@ -1,4 +1,4 @@
-import { esClient, exactFilter } from '../../events/index.js'
+import { telemetryReader, type TelemetryFilter } from '../../telemetry-store/index.js'
 import type { MetricPoint, ScrapeContext } from './drivers.js'
 import { MODEL_METRIC_FIELDS, type MetricDef, type MetricKey, type ModelMetricField } from './schemas.js'
 
@@ -26,68 +26,54 @@ export interface ModelScrapeSpec {
   windowSeconds: number
 }
 
-interface ModelAggs {
-  errors?: { doc_count?: number }
-  latency?: { values?: Record<string, number | null> }
-  latencyAvg?: { value?: number | null }
-  byKind?: { buckets?: Array<{ key: string; doc_count: number }> }
-}
-
 export async function runModelScrape(
   ctx: ScrapeContext,
   spec: ModelScrapeSpec,
   entries: Array<[MetricKey, MetricDef]>,
 ): Promise<MetricPoint[]> {
-  const res = await esClient.search({
-    index: 'ibrahim-metrics*',
-    size: 0,
-    track_total_hits: true,
-    query: {
-      bool: {
-        filter: [
-          exactFilter('workspaceId', ctx.workspaceId),
-          { range: { '@timestamp': { gte: `now-${spec.windowSeconds}s`, lte: 'now' } } },
-          {
-            bool: {
-              minimum_should_match: 1,
-              should: [
-                { bool: { filter: [exactFilter('kind', 'model.predict'), exactFilter('resourceId', spec.modelId)] } },
-                { bool: { filter: [exactFilter('kind', 'assistant.message'), exactFilter('modelId', spec.modelId)] } },
-                {
-                  bool: {
-                    filter: [exactFilter('kind', 'model.workflow_call'), exactFilter('resourceId', spec.modelId)],
-                  },
-                },
-              ],
-            },
-          },
-        ],
+  const eq = (field: string, value: string): TelemetryFilter => ({ field, op: 'eq', value })
+  const kindIs = (kind: string): TelemetryFilter[] => [eq('kind', kind)]
+  const res = await telemetryReader.aggregate(
+    {
+      signal: 'metrics',
+      workspaceId: ctx.workspaceId,
+      tolerant: true,
+      from: `now-${spec.windowSeconds}s`,
+      to: 'now',
+      anyOf: [
+        [eq('kind', 'model.predict'), eq('resourceId', spec.modelId)],
+        [eq('kind', 'assistant.message'), eq('modelId', spec.modelId)],
+        [eq('kind', 'model.workflow_call'), eq('resourceId', spec.modelId)],
+      ],
+    },
+    {
+      measures: {
+        errors: { fn: 'count', where: [{ field: 'status', op: 'gte', value: '400' }] },
+        latency: { fn: 'percentile', field: 'durationMs', p: 95 },
+        latencyAvg: { fn: 'avg', field: 'durationMs' },
+        // the scope admits exactly these three kinds, so a count per kind is the old top-5 terms split
+        predict: { fn: 'count', where: kindIs('model.predict') },
+        assistant: { fn: 'count', where: kindIs('assistant.message') },
+        workflow: { fn: 'count', where: kindIs('model.workflow_call') },
       },
     },
-    aggregations: {
-      errors: { filter: { range: { status: { gte: 400 } } } },
-      latency: { percentiles: { field: 'durationMs', percents: [95] } },
-      latencyAvg: { avg: { field: 'durationMs' } },
-      byKind: { terms: { field: 'kind', size: 5 } },
-    },
-  })
+  )
 
-  const total = typeof res.hits.total === 'number' ? res.hits.total : (res.hits.total?.value ?? 0)
-  const aggs = res.aggregations as unknown as ModelAggs | undefined
+  const row = res.rows[0]
+  const total = row?.count ?? 0
   const finite = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0)
-  const errorCount = aggs?.errors?.doc_count ?? 0
-  const kindCount = (kind: string): number =>
-    aggs?.byKind?.buckets?.find((bucket) => bucket.key === kind)?.doc_count ?? 0
+  const errorCount = finite(row?.values.errors)
+  const kindCount = (name: 'predict' | 'assistant' | 'workflow'): number => finite(row?.values[name])
 
   const values: Record<ModelMetricField, number> = {
     'model.calls': total,
     'model.errors': errorCount,
     'model.error_rate': total > 0 ? Math.round((errorCount / total) * 10_000) / 100 : 0,
-    'model.latency_ms': Math.round(finite(aggs?.latency?.values?.['95.0'])),
-    'model.latency_avg_ms': Math.round(finite(aggs?.latencyAvg?.value)),
-    'model.predict_calls': kindCount('model.predict'),
-    'model.assistant_calls': kindCount('assistant.message'),
-    'model.workflow_calls': kindCount('model.workflow_call'),
+    'model.latency_ms': Math.round(finite(row?.values.latency)),
+    'model.latency_avg_ms': Math.round(finite(row?.values.latencyAvg)),
+    'model.predict_calls': kindCount('predict'),
+    'model.assistant_calls': kindCount('assistant'),
+    'model.workflow_calls': kindCount('workflow'),
   }
 
   const points: MetricPoint[] = []

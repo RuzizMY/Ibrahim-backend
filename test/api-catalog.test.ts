@@ -7,7 +7,7 @@ import { egressAllowlist } from '../src/db/schema/query-proxy.js'
 import { closeAllPools } from '../src/modules/data-sources/pools.js'
 import { parseSpec } from '../src/modules/api-catalog/parsers/index.js'
 import { canonicalPath, pathVariants } from '../src/modules/api-catalog/metrics.js'
-import { esClient } from '../src/events/index.js'
+import { esClient } from '../src/telemetry-store/es/client.js'
 import { closeQueues } from '../src/queue/index.js'
 
 /**

@@ -1,7 +1,7 @@
 import { and, eq } from 'drizzle-orm'
 import { db } from '../../db/index.js'
 import { models } from '../../db/schema.js'
-import { esClient, exactFilter } from '../../events/index.js'
+import { telemetryReader, telemetryWriter, type Scope } from '../../telemetry-store/index.js'
 import { AppError, errors } from '../../lib/errors.js'
 import { assertModelEndpoint } from './egress.js'
 import { providerMeta, resolveBaseUrl } from './providers.js'
@@ -179,20 +179,14 @@ export function recordWorkflowModelCall(args: {
   error?: string | null
 }): void {
   const { workspaceId, modelId, ...rest } = args
-  void esClient
-    .index({
-      index: 'ibrahim-metrics',
-      op_type: 'create',
-      document: {
-        '@timestamp': new Date().toISOString(),
-        workspaceId,
-        kind: 'model.workflow_call',
-        resourceType: 'model',
-        resourceId: modelId,
-        ...rest,
-      },
-    })
-    .catch(() => {})
+  telemetryWriter.emit('metrics', {
+    '@timestamp': new Date().toISOString(),
+    workspaceId,
+    kind: 'model.workflow_call',
+    resourceType: 'model',
+    resourceId: modelId,
+    ...rest,
+  })
 }
 
 /**
@@ -210,60 +204,42 @@ export function recordWorkflowModelCall(args: {
  */
 export async function modelStats(workspaceId: string, modelId: string): Promise<ModelStats> {
   try {
-    const res = await esClient.search({
-      index: 'ibrahim-metrics*',
-      size: 0,
-      track_total_hits: true,
-      query: {
-        bool: {
-          filter: [
-            exactFilter('workspaceId', workspaceId),
-            { range: { '@timestamp': { gte: 'now-24h' } } },
-            {
-              bool: {
-                minimum_should_match: 1,
-                should: [
-                  {
-                    bool: {
-                      filter: [exactFilter('kind', 'model.predict'), exactFilter('resourceId', modelId)],
-                    },
-                  },
-                  {
-                    bool: {
-                      filter: [exactFilter('kind', 'assistant.message'), exactFilter('modelId', modelId)],
-                    },
-                  },
-                  {
-                    bool: {
-                      filter: [exactFilter('kind', 'model.workflow_call'), exactFilter('resourceId', modelId)],
-                    },
-                  },
-                ],
-              },
-            },
-          ],
+    const scope: Scope = {
+      signal: 'metrics',
+      workspaceId,
+      tolerant: true,
+      from: 'now-24h',
+      anyOf: [
+        [
+          { field: 'kind', op: 'eq', value: 'model.predict' },
+          { field: 'resourceId', op: 'eq', value: modelId },
+        ],
+        [
+          { field: 'kind', op: 'eq', value: 'assistant.message' },
+          { field: 'modelId', op: 'eq', value: modelId },
+        ],
+        [
+          { field: 'kind', op: 'eq', value: 'model.workflow_call' },
+          { field: 'resourceId', op: 'eq', value: modelId },
+        ],
+      ],
+    }
+    const [summary, byKind] = await Promise.all([
+      telemetryReader.aggregate(scope, {
+        measures: {
+          p95: { fn: 'percentile', field: 'durationMs', p: 95 },
+          errors: { fn: 'count', where: [{ field: 'status', op: 'gte', value: '400' }] },
         },
-      },
-      aggregations: {
-        p95: { percentiles: { field: 'durationMs', percents: [95] } },
-        errors: { filter: { range: { status: { gte: 400 } } } },
-        byKind: { terms: { field: 'kind', size: 5 } },
-      },
-    })
-    const total = typeof res.hits.total === 'number' ? res.hits.total : (res.hits.total?.value ?? 0)
-    const aggs = res.aggregations as
-      | {
-          p95?: { values?: Record<string, number | null> }
-          errors?: { doc_count?: number }
-          byKind?: { buckets?: Array<{ key: string; doc_count: number }> }
-        }
-      | undefined
-    const errorCount = aggs?.errors?.doc_count ?? 0
-    const kindCount = (kind: string): number =>
-      aggs?.byKind?.buckets?.find((bucket) => bucket.key === kind)?.doc_count ?? 0
+      }),
+      telemetryReader.aggregate(scope, { by: [{ kind: 'terms', field: 'kind', size: 5 }], measures: {} }),
+    ])
+    const total = summary.rows[0]?.count ?? 0
+    const p95 = summary.rows[0]?.values.p95 as number | null | undefined
+    const errorCount = (summary.rows[0]?.values.errors as number | undefined) ?? 0
+    const kindCount = (kind: string): number => byKind.rows.find((row) => row.key.kind === kind)?.count ?? 0
     return {
       predictions24h: total,
-      p95LatencyMs: Math.round(aggs?.p95?.values?.['95.0'] ?? 0),
+      p95LatencyMs: Math.round(p95 ?? 0),
       errorRate: total > 0 ? Math.round((errorCount / total) * 1000) / 1000 : 0,
       predictRequests24h: kindCount('model.predict'),
       assistantTurns24h: kindCount('assistant.message'),

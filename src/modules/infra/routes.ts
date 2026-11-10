@@ -605,7 +605,7 @@ export async function infraRoutes(app: FastifyInstance): Promise<void> {
     const { id } = req.params as { id: string }
     const query = metricsQuerySchema.parse(req.query)
     await loadNode(req.workspaceId!, id)
-    const { points, step } = await getNodeMetricSeries(id, query.metric, query.range, query.step)
+    const { points, step } = await getNodeMetricSeries(req.workspaceId!, id, query.metric, query.range, query.step)
     return { metric: query.metric, range: query.range, step, points }
   })
 

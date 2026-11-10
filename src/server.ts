@@ -6,6 +6,8 @@ import { closeDb } from './db/index.js'
 import { closeAssistantActions } from './modules/assistant/action-redis.js'
 import { closeAssistantIndexer } from './modules/assistant/indexer.js'
 import { closeAssistantToolRedis } from './modules/assistant/tools.platform.js'
+import { bootstrapTelemetryStore } from './clickhouse/bootstrap.js'
+import { closeClickHouse } from './lib/clickhouse.js'
 import { bootstrapEventStore } from './events/index.js'
 import { closeTelemetryGuards } from './modules/telemetry/guards.js'
 import { startOtlpGrpcServer, type OtlpGrpcServer } from './modules/telemetry/otlp-grpc.js'
@@ -17,6 +19,8 @@ const app = await buildApp()
 installProcessErrorHandlers(app.log)
 
 await bootstrapEventStore()
+
+await bootstrapTelemetryStore()
 
 await app.listen({ port: config.PORT, host: bindHost })
 app.log.info(`ibrahim api listening on ${bindHost}:${config.PORT}`)
@@ -54,6 +58,7 @@ installGracefulShutdown({
     closeAssistantActions()
     closeAssistantToolRedis()
     await closeQueues()
+    await closeClickHouse()
     await closeDb()
   },
 })

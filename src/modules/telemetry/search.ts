@@ -1,8 +1,4 @@
-import type { estypes } from '@elastic/elasticsearch'
-import { esClient, exactFilter } from '../../events/index.js'
-import { AppError, errors } from '../../lib/errors.js'
-import { esTimeout, esTransport } from './query-guard.js'
-import { LOG_INDEX, LOG_READ_INDEX, TRACE_INDEX } from './store.js'
+import { LOG_INDEX, TRACE_INDEX, telemetryReader, type Bucket, type Scope, type Signal } from '../../telemetry-store/index.js'
 import type { LogSearchInput, TelemetryFilter } from './schemas.js'
 
 /**
@@ -18,10 +14,13 @@ import type { LogSearchInput, TelemetryFilter } from './schemas.js'
  *      to }` is storage-agnostic on purpose (D1): a dedicated trace store could be
  *      swapped in behind these functions without the frontend noticing.
  *
- * DATADOG_IMPLT_2 O7: the search / histogram / facet runners are index-generic, so the
+ * DATADOG_IMPLT_2 O7: the search / histogram / facet runners are signal-generic, so the
  * events explorer (`events.ts`) runs through the same filter builder, sort rules and
- * bucket shape as `/logs` rather than a copy of them. Every Elasticsearch call carries
- * the query-guard timeouts, and a partial answer is reported as `timedOut`.
+ * bucket shape as `/logs` rather than a copy of them. Every call carries the query-guard
+ * timeouts, and a partial answer is reported as `timedOut`.
+ *
+ * docs/CLICKHOUSE.md C1: the queries themselves live in the telemetry store
+ * (`src/telemetry-store/`); this file says WHAT the explorers ask, not how a store answers.
  */
 
 /** The §4 fields every telemetry document carries, for the field list and the UI. */
@@ -72,238 +71,42 @@ export const FACET_FIELDS = [
 export const MAX_HITS = 500
 const MAX_HISTOGRAM_BUCKETS = 400
 
-/**
- * Turn an unparseable query bar entry into a 400 the UI can render next to the
- * input, rather than a 500, and a cluster that did not answer in time into a 504 that
- * says so. Everything else propagates — an ES outage is not a client error and must
- * not be reported as one.
- */
-const PARSE_FAILURE = /parse_exception|query_shard_exception|Failed to parse query/i
-
-interface ShardSummary {
-  failed?: number
-  failures?: Array<{ reason?: { type?: string; reason?: string } }>
-}
-
-/** Shards that could not answer, from a response ES still returned as 200. */
-export const shardFailures = (res: unknown): number => (res as { _shards?: ShardSummary })?._shards?.failed ?? 0
-
-export async function searchOrInvalidQuery<T>(op: () => Promise<T>, q?: string): Promise<T> {
-  let result: T
-  try {
-    result = await op()
-  } catch (err) {
-    const message = (err as Error).message ?? ''
-    if ((err as Error).name === 'TimeoutError') {
-      throw new AppError('query_timeout', 'Elasticsearch did not answer in time — narrow the range or the query', 504)
-    }
-    if (PARSE_FAILURE.test(message)) {
-      throw errors.badRequest('invalid_query', `Could not parse the query: ${q ?? ''}`.trim())
-    }
-    throw err
-  }
-  // O7: a time range is always present now, and a shard whose documents all fall outside it
-  // rewrites the range to match_none and "succeeds" without parsing the query bar. The shards
-  // that do run fail to parse, and ES answers 200 with those failures listed — which would
-  // render `severity:(((` as "no logs". A parse failure on ANY shard is the caller's query.
-  const failures = (result as { _shards?: ShardSummary })?._shards?.failures ?? []
-  if (failures.some((f) => PARSE_FAILURE.test(`${f.reason?.type ?? ''} ${f.reason?.reason ?? ''}`))) {
-    throw errors.badRequest('invalid_query', `Could not parse the query: ${q ?? ''}`.trim())
-  }
-  return result
-}
-
-// ---- query construction --------------------------------------------------------------
-
-/**
- * `attributes` is a `flattened` field, so its leaves are queryable by path but do
- * not appear in the mapping. Sorting on one is not: flattened subfields have no
- * doc values of their own, and a sort on one fails the shard rather than the request.
- * An event's `payload` is dynamically mapped per kind, so its type is unknowable here —
- * it is refused as a sort key for the same reason.
- */
-const isUnsortable = (field: string): boolean =>
-  field === 'attributes' || field.startsWith('attributes.') || field === 'payload' || field.startsWith('payload.')
-
-/** `body` is `match_only_text` — a `term` on it never matches, so equality means `match_phrase`. */
-const isText = (field: string): boolean => field === 'body' || field === 'statusMessage'
-
-/**
- * An exact clause over `field`. With `tolerant` it also tries `<field>.keyword` — the event
- * store may hold an index that predates its template, where identity fields were dynamically
- * mapped as `text` (see `exactFilter`); a `term` on the text half never matches.
- */
-const exact = (
-  field: string,
-  build: (f: string) => estypes.QueryDslQueryContainer,
-  tolerant: boolean,
-): estypes.QueryDslQueryContainer =>
-  tolerant ? { bool: { should: [build(field), build(`${field}.keyword`)], minimum_should_match: 1 } } : build(field)
-
-function filterClause(f: TelemetryFilter, tolerant = false): estypes.QueryDslQueryContainer | null {
-  const { field, op } = f
-  const value = f.value ?? ''
-  switch (op) {
-    case 'eq':
-      return isText(field) ? { match_phrase: { [field]: value } } : exact(field, (x) => ({ term: { [x]: value } }), tolerant)
-    case 'neq': {
-      const inner = isText(field) ? { match_phrase: { [field]: value } } : exact(field, (x) => ({ term: { [x]: value } }), tolerant)
-      return { bool: { must_not: [inner] } }
-    }
-    case 'gt':
-    case 'gte':
-    case 'lt':
-    case 'lte':
-      return { range: { [field]: { [op]: coerce(value) } } }
-    case 'in': {
-      const values = String(value)
-        .split(',')
-        .map((v) => v.trim())
-        .filter(Boolean)
-      return values.length ? exact(field, (x) => ({ terms: { [x]: values } }), tolerant) : null
-    }
-    case 'like':
-    case 'ilike':
-      // the UI's "contains". `wildcard` on a keyword, `match_phrase` on text —
-      // a wildcard against match_only_text is a shard-level error, not a miss
-      return isText(field)
-        ? { match_phrase: { [field]: value } }
-        : exact(field, (x) => ({ wildcard: { [x]: { value: `*${value}*`, case_insensitive: op === 'ilike' } } }), tolerant)
-    case 'exists':
-      return { exists: { field } }
-    case 'missing':
-      return { bool: { must_not: [{ exists: { field } }] } }
-    default:
-      return null
-  }
-}
-
-const NUMERIC = /^-?\d+(\.\d+)?$/
-const coerce = (v: string): string | number => (NUMERIC.test(v.trim()) ? Number(v) : v)
-
-export interface QueryScope {
-  workspaceId: string
-  q?: string
-  filters?: TelemetryFilter[]
-  from?: string
-  to?: string
-  /** fields the query bar searches when a term names none — `body` for logs */
-  textFields?: string[]
-  /** match identity fields as `field` OR `field.keyword` (a store with legacy dynamic mappings) */
-  tolerant?: boolean
-}
-
-/**
- * The one place a telemetry query is assembled. `workspaceId` is the first filter
- * and is never derived from anything the caller sent.
- */
-export function buildQuery(scope: QueryScope): estypes.QueryDslQueryContainer {
-  const filter: estypes.QueryDslQueryContainer[] = [
-    scope.tolerant ? exactFilter('workspaceId', scope.workspaceId) : { term: { workspaceId: scope.workspaceId } },
-  ]
-
-  if (scope.from || scope.to) {
-    filter.push({
-      range: {
-        '@timestamp': {
-          ...(scope.from ? { gte: scope.from } : {}),
-          ...(scope.to ? { lte: scope.to } : {}),
-        },
-      },
-    })
-  }
-
-  for (const f of scope.filters ?? []) {
-    const clause = filterClause(f, scope.tolerant)
-    if (clause) filter.push(clause)
-  }
-
-  const text = scope.q?.trim()
-  if (text) {
-    // `lenient` covers TYPE mismatches (searching a number field for a word). A
-    // syntax error is a different thing and is surfaced as `invalid_query` below —
-    // quietly returning zero hits for `severity:(((` would read as "no such logs".
-    filter.push({
-      query_string: {
-        query: text,
-        ...(scope.textFields ? { fields: scope.textFields } : { default_field: 'body' }),
-        lenient: true,
-      },
-    })
-  }
-
-  return { bool: { filter } }
-}
-
-function sortClause(input: LogSearchInput, alias: (field: string) => string = (f) => f): estypes.Sort {
-  const sorts = (input.sorts ?? []).filter((s) => !isUnsortable(s.field))
-  if (sorts.length === 0) return [{ '@timestamp': { order: 'desc' } }]
-  return sorts.map((s) => ({ [alias(s.field)]: { order: s.direction } }))
-}
-
-// ---- index-generic runners ----------------------------------------------------------------
+// ---- signal-generic runners --------------------------------------------------------------
 
 export interface LogHit {
   id: string
   source: Record<string, unknown>
 }
 
-export interface HistogramBucketOut {
-  key: number
-  key_as_string?: string
-  doc_count: number
-}
+export type HistogramBucketOut = Bucket
 
 export interface ReadTarget {
-  index: string
-  textFields?: string[]
-  /**
-   * For a store whose mapping is not guaranteed by our template: equality filters try both
-   * spellings, and the fields a request aggregates or sorts on are resolved to the one that
-   * has doc values (`kind` → `kind.keyword` on a dynamically mapped index).
-   */
-  tolerant?: { resolve: (fields: string[]) => Promise<(field: string) => string> }
+  signal: Signal
 }
 
-const identity = (f: string): string => f
-
-const aliasFor = async (target: ReadTarget, fields: string[]): Promise<(field: string) => string> =>
-  target.tolerant ? target.tolerant.resolve(fields) : identity
+const scopeOf = (target: ReadTarget, workspaceId: string, input: Pick<LogSearchInput, 'q' | 'filters' | 'from' | 'to'>): Scope => ({
+  signal: target.signal,
+  workspaceId,
+  q: input.q,
+  filters: input.filters,
+  from: input.from,
+  to: input.to,
+})
 
 export async function searchIndex(
   target: ReadTarget,
   workspaceId: string,
   input: LogSearchInput,
-): Promise<{ items: LogHit[]; total: number; took: number; timedOut: boolean; partial: boolean }> {
-  const alias = await aliasFor(target, (input.sorts ?? []).map((s) => s.field))
-  const res = await searchOrInvalidQuery(
-    () =>
-      esClient.search<Record<string, unknown>>(
-        {
-          index: target.index,
-          from: input.offset,
-          size: Math.min(input.limit, MAX_HITS),
-          // an exact count past 10k costs a full scan for a number nobody reads
-          // precisely; the UI shows "10,000+" from `total` clamped by ES itself
-          track_total_hits: 10_000,
-          query: buildQuery({ workspaceId, ...input, textFields: target.textFields, tolerant: !!target.tolerant }),
-          sort: sortClause(input, alias),
-          timeout: esTimeout(),
-          ignore_unavailable: true,
-        },
-        esTransport(),
-      ),
-    input.q,
-  )
-  const total = typeof res.hits.total === 'number' ? res.hits.total : (res.hits.total?.value ?? 0)
-  return {
-    items: res.hits.hits.map((h) => ({ id: h._id ?? '', source: h._source ?? {} })),
-    total,
-    took: res.took ?? 0,
-    timedOut: res.timed_out ?? false,
-    // some shards could not answer for a reason other than the query — the rest is still returned, flagged
-    partial: (res.timed_out ?? false) || shardFailures(res) > 0,
-  }
+): Promise<{ items: LogHit[]; total: number; took: number; timedOut: boolean; partial: boolean; warnings?: string[] }> {
+  return telemetryReader.search(scopeOf(target, workspaceId, input), {
+    sorts: input.sorts,
+    offset: input.offset,
+    limit: Math.min(input.limit, MAX_HITS),
+    // an exact count past 10k costs a full scan for a number nobody reads
+    // precisely; the UI shows "10,000+" from `total` clamped by the store itself
+    countLimit: 10_000,
+    guarded: true,
+  })
 }
 
 /**
@@ -315,37 +118,9 @@ export async function histogramIndex(
   target: ReadTarget,
   workspaceId: string,
   input: LogSearchInput & { interval: string },
-): Promise<{ items: HistogramBucketOut[]; timedOut: boolean; partial: boolean }> {
-  const res = await searchOrInvalidQuery(
-    () =>
-      esClient.search(
-        {
-          index: target.index,
-          size: 0,
-          query: buildQuery({ workspaceId, ...input, textFields: target.textFields, tolerant: !!target.tolerant }),
-          timeout: esTimeout(),
-          ignore_unavailable: true,
-          aggregations: {
-            series: {
-              date_histogram: {
-                field: '@timestamp',
-                fixed_interval: input.interval,
-                min_doc_count: 0,
-                ...(input.from && input.to ? { extended_bounds: { min: input.from, max: input.to } } : {}),
-              },
-            },
-          },
-        },
-        esTransport(),
-      ),
-    input.q,
-  )
-  const buckets = (res.aggregations?.series as { buckets?: HistogramBucketOut[] })?.buckets ?? []
-  return {
-    items: buckets.slice(0, MAX_HISTOGRAM_BUCKETS),
-    timedOut: res.timed_out ?? false,
-    partial: (res.timed_out ?? false) || shardFailures(res) > 0,
-  }
+): Promise<{ items: HistogramBucketOut[]; timedOut: boolean; partial: boolean; warnings?: string[] }> {
+  const res = await telemetryReader.histogram(scopeOf(target, workspaceId, input), { interval: input.interval })
+  return { ...res, items: res.items.slice(0, MAX_HISTOGRAM_BUCKETS) }
 }
 
 /** Top values per facet axis, honouring the active query. One request, one agg per axis. */
@@ -355,96 +130,35 @@ export async function facetsIndex(
   workspaceId: string,
   input: LogSearchInput,
   size = 10,
-): Promise<{ items: Record<string, Array<{ value: string; count: number }>>; timedOut: boolean; partial: boolean }> {
-  const alias = await aliasFor(target, [...facetFields])
-  // keyed by the name the caller asked for, whichever spelling actually has doc values
-  const aggregations = Object.fromEntries(
-    facetFields.map((field) => [field, { terms: { field: alias(field), size, missing: '—' } }]),
-  )
-  const res = await searchOrInvalidQuery(
-    () =>
-      esClient.search(
-        {
-          index: target.index,
-          size: 0,
-          query: buildQuery({ workspaceId, ...input, textFields: target.textFields, tolerant: !!target.tolerant }),
-          timeout: esTimeout(),
-          ignore_unavailable: true,
-          aggregations,
-        },
-        esTransport(),
-      ),
-    input.q,
-  )
-  const items: Record<string, Array<{ value: string; count: number }>> = {}
-  for (const field of facetFields) {
-    const buckets = (res.aggregations?.[field] as { buckets?: Array<{ key: string; doc_count: number }> })?.buckets ?? []
-    items[field] = buckets.map((b) => ({ value: String(b.key), count: b.doc_count }))
-  }
-  return { items, timedOut: res.timed_out ?? false, partial: (res.timed_out ?? false) || shardFailures(res) > 0 }
+): Promise<{
+  items: Record<string, Array<{ value: string; count: number }>>
+  timedOut: boolean
+  partial: boolean
+  warnings?: string[]
+}> {
+  return telemetryReader.topValues(scopeOf(target, workspaceId, input), facetFields, size, { missing: '—', guarded: true })
 }
 
 /**
  * "Has anything matching arrived since `from`?" — the onboarding question (`/logs`, the Add
- * data wizard, Direct OTLP). `terminate_after: 1` stops every shard at its first match, so
- * the cost does not grow with the window; that is why this probe may look back further than
- * a search is allowed to.
+ * data wizard, Direct OTLP). The store stops at the first match, so the cost does not grow
+ * with the window; that is why this probe may look back further than a search is allowed to.
  */
 export async function arrivalIndex(
   target: ReadTarget,
   workspaceId: string,
   input: { filters?: TelemetryFilter[]; from: string },
 ): Promise<{ received: boolean }> {
-  const res = await searchOrInvalidQuery(() =>
-    esClient.search(
-      {
-        index: target.index,
-        size: 0,
-        terminate_after: 1,
-        track_total_hits: 1,
-        query: buildQuery({ workspaceId, filters: input.filters, from: input.from }),
-        timeout: esTimeout(),
-        ignore_unavailable: true,
-      },
-      esTransport(),
-    ),
-  )
-  const total = typeof res.hits.total === 'number' ? res.hits.total : (res.hits.total?.value ?? 0)
-  return { received: total > 0 }
+  return { received: await telemetryReader.arrival({ signal: target.signal, workspaceId, filters: input.filters, from: input.from }) }
 }
 
-/** Keys seen under a flattened / dynamic object in recent documents, as `<prefix>.<key>`. */
-export async function sampledKeys(index: string, workspaceId: string, field: string, tolerant = false): Promise<string[]> {
-  const keys = new Set<string>()
-  try {
-    const res = await esClient.search<Record<string, Record<string, unknown> | undefined>>(
-      {
-        index,
-        size: 50,
-        sort: [{ '@timestamp': { order: 'desc' } }],
-        query: {
-          bool: {
-            filter: [tolerant ? exactFilter('workspaceId', workspaceId) : { term: { workspaceId } }, { exists: { field } }],
-          },
-        },
-        _source: [field],
-        timeout: esTimeout(),
-        ignore_unavailable: true,
-      },
-      esTransport(),
-    )
-    for (const hit of res.hits.hits) {
-      for (const key of Object.keys(hit._source?.[field] ?? {})) keys.add(`${field}.${key}`)
-    }
-  } catch {
-    // ES down or the datastream has no documents yet — the mapped list still stands
-  }
-  return [...keys].sort()
-}
+/** Keys seen under a map field in recent documents, as `<field>.<key>`. */
+export const sampledKeys = (target: ReadTarget, workspaceId: string, field: string): Promise<string[]> =>
+  telemetryReader.sampledKeys({ signal: target.signal, workspaceId }, field)
 
 // ---- logs ---------------------------------------------------------------------------------
 
-const LOGS: ReadTarget = { index: LOG_READ_INDEX }
+const LOGS: ReadTarget = { signal: 'logs' }
 
 export const searchLogs = (workspaceId: string, input: LogSearchInput) => searchIndex(LOGS, workspaceId, input)
 
@@ -458,12 +172,12 @@ export const logArrival = (workspaceId: string, input: { filters?: TelemetryFilt
   arrivalIndex(LOGS, workspaceId, input)
 
 /**
- * The field list, from the datastream MAPPING rather than sampled documents — a
+ * The field list, from the declared document shape rather than sampled documents — a
  * field that exists but has no recent value should still be filterable.
  *
- * `attributes` is the one exception it cannot cover: it is `flattened`, so its
- * leaves are queryable but unmapped. Those are sampled from recent documents and
- * returned alongside, flagged so the caller knows the difference.
+ * `attributes` is the one exception it cannot cover: its leaves are queryable but
+ * undeclared. Those are sampled from recent documents and returned alongside, flagged
+ * so the caller knows the difference.
  */
 export async function logFields(
   workspaceId: string,
@@ -472,14 +186,14 @@ export async function logFields(
     name,
     type: name === '@timestamp' ? 'date' : name === 'late' ? 'bool' : 'string',
   }))
-  const attributeKeys = await sampledKeys(LOG_READ_INDEX, workspaceId, 'attributes')
+  const attributeKeys = await sampledKeys(LOGS, workspaceId, 'attributes')
   return {
     items: [...mapped, ...attributeKeys.map((name) => ({ name, type: 'string', sampled: true }))],
   }
 }
 
 /**
- * One log document by its Elasticsearch id, tenant-checked.
+ * One log document by its id, tenant-checked.
  *
  * PLAN_10 Phase 6 links a case to a specific line the agent was looking at, and
  * the link has to be made against the document the *server* reads — a client is
@@ -487,21 +201,8 @@ export async function logFields(
  * unknown or belongs to another workspace: the caller cannot tell those apart,
  * which is the point.
  */
-export async function getLogById(workspaceId: string, id: string): Promise<LogHit | null> {
-  const res = await esClient.search<Record<string, unknown>>(
-    {
-      index: LOG_READ_INDEX,
-      size: 1,
-      query: { bool: { filter: [{ term: { workspaceId } }, { ids: { values: [id] } }] } },
-      timeout: esTimeout(),
-      ignore_unavailable: true,
-    },
-    esTransport(),
-  )
-  const hit = res.hits.hits[0]
-  if (!hit) return null
-  return { id: hit._id ?? id, source: hit._source ?? {} }
-}
+export const getLogById = (workspaceId: string, id: string): Promise<LogHit | null> =>
+  telemetryReader.byId('logs', workspaceId, id)
 
 /** Correlated logs for a trace (T3's reverse lookup, served from the log store). */
 export async function logsForTrace(
@@ -510,26 +211,13 @@ export async function logsForTrace(
   spanId: string | undefined,
   limit: number,
 ): Promise<{ items: LogHit[]; total: number }> {
-  const filter: estypes.QueryDslQueryContainer[] = [
-    { term: { workspaceId } },
-    { term: { trace_id: traceId } },
-  ]
-  if (spanId) filter.push({ term: { span_id: spanId } })
-  const res = await searchOrInvalidQuery(() =>
-    esClient.search<Record<string, unknown>>(
-      {
-        index: LOG_READ_INDEX,
-        size: Math.min(limit, MAX_HITS),
-        sort: [{ '@timestamp': { order: 'asc' } }],
-        query: { bool: { filter } },
-        timeout: esTimeout(),
-        ignore_unavailable: true,
-      },
-      esTransport(),
-    ),
+  const filters: TelemetryFilter[] = [{ field: 'trace_id', op: 'eq', value: traceId }]
+  if (spanId) filters.push({ field: 'span_id', op: 'eq', value: spanId })
+  const res = await telemetryReader.search(
+    { signal: 'logs', workspaceId, filters },
+    { sorts: [{ field: '@timestamp', direction: 'asc' }], limit: Math.min(limit, MAX_HITS), guarded: true },
   )
-  const total = typeof res.hits.total === 'number' ? res.hits.total : (res.hits.total?.value ?? 0)
-  return { items: res.hits.hits.map((h) => ({ id: h._id ?? '', source: h._source ?? {} })), total }
+  return { items: res.items, total: res.total }
 }
 
 export { LOG_INDEX, TRACE_INDEX }

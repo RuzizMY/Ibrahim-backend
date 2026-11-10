@@ -1,11 +1,10 @@
-import type { estypes } from '@elastic/elasticsearch'
 import { and, eq } from 'drizzle-orm'
 import { db } from '../../db/index.js'
 import { slos } from '../../db/schema/observe.js'
-import { esClient } from '../../events/index.js'
 import { errors } from '../../lib/errors.js'
 import { normalizeMapping, type ScrapeConfig } from '../observe/schemas.js'
-import { METRIC_INDEX, type MonitoredServiceRow } from '../observe/service.js'
+import type { MonitoredServiceRow } from '../observe/service.js'
+import { telemetryReader, type Measure, type MeasureValue, type Row, type Scope, type TelemetryFilter } from '../../telemetry-store/index.js'
 import { sliMetricKeys, type SliConfig } from './schemas.js'
 
 export type SloRow = typeof slos.$inferSelect
@@ -111,38 +110,38 @@ export function projectExhaustion(remainingPct: number | null, currentBurn: numb
 
 // ---- measurement (ibrahim-metrics) ----------------------------------------------------
 
-/** Sub-aggregations that turn a set of points into `bad` and `total` for this SLI. */
-function countAggs(sli: SliConfig): Record<string, estypes.AggregationsAggregationContainer> {
+/** Measures that turn a set of points into `bad` and `total` for this SLI, inside `where`. */
+function countMeasures(sli: SliConfig, prefix: string, where: TelemetryFilter[] = []): Record<string, Measure> {
   if (sli.type === 'ratio') {
     return {
-      bad: { filter: { term: { metric: sli.bad } }, aggregations: { v: { sum: { field: 'value' } } } },
-      total: { filter: { term: { metric: sli.total } }, aggregations: { v: { sum: { field: 'value' } } } },
+      [`${prefix}bad`]: { fn: 'sum', field: 'value', where: [...where, { field: 'metric', op: 'eq', value: sli.bad }] },
+      [`${prefix}total`]: { fn: 'sum', field: 'value', where: [...where, { field: 'metric', op: 'eq', value: sli.total }] },
     }
   }
   return {
-    bad: { filter: { bool: { filter: [{ term: { metric: sli.metric } }, { range: { value: { gt: sli.thresholdMs } } }] } } },
-    total: { filter: { term: { metric: sli.metric } } },
+    [`${prefix}bad`]: {
+      fn: 'count',
+      where: [...where, { field: 'metric', op: 'eq', value: sli.metric }, { field: 'value', op: 'gt', value: String(sli.thresholdMs) }],
+    },
+    [`${prefix}total`]: { fn: 'count', where: [...where, { field: 'metric', op: 'eq', value: sli.metric }] },
   }
 }
 
-interface CountBucket {
-  bad?: { doc_count?: number; v?: { value?: number | null } }
-  total?: { doc_count?: number; v?: { value?: number | null } }
+function readCounts(row: Row | undefined, prefix: string): SliCounts {
+  const num = (v: MeasureValue | undefined): number => (typeof v === 'number' ? v : 0)
+  return { bad: Math.max(0, num(row?.values[`${prefix}bad`])), total: Math.max(0, num(row?.values[`${prefix}total`])) }
 }
 
-function readCounts(sli: SliConfig, bucket: CountBucket | undefined): SliCounts {
-  if (sli.type === 'ratio') {
-    return { bad: Math.max(0, bucket?.bad?.v?.value ?? 0), total: Math.max(0, bucket?.total?.v?.value ?? 0) }
-  }
-  return { bad: bucket?.bad?.doc_count ?? 0, total: bucket?.total?.doc_count ?? 0 }
-}
-
-const baseFilter = (slo: Pick<SloRow, 'workspaceId' | 'serviceId'>, sli: SliConfig, fromMs: number, toMs: number) => [
-  { term: { workspaceId: slo.workspaceId } },
-  { term: { serviceId: slo.serviceId } },
-  { terms: { metric: sliMetricKeys(sli) } },
-  { range: { '@timestamp': { gte: new Date(fromMs).toISOString(), lte: new Date(toMs).toISOString() } } },
-]
+const baseScope = (slo: Pick<SloRow, 'workspaceId' | 'serviceId'>, sli: SliConfig, fromMs: number, toMs: number): Scope => ({
+  signal: 'metrics',
+  workspaceId: slo.workspaceId,
+  filters: [
+    { field: 'serviceId', op: 'eq', value: slo.serviceId },
+    { field: 'metric', op: 'in', value: sliMetricKeys(sli).join(',') },
+  ],
+  from: new Date(fromMs).toISOString(),
+  to: new Date(toMs).toISOString(),
+})
 
 /**
  * Bad and total events over several trailing windows, in ONE search: the widest window
@@ -156,21 +155,12 @@ export async function measureWindows(
 ): Promise<SliCounts[]> {
   const sli = slo.sli as SliConfig
   const widest = Math.max(...windowsMs)
-  const aggregations: Record<string, estypes.AggregationsAggregationContainer> = {}
+  const measures: Record<string, Measure> = {}
   windowsMs.forEach((ms, i) => {
-    aggregations[`w${i}`] = {
-      filter: { range: { '@timestamp': { gte: new Date(now - ms).toISOString() } } },
-      aggregations: countAggs(sli),
-    }
+    Object.assign(measures, countMeasures(sli, `w${i}.`, [{ field: '@timestamp', op: 'gte', value: new Date(now - ms).toISOString() }]))
   })
-  const res = await esClient.search({
-    index: METRIC_INDEX,
-    size: 0,
-    query: { bool: { filter: baseFilter(slo, sli, now - widest, now) } },
-    aggregations,
-  })
-  const aggs = (res.aggregations ?? {}) as Record<string, CountBucket>
-  return windowsMs.map((_, i) => readCounts(sli, aggs[`w${i}`]))
+  const { rows } = await telemetryReader.aggregate(baseScope(slo, sli, now - widest, now), { measures })
+  return windowsMs.map((_, i) => readCounts(rows[0], `w${i}.`))
 }
 
 export interface SloStatus {
@@ -227,37 +217,29 @@ export async function getSloHistory(slo: SloRow, buckets: number, now = Date.now
   const intervalS = Math.max(60, Math.floor(windowMs / buckets / 1000))
   const intervalMs = intervalS * 1000
   const from = now - windowMs
-  const res = await esClient.search({
-    index: METRIC_INDEX,
-    size: 0,
-    query: { bool: { filter: baseFilter(slo, sli, from, now) } },
-    aggregations: {
-      h: {
-        date_histogram: {
-          field: '@timestamp',
-          fixed_interval: `${intervalS}s`,
-          // anchored on `now`, as the service summary does, so the newest bucket ends at now
-          offset: `${now % intervalMs}ms`,
-          min_doc_count: 0,
-          extended_bounds: { min: from, max: now },
-        },
-        aggregations: countAggs(sli),
+  const { rows } = await telemetryReader.aggregate(baseScope(slo, sli, from, now), {
+    by: [
+      {
+        kind: 'time',
+        every: `${intervalS}s`,
+        // anchored on `now`, as the service summary does, so the newest bucket ends at now
+        offset: `${now % intervalMs}ms`,
+        bounds: { min: from, max: now },
       },
-    },
+    ],
+    measures: countMeasures(sli, ''),
   })
-  const raw = ((res.aggregations?.h as { buckets?: Array<CountBucket & { key?: number }> } | undefined)?.buckets ?? []).filter(
-    (b) => typeof b.key === 'number' && b.key + intervalMs > from,
-  )
+  const raw = rows.filter((b) => typeof b.bucket === 'number' && b.bucket + intervalMs > from)
   let cumBad = 0
   let cumTotal = 0
   let remaining: number | null = null
   const out = raw.map((b) => {
-    const counts = readCounts(sli, b)
+    const counts = readCounts(b, '')
     cumBad += counts.bad
     cumTotal += counts.total
     if (cumTotal > 0) remaining = summarizeBudget({ bad: cumBad, total: cumTotal }, slo.objectivePct).remainingPct
     return {
-      time: new Date(b.key!).toISOString(),
+      time: new Date(b.bucket!).toISOString(),
       bad: round(counts.bad),
       total: round(counts.total),
       sliPct: counts.total > 0 ? round((1 - Math.min(1, counts.bad / counts.total)) * 100, 4) : null,

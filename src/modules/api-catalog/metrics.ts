@@ -1,9 +1,7 @@
-import type { estypes } from '@elastic/elasticsearch'
 import { and, eq, inArray } from 'drizzle-orm'
 import { db } from '../../db/index.js'
 import { catalogEndpoints, deployedEndpoints, monitoredServices } from '../../db/schema.js'
-import { esClient } from '../../events/index.js'
-import { METRIC_INDEX } from '../observe/service.js'
+import { telemetryReader, type Scope, type TelemetryFilter } from '../../telemetry-store/index.js'
 import { RANGES, type RangeKey } from '../observe/schemas.js'
 import type { CatalogApiRow, CatalogEndpointRow } from './service.js'
 
@@ -82,20 +80,64 @@ export function pathVariants(path: string): string[] {
 
 // ---- shared query pieces ------------------------------------------------------------------
 
-/** term on both `field` and `field.keyword` — unmapped variants simply never match. */
-const exactFilter = (field: string, value: string): estypes.QueryDslQueryContainer => ({
-  bool: {
-    should: [field, `${field}.keyword`].map((f) => ({ term: { [f]: value } })),
-    minimum_should_match: 1,
-  },
+/** Self-hosted request metrics: `endpoint.request` points of the given deployed ids. */
+const deployedScope = (workspaceId: string, deployedIds: string[], from: number, to: number): Scope => ({
+  signal: 'metrics',
+  workspaceId,
+  // `field` OR `field.keyword` — unmapped variants simply never match
+  tolerant: true,
+  filters: [
+    { field: 'kind', op: 'eq', value: 'endpoint.request' },
+    deployedIds.length === 1
+      ? { field: 'resourceId', op: 'eq', value: deployedIds[0]! }
+      : { field: 'resourceId', op: 'in', value: deployedIds.join(',') },
+  ],
+  from: new Date(from).toISOString(),
+  to: new Date(to).toISOString(),
 })
 
-const anyLabelIn = (labelKeys: string[], values: string[]): estypes.QueryDslQueryContainer => ({
-  bool: {
-    should: labelKeys.map((key) => ({ terms: { [`labels.${key}`]: values } })),
-    minimum_should_match: 1,
-  },
+const labelIn = (key: string, values: string[]): TelemetryFilter => ({
+  field: `labels.${key}`,
+  op: 'in',
+  value: values.join(','),
 })
+
+/**
+ * Route-scoped slice of a monitored service's scraped metrics: any path label holds one of the
+ * documented path's variants and, with `method`, any method label holds the method — or the
+ * series carries no method label at all (they are commonly absent). Written as the product of
+ * the two OR-lists, since a scope has one `anyOf`.
+ */
+function serviceScope(
+  workspaceId: string,
+  serviceId: string,
+  binding: MetricsBinding,
+  endpoint: Pick<CatalogEndpointRow, 'method' | 'path'>,
+  from: number,
+  to: number,
+  method: boolean,
+): Scope {
+  const variants = pathVariants(endpoint.path)
+  const methods = [endpoint.method, endpoint.method.toLowerCase()]
+  const pathGroups = binding.pathLabels.map((k) => [labelIn(k, variants)])
+  const methodGroups: TelemetryFilter[][] = [
+    ...binding.methodLabels.map((k) => [labelIn(k, methods)]),
+    binding.methodLabels.map((k): TelemetryFilter => ({ field: `labels.${k}`, op: 'missing' })),
+  ]
+  return {
+    signal: 'metrics',
+    workspaceId,
+    filters: [{ field: 'serviceId', op: 'eq', value: serviceId }],
+    anyOf: method ? pathGroups.flatMap((p) => methodGroups.map((m) => [...p, ...m])) : pathGroups,
+    from: new Date(from).toISOString(),
+    to: new Date(to).toISOString(),
+  }
+}
+
+const metricIs = (metric: string): TelemetryFilter[] => [{ field: 'metric', op: 'eq', value: metric }]
+const ERRORS: TelemetryFilter[] = [{ field: 'status', op: 'gte', value: '400' }]
+
+const num = (v: unknown): number | null => (typeof v === 'number' ? v : null)
 
 const round = (n: number | null | undefined, dp = 2): number | null => {
   if (n == null || !Number.isFinite(n)) return null
@@ -171,12 +213,6 @@ export async function resolveDeployedMatches(
 
 // ---- single-endpoint metrics ------------------------------------------------------------------
 
-interface DeployedAggs {
-  latency: { values: Record<string, number | null> }
-  errors: { doc_count: number }
-  coverage: { buckets: Array<{ doc_count: number }> }
-}
-
 async function deployedEndpointMetrics(
   workspaceId: string,
   deployedId: string,
@@ -184,61 +220,43 @@ async function deployedEndpointMetrics(
 ): Promise<EndpointMetrics> {
   const { from, to } = windowFor(range)
   const interval = Math.max(1, Math.floor(RANGES[range] / UPTIME_BUCKETS / 1000))
-  const res = await esClient.search({
-    index: `${METRIC_INDEX}*`,
-    size: 0,
-    track_total_hits: true,
-    query: {
-      bool: {
-        filter: [
-          exactFilter('workspaceId', workspaceId),
-          exactFilter('resourceId', deployedId),
-          exactFilter('kind', 'endpoint.request'),
-          { range: { '@timestamp': { gte: new Date(from).toISOString(), lte: new Date(to).toISOString() } } },
-        ],
+  const scope = deployedScope(workspaceId, [deployedId], from, to)
+  const [totals, coverage] = await Promise.all([
+    telemetryReader.aggregate(scope, {
+      measures: {
+        p50: { fn: 'percentile', field: 'durationMs', p: 50 },
+        p95: { fn: 'percentile', field: 'durationMs', p: 95 },
+        p99: { fn: 'percentile', field: 'durationMs', p: 99 },
+        errors: { fn: 'count', where: ERRORS },
       },
-    },
-    aggregations: {
-      latency: { percentiles: { field: 'durationMs', percents: [50, 95, 99] } },
-      errors: { filter: { range: { status: { gte: 400 } } } },
-      coverage: {
-        date_histogram: {
-          field: '@timestamp',
-          fixed_interval: `${interval}s`,
-          min_doc_count: 0,
-          extended_bounds: { min: from, max: to },
-        },
-      },
-    },
-  })
-  const total = typeof res.hits.total === 'number' ? res.hits.total : (res.hits.total?.value ?? 0)
-  const aggs = res.aggregations as unknown as DeployedAggs | undefined
-  const buckets = aggs?.coverage.buckets ?? []
-  const seen = buckets.filter((b) => b.doc_count > 0).length
+    }),
+    telemetryReader.aggregate(scope, {
+      by: [{ kind: 'time', every: `${interval}s`, bounds: { min: from, max: to } }],
+      measures: {},
+    }),
+  ])
+  const row = totals.rows[0]
+  const total = row?.count ?? 0
+  const buckets = coverage.rows
+  const seen = buckets.filter((b) => b.count > 0).length
 
   return {
     source: 'deployed',
     requests: total,
     requestRate: round(total / (RANGES[range] / 1000), 4),
-    errorRate: total > 0 ? round(((aggs?.errors.doc_count ?? 0) / total) * 100) : 0,
+    errorRate: total > 0 ? round(((num(row?.values.errors) ?? 0) / total) * 100) : 0,
     latencyMs: {
-      p50: round(aggs?.latency.values['50.0']),
-      p95: round(aggs?.latency.values['95.0']),
-      p99: round(aggs?.latency.values['99.0']),
+      p50: round(num(row?.values.p50)),
+      p95: round(num(row?.values.p95)),
+      p99: round(num(row?.values.p99)),
     },
     availability: buckets.length > 0 ? round((seen / buckets.length) * 100) : null,
   }
 }
 
-interface ServiceAggs {
-  requests: { v: { value: number | null } }
-  errors: { v: { value: number | null } }
-  latency: { doc_count: number; p: { values: Record<string, number | null> } }
-  coverage: { buckets: Array<{ reqs: { doc_count: number } }> }
-}
-
 /** Route-scoped slice of a monitored service's scraped metrics. */
 async function serviceEndpointMetrics(
+  workspaceId: string,
   serviceId: string,
   binding: MetricsBinding,
   endpoint: Pick<CatalogEndpointRow, 'method' | 'path'>,
@@ -246,57 +264,31 @@ async function serviceEndpointMetrics(
 ): Promise<EndpointMetrics> {
   const { from, to } = windowFor(range)
   const interval = Math.max(1, Math.floor(RANGES[range] / UPTIME_BUCKETS / 1000))
-  const filters: estypes.QueryDslQueryContainer[] = [
-    { term: { serviceId } },
-    { range: { '@timestamp': { gte: new Date(from).toISOString(), lte: new Date(to).toISOString() } } },
-    anyLabelIn(binding.pathLabels, pathVariants(endpoint.path)),
-  ]
-  // method labels are commonly absent; only constrain when the series carries one
-  filters.push({
-    bool: {
-      should: [
-        anyLabelIn(binding.methodLabels, [endpoint.method, endpoint.method.toLowerCase()]),
-        {
-          bool: {
-            must_not: binding.methodLabels.map((k) => ({ exists: { field: `labels.${k}` } })),
-          },
-        },
-      ],
-      minimum_should_match: 1,
-    },
-  })
+  const scope = serviceScope(workspaceId, serviceId, binding, endpoint, from, to, true)
 
-  const res = await esClient.search({
-    index: `${METRIC_INDEX}*`,
-    size: 0,
-    track_total_hits: true,
-    query: { bool: { filter: filters } },
-    aggregations: {
-      requests: { filter: { term: { metric: 'requests' } }, aggregations: { v: { avg: { field: 'value' } } } },
-      errors: { filter: { term: { metric: 'errors' } }, aggregations: { v: { avg: { field: 'value' } } } },
-      latency: {
-        filter: { term: { metric: 'latency' } },
-        aggregations: { p: { percentiles: { field: 'value', percents: [50, 95, 99] } } },
+  const [totals, coverage] = await Promise.all([
+    telemetryReader.aggregate(scope, {
+      measures: {
+        requests: { fn: 'avg', field: 'value', where: metricIs('requests') },
+        errors: { fn: 'avg', field: 'value', where: metricIs('errors') },
+        p50: { fn: 'percentile', field: 'value', p: 50, where: metricIs('latency') },
+        p95: { fn: 'percentile', field: 'value', p: 95, where: metricIs('latency') },
+        p99: { fn: 'percentile', field: 'value', p: 99, where: metricIs('latency') },
       },
-      coverage: {
-        date_histogram: {
-          field: '@timestamp',
-          fixed_interval: `${interval}s`,
-          min_doc_count: 0,
-          extended_bounds: { min: from, max: to },
-        },
-        aggregations: { reqs: { filter: { term: { metric: 'requests' } } } },
-      },
-    },
-  })
-  const total = typeof res.hits.total === 'number' ? res.hits.total : (res.hits.total?.value ?? 0)
+    }),
+    telemetryReader.aggregate(scope, {
+      by: [{ kind: 'time', every: `${interval}s`, bounds: { min: from, max: to } }],
+      measures: { reqs: { fn: 'count', where: metricIs('requests') } },
+    }),
+  ])
+  const row = totals.rows[0]
+  const total = row?.count ?? 0
   if (total === 0) return { ...EMPTY_METRICS, source: 'service' }
 
-  const aggs = res.aggregations as unknown as ServiceAggs | undefined
-  const avgRequests = aggs?.requests.v.value ?? 0
-  const avgErrors = aggs?.errors.v.value ?? 0
-  const buckets = aggs?.coverage.buckets ?? []
-  const seen = buckets.filter((b) => b.reqs.doc_count > 0).length
+  const avgRequests = num(row?.values.requests) ?? 0
+  const avgErrors = num(row?.values.errors) ?? 0
+  const buckets = coverage.rows
+  const seen = buckets.filter((b) => (num(b.values.reqs) ?? 0) > 0).length
 
   return {
     source: 'service',
@@ -304,9 +296,9 @@ async function serviceEndpointMetrics(
     requestRate: round(avgRequests, 4),
     errorRate: avgRequests > 0 ? round(Math.min(100, (avgErrors / avgRequests) * 100)) : 0,
     latencyMs: {
-      p50: round(aggs?.latency.p.values['50.0']),
-      p95: round(aggs?.latency.p.values['95.0']),
-      p99: round(aggs?.latency.p.values['99.0']),
+      p50: round(num(row?.values.p50)),
+      p95: round(num(row?.values.p95)),
+      p99: round(num(row?.values.p99)),
     },
     availability: buckets.length > 0 ? round((seen / buckets.length) * 100) : null,
   }
@@ -322,63 +314,35 @@ export interface SeriesPoint {
   p95: number | null
 }
 
+const bucketTime = (b: { bucket?: number; bucketAsString?: string }): string =>
+  b.bucketAsString ?? new Date(b.bucket ?? 0).toISOString()
+
 async function deployedSeries(workspaceId: string, deployedId: string, range: RangeKey) {
   const { from, to } = windowFor(range)
   const interval = Math.max(1, Math.floor(RANGES[range] / SERIES_BUCKETS / 1000))
-  const res = await esClient.search({
-    index: `${METRIC_INDEX}*`,
-    size: 0,
-    query: {
-      bool: {
-        filter: [
-          exactFilter('workspaceId', workspaceId),
-          exactFilter('resourceId', deployedId),
-          exactFilter('kind', 'endpoint.request'),
-          { range: { '@timestamp': { gte: new Date(from).toISOString(), lte: new Date(to).toISOString() } } },
-        ],
+  const scope = deployedScope(workspaceId, [deployedId], from, to)
+  const [series, statuses] = await Promise.all([
+    telemetryReader.aggregate(scope, {
+      by: [{ kind: 'time', every: `${interval}s`, bounds: { min: from, max: to } }],
+      measures: {
+        errors: { fn: 'count', where: ERRORS },
+        p95: { fn: 'percentile', field: 'durationMs', p: 95 },
       },
-    },
-    aggregations: {
-      series: {
-        date_histogram: {
-          field: '@timestamp',
-          fixed_interval: `${interval}s`,
-          min_doc_count: 0,
-          extended_bounds: { min: from, max: to },
-        },
-        aggregations: {
-          errors: { filter: { range: { status: { gte: 400 } } } },
-          p: { percentiles: { field: 'durationMs', percents: [95] } },
-        },
-      },
-      statuses: { terms: { field: 'status', size: 20 } },
-    },
-  })
-  const agg = res.aggregations as unknown as
-    | {
-        series: {
-          buckets: Array<{
-            key_as_string?: string
-            key: number
-            doc_count: number
-            errors: { doc_count: number }
-            p: { values: Record<string, number | null> }
-          }>
-        }
-        statuses: { buckets: Array<{ key: number | string; doc_count: number }> }
-      }
-    | undefined
-  const points: SeriesPoint[] = (agg?.series.buckets ?? []).map((b) => ({
-    time: b.key_as_string ?? new Date(b.key).toISOString(),
-    value: b.doc_count,
-    errors: b.errors.doc_count,
-    p95: b.doc_count > 0 ? round(b.p.values['95.0']) : null,
+    }),
+    telemetryReader.aggregate(scope, { by: [{ kind: 'terms', field: 'status', size: 20 }], measures: {} }),
+  ])
+  const points: SeriesPoint[] = series.rows.map((b) => ({
+    time: bucketTime(b),
+    value: b.count,
+    errors: num(b.values.errors) ?? 0,
+    p95: b.count > 0 ? round(num(b.values.p95)) : null,
   }))
-  const statusCodes = (agg?.statuses.buckets ?? []).map((b) => ({ status: Number(b.key), count: b.doc_count }))
+  const statusCodes = statuses.rows.map((b) => ({ status: Number(b.key.status), count: b.count }))
   return { points, statusCodes, step: interval }
 }
 
 async function serviceSeries(
+  workspaceId: string,
   serviceId: string,
   binding: MetricsBinding,
   endpoint: Pick<CatalogEndpointRow, 'method' | 'path'>,
@@ -386,64 +350,33 @@ async function serviceSeries(
 ) {
   const { from, to } = windowFor(range)
   const interval = Math.max(1, Math.floor(RANGES[range] / SERIES_BUCKETS / 1000))
-  const res = await esClient.search({
-    index: `${METRIC_INDEX}*`,
-    size: 0,
-    query: {
-      bool: {
-        filter: [
-          { term: { serviceId } },
-          { range: { '@timestamp': { gte: new Date(from).toISOString(), lte: new Date(to).toISOString() } } },
-          anyLabelIn(binding.pathLabels, pathVariants(endpoint.path)),
-        ],
+  const scope = serviceScope(workspaceId, serviceId, binding, endpoint, from, to, false)
+  const statusField = `labels.${binding.statusLabels[0] ?? 'status'}`
+  const [series, statuses] = await Promise.all([
+    telemetryReader.aggregate(scope, {
+      by: [{ kind: 'time', every: `${interval}s`, bounds: { min: from, max: to } }],
+      measures: {
+        reqs: { fn: 'count', where: metricIs('requests') },
+        reqsAvg: { fn: 'avg', field: 'value', where: metricIs('requests') },
+        errsAvg: { fn: 'avg', field: 'value', where: metricIs('errors') },
+        lat: { fn: 'count', where: metricIs('latency') },
+        p95: { fn: 'percentile', field: 'value', p: 95, where: metricIs('latency') },
       },
-    },
-    aggregations: {
-      series: {
-        date_histogram: {
-          field: '@timestamp',
-          fixed_interval: `${interval}s`,
-          min_doc_count: 0,
-          extended_bounds: { min: from, max: to },
-        },
-        aggregations: {
-          reqs: { filter: { term: { metric: 'requests' } }, aggregations: { v: { avg: { field: 'value' } } } },
-          errs: { filter: { term: { metric: 'errors' } }, aggregations: { v: { avg: { field: 'value' } } } },
-          lat: {
-            filter: { term: { metric: 'latency' } },
-            aggregations: { p: { percentiles: { field: 'value', percents: [95] } } },
-          },
-        },
-      },
-      statuses: {
-        terms: { field: `labels.${binding.statusLabels[0] ?? 'status'}`, size: 20 },
-      },
-    },
+    }),
+    telemetryReader.aggregate(scope, { by: [{ kind: 'terms', field: statusField, size: 20 }], measures: {} }),
+  ])
+  const points: SeriesPoint[] = series.rows.map((b) => {
+    const reqs = num(b.values.reqs) ?? 0
+    return {
+      time: bucketTime(b),
+      // an empty bucket is a gap in scrape coverage, never a measured zero
+      value: reqs > 0 ? round(num(b.values.reqsAvg), 4) : null,
+      errors: reqs > 0 ? round(num(b.values.errsAvg), 4) : null,
+      p95: (num(b.values.lat) ?? 0) > 0 ? round(num(b.values.p95)) : null,
+    }
   })
-  const agg = res.aggregations as unknown as
-    | {
-        series: {
-          buckets: Array<{
-            key_as_string?: string
-            key: number
-            doc_count: number
-            reqs: { doc_count: number; v: { value: number | null } }
-            errs: { v: { value: number | null } }
-            lat: { doc_count: number; p: { values: Record<string, number | null> } }
-          }>
-        }
-        statuses?: { buckets: Array<{ key: number | string; doc_count: number }> }
-      }
-    | undefined
-  const points: SeriesPoint[] = (agg?.series.buckets ?? []).map((b) => ({
-    time: b.key_as_string ?? new Date(b.key).toISOString(),
-    // an empty bucket is a gap in scrape coverage, never a measured zero
-    value: b.reqs.doc_count > 0 ? round(b.reqs.v.value, 4) : null,
-    errors: b.reqs.doc_count > 0 ? round(b.errs.v.value, 4) : null,
-    p95: b.lat.doc_count > 0 ? round(b.lat.p.values['95.0']) : null,
-  }))
-  const statusCodes = (agg?.statuses?.buckets ?? [])
-    .map((b) => ({ status: Number(b.key), count: b.doc_count }))
+  const statusCodes = statuses.rows
+    .map((b) => ({ status: Number(b.key[statusField]), count: b.count }))
     .filter((s) => Number.isFinite(s.status))
   return { points, statusCodes, step: interval }
 }
@@ -492,8 +425,8 @@ export async function endpointOverlay(
     if (api.observeServiceId) {
       const binding = resolveBinding(api)
       const [metrics, series] = await Promise.all([
-        serviceEndpointMetrics(api.observeServiceId, binding, endpoint, range),
-        serviceSeries(api.observeServiceId, binding, endpoint, range),
+        serviceEndpointMetrics(api.workspaceId, api.observeServiceId, binding, endpoint, range),
+        serviceSeries(api.workspaceId, api.observeServiceId, binding, endpoint, range),
       ])
       return { ...base, metrics, step: series.step, series: series.points, statusCodes: series.statusCodes }
     }
@@ -515,18 +448,6 @@ export interface ApiOverlay {
    * governance signal PLAN_4 §19 wants: undocumented surface area.
    */
   undocumented: { path: string; samples: number }[]
-}
-
-interface RollupAggs {
-  [key: string]: {
-    buckets: Array<{
-      key: string
-      doc_count: number
-      requests: { v: { value: number | null } }
-      errors: { v: { value: number | null } }
-      latency: { doc_count: number; p: { values: Record<string, number | null> } }
-    }>
-  }
 }
 
 /**
@@ -561,53 +482,27 @@ export async function apiOverlay(
   if (deployed.size > 0) {
     try {
       const ids = [...new Set(deployed.values())]
-      const res = await esClient.search({
-        index: `${METRIC_INDEX}*`,
-        size: 0,
-        query: {
-          bool: {
-            filter: [
-              exactFilter('workspaceId', api.workspaceId),
-              exactFilter('kind', 'endpoint.request'),
-              { terms: { resourceId: ids } },
-              { range: { '@timestamp': { gte: new Date(from).toISOString(), lte: new Date(to).toISOString() } } },
-            ],
-          },
-        },
-        aggregations: {
-          byEndpoint: {
-            terms: { field: 'resourceId', size: Math.min(1_000, ids.length) },
-            aggregations: {
-              latency: { percentiles: { field: 'durationMs', percents: [50, 95, 99] } },
-              errors: { filter: { range: { status: { gte: 400 } } } },
-            },
-          },
+      const { rows } = await telemetryReader.aggregate(deployedScope(api.workspaceId, ids, from, to), {
+        by: [{ kind: 'terms', field: 'resourceId', size: Math.min(1_000, ids.length) }],
+        measures: {
+          p50: { fn: 'percentile', field: 'durationMs', p: 50 },
+          p95: { fn: 'percentile', field: 'durationMs', p: 95 },
+          p99: { fn: 'percentile', field: 'durationMs', p: 99 },
+          errors: { fn: 'count', where: ERRORS },
         },
       })
-      const agg = res.aggregations as unknown as
-        | {
-            byEndpoint: {
-              buckets: Array<{
-                key: string
-                doc_count: number
-                latency: { values: Record<string, number | null> }
-                errors: { doc_count: number }
-              }>
-            }
-          }
-        | undefined
-      const byDeployedId = new Map((agg?.byEndpoint.buckets ?? []).map((b) => [b.key, b]))
+      const byDeployedId = new Map(rows.map((b) => [b.key.resourceId, b]))
       for (const [endpointId, deployedId] of deployed) {
         const b = byDeployedId.get(deployedId)
         overlays.set(endpointId, {
           source: 'deployed',
-          requests: b?.doc_count ?? 0,
-          requestRate: round((b?.doc_count ?? 0) / (RANGES[range] / 1000), 4),
-          errorRate: b && b.doc_count > 0 ? round((b.errors.doc_count / b.doc_count) * 100) : 0,
+          requests: b?.count ?? 0,
+          requestRate: round((b?.count ?? 0) / (RANGES[range] / 1000), 4),
+          errorRate: b && b.count > 0 ? round(((num(b.values.errors) ?? 0) / b.count) * 100) : 0,
           latencyMs: {
-            p50: round(b?.latency.values['50.0']),
-            p95: round(b?.latency.values['95.0']),
-            p99: round(b?.latency.values['99.0']),
+            p50: round(num(b?.values.p50)),
+            p95: round(num(b?.values.p95)),
+            p99: round(num(b?.values.p99)),
           },
           availability: null,
         })
@@ -631,56 +526,51 @@ export async function apiOverlay(
 
     if (byCanonical.size > 0) {
       try {
-        const aggregations: Record<string, estypes.AggregationsAggregationContainer> = {}
-        for (const label of binding.pathLabels) {
-          aggregations[`by_${label}`] = {
-            terms: { field: `labels.${label}`, size: 500 },
-            aggregations: {
-              requests: { filter: { term: { metric: 'requests' } }, aggregations: { v: { avg: { field: 'value' } } } },
-              errors: { filter: { term: { metric: 'errors' } }, aggregations: { v: { avg: { field: 'value' } } } },
-              latency: {
-                filter: { term: { metric: 'latency' } },
-                aggregations: { p: { percentiles: { field: 'value', percents: [50, 95, 99] } } },
-              },
-            },
-          }
+        const scope: Scope = {
+          signal: 'metrics',
+          workspaceId: api.workspaceId,
+          filters: [{ field: 'serviceId', op: 'eq', value: api.observeServiceId }],
+          from: new Date(from).toISOString(),
+          to: new Date(to).toISOString(),
         }
-        const res = await esClient.search({
-          index: `${METRIC_INDEX}*`,
-          size: 0,
-          query: {
-            bool: {
-              filter: [
-                { term: { serviceId: api.observeServiceId } },
-                { range: { '@timestamp': { gte: new Date(from).toISOString(), lte: new Date(to).toISOString() } } },
-              ],
-            },
-          },
-          aggregations,
-        })
-        const aggs = (res.aggregations ?? {}) as unknown as RollupAggs
+        // one terms aggregation per candidate route label
+        const byLabel = await Promise.all(
+          binding.pathLabels.map((label) =>
+            telemetryReader.aggregate(scope, {
+              by: [{ kind: 'terms', field: `labels.${label}`, size: 500 }],
+              measures: {
+                requests: { fn: 'avg', field: 'value', where: metricIs('requests') },
+                errors: { fn: 'avg', field: 'value', where: metricIs('errors') },
+                p50: { fn: 'percentile', field: 'value', p: 50, where: metricIs('latency') },
+                p95: { fn: 'percentile', field: 'value', p: 95, where: metricIs('latency') },
+                p99: { fn: 'percentile', field: 'value', p: 99, where: metricIs('latency') },
+              },
+            }),
+          ),
+        )
 
         const seenLabels = new Map<string, { samples: number; raw: string }>()
-        for (const label of binding.pathLabels) {
-          for (const bucket of aggs[`by_${label}`]?.buckets ?? []) {
-            const canonical = canonicalPath(bucket.key)
+        binding.pathLabels.forEach((label, i) => {
+          for (const bucket of byLabel[i]!.rows) {
+            const key = bucket.key[`labels.${label}`] ?? ''
+            const canonical = canonicalPath(key)
             const matches = byCanonical.get(canonical)
             if (!matches) {
               const prev = seenLabels.get(canonical)
-              seenLabels.set(canonical, { samples: (prev?.samples ?? 0) + bucket.doc_count, raw: bucket.key })
+              seenLabels.set(canonical, { samples: (prev?.samples ?? 0) + bucket.count, raw: key })
               continue
             }
-            const avgRequests = bucket.requests.v.value ?? 0
-            const avgErrors = bucket.errors.v.value ?? 0
+            const avgRequests = num(bucket.values.requests) ?? 0
+            const avgErrors = num(bucket.values.errors) ?? 0
             const metrics: EndpointMetrics = {
               source: 'service',
               requests: null,
               requestRate: round(avgRequests, 4),
               errorRate: avgRequests > 0 ? round(Math.min(100, (avgErrors / avgRequests) * 100)) : 0,
               latencyMs: {
-                p50: round(bucket.latency.p.values['50.0']),
-                p95: round(bucket.latency.p.values['95.0']),
-                p99: round(bucket.latency.p.values['99.0']),
+                p50: round(num(bucket.values.p50)),
+                p95: round(num(bucket.values.p95)),
+                p99: round(num(bucket.values.p99)),
               },
               availability: null,
             }
@@ -688,7 +578,7 @@ export async function apiOverlay(
             // every documented method on it gets the same slice
             for (const e of matches) if (!overlays.has(e.id)) overlays.set(e.id, metrics)
           }
-        }
+        })
         for (const [, v] of seenLabels) undocumented.push({ path: v.raw, samples: v.samples })
         undocumented.sort((a, b) => b.samples - a.samples)
       } catch {

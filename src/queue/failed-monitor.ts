@@ -1,13 +1,12 @@
 import type { Redis } from 'ioredis'
 import type { Logger } from 'pino'
 import { config } from '../config.js'
-import { emitEvent, esClient } from '../events/index.js'
+import { emitEvent } from '../events/index.js'
+import { telemetryWriter } from '../telemetry-store/index.js'
 import { getQueue } from './index.js'
 import { acquireLock } from './lock.js'
 import { QUEUE_NAMES, type QueueName } from './types.js'
 
-/** same stream as recordIngestMetrics / the scraper (observe/service.ts METRIC_INDEX) */
-const METRIC_INDEX = 'ibrahim-metrics'
 const TICK_LOCK_KEY = 'ibrahim:queue-failed-monitor:tick'
 const LAST_COUNTS_KEY = 'ibrahim:queue-failed-monitor:last'
 
@@ -64,22 +63,19 @@ export async function runFailedSetCheck(
     .exec()
 
   const ts = new Date().toISOString()
-  void esClient
-    .bulk({
-      index: METRIC_INDEX,
-      refresh: false,
-      operations: counts.flatMap(([queue, value]) => [
-        { create: {} },
-        {
-          '@timestamp': ts,
-          workspaceId: 'system',
-          serviceId: 'ibrahim-worker',
-          metric: 'queue.failed',
-          value,
-          labels: { kind: 'queue', queue },
-        },
-      ]),
-    })
+  // same stream as recordIngestMetrics / the scraper
+  void telemetryWriter
+    .write(
+      'metrics',
+      counts.map(([queue, value]) => ({
+        '@timestamp': ts,
+        workspaceId: 'system',
+        serviceId: 'ibrahim-worker',
+        metric: 'queue.failed',
+        value,
+        labels: { kind: 'queue', queue },
+      })),
+    )
     .catch((err: Error) => log.debug({ err: err.message }, 'queue failed-count metric dropped'))
 
   const findings = evaluateFailedCounts(current, previous, threshold)

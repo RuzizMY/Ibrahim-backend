@@ -3,7 +3,32 @@ import { probeFields, readJsonPath, statusMatches } from '../src/modules/observe
 import { parseExposition, parseInstantQuery } from '../src/modules/observe/prometheus.js'
 import { defaultTelemetryMapping, scrapeSchema, toObserveEnvironment } from '../src/modules/observe/schemas.js'
 import { assertTelemetryExpr, parseTelemetryExpr } from '../src/modules/observe/telemetry-expr.js'
-import { predicateClause, readMetricAgg, sourceFilters } from '../src/modules/observe/telemetry-driver.js'
+import type { estypes } from '@elastic/elasticsearch'
+import { predicateFilters, readMetricAgg, sourceScope } from '../src/modules/observe/telemetry-driver.js'
+import type { ExprPredicate, TelemetrySource } from '../src/modules/observe/telemetry-expr.js'
+import { filterClause } from '../src/telemetry-store/es/query.js'
+
+type Clause = estypes.QueryDslQueryContainer
+const isClause = (c: Clause | null | undefined): c is Clause => !!c
+
+/** The DSL a predicate compiles to on the Elasticsearch store — what these tests pin. */
+function predicateClause(p: ExprPredicate): Clause {
+  const clauses = predicateFilters(p).map((f) => filterClause(f)).filter(isClause)
+  return clauses.length === 1 ? clauses[0]! : { bool: { filter: clauses } }
+}
+
+/** The DSL a scrape scope compiles to on the Elasticsearch store. */
+function sourceFilters(
+  source: TelemetrySource,
+  scope: { workspaceId: string; service: string; environment?: string; windowSeconds: number },
+): Clause[] {
+  const s = sourceScope(source, scope)
+  return [
+    { term: { workspaceId: s.workspaceId } },
+    ...s.filters.map((f) => filterClause(f)).filter(isClause),
+    { range: { '@timestamp': { gte: s.from, lte: s.to } } },
+  ]
+}
 
 /**
  * Observe driver parsing + scrape-config validation. Pure units — no postgres,

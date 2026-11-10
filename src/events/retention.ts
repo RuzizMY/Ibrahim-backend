@@ -211,7 +211,8 @@ export function platformIlmTiers(): IlmTiers {
   return {
     warmAfter: config.ES_ILM_WARM_AFTER || undefined,
     coldAfter: config.ES_ILM_COLD_AFTER || undefined,
-    snapshotRepo: config.ES_ILM_SNAPSHOT_REPO || undefined,
+    // a repository this deployment registers itself is the obvious place for cold data too
+    snapshotRepo: config.ES_ILM_SNAPSHOT_REPO || (config.ES_SNAPSHOT_S3_BUCKET ? config.ES_SNAPSHOT_REPO : '') || undefined,
     allocate: config.ES_ILM_TIER_ALLOCATION,
   }
 }
@@ -230,4 +231,52 @@ export function ilmDeleteAfter(policy: estypes.IlmPolicy | undefined | null): st
   const del = policy?.phases?.delete as { min_age?: unknown; actions?: Record<string, unknown> } | undefined
   if (!del || !del.actions || !('delete' in del.actions)) return null
   return del.min_age != null ? String(del.min_age) : '0ms'
+}
+
+// ---- snapshot backup (SLM) ----------------------------------------------------------------
+
+/**
+ * ILM decides how long LIVE data stays; SLM is the backup beside it — a scheduled copy of
+ * every `ibrahim-*` stream into the snapshot repository, kept past the point ILM deletes the
+ * index. Unlike the cold phase it needs no Enterprise licence, but a snapshot is not
+ * searchable until it is restored.
+ */
+export const SLM_POLICY_ID = 'ibrahim-telemetry-backup'
+
+/** The repository registration, or null when this deployment registers none. */
+export function s3RepositoryBody(): estypes.SnapshotRepository | null {
+  if (!config.ES_SNAPSHOT_S3_BUCKET) return null
+  return {
+    type: 's3',
+    settings: {
+      bucket: config.ES_SNAPSHOT_S3_BUCKET,
+      client: config.ES_SNAPSHOT_S3_CLIENT,
+      ...(config.ES_SNAPSHOT_S3_BASE_PATH ? { base_path: config.ES_SNAPSHOT_S3_BASE_PATH } : {}),
+      compress: true,
+    },
+  } as estypes.SnapshotRepository
+}
+
+/** The SLM policy body, or null when no schedule is configured. */
+export function slmPolicyBody(): estypes.SlmPutLifecycleRequest | null {
+  if (!config.ES_SLM_SCHEDULE.trim() || !config.ES_SNAPSHOT_REPO) return null
+  return {
+    policy_id: SLM_POLICY_ID,
+    schedule: config.ES_SLM_SCHEDULE.trim(),
+    // date math, so each snapshot gets a unique, sortable name
+    name: '<ibrahim-{now/d}-{now{HH.mm}}>',
+    repository: config.ES_SNAPSHOT_REPO,
+    config: {
+      // data stream names, so every backing index (and a mounted cold one) is included
+      indices: ['ibrahim-*'],
+      ignore_unavailable: true,
+      include_global_state: false,
+      metadata: { managed_by: ILM_MANAGED_BY },
+    },
+    retention: {
+      expire_after: config.ES_SLM_EXPIRE_AFTER,
+      min_count: config.ES_SLM_MIN_COUNT,
+      max_count: Math.max(config.ES_SLM_MAX_COUNT, config.ES_SLM_MIN_COUNT),
+    },
+  }
 }

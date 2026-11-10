@@ -21,6 +21,7 @@ import { enqueueAlertNotifications, enqueueWarnNotifications } from './notify.js
 import { parseDuration, type AlertChannel, type AlertCondition, type AlertEscalation, type RuleEvalState } from './schemas.js'
 import { cancelEscalation, saveRuleEvalState, scheduleEscalation } from './scheduling.js'
 import { compareValue, extractConditionValue, type AlertRow, type AlertRuleRow } from './service.js'
+import { shadowAlertState } from './store-shadow.js'
 import { recordTransitions, type EvalStatus, type TransitionInput } from './transitions.js'
 
 const log = pino({ name: 'alert-evaluator', level: config.LOG_LEVEL })
@@ -176,6 +177,8 @@ export async function evaluateAlertRule(ruleId: string): Promise<void> {
   try {
     value = await extractConditionValue(rule.workspaceId, condition)
   } catch (err) {
+    // docs/CLICKHOUSE.md C7: "nothing to compute over" is a state the shadow store must agree on
+    shadowAlertState(rule, condition, { error: err }, compareValue)
     // query failure ≠ breach (§9.3): keep state, record the error, emit event — and no
     // transition, because nothing was learned about the value
     const message = (err as Error).message
@@ -184,6 +187,9 @@ export async function evaluateAlertRule(ruleId: string): Promise<void> {
     return
   }
 
+  // docs/CLICKHOUSE.md C7: while logs/traces read `shadow`, the same rule is replayed on ClickHouse
+  // and the two STATES compared; never awaited, and never changes what this tick decides
+  shadowAlertState(rule, condition, { value }, compareValue)
   const breached = compareValue(value, condition.operator, condition.threshold)
   // the schema guarantees a warning threshold sits BEFORE the threshold, so a value past
   // the threshold is always past the warning too — "warned" means the band between them

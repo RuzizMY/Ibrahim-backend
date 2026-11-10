@@ -5,7 +5,7 @@ import { pino } from 'pino'
 import { config } from '../../config.js'
 import { db } from '../../db/index.js'
 import { workflowRuns, workflowTaskRuns } from '../../db/schema/workflows.js'
-import { esClient } from '../../events/index.js'
+import { runArchive } from '../../telemetry-store/index.js'
 import { getQueue } from '../../queue/index.js'
 import type { QueuePayloads } from '../../queue/types.js'
 import { createRedis } from '../../redis.js'
@@ -204,7 +204,7 @@ async function updateRun(runId: string, patch: Partial<typeof workflowRuns.$infe
   await db.update(workflowRuns).set(patch).where(eq(workflowRuns.id, runId))
 }
 
-/** Archive the finished run to the event store; returns the doc pointer (§8.3). */
+/** Archive the finished run to the run archive; returns the doc pointer (§8.3). */
 async function archiveRun(
   workflow: WorkflowRow,
   runId: string,
@@ -215,28 +215,23 @@ async function archiveRun(
   durationMs: number | null,
 ): Promise<string | null> {
   try {
-    const res = await esClient.index({
-      index: 'ibrahim-workflow-runs',
-      op_type: 'create',
-      document: {
-        '@timestamp': nowIso(),
-        workspaceId: workflow.workspaceId,
-        kind: 'workflow.run',
-        resourceType: 'workflow',
-        resourceId: workflow.id,
-        runId,
-        workflowName: workflow.name,
-        status,
-        durationMs,
-        steps,
-        logs,
-        // string field — a jsonb-shaped `output` would explode/conflict the ES
-        // dynamic mapping across runs (object vs scalar); the run row keeps the
-        // structured value
-        outputJson: JSON.stringify(output ?? null),
-      },
+    return await runArchive.put('workflow', {
+      '@timestamp': nowIso(),
+      workspaceId: workflow.workspaceId,
+      kind: 'workflow.run',
+      resourceType: 'workflow',
+      resourceId: workflow.id,
+      runId,
+      workflowName: workflow.name,
+      status,
+      durationMs,
+      steps,
+      logs,
+      // string field — a jsonb-shaped `output` would explode/conflict the ES
+      // dynamic mapping across runs (object vs scalar); the run row keeps the
+      // structured value
+      outputJson: JSON.stringify(output ?? null),
     })
-    return `ibrahim-workflow-runs/${res._id}`
   } catch (err) {
     log.warn({ err: (err as Error).message, runId }, 'run archive drop: es unreachable')
     return null

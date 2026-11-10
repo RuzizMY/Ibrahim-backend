@@ -1,4 +1,4 @@
-import { esClient, exactFilter } from '../../events/index.js'
+import { telemetryReader, telemetryWriter, type Scope, type TelemetryFilter } from '../../telemetry-store/index.js'
 import type { RetrievalMode } from './context.js'
 import type { ToolRunRecord } from './executor.js'
 
@@ -51,21 +51,15 @@ export interface ToolCallMetric extends BaseMetric {
 }
 
 const write = (kind: AssistantMetricKind, resourceId: string, fields: Record<string, unknown>): void => {
-  void esClient
-    .index({
-      index: 'ibrahim-metrics',
-      op_type: 'create',
-      document: {
-        '@timestamp': new Date().toISOString(),
-        kind,
-        resourceType: 'assistant_session',
-        resourceId,
-        // §15 asks for this exact identity; ES maps the nested object as `service.name`
-        service: { name: ASSISTANT_SERVICE },
-        ...fields,
-      },
-    })
-    .catch(() => {})
+  telemetryWriter.emit('metrics', {
+    '@timestamp': new Date().toISOString(),
+    kind,
+    resourceType: 'assistant_session',
+    resourceId,
+    // §15 asks for this exact identity; ES maps the nested object as `service.name`
+    service: { name: ASSISTANT_SERVICE },
+    ...fields,
+  })
 }
 
 /** One turn: what it cost, what it read, and whether it worked. */
@@ -146,10 +140,6 @@ const INTERVALS: Record<string, string> = {
 const rate = (part: number, total: number): number =>
   total > 0 ? Math.round((part / total) * 1000) / 1000 : 0
 
-interface TermsAgg<T = Record<string, unknown>> {
-  buckets?: Array<{ key: string; doc_count: number } & T>
-}
-
 /**
  * NOTE on the `.keyword` suffixes below: these assistant fields are not in the
  * `ibrahim-metrics` index template, so Elasticsearch maps them dynamically as
@@ -158,115 +148,89 @@ interface TermsAgg<T = Record<string, unknown>> {
  * break these aggregations on the *existing* backing index, which keeps its
  * mapping until a rollover. If they are ever templated, drop the suffixes here.
  *
- * One search per document kind — turns and tool calls are different documents, and
- * a single query would have to filter both apart in every sub-aggregation anyway.
+ * Turns and tool calls are read separately — they are different documents, and one read
+ * would have to filter both apart in every measure anyway.
  *
  * Never throws: an unreachable event store degrades the panel to zeros with
  * `available: false`, exactly as `modelStats` degrades (§21 / NFR 7.3).
  */
 export async function assistantStats(workspaceId: string, range = '24h'): Promise<AssistantStats> {
   const interval = INTERVALS[range] ?? '1h'
-  const scope = (kind: AssistantMetricKind): Record<string, unknown> => ({
-    bool: {
-      filter: [
-        exactFilter('workspaceId', workspaceId),
-        exactFilter('kind', kind),
-        { range: { '@timestamp': { gte: `now-${range}` } } },
-      ],
-    },
+  // exact on `field` or `field.keyword`: these documents are dynamically mapped (see above)
+  const scope = (kind: AssistantMetricKind): Scope => ({
+    signal: 'metrics',
+    workspaceId,
+    tolerant: true,
+    filters: [{ field: 'kind', op: 'eq', value: kind }],
+    from: `now-${range}`,
   })
+  const failed: TelemetryFilter[] = [{ field: 'status', op: 'gte', value: '400' }]
+  const num = (v: unknown): number => (typeof v === 'number' ? v : 0)
 
   try {
-    const [turns, tools] = await Promise.all([
-      esClient.search({
-        index: 'ibrahim-metrics*',
-        size: 0,
-        track_total_hits: true,
-        query: scope('assistant.message'),
-        aggregations: {
-          latency: { percentiles: { field: 'durationMs', percents: [50, 95] } },
-          errors: { filter: { range: { status: { gte: 400 } } } },
-          tokensIn: { sum: { field: 'tokensIn' } },
-          tokensOut: { sum: { field: 'tokensOut' } },
-          retrieval: { terms: { field: 'retrieval.keyword', size: 5 } },
-          models: {
-            terms: { field: 'modelId.keyword', size: 10 },
-            aggregations: { p95: { percentiles: { field: 'durationMs', percents: [95] } } },
-          },
-          overTime: {
-            date_histogram: { field: '@timestamp', fixed_interval: interval, min_doc_count: 0 },
-            aggregations: { errors: { filter: { range: { status: { gte: 400 } } } } },
-          },
+    const turnScope = scope('assistant.message')
+    const toolScope = scope('assistant.tool_call')
+    const [turns, retrieval, models, overTime, tools, byTool] = await Promise.all([
+      telemetryReader.aggregate(turnScope, {
+        measures: {
+          p50: { fn: 'percentile', field: 'durationMs', p: 50 },
+          p95: { fn: 'percentile', field: 'durationMs', p: 95 },
+          errors: { fn: 'count', where: failed },
+          tokensIn: { fn: 'sum', field: 'tokensIn' },
+          tokensOut: { fn: 'sum', field: 'tokensOut' },
         },
       }),
-      esClient.search({
-        index: 'ibrahim-metrics*',
-        size: 0,
-        track_total_hits: true,
-        query: scope('assistant.tool_call'),
-        aggregations: {
-          failures: { filter: { range: { status: { gte: 400 } } } },
-          byTool: {
-            terms: { field: 'toolName.keyword', size: 20 },
-            aggregations: {
-              failures: { filter: { range: { status: { gte: 400 } } } },
-              p95: { percentiles: { field: 'durationMs', percents: [95] } },
-            },
-          },
+      telemetryReader.aggregate(turnScope, { by: [{ kind: 'terms', field: 'retrieval.keyword', size: 5 }], measures: {} }),
+      telemetryReader.aggregate(turnScope, {
+        by: [{ kind: 'terms', field: 'modelId.keyword', size: 10 }],
+        measures: { p95: { fn: 'percentile', field: 'durationMs', p: 95 } },
+      }),
+      telemetryReader.aggregate(turnScope, {
+        by: [{ kind: 'time', every: interval, minCount: 0 }],
+        measures: { errors: { fn: 'count', where: failed } },
+      }),
+      telemetryReader.aggregate(toolScope, { measures: { failures: { fn: 'count', where: failed } } }),
+      telemetryReader.aggregate(toolScope, {
+        by: [{ kind: 'terms', field: 'toolName.keyword', size: 20 }],
+        measures: {
+          failures: { fn: 'count', where: failed },
+          p95: { fn: 'percentile', field: 'durationMs', p: 95 },
         },
       }),
     ])
 
-    const totalOf = (res: { hits: { total?: number | { value?: number } } }): number =>
-      typeof res.hits.total === 'number' ? res.hits.total : (res.hits.total?.value ?? 0)
-
-    const turnTotal = totalOf(turns)
-    const toolTotal = totalOf(tools)
-    const t = turns.aggregations as
-      | {
-          latency?: { values?: Record<string, number | null> }
-          errors?: { doc_count?: number }
-          tokensIn?: { value?: number }
-          tokensOut?: { value?: number }
-          retrieval?: TermsAgg
-          models?: TermsAgg<{ p95?: { values?: Record<string, number | null> } }>
-          overTime?: { buckets?: Array<{ key_as_string?: string; doc_count: number; errors?: { doc_count?: number } }> }
-        }
-      | undefined
-    const c = tools.aggregations as
-      | {
-          failures?: { doc_count?: number }
-          byTool?: TermsAgg<{ failures?: { doc_count?: number }; p95?: { values?: Record<string, number | null> } }>
-        }
-      | undefined
+    const t = turns.rows[0]
+    const c = tools.rows[0]
+    const turnTotal = t?.count ?? 0
+    const toolTotal = c?.count ?? 0
 
     return {
       range,
       interval,
       turns: turnTotal,
-      errorRate: rate(t?.errors?.doc_count ?? 0, turnTotal),
-      p50LatencyMs: Math.round(t?.latency?.values?.['50.0'] ?? 0),
-      p95LatencyMs: Math.round(t?.latency?.values?.['95.0'] ?? 0),
-      tokensIn: Math.round(t?.tokensIn?.value ?? 0),
-      tokensOut: Math.round(t?.tokensOut?.value ?? 0),
+      errorRate: rate(num(t?.values.errors), turnTotal),
+      p50LatencyMs: Math.round(num(t?.values.p50)),
+      p95LatencyMs: Math.round(num(t?.values.p95)),
+      tokensIn: Math.round(num(t?.values.tokensIn)),
+      tokensOut: Math.round(num(t?.values.tokensOut)),
       toolCalls: toolTotal,
-      toolFailureRate: rate(c?.failures?.doc_count ?? 0, toolTotal),
-      series: (t?.overTime?.buckets ?? []).map((bucket) => ({
-        ts: bucket.key_as_string ?? '',
-        turns: bucket.doc_count,
-        errors: bucket.errors?.doc_count ?? 0,
+      toolFailureRate: rate(num(c?.values.failures), toolTotal),
+      series: overTime.rows.map((row) => ({
+        ts: row.bucketAsString ?? '',
+        turns: row.count,
+        errors: num(row.values.errors),
       })),
-      topTools: (c?.byTool?.buckets ?? []).map((bucket) => ({
-        name: bucket.key,
-        calls: bucket.doc_count,
-        failures: bucket.failures?.doc_count ?? 0,
-        p95Ms: Math.round(bucket.p95?.values?.['95.0'] ?? 0),
+      topTools: byTool.rows.map((row) => ({
+        name: row.key['toolName.keyword'] ?? '',
+        calls: row.count,
+        failures: num(row.values.failures),
+        p95Ms: Math.round(num(row.values.p95)),
       })),
-      retrieval: (t?.retrieval?.buckets ?? []).map((bucket) => ({ mode: bucket.key, turns: bucket.doc_count })),
-      models: (t?.models?.buckets ?? []).map((bucket) => ({
-        modelId: bucket.key,
-        turns: bucket.doc_count,
-        p95Ms: Math.round(bucket.p95?.values?.['95.0'] ?? 0),
+      retrieval: retrieval.rows.map((row) => ({ mode: row.key['retrieval.keyword'] ?? '', turns: row.count })),
+      models: models.rows.map((row) => ({
+        modelId: row.key['modelId.keyword'] ?? '',
+        turns: row.count,
+        p95Ms: Math.round(num(row.values.p95)),
       })),
       available: true,
     }

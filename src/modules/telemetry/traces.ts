@@ -1,10 +1,7 @@
-import type { estypes } from '@elastic/elasticsearch'
 import { pino } from 'pino'
 import { config } from '../../config.js'
-import { esClient } from '../../events/index.js'
-import { arrivalIndex, buildQuery, searchOrInvalidQuery, shardFailures } from './search.js'
-import { esTimeout, esTransport } from './query-guard.js'
-import { TRACE_READ_INDEX } from './store.js'
+import { telemetryReader } from '../../telemetry-store/index.js'
+import { arrivalIndex } from './search.js'
 import type { ServiceEdgeInput, TelemetryFilter, TraceSearchInput } from './schemas.js'
 
 /**
@@ -72,86 +69,45 @@ export interface TraceSummary {
 export async function searchTraces(
   workspaceId: string,
   input: TraceSearchInput,
-): Promise<{ items: TraceSummary[]; total: number; timedOut: boolean; partial: boolean }> {
+): Promise<{ items: TraceSummary[]; total: number; timedOut: boolean; partial: boolean; warnings?: string[] }> {
   const filters = [...(input.filters ?? [])]
   if (input.service) filters.push({ field: 'service.name', op: 'eq', value: input.service })
   if (input.operation) filters.push({ field: 'name', op: 'eq', value: input.operation })
 
-  const query = buildQuery({ workspaceId, q: input.q, filters, from: input.from, to: input.to })
-
-  const res = await searchOrInvalidQuery(() => esClient.search({
-    index: TRACE_READ_INDEX,
-    size: 0,
-    query,
-    timeout: esTimeout(),
-    ignore_unavailable: true,
-    aggregations: {
-      traces: {
-        terms: {
-          field: 'trace_id',
-          size: Math.min(input.limit + input.offset, MAX_TRACES),
-          order: { start: 'desc' },
-        },
-        aggregations: {
-          start: { min: { field: 'startTime' } },
-          end: { max: { field: 'endTime' } },
-          errors: { filter: { term: { status: 'error' } } },
-          services: { terms: { field: 'service.name', size: 10 } },
-          // the root is the span with no parent; falling back to the earliest span
-          // keeps a trace whose root has not landed yet from rendering blank
-          root: {
-            top_hits: {
-              size: 1,
-              sort: [{ parent_span_id: { order: 'asc', missing: '_first' } }, { startTime: { order: 'asc' } }],
-              _source: ['service.name', 'name', 'startTime'],
-            },
-          },
-        },
-      },
-      distinct: { cardinality: { field: 'trace_id' } },
-    },
-  }, esTransport()), input.q)
-
-  const buckets =
-    (
-      res.aggregations?.traces as {
-        buckets?: Array<Record<string, unknown> & { key: string; doc_count: number }>
-      }
-    )?.buckets ?? []
+  const res = await telemetryReader.traceGroups(
+    { signal: 'traces', workspaceId, q: input.q, filters, from: input.from, to: input.to },
+    Math.min(input.limit + input.offset, MAX_TRACES),
+  )
 
   const items: TraceSummary[] = []
-  for (const bucket of buckets) {
-    const start = (bucket.start as { value_as_string?: string; value?: number })?.value_as_string
-    const end = (bucket.end as { value_as_string?: string; value?: number })?.value_as_string
+  for (const group of res.items) {
+    const start = group.start
+    const end = group.end
     const durationMs = start && end ? Math.max(0, Date.parse(end) - Date.parse(start)) : 0
-    const errorCount = (bucket.errors as { doc_count?: number })?.doc_count ?? 0
-    const rootHit = (
-      bucket.root as { hits?: { hits?: Array<{ _source?: Record<string, unknown> }> } }
-    )?.hits?.hits?.[0]?._source
+    const errorCount = group.errorCount
+    const rootHit = group.root
 
     if (input.minDurationMs && durationMs < input.minDurationMs) continue
     if (input.errorsOnly && errorCount === 0) continue
 
     items.push({
-      traceId: bucket.key,
+      traceId: group.traceId,
       rootService: (rootHit?.['service.name'] as string) ?? null,
       rootOperation: (rootHit?.name as string) ?? null,
       startTime: start ?? new Date(0).toISOString(),
       durationMs,
-      spanCount: bucket.doc_count,
+      spanCount: group.spanCount,
       errorCount,
-      services: (
-        (bucket.services as { buckets?: Array<{ key: string }> })?.buckets ?? []
-      ).map((b) => b.key),
+      services: group.services,
     })
   }
 
-  const total = (res.aggregations?.distinct as { value?: number })?.value ?? items.length
   return {
     items: items.slice(input.offset, input.offset + input.limit),
-    total,
-    timedOut: res.timed_out ?? false,
-    partial: (res.timed_out ?? false) || shardFailures(res) > 0,
+    total: res.distinct,
+    timedOut: res.timedOut,
+    partial: res.partial,
+    ...(res.warnings ? { warnings: res.warnings } : {}),
   }
 }
 
@@ -180,18 +136,9 @@ export interface AssembledTrace {
 }
 
 export async function getTrace(workspaceId: string, traceId: string): Promise<AssembledTrace | null> {
-  const res = await searchOrInvalidQuery(() => esClient.search<SpanDoc>({
-    index: TRACE_READ_INDEX,
-    size: MAX_SPANS,
-    sort: [{ startTime: { order: 'asc' } }],
-    query: { bool: { filter: [{ term: { workspaceId } }, { term: { trace_id: traceId } }] } },
-    timeout: esTimeout(),
-    ignore_unavailable: true,
-  }, esTransport()))
-  const spans = res.hits.hits.map((h) => h._source!).filter(Boolean)
+  const { spans: raw, total } = await telemetryReader.trace(workspaceId, traceId, MAX_SPANS)
+  const spans = raw as unknown as SpanDoc[]
   if (spans.length === 0) return null
-
-  const total = typeof res.hits.total === 'number' ? res.hits.total : (res.hits.total?.value ?? spans.length)
   return assembleTrace(traceId, spans, total > spans.length)
 }
 
@@ -277,7 +224,7 @@ export interface ServiceEdgeGraph {
 /**
  * `parent.service.name → child.service.name` counts with error rate and p95.
  *
- * Elasticsearch cannot join a span to its parent, so this reads a bounded window of
+ * The store cannot join a span to its parent, so this reads a bounded window of
  * recent spans and does the join in memory. That cap is the honest trade: a service
  * map over "everything ever" would need either a parent-service field stamped at
  * ingest (a schema change T3 does not need) or a second pass per span. The sample
@@ -288,27 +235,20 @@ export async function serviceEdges(
   workspaceId: string,
   input: ServiceEdgeInput,
 ): Promise<ServiceEdgeGraph> {
-  const filter: estypes.QueryDslQueryContainer[] = [{ term: { workspaceId } }]
-  if (input.from || input.to) {
-    filter.push({
-      range: { '@timestamp': { ...(input.from ? { gte: input.from } : {}), ...(input.to ? { lte: input.to } : {}) } },
-    })
-  }
+  const res = await telemetryReader.search(
+    { signal: 'traces', workspaceId, from: input.from, to: input.to },
+    {
+      sorts: [{ field: '@timestamp', direction: 'desc' }],
+      limit: input.sampleSize,
+      fields: ['span_id', 'parent_span_id', 'service.name', 'durationMs', 'status'],
+      guarded: true,
+    },
+  )
 
-  const res = await esClient.search<
-    Pick<SpanDoc, 'span_id' | 'parent_span_id' | 'durationMs' | 'status'> & { 'service.name'?: string }
-  >({
-    index: TRACE_READ_INDEX,
-    size: input.sampleSize,
-    sort: [{ '@timestamp': { order: 'desc' } }],
-    query: { bool: { filter } },
-    _source: ['span_id', 'parent_span_id', 'service.name', 'durationMs', 'status'],
-    timeout: esTimeout(),
-    ignore_unavailable: true,
-  }, esTransport())
-
-  const spans = res.hits.hits.map((h) => h._source!).filter(Boolean)
-  const total = typeof res.hits.total === 'number' ? res.hits.total : (res.hits.total?.value ?? spans.length)
+  const spans = res.items.map((h) => h.source as Pick<SpanDoc, 'span_id' | 'parent_span_id' | 'durationMs' | 'status'> & {
+    'service.name'?: string
+  })
+  const total = res.total
   if (total > spans.length) {
     log.debug({ workspaceId, sampled: spans.length, total }, 'service map sampled a window, not the full range')
   }
@@ -377,30 +317,21 @@ export async function traceOperations(
   workspaceId: string,
   service: string | undefined,
 ): Promise<{ services: string[]; operations: string[] }> {
-  const filter: estypes.QueryDslQueryContainer[] = [{ term: { workspaceId } }]
-  if (service) filter.push({ term: { 'service.name': service } })
-  const res = await esClient.search({
-    index: TRACE_READ_INDEX,
-    size: 0,
-    query: { bool: { filter } },
-    timeout: esTimeout(),
-    ignore_unavailable: true,
-    aggregations: {
-      services: { terms: { field: 'service.name', size: 100 } },
-      operations: { terms: { field: 'name', size: 200 } },
-    },
-  }, esTransport())
-  const keys = (agg: unknown): string[] =>
-    ((agg as { buckets?: Array<{ key: string }> })?.buckets ?? []).map((b) => String(b.key))
+  const res = await telemetryReader.topValues(
+    { signal: 'traces', workspaceId, filters: service ? [{ field: 'service.name', op: 'eq', value: service }] : [] },
+    ['service.name', 'name'],
+    { 'service.name': 100, name: 200 },
+    { guarded: true },
+  )
   return {
-    services: keys(res.aggregations?.services),
-    operations: keys(res.aggregations?.operations),
+    services: res.items['service.name']!.map((v) => v.value),
+    operations: res.items.name!.map((v) => v.value),
   }
 }
 
 /** O7 — the onboarding probe for a signal with no nodeId (see `arrivalIndex`). */
 export const traceArrival = (workspaceId: string, input: { filters?: TelemetryFilter[]; from: string }) =>
-  arrivalIndex({ index: TRACE_READ_INDEX }, workspaceId, input)
+  arrivalIndex({ signal: 'traces' }, workspaceId, input)
 
 // ---- helpers ---------------------------------------------------------------------------------
 

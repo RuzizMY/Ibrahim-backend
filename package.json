@@ -8,8 +8,8 @@
     "dev:all": "concurrently -k -n api,worker -c cyan,magenta \"npm:dev\" \"npm:worker:watch\"",
     "dev:split": "INGEST_INLINE=0 concurrently -k -n api,ingest,worker -c cyan,yellow,magenta \"npm:dev\" \"npm:ingest\" \"npm:worker:watch\"",
     "start": "npm run dev:all",
-    "build": "tsc && node -e \"require('node:fs').cpSync('src/modules/telemetry/proto','dist/modules/telemetry/proto',{recursive:true})\"",
-    "build:fast": "esbuild \"src/**/*.ts\" --outdir=dist --outbase=src --format=esm --platform=node --target=es2022 --sourcemap --log-level=warning && node -e \"require('node:fs').cpSync('src/modules/telemetry/proto','dist/modules/telemetry/proto',{recursive:true})\"",
+    "build": "tsc && node -e \"require('node:fs').cpSync('src/modules/telemetry/proto','dist/modules/telemetry/proto',{recursive:true});require('node:fs').cpSync('src/clickhouse/migrations','dist/clickhouse/migrations',{recursive:true})\"",
+    "build:fast": "esbuild \"src/**/*.ts\" --outdir=dist --outbase=src --format=esm --platform=node --target=es2022 --sourcemap --log-level=warning && node -e \"require('node:fs').cpSync('src/modules/telemetry/proto','dist/modules/telemetry/proto',{recursive:true});require('node:fs').cpSync('src/clickhouse/migrations','dist/clickhouse/migrations',{recursive:true})\"",
     "start:prod": "concurrently -k -n api,worker -c cyan,magenta \"node dist/server.js\" \"node dist/worker.js\"",
     "ingest": "tsx --tsconfig tsconfig.runtime.json src/ingest.ts",
     "runtime": "tsx --tsconfig tsconfig.runtime.json src/runtime.ts",
@@ -29,7 +29,12 @@
     "agent:release": "tsx --tsconfig tsconfig.runtime.json scripts/agent-release.ts",
     "vault:rotate": "tsx --tsconfig tsconfig.runtime.json scripts/vault-rotate.ts",
     "queue:clean": "tsx --tsconfig tsconfig.runtime.json scripts/queue-clean.ts",
-    "telemetry:dlq-replay": "tsx --tsconfig tsconfig.runtime.json scripts/telemetry-dlq-replay.ts"
+    "telemetry:dlq-replay": "tsx --tsconfig tsconfig.runtime.json scripts/telemetry-dlq-replay.ts",
+    "telemetry:peak-ingest": "tsx --tsconfig tsconfig.runtime.json scripts/telemetry-peak-ingest.ts",
+    "telemetry:backfill-metrics": "tsx --tsconfig tsconfig.runtime.json scripts/telemetry-backfill-metrics.ts",
+    "telemetry:cutover": "tsx --tsconfig tsconfig.runtime.json scripts/telemetry-cutover.ts",
+    "telemetry:archive-runs-to-s3": "tsx --tsconfig tsconfig.runtime.json scripts/telemetry-archive-runs-to-s3.ts",
+    "iql:audit": "tsx --tsconfig tsconfig.runtime.json scripts/iql-audit.ts"
   },
   "dependencies": {
     "@aws-sdk/client-auto-scaling": "^3.1080.0",
@@ -44,6 +49,7 @@
     "@aws-sdk/client-s3": "^3.1079.0",
     "@aws-sdk/credential-providers": "^3.1080.0",
     "@aws-sdk/s3-request-presigner": "^3.1079.0",
+    "@clickhouse/client": "^1.25.0",
     "@duckdb/node-api": "^1.4.5-r.1",
     "@elastic/elasticsearch": "^8.15.0",
     "@fastify/cookie": "^11.0.2",

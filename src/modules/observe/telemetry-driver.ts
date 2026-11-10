@@ -1,8 +1,5 @@
-import type { estypes } from '@elastic/elasticsearch'
-import { esClient } from '../../events/index.js'
+import { telemetryReader, type Measure, type MeasureValue, type TelemetryFilter } from '../../telemetry-store/index.js'
 import { SEVERITIES } from '../telemetry/schemas.js'
-import { LOG_READ_INDEX, TRACE_READ_INDEX } from '../telemetry/store.js'
-import { METRIC_INDEX } from './service.js'
 import type { MetricPoint, ScrapeContext } from './drivers.js'
 import type { MetricKey, TelemetryMetricDef } from './schemas.js'
 import { parseTelemetryExpr, type ExprFunction, type ExprPredicate, type ParsedExpr, type PredicateOp, type TelemetrySource } from './telemetry-expr.js'
@@ -25,21 +22,15 @@ import { parseTelemetryExpr, type ExprFunction, type ExprPredicate, type ParsedE
 const SEVERITY_ORDER = new Map<string, number>(SEVERITIES.map((s, i) => [s, i]))
 const NUMERIC = /^-?\d+(\.\d+)?$/
 
-const INDEX_FOR_SOURCE: Record<TelemetrySource, string> = {
-  logs: LOG_READ_INDEX,
-  traces: TRACE_READ_INDEX,
-  metrics: METRIC_INDEX,
-}
-
 /**
  * `severity` is a keyword, so an ordered comparison has to become the set of levels
  * that satisfy it. `severity>=ERROR` meaning "ERROR or FATAL" is the single most
  * common thing anyone asks a log store, and a lexical range on a keyword would
  * quietly answer a different question.
  */
-function severityClause(op: PredicateOp, value: string): estypes.QueryDslQueryContainer {
+function severityFilters(op: PredicateOp, value: string): TelemetryFilter[] {
   const level = SEVERITY_ORDER.get(value.toUpperCase())
-  if (level === undefined) return { term: { severity: value } }
+  if (level === undefined) return [{ field: 'severity', op: 'eq', value }]
   const keep = SEVERITIES.filter((s, i) => {
     switch (op) {
       case '>=': return i >= level
@@ -50,19 +41,20 @@ function severityClause(op: PredicateOp, value: string): estypes.QueryDslQueryCo
       default: return i === level
     }
   })
-  return { terms: { severity: [...keep] } }
+  // no level satisfies it (`<TRACE`): match nothing — every document has a timestamp
+  if (keep.length === 0) return [{ field: '@timestamp', op: 'missing' }]
+  return [{ field: 'severity', op: 'in', value: keep.join(',') }]
 }
 
-export function predicateClause(p: ExprPredicate): estypes.QueryDslQueryContainer {
-  if (p.field === 'severity') return severityClause(p.op, p.value)
-  const value: string | number = NUMERIC.test(p.value) ? Number(p.value) : p.value
+export function predicateFilters(p: ExprPredicate): TelemetryFilter[] {
+  if (p.field === 'severity') return severityFilters(p.op, p.value)
   switch (p.op) {
-    case '>=': return { range: { [p.field]: { gte: value } } }
-    case '>': return { range: { [p.field]: { gt: value } } }
-    case '<=': return { range: { [p.field]: { lte: value } } }
-    case '<': return { range: { [p.field]: { lt: value } } }
-    case '!=': return { bool: { must_not: [{ term: { [p.field]: value } }] } }
-    default: return { term: { [p.field]: value } }
+    case '>=': return [{ field: p.field, op: 'gte', value: p.value }]
+    case '>': return [{ field: p.field, op: 'gt', value: p.value }]
+    case '<=': return [{ field: p.field, op: 'lte', value: p.value }]
+    case '<': return [{ field: p.field, op: 'lt', value: p.value }]
+    case '!=': return [{ field: p.field, op: 'neq', value: p.value }]
+    default: return [{ field: p.field, op: 'eq', value: p.value }]
   }
 }
 
@@ -72,49 +64,64 @@ export function predicateClause(p: ExprPredicate): estypes.QueryDslQueryContaine
  * `labels.*` because they keep the SHIPPED metric shape (D2) rather than the §4
  * identity block — same question, different field name.
  */
-export function sourceFilters(
+export function sourceScope(
   source: TelemetrySource,
   scope: { workspaceId: string; service: string; environment?: string; windowSeconds: number },
-): estypes.QueryDslQueryContainer[] {
+): { signal: TelemetrySource; workspaceId: string; filters: TelemetryFilter[]; from: string; to: string } {
   const serviceField = source === 'metrics' ? 'labels.service' : 'service.name'
   const envField = source === 'metrics' ? 'labels.environment' : 'environment'
-  return [
-    { term: { workspaceId: scope.workspaceId } },
-    { term: { [serviceField]: scope.service } },
-    ...(scope.environment ? [{ term: { [envField]: scope.environment } } as estypes.QueryDslQueryContainer] : []),
-    { range: { '@timestamp': { gte: `now-${scope.windowSeconds}s`, lte: 'now' } } },
-  ]
+  return {
+    signal: source,
+    workspaceId: scope.workspaceId,
+    filters: [
+      { field: serviceField, op: 'eq', value: scope.service },
+      ...(scope.environment ? [{ field: envField, op: 'eq' as const, value: scope.environment }] : []),
+    ],
+    from: `now-${scope.windowSeconds}s`,
+    to: 'now',
+  }
 }
 
-/** The value aggregation for a statistical function over `field`. */
-function valueAgg(fn: ExprFunction, field: string): estypes.AggregationsAggregationContainer {
+/** The measure for a statistical function over `field`. */
+function valueMeasure(fn: ExprFunction, field: string, where: TelemetryFilter[] | undefined): Measure {
+  const w = where?.length ? { where } : {}
   switch (fn) {
-    case 'sum': return { sum: { field } }
-    case 'min': return { min: { field } }
-    case 'max': return { max: { field } }
-    case 'last': return { top_hits: { size: 1, sort: [{ '@timestamp': { order: 'desc' } }], _source: [field] } }
-    case 'p50': return { percentiles: { field, percents: [50] } }
-    case 'p95': return { percentiles: { field, percents: [95] } }
-    case 'p99': return { percentiles: { field, percents: [99] } }
-    default: return { avg: { field } }
+    case 'sum':
+    case 'min':
+    case 'max':
+      return { fn, field, ...w }
+    case 'last': return { fn: 'docs', fields: [field], size: 1, ...w }
+    case 'p50': return { fn: 'percentile', field, p: 50, ...w }
+    case 'p95': return { fn: 'percentile', field, p: 95, ...w }
+    case 'p99': return { fn: 'percentile', field, p: 99, ...w }
+    default: return { fn: 'avg', field, ...w }
   }
 }
 
 const PERCENT_OF: Partial<Record<ExprFunction, string>> = { p50: '50.0', p95: '95.0', p99: '99.0' }
 
 /**
- * One sub-aggregation per mapped metric, all under a single search per source. Every
- * metric is wrapped in a `filter` agg so `count()`, `rate(...)` and `avg(field)` can
- * share one round trip without their conditions leaking into each other.
+ * One measure per mapped metric, all in a single read per source. Every measure
+ * carries its own condition so `count()`, `rate(...)` and `avg(field)` can share
+ * one round trip without their conditions leaking into each other.
  */
-export function metricAggregation(source: TelemetrySource, parsed: ParsedExpr): estypes.AggregationsAggregationContainer {
-  const inner = parsed.predicate ? predicateClause(parsed.predicate) : { match_all: {} }
-  if (parsed.fn === 'count' || parsed.fn === 'rate') return { filter: inner }
+export function metricMeasure(source: TelemetrySource, parsed: ParsedExpr): Measure {
+  const inner = parsed.predicate ? predicateFilters(parsed.predicate) : undefined
+  if (parsed.fn === 'count' || parsed.fn === 'rate') return inner ? { fn: 'count', where: inner } : { fn: 'count' }
   // on `metrics` the argument names a metric; on logs/traces it is a numeric field
   const field = source === 'metrics' ? 'value' : parsed.field!
-  const scope: estypes.QueryDslQueryContainer =
-    source === 'metrics' ? { term: { metric: parsed.field! } } : inner
-  return { filter: scope, aggregations: { v: valueAgg(parsed.fn, field) } }
+  const where: TelemetryFilter[] | undefined =
+    source === 'metrics' ? [{ field: 'metric', op: 'eq', value: parsed.field! }] : inner
+  return valueMeasure(parsed.fn, field, where)
+}
+
+/** A measure's answer in the bucket shape `readMetricAgg` reads. */
+function asBucket(parsed: ParsedExpr, value: MeasureValue | undefined): Record<string, unknown> {
+  if (parsed.fn === 'count' || parsed.fn === 'rate') return { doc_count: typeof value === 'number' ? value : 0 }
+  const percent = PERCENT_OF[parsed.fn]
+  if (percent) return { v: { values: { [percent]: value } } }
+  if (parsed.fn === 'last') return { v: { hits: { hits: (Array.isArray(value) ? value : []).map((doc) => ({ _source: doc })) } } }
+  return { v: { value } }
 }
 
 /** Read the number back out of whichever agg shape `metricAggregation` produced. */
@@ -184,17 +191,13 @@ export async function runTelemetryScrape(
 
   const points: MetricPoint[] = []
   for (const [source, metrics] of bySource) {
-    const res = await esClient.search({
-      index: INDEX_FOR_SOURCE[source],
-      size: 0,
-      track_total_hits: true,
-      ignore_unavailable: true,
-      query: { bool: { filter: sourceFilters(source, { workspaceId: ctx.workspaceId, ...scope }) } },
-      aggregations: Object.fromEntries(metrics.map(([key, parsed]) => [key, metricAggregation(source, parsed)])),
+    const res = await telemetryReader.aggregate(sourceScope(source, { workspaceId: ctx.workspaceId, ...scope }), {
+      measures: Object.fromEntries(metrics.map(([key, parsed]) => [key, metricMeasure(source, parsed)])),
     })
-    const total = typeof res.hits.total === 'number' ? res.hits.total : (res.hits.total?.value ?? 0)
+    const row = res.rows[0]
+    const total = row?.count ?? 0
     for (const [key, parsed] of metrics) {
-      const value = readMetricAgg(parsed, res.aggregations?.[key], total)
+      const value = readMetricAgg(parsed, asBucket(parsed, row?.values[key]), total)
       if (value == null) continue
       points.push({ metric: key, value, labels: { service: scope.service, signal: source } })
     }

@@ -4,7 +4,7 @@ import { and, eq } from 'drizzle-orm'
 import { config } from '../../config.js'
 import { db } from '../../db/index.js'
 import { dashboards } from '../../db/schema/dashboards.js'
-import { esClient } from '../../events/index.js'
+import { telemetryReader } from '../../telemetry-store/index.js'
 import { AppError, errors } from '../../lib/errors.js'
 import { registerDependentCheck } from '../data-sources/dependents.js'
 import { canonicalName, normalizeVariables, type Variables } from '../datasets/interpolate.js'
@@ -418,16 +418,6 @@ export async function filterOptions(
 /** Enough for a picker; past this a search control is the honest answer, not a longer list. */
 const FILTER_OPTION_LIMIT = 500
 
-/** term/terms on both `field` and `field.keyword` — unmapped variants simply never match. */
-const exactFilter = (field: string, value: string | string[]): Record<string, unknown> => ({
-  bool: {
-    should: [field, `${field}.keyword`].map((f) =>
-      Array.isArray(value) ? { terms: { [f]: value } } : { term: { [f]: value } },
-    ),
-    minimum_should_match: 1,
-  },
-})
-
 export interface Annotation {
   time: string
   kind: string
@@ -443,31 +433,27 @@ export interface Annotation {
  */
 export async function listAnnotations(workspaceId: string, from: string, to: string): Promise<Annotation[]> {
   try {
-    const res = await esClient.search<{
-      '@timestamp': string
-      kind: string
-      resourceType: string
-      resourceId: string
-      payload?: Record<string, unknown>
-    }>({
-      index: 'ibrahim-events',
-      size: 1000,
-      sort: [{ '@timestamp': 'asc' }],
-      query: {
-        bool: {
-          filter: [
-            // exact match whether the field is keyword (data-stream template)
-            // or dynamic text + .keyword (index auto-created before bootstrap)
-            exactFilter('workspaceId', workspaceId),
-            exactFilter('resourceType', ['alert', 'deployment']),
-            { range: { '@timestamp': { gte: from, lte: to } } },
-          ],
-        },
+    const res = await telemetryReader.search(
+      {
+        signal: 'events',
+        workspaceId,
+        // exact match whether the field is keyword (data-stream template)
+        // or dynamic text + .keyword (index auto-created before bootstrap)
+        tolerant: true,
+        filters: [{ field: 'resourceType', op: 'in', value: 'alert,deployment' }],
+        from,
+        to,
       },
-    })
-    return res.hits.hits.flatMap((hit) => {
-      const doc = hit._source
-      if (!doc) return []
+      { limit: 1000, sorts: [{ field: '@timestamp', direction: 'asc' }] },
+    )
+    return res.items.flatMap((hit) => {
+      const doc = hit.source as {
+        '@timestamp': string
+        kind: string
+        resourceType: string
+        resourceId: string
+        payload?: Record<string, unknown>
+      }
       return [
         {
           time: doc['@timestamp'],

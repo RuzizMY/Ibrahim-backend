@@ -209,8 +209,8 @@ const getNodeMetrics: AssistantTool<z.infer<typeof getNodeMetricsInput>> = {
     const metrics = await Promise.all(
       wanted.map(async (metric) => {
         const [series, latest] = await Promise.all([
-          getNodeMetricSeries(row.id, metric, range).catch(() => ({ points: [], step: 0 })),
-          latestNodeMetric(row.id, metric).catch(() => null),
+          getNodeMetricSeries(ctx.workspaceId, row.id, metric, range).catch(() => ({ points: [], step: 0 })),
+          latestNodeMetric(ctx.workspaceId, row.id, metric).catch(() => null),
         ])
         // The histogram fills gaps with 0 (`min_doc_count: 0`), so a bucket the
         // agent never reported into is indistinguishable from a bucket at zero.

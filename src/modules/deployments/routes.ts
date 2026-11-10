@@ -5,12 +5,12 @@ import { db } from '../../db/index.js'
 import { appEnvironments, applications } from '../../db/schema/applications.js'
 import { deployments, deployTargets, envVars, secretGroups, servicesDeploy } from '../../db/schema/deployments.js'
 import { k8sClusters } from '../../db/schema/k8s.js'
-import { esClient } from '../../events/index.js'
 import { writeAudit } from '../../lib/audit.js'
 import { errors } from '../../lib/errors.js'
 import { DEFAULT_LIMIT, MAX_LIMIT, decodeCursor, toPage } from '../../lib/pagination.js'
 import { vault } from '../../lib/vault.js'
 import { getMemberRole } from '../../plugins/auth.js'
+import { telemetryReader } from '../../telemetry-store/index.js'
 import { openStream } from '../realtime/routes.js'
 import { loadRelease } from '../pipelines/releases.js'
 import { hashScript } from './agent.js'
@@ -140,16 +140,6 @@ const serializeGroup = (row: SecretGroupRow, keys: Array<{ id: string; key: stri
   keys: keys.map((k) => ({ key: k.key, set: true })),
   createdAt: row.createdAt,
   updatedAt: row.updatedAt,
-})
-
-/** term/terms on both `field` and `field.keyword` — unmapped variants simply never match. */
-const exactFilter = (field: string, value: string | string[]): Record<string, unknown> => ({
-  bool: {
-    should: [field, `${field}.keyword`].map((f) =>
-      Array.isArray(value) ? { terms: { [f]: value } } : { term: { [f]: value } },
-    ),
-    minimum_should_match: 1,
-  },
 })
 
 export async function deploymentRoutes(app: FastifyInstance): Promise<void> {
@@ -788,39 +778,26 @@ export async function deploymentRoutes(app: FastifyInstance): Promise<void> {
     const to = query.to ?? new Date().toISOString()
     const from = query.from ?? new Date(Date.parse(to) - 7 * 24 * 3600_000).toISOString()
     try {
-      const res = await esClient.search<{
-        '@timestamp': string
-        kind: string
-        resourceId: string
-        payload?: Record<string, unknown>
-      }>({
-        index: 'ibrahim-events',
-        size: 1000,
-        sort: [{ '@timestamp': 'asc' }],
-        query: {
-          bool: {
-            filter: [
-              exactFilter('workspaceId', req.workspaceId!),
-              exactFilter('resourceType', 'deployment'),
-              ...(query.serviceId ? [exactFilter('payload.serviceId', query.serviceId)] : []),
-              { range: { '@timestamp': { gte: from, lte: to } } },
-            ],
-          },
+      const res = await telemetryReader.search(
+        {
+          signal: 'events',
+          workspaceId: req.workspaceId!,
+          tolerant: true,
+          filters: [
+            { field: 'resourceType', op: 'eq', value: 'deployment' },
+            ...(query.serviceId ? [{ field: 'payload.serviceId', op: 'eq' as const, value: query.serviceId }] : []),
+          ],
+          from,
+          to,
         },
-      })
+        { limit: 1000, sorts: [{ field: '@timestamp', direction: 'asc' }] },
+      )
+      type EventDoc = { '@timestamp': string; kind: string; resourceId: string; payload?: Record<string, unknown> }
       return {
-        items: res.hits.hits.flatMap((hit) =>
-          hit._source
-            ? [
-                {
-                  time: hit._source['@timestamp'],
-                  kind: hit._source.kind,
-                  deploymentId: hit._source.resourceId,
-                  payload: hit._source.payload ?? null,
-                },
-              ]
-            : [],
-        ),
+        items: res.items.map(({ source }) => {
+          const doc = source as EventDoc
+          return { time: doc['@timestamp'], kind: doc.kind, deploymentId: doc.resourceId, payload: doc.payload ?? null }
+        }),
         from,
         to,
       }

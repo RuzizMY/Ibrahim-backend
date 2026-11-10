@@ -3,7 +3,7 @@ import type { Redis } from 'ioredis'
 import { db } from '../../db/index.js'
 import { deployments } from '../../db/schema/deployments.js'
 import { pipelineRuns } from '../../db/schema/pipelines.js'
-import { esClient } from '../../events/index.js'
+import { runArchive } from '../../telemetry-store/index.js'
 import { createRedis } from '../../redis.js'
 import { BUILTIN_FAILURE_RULES, fillCopy, type FailureSource } from './explain.rules.js'
 
@@ -50,16 +50,12 @@ export const logChannel = (origin: LogOrigin, id: string): string =>
 
 // ---- sources ------------------------------------------------------------------------------
 
-/** Archived log out of the event store. `logRef` is `<index>/<docId>`. */
+/** Archived log out of the run archive. `logRef` is what `runArchive.put` returned. */
 async function fromEventStore(logRef: string | null): Promise<LogLine[]> {
   if (!logRef) return []
-  const slash = logRef.indexOf('/')
-  if (slash <= 0) return []
-  const index = logRef.slice(0, slash)
-  const id = logRef.slice(slash + 1)
   try {
-    const res = await esClient.get<{ logs?: LogLine[] }>({ index, id })
-    return res._source?.logs ?? []
+    const doc = await runArchive.get(logRef)
+    return (doc?.logs as LogLine[] | undefined) ?? []
   } catch {
     return []
   }

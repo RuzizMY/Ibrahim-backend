@@ -1,10 +1,8 @@
 import { and, desc, eq, inArray, lt, ne, sql } from 'drizzle-orm'
-import type { estypes } from '@elastic/elasticsearch'
 import { db } from '../../db/index.js'
 import { applications } from '../../db/schema/applications.js'
 import { pipelineRuns, testRuns } from '../../db/schema/pipelines.js'
-import { esClient } from '../../events/index.js'
-import { TRACE_READ_INDEX } from '../telemetry/store.js'
+import { telemetryReader } from '../../telemetry-store/index.js'
 
 /**
  * docs/CI_GAPS.md B1 — run the tests the change touches FIRST.
@@ -244,26 +242,25 @@ export async function productionFiles(workspaceId: string, projectId: string): P
   if (!app) return null
   const from = new Date(Date.now() - TRACE_WINDOW_DAYS * 86_400_000).toISOString()
   try {
-    const res = await esClient.search(
-      {
-        index: TRACE_READ_INDEX,
-        size: 0,
-        timeout: '3s',
-        query: { bool: { filter: [{ term: { workspaceId } }, { term: { appId: app.id } }, { range: { '@timestamp': { gte: from } } }] } },
-        aggregations: {
-          legacy: { terms: { field: 'attributes.code.filepath', size: 500 } },
-          current: { terms: { field: 'attributes.code.file.path', size: 500 } },
-        },
-      },
-      { requestTimeout: TRACE_TIMEOUT_MS },
-    )
+    const fields = ['attributes.code.filepath', 'attributes.code.file.path'] as const
+    let timer: NodeJS.Timeout | undefined
+    const res = await Promise.race([
+      telemetryReader.topValues(
+        { signal: 'traces', workspaceId, filters: [{ field: 'appId', op: 'eq', value: app.id }], from },
+        fields,
+        500,
+        { guarded: true },
+      ),
+      // the store's guard is the explorers' 30s; this tie-break waits no longer than it ever did
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('trace store did not answer in time')), TRACE_TIMEOUT_MS)
+      }),
+    ]).finally(() => clearTimeout(timer))
     const out = new Map<string, number>()
-    const aggs = res.aggregations as Record<string, estypes.AggregationsStringTermsAggregate> | undefined
-    for (const agg of [aggs?.legacy, aggs?.current]) {
-      const buckets = Array.isArray(agg?.buckets) ? agg.buckets : []
-      for (const b of buckets) {
-        const key = String(b.key).replace(/\\/g, '/')
-        out.set(key, (out.get(key) ?? 0) + b.doc_count)
+    for (const field of fields) {
+      for (const b of res.items[field] ?? []) {
+        const key = b.value.replace(/\\/g, '/')
+        out.set(key, (out.get(key) ?? 0) + b.count)
       }
     }
     return out
