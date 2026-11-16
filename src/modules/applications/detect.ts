@@ -1,3 +1,4 @@
+import { ENV_EXAMPLE_FILES, readEnvExample, type EnvExample } from './env-example.js'
 import type { GitProviderDriver } from '../pipelines/providers.js'
 import {
   CORE_PROBE_FILES,
@@ -85,6 +86,11 @@ export interface Detection {
   pythonVersion: string | null
   /** a health endpoint the manifest proves the application serves, else null */
   healthPath: string | null
+  /**
+   * The variable names the repository's example file (`.env.example` …) lists,
+   * read from the application's root directory. Names only — see env-example.ts.
+   */
+  envExample: EnvExample | null
   monorepo: boolean
   /** workspace globs as written in the repo — not expanded, see `monorepoNote` */
   monorepoPackages: string[]
@@ -737,6 +743,11 @@ export async function detectRepo(
 
   // a rule that stands for several frameworks (express, fastify, koa) names the
   // one this repository actually depends on
+  // names the app expects, so the wizard can ask for them before the first deploy
+  await fetchAll(driver, repo, ref, rootDir, ENV_EXAMPLE_FILES, files)
+  const envExample = readEnvExample(files)
+  if (envExample) evidence.push(envExample.file)
+
   const matchedDep = (primary?.rule.deps?.length ?? 0) > 1 ? primary!.rule.deps!.find((d) => deps.has(d)) : undefined
   const scriptsUsed = Object.fromEntries(
     (['build', 'start', 'serve', 'test'] as const).filter((s) => scripts[s]).map((s) => [s, scripts[s]!]),
@@ -766,6 +777,7 @@ export async function detectRepo(
     javaBuildOptions,
     pythonVersion,
     healthPath,
+    envExample,
     monorepo: manyApps,
     monorepoPackages: globs,
     monorepoNote: manyApps

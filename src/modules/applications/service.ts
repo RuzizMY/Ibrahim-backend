@@ -126,6 +126,20 @@ export interface AppRollup {
   version: string | null
   commitSha: string | null
   environment: string | null
+  /**
+   * What each environment is SERVING: its newest healthy deployment. The newest
+   * attempt (`environment` above) is not the answer — a staging deploy does not
+   * stop production running, and a failed one leaves the previous version live.
+   */
+  live: LiveEnvironment[]
+}
+
+export interface LiveEnvironment {
+  environment: string
+  deploymentId: string
+  version: string
+  commitSha: string
+  deployedAt: string
 }
 
 interface LatestDeploymentRow {
@@ -151,6 +165,7 @@ const EMPTY_ROLLUP: AppRollup = {
   version: null,
   commitSha: null,
   environment: null,
+  live: [],
 }
 
 const statusFromDeployment = (status: string): AppStatus => {
@@ -193,6 +208,37 @@ export async function rollupApplications(
     for (const row of rows) latestDeploys.set(row.service_id, row)
   }
 
+  // one healthy row per (service, environment) — what each environment serves now
+  const liveByService = new Map<string, LiveEnvironment[]>()
+  if (serviceIds.length > 0) {
+    const rows = rowsOf<LatestDeploymentRow>(
+      await db.execute(sql`
+        SELECT DISTINCT ON (d.service_id, d.environment)
+          d.service_id, d.id, d.status::text AS status, d.version, d.commit_sha,
+          d.environment::text AS environment, d.created_at, d.finished_at
+        FROM ibrahim.deployments d
+        WHERE d.workspace_id = ${workspaceId}
+          AND d.status = 'healthy'
+          AND d.service_id IN (${sql.join(
+            serviceIds.map((v) => sql`${v}::uuid`),
+            sql`, `,
+          )})
+        ORDER BY d.service_id, d.environment, d.created_at DESC
+      `),
+    )
+    for (const row of rows) {
+      const list = liveByService.get(row.service_id) ?? []
+      list.push({
+        environment: row.environment,
+        deploymentId: row.id,
+        version: row.version,
+        commitSha: row.commit_sha,
+        deployedAt: new Date(row.finished_at ?? row.created_at).toISOString(),
+      })
+      liveByService.set(row.service_id, list)
+    }
+  }
+
   const latestRuns = new Map<string, LatestRunRow>()
   if (projectIds.length > 0) {
     const rows = rowsOf<LatestRunRow>(
@@ -213,6 +259,7 @@ export async function rollupApplications(
   for (const app of apps) {
     const deployment = app.serviceId ? latestDeploys.get(app.serviceId) : undefined
     const run = app.projectId ? latestRuns.get(app.projectId) : undefined
+    const live = (app.serviceId ? liveByService.get(app.serviceId) : undefined) ?? []
 
     if (deployment) {
       const status = statusFromDeployment(deployment.status)
@@ -225,6 +272,7 @@ export async function rollupApplications(
         version: deployment.version,
         commitSha: deployment.commit_sha,
         environment: deployment.environment,
+        live,
       })
       continue
     }
@@ -556,6 +604,7 @@ export const serializeApplication = (row: ApplicationRow, extras: SerializeAppEx
     version: rollup?.version ?? null,
     commitSha: rollup?.commitSha ?? null,
     lastEnvironment: rollup?.environment ?? null,
+    liveEnvironments: rollup?.live ?? [],
     labels: row.labels,
     archivedAt: row.archivedAt,
     createdBy: row.createdBy,
