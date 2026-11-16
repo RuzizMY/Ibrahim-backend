@@ -8,7 +8,8 @@
  * value read here would travel into the browser and from there into the vault
  * as if somebody had chosen it. `.env` itself is never read for the same reason:
  * it is where real secrets live.
- */
+// asdsa 
+*/
 
 /** In the order a repository is most likely to use; the first one present wins. */
 export const ENV_EXAMPLE_FILES = ['.env.example', '.env.sample', '.env.template', '.env.dist'] as const
