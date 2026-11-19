@@ -234,6 +234,30 @@ export const BUILTIN_FAILURE_RULES: FailureRuleDef[] = [
     },
   },
 
+  {
+    // The classic builder on the containerd image store, restoring a `cachefrom`
+    // layer: a `moby-dangling@sha256:…` record exists but names content that is
+    // gone or half written. Same base image → same record → every build fails at
+    // the same step, whatever the commit. docker-build already rebuilds once
+    // without cache when it sees this, so reaching here means the host needs hands.
+    cause: 'docker_layer_cache_corrupt',
+    priority: 88,
+    confidence: 90,
+    matcher: {
+      pattern: String.raw`failed to restore cached image|failed to create(?:d)? cache(?:d)? image|already exists, but failed to resolve`,
+      flags: 'i',
+      phases: ['building'],
+    },
+    copy: {
+      what: 'The build server’s Docker image cache is corrupted.',
+      why: 'Docker on the build host holds a cached image record whose data is missing, so every build that reaches that layer fails the same way — the code is not the cause, and retrying will not help.',
+      fixText:
+        'On the Docker build host run `docker image prune -f` and `docker builder prune -f` (restart the Docker daemon if it persists), then run the build again.',
+      simple: 'The build server’s image cache is broken — it needs cleaning on the host.',
+    },
+    autofix: null,
+  },
+
   // ---- build ------------------------------------------------------------------------
   {
     cause: 'build_script_missing',

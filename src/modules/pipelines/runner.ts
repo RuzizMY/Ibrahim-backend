@@ -80,6 +80,7 @@ import {
 } from './schemas.js'
 import { conditionHasStatus, conditionHolds, type ConditionContext } from './conditions.js'
 import { expandJobs, groupEnv, type JobGroup, type RunDef, type RunJob } from './fanout.js'
+import { acquireBuildSlot, isCorruptLayerCacheError } from './buildlock.js'
 import { cacheRefFor, layerCacheEnabled, splitRef } from './layercache.js'
 import {
   describeMs,
@@ -1823,110 +1824,173 @@ async function runStep(
           logger.write(jobDef.id, stepId, 'system', `layer cache: ${cacheRef} not available yet (${(err as Error).message.split('\n')[0]}) — building without it`)
         }
       }
-      const workspace = (await container.getArchive({
-        path: ['/workspace', ...sub].join('/'),
-      })) as unknown as Readable
-      // getArchive roots entries at the folder's own name ("workspace/", "backend/")
-      const context = stripTarPrefix(workspace)
-      // The daemon says nothing until it holds the WHOLE context, and the context
-      // is the checkout as the build left it (node_modules included) crossing the
-      // link to the Docker host. Unmetered, a slow transfer and a dead one are the
-      // same silent log line — and since this step runs on the host, killing the
-      // job container (what cancel and the job timeout do) never ended it.
-      let sentBytes = 0
-      let lastByteAt = Date.now()
-      let contextSent = false
-      let daemonAnswered = false
-      const sentMb = () => `${(sentBytes / 1_048_576).toFixed(1)} MB`
-      const meter = new Transform({
-        transform(chunk: Buffer, _encoding, done) {
-          sentBytes += chunk.length
-          lastByteAt = Date.now()
-          done(null, chunk)
-        },
-        flush(done) {
-          contextSent = true
-          logger.write(jobDef.id, stepId, 'system', `build context sent (${sentMb()}) — waiting for the Docker host`)
-          done()
-        },
-      })
-      workspace.on('error', (err) => meter.destroy(err))
-      context.on('error', (err) => meter.destroy(err))
-      context.pipe(meter)
-
-      const abort = new AbortController()
-      const buildStartedAt = Date.now()
-      let stopReason: string | null = null
-      let rejectStopped: (err: Error) => void = () => {}
-      const stopped = new Promise<never>((_, reject) => {
-        rejectStopped = reject
-      })
-      stopped.catch(() => {})
-      const stop = (reason: string) => {
-        if (stopReason) return
-        stopReason = reason
-        abort.abort()
-        meter.destroy()
-        rejectStopped(new Error(reason))
-      }
-      const watch = setInterval(() => {
-        if (!daemonAnswered) {
-          if (!contextSent) logger.write(jobDef.id, stepId, 'system', `sending build context… ${sentMb()}`)
-          const quietMs = Date.now() - lastByteAt
-          if (quietMs > BUILD_CONTEXT_STALL_MS) {
-            return stop(
-              contextSent
-                ? `the Docker host accepted the build context (${sentMb()}) and then said nothing for ${Math.round(quietMs / 1000)}s`
-                : `build context stalled at ${sentMb()} — no data reached the Docker host for ${Math.round(quietMs / 1000)}s`,
-            )
-          }
-        }
-        if (Date.now() - buildStartedAt > config.PIPELINE_JOB_TIMEOUT_MS) {
-          return stop(`docker build stopped — past the job timeout (${config.PIPELINE_JOB_TIMEOUT_MS}ms)`)
-        }
-        void ctx.isCanceled().then((canceled) => {
-          if (canceled) stop('docker build stopped — the run was canceled')
+      // One build attempt. Re-entrant: the context is re-read from the job
+      // container each time, because the daemon consumes the stream it is sent.
+      //   cached   — the normal build: `cachefrom` the `:buildcache` when it was pulled
+      //   no-cache — `nocache`, after the daemon's own image store refused a
+      //              cached layer; the local cache would hit the same record
+      // the job timeout counts from when the build gets the Docker host, not
+      // from when it started waiting for it
+      let stepStartedAt = Date.now()
+      const buildOnce = async (mode: 'cached' | 'no-cache'): Promise<'built' | 'stopped'> => {
+        const workspace = (await container.getArchive({
+          path: ['/workspace', ...sub].join('/'),
+        })) as unknown as Readable
+        // getArchive roots entries at the folder's own name ("workspace/", "backend/")
+        const context = stripTarPrefix(workspace)
+        // The daemon says nothing until it holds the WHOLE context, and the context
+        // is the checkout as the build left it (node_modules included) crossing the
+        // link to the Docker host. Unmetered, a slow transfer and a dead one are the
+        // same silent log line — and since this step runs on the host, killing the
+        // job container (what cancel and the job timeout do) never ended it.
+        let sentBytes = 0
+        let lastByteAt = Date.now()
+        let contextSent = false
+        let daemonAnswered = false
+        const sentMb = () => `${(sentBytes / 1_048_576).toFixed(1)} MB`
+        const meter = new Transform({
+          transform(chunk: Buffer, _encoding, done) {
+            sentBytes += chunk.length
+            lastByteAt = Date.now()
+            done(null, chunk)
+          },
+          flush(done) {
+            contextSent = true
+            logger.write(jobDef.id, stepId, 'system', `build context sent (${sentMb()}) — waiting for the Docker host`)
+            done()
+          },
         })
-      }, 10_000)
-      try {
-        const stream = await Promise.race([
-          docker().buildImage(meter as never, {
-            t: tag,
-            dockerfile: typeof w.dockerfile === 'string' ? w.dockerfile : 'Dockerfile',
-            abortSignal: abort.signal,
-            ...(cacheReady && cacheRef ? { cachefrom: [cacheRef] } : {}),
-          } as Docker.ImageBuildOptions),
-          stopped,
-        ])
-        await Promise.race([
-          followDockerStream(
-            stream,
-            (event) => {
-              daemonAnswered = true
-              if (event.stream?.trim()) logger.write(jobDef.id, stepId, 'stdout', event.stream.trim())
-            },
-          ),
-          stopped,
-        ])
-      } catch (err) {
-        if (!stopReason) throw err
-        logger.write(jobDef.id, stepId, 'stderr', stopReason)
-        return false
-      } finally {
-        clearInterval(watch)
-      }
-      // a built-but-unpushed tag is still the best reference we have; a push
-      // below will overwrite it with one another machine can actually pull
-      ctx.images.ref = tag
-      if (cacheRef && writesCache) {
-        // a cache that could not be named is a slower next build, never a failed one
-        await docker()
-          .getImage(tag)
-          .tag(splitRef(cacheRef))
-          .then(() => {
-            ctx.layerCache.ref = cacheRef
+        workspace.on('error', (err) => meter.destroy(err))
+        context.on('error', (err) => meter.destroy(err))
+        context.pipe(meter)
+
+        const abort = new AbortController()
+              let stopReason: string | null = null
+        let rejectStopped: (err: Error) => void = () => {}
+        const stopped = new Promise<never>((_, reject) => {
+          rejectStopped = reject
+        })
+        stopped.catch(() => {})
+        const stop = (reason: string) => {
+          if (stopReason) return
+          stopReason = reason
+          abort.abort()
+          meter.destroy()
+          rejectStopped(new Error(reason))
+        }
+        const watch = setInterval(() => {
+          if (!daemonAnswered) {
+            if (!contextSent) logger.write(jobDef.id, stepId, 'system', `sending build context… ${sentMb()}`)
+            const quietMs = Date.now() - lastByteAt
+            if (quietMs > BUILD_CONTEXT_STALL_MS) {
+              return stop(
+                contextSent
+                  ? `the Docker host accepted the build context (${sentMb()}) and then said nothing for ${Math.round(quietMs / 1000)}s`
+                  : `build context stalled at ${sentMb()} — no data reached the Docker host for ${Math.round(quietMs / 1000)}s`,
+              )
+            }
+          }
+          if (Date.now() - stepStartedAt > config.PIPELINE_JOB_TIMEOUT_MS) {
+            return stop(`docker build stopped — past the job timeout (${config.PIPELINE_JOB_TIMEOUT_MS}ms)`)
+          }
+          void ctx.isCanceled().then((canceled) => {
+            if (canceled) stop('docker build stopped — the run was canceled')
           })
-          .catch((err) => logger.write(jobDef.id, stepId, 'system', `layer cache: could not tag ${cacheRef} (${(err as Error).message})`))
+        }, 10_000)
+        try {
+          const stream = await Promise.race([
+            docker().buildImage(meter as never, {
+              t: tag,
+              dockerfile: typeof w.dockerfile === 'string' ? w.dockerfile : 'Dockerfile',
+              abortSignal: abort.signal,
+              ...(mode === 'cached' && cacheReady && cacheRef ? { cachefrom: [cacheRef] } : {}),
+              ...(mode === 'no-cache' ? { nocache: true } : {}),
+            } as Docker.ImageBuildOptions),
+            stopped,
+          ])
+          await Promise.race([
+            followDockerStream(
+              stream,
+              (event) => {
+                daemonAnswered = true
+                if (event.stream?.trim()) logger.write(jobDef.id, stepId, 'stdout', event.stream.trim())
+              },
+            ),
+            stopped,
+          ])
+        } catch (err) {
+          if (!stopReason) throw err
+          logger.write(jobDef.id, stepId, 'stderr', stopReason)
+          return 'stopped'
+        } finally {
+          clearInterval(watch)
+        }
+        return 'built'
+      }
+
+      // Take the Docker host in turns (pipelines/buildlock.ts): parallel classic
+      // builds restoring the same cached layer can corrupt its image store.
+      const slot = await acquireBuildSlot({
+        redis: redis(),
+        slots: config.PIPELINE_DOCKER_BUILD_SLOTS,
+        maxWaitMs: config.PIPELINE_JOB_TIMEOUT_MS,
+        isCanceled: () => ctx.isCanceled(),
+        onWait: (waitedMs, first) =>
+          logger.write(
+            jobDef.id,
+            stepId,
+            'system',
+            first
+              ? 'waiting for the Docker host — another build is using it'
+              : `still waiting for the Docker host (${Math.round(waitedMs / 1000)}s)`,
+          ),
+        onLockError: (err) =>
+          logger.write(jobDef.id, stepId, 'system', `build lock unavailable (${err.message.split('\n')[0]}) — building without it`),
+      })
+      if (!slot.acquired) {
+        logger.write(
+          jobDef.id,
+          stepId,
+          'stderr',
+          slot.reason === 'canceled'
+            ? 'docker build stopped — the run was canceled while waiting for the Docker host'
+            : `docker build stopped — waited ${Math.round(slot.waitedMs / 1000)}s for the Docker host and it never freed up`,
+        )
+        return false
+      }
+      if (slot.waitedMs >= 1_000) logger.write(jobDef.id, stepId, 'system', `got the Docker host after ${Math.round(slot.waitedMs / 1000)}s`)
+      stepStartedAt = Date.now()
+      try {
+        let outcome: 'built' | 'stopped'
+        try {
+          outcome = await buildOnce('cached')
+        } catch (err) {
+          if (!isCorruptLayerCacheError(err)) throw err
+          logger.write(
+            jobDef.id,
+            stepId,
+            'system',
+            `layer cache: the Docker host's image store refused a cached layer (${(err as Error).message.split('\n')[0]}) — building again without any cache. ` +
+              'The host still holds the broken record: prune its dangling images and build cache to make cached builds fast again.',
+          )
+          outcome = await buildOnce('no-cache')
+        }
+        if (outcome === 'stopped') return false
+        // a built-but-unpushed tag is still the best reference we have; a push
+        // below will overwrite it with one another machine can actually pull
+        ctx.images.ref = tag
+        if (cacheRef && writesCache) {
+          // a cache that could not be named is a slower next build, never a failed one
+          await docker()
+            .getImage(tag)
+            .tag(splitRef(cacheRef))
+            .then(() => {
+              ctx.layerCache.ref = cacheRef
+            })
+            .catch((err) => logger.write(jobDef.id, stepId, 'system', `layer cache: could not tag ${cacheRef} (${(err as Error).message})`))
+        }
+      } finally {
+        await slot.held.release()
       }
       state.exitCode = 0
       return true

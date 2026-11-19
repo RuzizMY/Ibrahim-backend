@@ -117,6 +117,22 @@ describe('simple mode (§15)', () => {
     )
   })
 
+  it('names a corrupted Docker layer cache on the build host', () => {
+    // the exact tail of Juara Cs Chatbot builds #78–#82 (2026-11-19)
+    const tail = lines(
+      'layer cache: from registry.example/juarads2/juara-cs-chatbot:buildcache',
+      'Step 1/8 : FROM node:20-slim',
+      '---> 2cf067cfed83',
+      'Step 2/8 : WORKDIR /app',
+      'step failed: failed to restore cached image from "sha256:2cf067cfed83d5ea958367df9f966191a942351a2df77d6f0193e162b5febfc0" to sha256:dfeecd6245f2dcf4dcdd280e51c030e8ba6aa4dd69b44b85990c7629428ed292: failed to create cache image: failed to created cached image: creating image moby-dangling@sha256:9873da468b6fc6b91ee7799e92a10bf28ddf27a5408cf2b23007df6b9f555373 failed because it already exists, but failed to resolve',
+    )
+    expect(simplify(tail, { status: 'failed', phase: 'building' }).cause).toBe('docker_layer_cache_corrupt')
+    // a runtime crash that merely mentions "already exists" is not this
+    expect(
+      simplify(lines('Error: relation "users" already exists'), { status: 'failed', phase: 'running' }).cause,
+    ).not.toBe('docker_layer_cache_corrupt')
+  })
+
   it('prefers the specific cause when a generic one also matches', () => {
     // "no space left on device" during a build would also match nothing else,
     // but the registry line below must not steal it
