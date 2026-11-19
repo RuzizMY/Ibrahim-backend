@@ -260,6 +260,79 @@ export async function upgradeParams(
   }
 }
 
+// ---- one-line installers --------------------------------------------------------------------------
+
+/**
+ * `install.sh` / `install.ps1` from `agent-go/install/`, published beside a release's
+ * binaries. They are NOT in the manifest — agents already in the field verify that exact
+ * shape and a new key would break them — so they carry their own signed index, written by
+ * the same release key: `installers.json` + `installers.sig`. A script whose bytes do not
+ * match the signed index is never served, so a replaced object in storage cannot turn
+ * `curl | sh` into somebody else's program.
+ */
+export const INSTALLER_FILES = ['install.sh', 'install.ps1'] as const
+export type InstallerFile = (typeof INSTALLER_FILES)[number]
+
+const installerIndexSchema = z
+  .object({
+    version: z.string().regex(VERSION_RE),
+    files: z.array(z.object({ file: z.enum(INSTALLER_FILES), sha256: z.string().regex(/^[a-f0-9]{64}$/) }).strict()).max(4),
+  })
+  .strict()
+type InstallerIndex = z.infer<typeof installerIndexSchema>
+
+const signDoc = (doc: unknown, privateKeyPem: string): string =>
+  `ed25519:${edSign(null, Buffer.from(canonicalJson(doc), 'utf8'), createPrivateKey(privateKeyPem)).toString('base64url')}`
+
+function verifyDoc(doc: unknown, signature: string, publicKeyPem: string): boolean {
+  if (!signature.startsWith('ed25519:')) return false
+  try {
+    return edVerify(null, Buffer.from(canonicalJson(doc), 'utf8'), createPublicKey(publicKeyPem), Buffer.from(signature.slice(8), 'base64url'))
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Upload the installer scripts in `distDir` into release `version`. Separate from
+ * `publishAgentRelease` so a release published before installers existed can gain them
+ * (`npm run agent:release -- <dist> --installers-only`) — binaries stay immutable, the
+ * scripts are replaced together with their signed index.
+ */
+export async function publishAgentInstallers(distDir: string, version: string): Promise<InstallerIndex | null> {
+  const files: InstallerIndex['files'] = []
+  for (const file of INSTALLER_FILES) {
+    const bytes = await readFile(path.join(distDir, file)).catch(() => null)
+    if (!bytes) continue
+    await putObject(releaseKey(version, file), bytes, file.endsWith('.sh') ? 'text/x-shellscript' : 'text/plain')
+    files.push({ file, sha256: sha256Of(bytes) })
+  }
+  if (files.length === 0) return null
+  const index = installerIndexSchema.parse({ version, files })
+  const sig = signDoc(index, (await releaseSigningKeys()).privateKey)
+  await putObject(releaseKey(version, 'installers.sig'), Buffer.from(`${sig}\n`), 'text/plain')
+  await putObject(releaseKey(version, 'installers.json'), Buffer.from(`${JSON.stringify(index, null, 2)}\n`), 'application/json')
+  return index
+}
+
+/** The verified script bytes of release `version`, or null when it has none (or they do not verify). */
+export async function loadInstaller(version: string, file: InstallerFile): Promise<Buffer | null> {
+  const rawIndex = await getObjectBuffer(releaseKey(version, 'installers.json'), MANIFEST_MAX_BYTES)
+  const rawSig = await getObjectBuffer(releaseKey(version, 'installers.sig'), 1024)
+  if (!rawIndex || !rawSig) return null
+  let index: InstallerIndex
+  try {
+    index = installerIndexSchema.parse(JSON.parse(rawIndex.toString('utf8')))
+  } catch {
+    return null
+  }
+  if (index.version !== version || !verifyDoc(index, rawSig.toString('utf8').trim(), await releasePublicKey())) return null
+  const entry = index.files.find((f) => f.file === file)
+  if (!entry) return null
+  const bytes = await getObjectBuffer(releaseKey(version, file), 1024 * 1024)
+  return bytes && sha256Of(bytes) === entry.sha256 ? bytes : null
+}
+
 // ---- publishing ---------------------------------------------------------------------------------
 
 const sha256Of = (buf: Buffer): string => createHash('sha256').update(buf).digest('hex')
@@ -268,6 +341,7 @@ export interface PublishResult {
   version: string
   manifest: ReleaseManifest
   signature: string
+  installers: InstallerIndex | null
 }
 
 /**
@@ -301,5 +375,6 @@ export async function publishAgentRelease(distDir: string, opts: { version?: str
   const signature = await signReleaseManifest(manifest)
   await putObject(releaseKey(version, 'manifest.sig'), Buffer.from(`${signature}\n`), 'text/plain')
   await putObject(releaseKey(version, 'manifest.json'), Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`), 'application/json')
-  return { version, manifest, signature }
+  const installers = await publishAgentInstallers(distDir, version)
+  return { version, manifest, signature, installers }
 }

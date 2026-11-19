@@ -29,6 +29,7 @@ import { deploymentRoutes } from './deployments/routes.js'
 import { datasetRoutes } from './datasets/routes.js'
 import { healthRoutes } from './health/routes.js'
 import { infraRoutes } from './infra/routes.js'
+import { agentInstallRoutes } from './infra/install-routes.js'
 import { k8sRoutes } from './k8s/routes.js'
 import { loadTestRoutes } from './loadtests/routes.js'
 import { modelRoutes } from './models/routes.js'
@@ -130,6 +131,9 @@ export const apiModules: RoutePlugin[] = [
   // docs/TEAMS.md TM4 — on-call rotations; SCIM 2.0 group/user sync for identity providers
   oncallRoutes,
   scimRoutes,
+  // one-line agent installer (curl | sh, irm | iex) — public, no session; NOT in
+  // pluginModules, because a host that has not enrolled has no workspace to gate on
+  agentInstallRoutes,
 ]
 
 /**

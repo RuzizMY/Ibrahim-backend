@@ -685,6 +685,12 @@ const envSchema = z.object({
   AGENT_UPGRADE_MIN_VERSION: z.string().default('2.5.0'),
   /** presigned binary URL lifetime inside an `agent-upgrade` command */
   AGENT_RELEASE_URL_TTL_SECONDS: z.coerce.number().int().min(60).max(24 * 3600).default(900),
+  /**
+   * Local `agent-go/dist` served by the one-line installer (`GET /agent/install.sh`,
+   * `/agent/download/:os/:arch`) when object storage holds no published release — a dev
+   * plane or a single-box install without S3. Blank = object storage only.
+   */
+  AGENT_DIST_DIR: z.string().default(''),
   /** PLAN_2 P5: fleet shedding tick interval — the per-node dwell timers do the real pacing */
   SHEDDING_TICK_SECONDS: z.coerce.number().int().min(5).max(3600).default(30),
   /** a metric point older than this is "no data" — the controller idles rather than shedding blind */
