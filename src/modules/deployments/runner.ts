@@ -27,6 +27,7 @@ import { runSecretsFor } from '../applications/registry.js'
 // PLAN_6 × PLAN_7 — an app-owned service deploys with its telemetry identity, and
 // registers with observe the moment it is live. Both are additive and best-effort.
 import { onAppDeploymentHealthy } from '../applications/metrics.js'
+import { workloadForEnvironment } from '../applications/env-workload.js'
 import { retestOnDeploy } from '../pentest/auto-assess.js'
 import { containerResources, resourcesForService } from '../applications/scaling.js'
 import { appIdentityForService } from '../applications/telemetry.js'
@@ -49,7 +50,6 @@ import {
 import {
   findRollbackCandidate,
   loadServiceDeploy,
-  loadTarget,
   resolveEnvVars,
   resolveGroupSecrets,
   triggerDeployment,
@@ -383,8 +383,15 @@ async function artifactsForDeploy(
   let ctx: DeployContext
   let logger: DeployLog
   try {
-    service = await loadServiceDeploy(deployment.workspaceId, deployment.serviceId)
-    const target = await loadTarget(deployment.workspaceId, service.targetId)
+    // An application's environments share ONE service row; each deploys onto its
+    // own target and its own workload names (applications/env-workload.ts) so a
+    // staging deploy never replaces production's container, and vice versa.
+    const workload = await workloadForEnvironment(
+      await loadServiceDeploy(deployment.workspaceId, deployment.serviceId),
+      deployment.environment,
+    )
+    service = workload.service
+    const target = workload.target
     const targetSecrets = (await vault.getAll('deployment', target.id)) as TargetSecrets
     const groupSecrets = await resolveGroupSecrets(deployment.workspaceId, {
       projectId: service.projectId,
@@ -416,7 +423,10 @@ async function artifactsForDeploy(
       identity: identity ? { labels: identity.labels, env: identity.env } : undefined,
       resources: instanceResources ? containerResources(instanceResources) : undefined,
       log: ((stream, line) => logger.write(stream, line)) satisfies DeployLogSink,
+      ...(workload.approvalScript !== null ? { approvalScript: workload.approvalScript } : {}),
     }
+    if (workload.name) logger.write('system', `${deployment.environment} runs as ${workload.name} on ${target.name}`)
+    for (const note of workload.notes) logger.write('system', note)
     // what CI built, fetchable by a host that does not run containers
     ctx.artifacts = await artifactsForDeploy(deployment, target.type, ctx.log)
     // and the digest it pushed, so a container target can pin the tag to it

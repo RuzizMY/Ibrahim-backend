@@ -55,6 +55,14 @@ export interface DeployContext {
   log: DeployLogSink
   isCanceled?: () => boolean
   /**
+   * The STORED deploy script, when the one in `service.deployConfig` is the
+   * platform's per-environment projection of it (applications/env-workload.ts:
+   * the same script with this environment's container name, folder and port).
+   * A dual-control approval was taken on the stored script, so it is checked
+   * against this one — like `{version}`, substituted after the hash.
+   */
+  approvalScript?: string
+  /**
    * PLAN_11 R4 — the provider's own id for what `deploy()` just created (a Vercel
    * deployment id, a Railway deployment id). Written by the driver, read by its
    * own `promote()`.

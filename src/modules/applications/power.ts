@@ -64,7 +64,7 @@ function supportOf(app: ApplicationRow, ctx: AppDeployContext): Support {
         : { ok: false, reason: 'The deploy config names no Swarm service yet. Deploy once first.' }
     case 'ssh': {
       const script = typeof cfg.deployScript === 'string' ? cfg.deployScript : ''
-      return script.includes(`docker run -d --name ${app.slug}`)
+      return script.includes(`docker run -d --name ${ctx.deploymentName}`)
         ? { ok: true }
         : {
             ok: false,
@@ -134,8 +134,8 @@ export async function readPower(app: ApplicationRow, environment: AppEnvironment
       return { ...base, state: replicas === 0 ? 'stopped' : 'running', detail: `${replicas} task${replicas === 1 ? '' : 's'} wanted` }
     }
     // ssh
-    const { exit, output } = await sshRun(ctx.target, secrets, `docker inspect -f '{{.State.Status}}' ${shq(app.slug)}`)
-    if (exit !== 0) return { ...base, state: 'unknown', detail: `no container named ${app.slug} on the host` }
+    const { exit, output } = await sshRun(ctx.target, secrets, `docker inspect -f '{{.State.Status}}' ${shq(ctx.deploymentName)}`)
+    if (exit !== 0) return { ...base, state: 'unknown', detail: `no container named ${ctx.deploymentName} on the host` }
     const status = output.split('\n').pop()?.trim() ?? ''
     return { ...base, state: status === 'running' ? 'running' : 'stopped', detail: `container ${status || 'unknown'}` }
   } catch (err) {
@@ -176,7 +176,7 @@ export async function stopApplication(app: ApplicationRow, environment: AppEnvir
     await setSwarmReplicas(docker, (str(cfg.service) ?? str(cfg.serviceName))!, 0)
     message = `Stopped ${environment.name}: the Swarm service now runs 0 tasks.`
   } else {
-    const { exit, output } = await sshRun(ctx.target, secrets, `docker stop ${shq(app.slug)}`)
+    const { exit, output } = await sshRun(ctx.target, secrets, `docker stop ${shq(ctx.deploymentName)}`)
     if (exit !== 0) throw errors.badRequest('stop_failed', `docker stop exited with code ${exit}: ${output || 'no output'}`)
     message = `Stopped ${environment.name}: the container is stopped and stays stopped across a host reboot.`
   }
@@ -200,7 +200,7 @@ export async function startApplication(app: ApplicationRow, environment: AppEnvi
     await setSwarmReplicas(docker, (str(cfg.service) ?? str(cfg.serviceName))!, replicas)
     message = `Started ${environment.name}: ${replicas} task${replicas === 1 ? '' : 's'}.`
   } else {
-    const { exit, output } = await sshRun(ctx.target, secrets, `docker start ${shq(app.slug)}`)
+    const { exit, output } = await sshRun(ctx.target, secrets, `docker start ${shq(ctx.deploymentName)}`)
     if (exit !== 0) {
       throw errors.badRequest(
         'start_failed',

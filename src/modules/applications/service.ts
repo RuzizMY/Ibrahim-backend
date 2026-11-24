@@ -5,7 +5,8 @@ import { deployments, servicesDeploy } from '../../db/schema/deployments.js'
 import { projects } from '../../db/schema/pipelines.js'
 import { errors } from '../../lib/errors.js'
 import { slugify } from '../../lib/ids.js'
-import { loadTarget, type DeployTargetRow } from '../deployments/service.js'
+import type { DeployTargetRow } from '../deployments/service.js'
+import { workloadForApp } from './env-workload.js'
 import { driverForConnection, loadConnection, newProjectToken, uniqueProjectSlug } from '../pipelines/service.js'
 import type { GitProviderDriver } from '../pipelines/providers.js'
 import type { AppEnvSlot, AppKind, ApplicationSource, AppStatus } from './schemas.js'
@@ -545,18 +546,21 @@ export async function resolveAppTarget(
     .limit(1)
   if (!service) throw errors.notFound('deploy service', app.serviceId)
 
-  // the environment's own target wins; the service's is the app-wide default
-  const target = await loadTarget(app.workspaceId, environment.targetId ?? service.targetId)
-  const cfg = (service.deployConfig ?? {}) as Record<string, unknown>
+  // the environment's own target wins; the service's is the app-wide default —
+  // and the names are this environment's, the same projection the deploy runner
+  // uses, so Scaling/Domains/Stop act on the workload this environment deployed
+  const workload = await workloadForApp(app, service, environment.slot, environment)
+  const target = workload.target
+  const cfg = (workload.service.deployConfig ?? {}) as Record<string, unknown>
   const targetCfg = (target.config ?? {}) as Record<string, unknown>
   const str = (v: unknown): string => (typeof v === 'string' ? v : '')
   const namespace = str(cfg.namespace) || str(targetCfg.namespace) || (target.type === 'kubernetes' ? 'default' : '')
 
   return {
-    service,
+    service: workload.service,
     target,
     namespace,
-    deploymentName: str(cfg.deployment) || app.slug,
+    deploymentName: str(cfg.deployment) || str(cfg.service) || workload.name || app.slug,
     containerName: str(cfg.container) || app.slug,
     port: typeof cfg.port === 'number' ? cfg.port : 3000,
   }

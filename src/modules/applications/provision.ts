@@ -71,7 +71,14 @@ export function deployConfigFor(
   cfg: AppConfig,
   namespace: string,
   targetConfig: Record<string, unknown> = {},
+  /**
+   * How far this environment's HOST port sits from the app's port, when another
+   * environment of the same app already publishes that port on the same host
+   * (applications/env-workload.ts). 0 = the shipped shape, byte for byte.
+   */
+  opts: { hostPortShift?: number } = {},
 ): Record<string, unknown> {
+  const shift = opts.hostPortShift ?? 0
   // A prebuilt image listens where its author decided, or nowhere at all (a
   // worker, a connector). Guessing 3000 would publish a port nothing answers on.
   const prebuilt = prebuiltImageOf(cfg) !== null
@@ -133,7 +140,7 @@ export function deployConfigFor(
       image: `${imageBase}:{version}`,
       ...(port ? { port } : {}),
       runtime: 'container',
-      deployScript: prebuiltDeployScript(app.slug, imageBase, port),
+      deployScript: prebuiltDeployScript(app.slug, imageBase, port, port ? port + shift : undefined),
     }
   }
   const runtime = runtimeOf(cfg)
@@ -173,7 +180,7 @@ export function deployConfigFor(
     image: `${imageBase}:{version}`,
     port,
     runtime: 'container',
-    deployScript: sshDeployScript(app.slug, imageBase, port ?? 3000),
+    deployScript: sshDeployScript(app.slug, imageBase, port ?? 3000, (port ?? 3000) + shift),
   }
 }
 
@@ -193,12 +200,12 @@ const IDENTITY_ENV_KEYS = [
 /** Marker that says a stored script is ours and carries the identity block. */
 export const IDENTITY_SCRIPT_MARKER = 'IBRAHIM_APP_ID'
 
-export function sshDeployScript(slug: string, imageBase: string, port: number): string {
+export function sshDeployScript(slug: string, imageBase: string, port: number, hostPort: number = port): string {
   const identityFlags = IDENTITY_ENV_KEYS.map((key) => `-e ${key}="$${key}"`).join(' ')
   return [
     `docker pull ${imageBase}:{version}`,
     `docker rm -f ${slug} || true`,
-    `docker run -d --name ${slug} --restart unless-stopped -p ${port}:${port} ` +
+    `docker run -d --name ${slug} --restart unless-stopped -p ${hostPort}:${port} ` +
       `${identityFlags} --label ibrahim.app-id="$IBRAHIM_APP_ID" ${imageBase}:{version}`,
   ].join('\n')
 }
@@ -215,9 +222,14 @@ export function sshDeployScript(slug: string, imageBase: string, port: number): 
  * value forwards each one, which keeps the values off the command line and out
  * of `ps`.
  */
-export function prebuiltDeployScript(slug: string, imageBase: string, port: number | undefined): string {
+export function prebuiltDeployScript(
+  slug: string,
+  imageBase: string,
+  port: number | undefined,
+  hostPort: number | undefined = port,
+): string {
   const identityFlags = IDENTITY_ENV_KEYS.map((key) => `-e ${key}="$${key}"`).join(' ')
-  const publish = port ? `-p ${port}:${port} ` : ''
+  const publish = port ? `-p ${hostPort ?? port}:${port} ` : ''
   return [
     `docker pull ${imageBase}:{version}`,
     `docker rm -f ${slug} || true`,

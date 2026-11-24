@@ -129,7 +129,8 @@ async function runAgentScript(ctx: DeployContext, script: string, label: string)
     )
   }
 
-  const scriptHash = hashScript(script)
+  // a per-environment projection is approved through the script it projects
+  const scriptHash = hashScript(label === 'deploy' && ctx.approvalScript ? ctx.approvalScript : script)
   let approvedBy: string | null = null
   if (node.needsApproval) {
     const approval = scriptApprovalFor(ctx.target, ctx.service.id)

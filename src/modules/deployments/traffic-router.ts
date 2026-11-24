@@ -92,7 +92,9 @@ function targetForAlb(ctx: DeployContext): TargetDescription {
     str(deployCfg.albTargetHost) ??
     str(deployCfg.healthHost) ??
     str(targetCfg.host)
-  const port = num(deployCfg.albTargetPort) ?? num(deployCfg.publishPort) ?? num(deployCfg.port)
+  // hostPort: an environment sharing its host with another publishes elsewhere (applications/env-workload.ts)
+  const port =
+    num(deployCfg.albTargetPort) ?? num(deployCfg.publishPort) ?? num(deployCfg.hostPort) ?? num(deployCfg.port)
   if (!host || !port) {
     throw new Error(
       'aws_alb router needs deployConfig.albTargetHost/albTargetPort, or a host target with deployConfig.port',
