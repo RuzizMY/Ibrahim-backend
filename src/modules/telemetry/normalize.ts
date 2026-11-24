@@ -227,7 +227,7 @@ const KUBE_FIELDS: Record<string, keyof TelemetryIdentity> = {
 }
 
 /** Pod labels that name a workload, in the order a human would read them. */
-const SERVICE_LABELS = ['app.kubernetes.io/name', 'app', 'k8s-app', 'app.kubernetes.io/instance']
+const SERVICE_LABELS = ['ibrahim.io/service', 'app.kubernetes.io/name', 'app', 'k8s-app', 'app.kubernetes.io/instance']
 /** Pod labels that name an environment. */
 const ENV_LABELS = ['ibrahim.io/environment', 'environment', 'env', 'app.kubernetes.io/environment']
 /**

@@ -8,6 +8,7 @@ import {
   type ScopeInput,
 } from '../src/modules/applications/env-workload.js'
 import type { ApplicationRow } from '../src/modules/applications/service.js'
+import { identityUnderSelector, newDeploymentBody } from '../src/modules/deployments/drivers.js'
 
 /**
  * One application, several environments, one deploy service row. Before this,
@@ -122,5 +123,41 @@ describe('scopeDeployConfig — hosted providers', () => {
   it('leaves Vercel alone: it already separates preview from production', () => {
     const cfg = { project: 'shop' }
     expect(scopeDeployConfig(input({ targetType: 'vercel', deployConfig: cfg })).deployConfig).toBe(cfg)
+  })
+})
+
+describe('pod template labels under a per-environment selector', () => {
+  // the 422 "selector does not match template labels": the identity's
+  // app.kubernetes.io/name is the app (`shop`), the selector is `shop-staging`
+  const identity = {
+    labels: {
+      'app.kubernetes.io/name': 'shop',
+      'ibrahim.io/app-id': '01a0fcf5-99c5-7599-87f1-6ee282b02a24',
+      'ibrahim.io/environment': 'staging',
+    },
+    env: {},
+  }
+
+  it('a new staging Deployment keeps its selector in the template', () => {
+    const body = newDeploymentBody('shop-staging', 'apps', 'shop', 'reg/shop:v1', { identity })
+    const selector = body.spec!.selector.matchLabels!
+    const labels = body.spec!.template.metadata!.labels!
+    for (const [key, value] of Object.entries(selector)) expect(labels[key]).toBe(value)
+    expect(labels['ibrahim.io/environment']).toBe('staging')
+    expect(labels['ibrahim.io/service']).toBe('shop')
+  })
+
+  it('a patch never rewrites a selector label', () => {
+    const selector = { 'app.kubernetes.io/name': 'shop-staging', 'app.kubernetes.io/managed-by': 'ibrahim' }
+    const scoped = identityUnderSelector(identity, selector)!
+    expect(scoped.labels['app.kubernetes.io/name']).toBe('shop-staging')
+    expect(scoped.labels['ibrahim.io/app-id']).toBe(identity.labels['ibrahim.io/app-id'])
+  })
+
+  it('production is unchanged: the names already agree', () => {
+    const selector = { 'app.kubernetes.io/name': 'shop', 'app.kubernetes.io/managed-by': 'ibrahim' }
+    const scoped = identityUnderSelector(identity, selector)!
+    expect(scoped.labels['ibrahim.io/service']).toBeUndefined()
+    expect(scoped.labels['app.kubernetes.io/name']).toBe('shop')
   })
 })

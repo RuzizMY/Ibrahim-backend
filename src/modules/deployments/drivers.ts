@@ -269,6 +269,31 @@ export function pinnedImage(
  * between an app whose logs land on its own Logs tab and one whose lines sit
  * unattributed in `/logs`.
  */
+/**
+ * The identity labels a pod template may carry under a given selector. The
+ * selector is IMMUTABLE and the template must keep matching it, so a selector
+ * key always keeps the selector's value: the identity's `app.kubernetes.io/name`
+ * is the app's telemetry name (`shop`), while a non-production environment's
+ * Deployment selects on its own workload name (`shop-staging`) —
+ * applications/env-workload.ts. The env and app-id labels still ride along.
+ */
+export function identityUnderSelector(
+  identity: DeployContext['identity'],
+  selector: Record<string, string> | undefined,
+): DeployContext['identity'] {
+  if (!identity || !selector) return identity
+  const labels = Object.fromEntries(
+    Object.entries(identity.labels).filter(([key, value]) => !(key in selector) || selector[key] === value),
+  )
+  // the displaced name is still the app's `service.name` — kept on a label the
+  // log normalizer reads first, so staging's pods report as the same service
+  const displacedName = identity.labels['app.kubernetes.io/name']
+  if (displacedName && selector['app.kubernetes.io/name'] && selector['app.kubernetes.io/name'] !== displacedName) {
+    labels['ibrahim.io/service'] = displacedName
+  }
+  return { ...identity, labels: { ...labels, ...selector } }
+}
+
 export function deploymentPatchBody(
   containerName: string,
   image: string,
@@ -514,7 +539,7 @@ export function newDeploymentBody(
       replicas: opts.replicas ?? 1,
       selector: { matchLabels: selector },
       template: {
-        metadata: { labels: { ...selector, ...(opts.identity?.labels ?? {}) } },
+        metadata: { labels: identityUnderSelector(opts.identity, selector)?.labels ?? selector },
         spec: {
           ...(opts.imagePullSecret ? { imagePullSecrets: [{ name: opts.imagePullSecret }] } : {}),
           containers: [
@@ -648,7 +673,20 @@ async function setDeploymentImage(
     ctx,
   )
   await apps.patchNamespacedDeployment(
-    { name, namespace, body: deploymentPatchBody(containerName, image, ctx.identity, drain, portMove, envSecret, ctx.resources, pullPolicy) },
+    {
+      name,
+      namespace,
+      body: deploymentPatchBody(
+        containerName,
+        image,
+        identityUnderSelector(ctx.identity, dep.spec?.selector?.matchLabels),
+        drain,
+        portMove,
+        envSecret,
+        ctx.resources,
+        pullPolicy,
+      ),
+    },
     setHeaderOptions('Content-Type', PatchStrategy.StrategicMergePatch),
   )
   await watchRollout(apps, namespace, name, ctx)
