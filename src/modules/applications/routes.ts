@@ -40,6 +40,7 @@ import {
   detectDnsProvider,
   listDomains,
   loadDomain,
+  moveDomain,
   removeDomain,
   splitDomainInput,
   verifyDomain,
@@ -1249,6 +1250,21 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
     const { id, domainId } = req.params as { id: string; domainId: string }
     const row = await loadApplication(req.workspaceId!, id)
     return verifyDomain(row, domainId)
+  })
+
+  /** Move a domain to another environment — the hostname stays, its Ingress changes. */
+  app.patch('/applications/:id/domains/:domainId', { preHandler: write }, async (req) => {
+    const { id, domainId } = req.params as { id: string; domainId: string }
+    const body = z.object({ environmentId: z.string().min(1) }).strict().parse(req.body ?? {})
+    const row = await loadApplication(req.workspaceId!, id)
+    const before = await loadDomain(row, domainId)
+    const result = await moveDomain(row, domainId, body.environmentId)
+    await audit(req, 'application.domain_move', id, {
+      domain: before.row.domain,
+      from: before.ext.environmentId,
+      to: body.environmentId,
+    })
+    return result
   })
 
   app.delete('/applications/:id/domains/:domainId', { preHandler: write }, async (req, reply) => {

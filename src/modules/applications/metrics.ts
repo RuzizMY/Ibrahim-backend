@@ -419,6 +419,11 @@ export async function onAppDeploymentHealthy(
 ): Promise<void> {
   const identity = await appIdentityForService(serviceId, slot).catch(() => null)
   if (!identity) return
+  // the workload this deploy may have just created is what its domain's Ingress
+  // needs; re-sync every environment's routing so the hostnames land on the right one
+  await import('./domains.js')
+    .then((m) => m.syncAppRouting(identity.app))
+    .catch(() => undefined)
   await ensureMonitoredService(identity.app, identity.environment).catch(() => null)
   const sample = await sampleAppRuntime(identity.app, identity.environment).catch(() => null)
   if (sample) await writeRuntimeSample(identity.app, identity.environment, sample).catch(() => undefined)

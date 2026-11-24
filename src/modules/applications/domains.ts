@@ -202,20 +202,55 @@ export function domainsOnWorkload(
   })
 }
 
-async function routesForWorkload(app: ApplicationRow, ctx: AppDeployContext, exclude?: string): Promise<AppRoute[]> {
+interface AppWorkloads {
+  all: DomainView[]
+  /** environment id → workload key */
+  keys: Map<string, string>
+  /** one resolved context per distinct workload */
+  contexts: Map<string, AppDeployContext>
+  primary: string | null
+}
+
+async function appWorkloads(app: ApplicationRow): Promise<AppWorkloads> {
   const [all, envs] = await Promise.all([
     listDomains(app),
     db.select().from(appEnvironments).where(eq(appEnvironments.appId, app.id)),
   ])
   const keys = new Map<string, string>()
+  const contexts = new Map<string, AppDeployContext>()
   for (const env of envs) {
     const envCtx = await resolveAppTarget(app, env).catch(() => null)
-    if (envCtx) keys.set(env.id, workloadKeyOf(envCtx))
+    if (!envCtx) continue
+    const key = workloadKeyOf(envCtx)
+    keys.set(env.id, key)
+    if (!contexts.has(key)) contexts.set(key, envCtx)
   }
-  const primary = envs.find((e) => e.slot === PRIMARY_SLOT)?.id ?? null
-  return domainsOnWorkload(all, keys, primary, workloadKeyOf(ctx))
+  return { all, keys, contexts, primary: envs.find((e) => e.slot === PRIMARY_SLOT)?.id ?? null }
+}
+
+async function routesForWorkload(app: ApplicationRow, ctx: AppDeployContext, exclude?: string): Promise<AppRoute[]> {
+  const w = await appWorkloads(app)
+  return domainsOnWorkload(w.all, w.keys, w.primary, workloadKeyOf(ctx))
     .filter((d) => d.id !== exclude)
     .map(routeOf)
+}
+
+/**
+ * Make EVERY environment's Ingress agree with the domains bound to it. Syncing
+ * only the workload a domain belongs to is not enough: an environment that no
+ * longer owns a domain is never visited, so a hostname it claimed before (the
+ * pre-split shared Ingress, or a domain moved between environments) would stay
+ * on its Ingress forever and the controller would keep picking between two
+ * backends. Called by the domain check and after every healthy deploy.
+ */
+export async function syncAppRouting(app: ApplicationRow): Promise<Map<string, { address: string; error: string | null }>> {
+  const w = await appWorkloads(app)
+  const out = new Map<string, { address: string; error: string | null }>()
+  for (const [key, ctx] of w.contexts) {
+    const routes = domainsOnWorkload(w.all, w.keys, w.primary, key).map(routeOf)
+    out.set(key, await syncRouting(ctx, routes))
+  }
+  return out
 }
 
 export async function loadDomain(app: ApplicationRow, domainId: string): Promise<{ row: DomainRow; ext: DomainExtRow }> {
@@ -1206,7 +1241,9 @@ export async function verifyDomain(app: ApplicationRow, domainId: string): Promi
       // re-assert the route, then read its address: the load balancer may only
       // have got one after the domain was added, and the Ingress may never have
       // been written at all
-      const synced = await syncRouting(ctx, await routesForWorkload(app, ctx))
+      const synced =
+        (await syncAppRouting(app).catch(() => null))?.get(workloadKeyOf(ctx)) ??
+        (await syncRouting(ctx, await routesForWorkload(app, ctx)))
       routingError = synced.error
       if (synced.address && synced.address !== target) {
         target = synced.address
@@ -1334,6 +1371,25 @@ export async function removeDomain(app: ApplicationRow, domainId: string): Promi
 
   await db.delete(appDomainsExt).where(eq(appDomainsExt.id, ext.id))
   await db.delete(domains).where(eq(domains.id, row.id))
+}
+
+/**
+ * Move a domain to another environment of the same application. Removing and
+ * re-adding the hostname is not a way to do this: the add is refused while the
+ * old row still holds the hostname (`domain_taken`). The row's DNS record and
+ * Cloudflare binding are kept — every environment of an app sits behind the
+ * same ingress controller, so only the Ingress it lands on changes, and the
+ * app-wide sync takes the host off the old environment's Ingress in the same
+ * pass that puts it on the new one.
+ */
+export async function moveDomain(app: ApplicationRow, domainId: string, environmentId: string): Promise<DomainView> {
+  const { row, ext } = await loadDomain(app, domainId)
+  const environment = await environmentOf(app, environmentId)
+  if (!environment) throw errors.notFound('environment', environmentId)
+  if (ext.environmentId === environment.id) return view(row, ext)
+  await db.update(appDomainsExt).set({ environmentId: environment.id, attempts: 0 }).where(eq(appDomainsExt.id, ext.id))
+  await db.update(domains).set({ branch: environment.branchPattern }).where(eq(domains.id, row.id))
+  return verifyDomain(app, domainId)
 }
 
 // ---- the sweep ---------------------------------------------------------------------------------
