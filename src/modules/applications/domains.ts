@@ -27,6 +27,7 @@ import { kubeClientFor } from '../deployments/drivers.js'
 import { routingFor } from '../deployments/routing-config.js'
 import type { TargetSecrets } from '../deployments/schemas.js'
 import { resolveAppTarget, type AppDeployContext, type ApplicationRow, type AppEnvironmentRow } from './service.js'
+import { PRIMARY_SLOT } from './env-workload.js'
 
 /**
  * PLAN_6 A5 — domains and SSL (§17).
@@ -175,6 +176,46 @@ export async function listDomains(app: ApplicationRow): Promise<DomainView[]> {
     .where(and(eq(appDomainsExt.appId, app.id), eq(appDomainsExt.workspaceId, app.workspaceId)))
     .orderBy(asc(domains.domain), asc(domains.pathPrefix))
   return rows.map((r) => view(r.domain, r.ext))
+}
+
+/** What one Ingress answers for: a workload on a target. Two environments share one only when they share the workload. */
+export const workloadKeyOf = (ctx: Pick<AppDeployContext, 'target' | 'namespace' | 'deploymentName'>): string =>
+  `${ctx.target.id}\u0000${ctx.namespace}\u0000${ctx.deploymentName}`
+
+/**
+ * The domains whose traffic belongs to ONE workload. Every environment of an
+ * application has its own workload (env-workload.ts), so writing every domain
+ * of the app into the Ingress being synced put the staging hostname on the
+ * production Ingress (and, once staging had an Ingress of its own, the
+ * production hostname on both). A domain with no environment is production's,
+ * which is what it meant before domains were bound to one.
+ */
+export function domainsOnWorkload(
+  all: DomainView[],
+  keyOfEnvironment: ReadonlyMap<string, string>,
+  primaryEnvironmentId: string | null,
+  key: string,
+): DomainView[] {
+  return all.filter((d) => {
+    const envId = d.environmentId ?? primaryEnvironmentId
+    return envId !== null && keyOfEnvironment.get(envId) === key
+  })
+}
+
+async function routesForWorkload(app: ApplicationRow, ctx: AppDeployContext, exclude?: string): Promise<AppRoute[]> {
+  const [all, envs] = await Promise.all([
+    listDomains(app),
+    db.select().from(appEnvironments).where(eq(appEnvironments.appId, app.id)),
+  ])
+  const keys = new Map<string, string>()
+  for (const env of envs) {
+    const envCtx = await resolveAppTarget(app, env).catch(() => null)
+    if (envCtx) keys.set(env.id, workloadKeyOf(envCtx))
+  }
+  const primary = envs.find((e) => e.slot === PRIMARY_SLOT)?.id ?? null
+  return domainsOnWorkload(all, keys, primary, workloadKeyOf(ctx))
+    .filter((d) => d.id !== exclude)
+    .map(routeOf)
 }
 
 export async function loadDomain(app: ApplicationRow, domainId: string): Promise<{ row: DomainRow; ext: DomainExtRow }> {
@@ -1080,8 +1121,8 @@ export async function addDomain(input: AddDomainInput): Promise<DomainView> {
   }
 
   const ctx = await resolveAppTarget(input.app, input.environment)
-  const existing = await listDomains(input.app)
-  const routes = [...existing.map(routeOf), { host: domain, pathPrefix, stripPrefix }]
+  const existing = await routesForWorkload(input.app, ctx)
+  const routes = [...existing, { host: domain, pathPrefix, stripPrefix }]
   const routing = await ensureRouting(ctx, routes).catch((err: Error) => ({
     kind: 'manual' as const,
     address: '',
@@ -1165,7 +1206,7 @@ export async function verifyDomain(app: ApplicationRow, domainId: string): Promi
       // re-assert the route, then read its address: the load balancer may only
       // have got one after the domain was added, and the Ingress may never have
       // been written at all
-      const synced = await syncRouting(ctx, (await listDomains(app)).map(routeOf))
+      const synced = await syncRouting(ctx, await routesForWorkload(app, ctx))
       routingError = synced.error
       if (synced.address && synced.address !== target) {
         target = synced.address
@@ -1286,7 +1327,7 @@ export async function removeDomain(app: ApplicationRow, domainId: string): Promi
   if (environment) {
     const ctx = await resolveAppTarget(app, environment).catch(() => null)
     if (ctx) {
-      const remaining = (await listDomains(app)).filter((d) => d.id !== row.id).map(routeOf)
+      const remaining = await routesForWorkload(app, ctx, row.id)
       await ensureRouting(ctx, remaining).catch(() => undefined)
     }
   }

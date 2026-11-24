@@ -161,3 +161,23 @@ describe('pod template labels under a per-environment selector', () => {
     expect(scoped.labels['app.kubernetes.io/name']).toBe('shop')
   })
 })
+
+describe('domainsOnWorkload — one Ingress per environment', () => {
+  const d = (id: string, environmentId: string | null) => ({ id, environmentId, domain: `${id}.example.com` }) as never
+  const keys = new Map([
+    ['env-prod', 't1\u0000apps\u0000shop'],
+    ['env-staging', 't1\u0000apps\u0000shop-staging'],
+  ])
+  const all = [d('rapid', 'env-prod'), d('rapidstaging', 'env-staging'), d('legacy', null)]
+
+  it('production Ingress carries only production hosts (and unbound legacy ones)', async () => {
+    const { domainsOnWorkload } = await import('../src/modules/applications/domains.js')
+    const ids = domainsOnWorkload(all, keys, 'env-prod', 't1\u0000apps\u0000shop').map((x) => x.id)
+    expect(ids).toEqual(['rapid', 'legacy'])
+  })
+  it('staging Ingress carries only the staging host', async () => {
+    const { domainsOnWorkload } = await import('../src/modules/applications/domains.js')
+    const ids = domainsOnWorkload(all, keys, 'env-prod', 't1\u0000apps\u0000shop-staging').map((x) => x.id)
+    expect(ids).toEqual(['rapidstaging'])
+  })
+})
