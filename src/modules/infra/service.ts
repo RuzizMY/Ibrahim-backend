@@ -66,6 +66,8 @@ export function mintFleetToken(): { token: string; hash: string } {
 export interface EnrollmentHints {
   /** `resource['host.name']` off the register payload — the fleet dedupe key. */
   hostName?: string | null
+  /** docs/BARE_HOST.md B0 — the address the agent called from (`req.ip`), stored on the node */
+  publicAddress?: string | null
 }
 
 export interface EnrollmentResult {
@@ -90,13 +92,27 @@ export async function registerAgent(
   hints: EnrollmentHints = {},
 ): Promise<EnrollmentResult | null> {
   if (joinToken.startsWith(FLEET_TOKEN_PREFIX)) return registerViaFleetToken(joinToken, agentVersion, hints)
-  const [node] = await db.select().from(infraNodes).where(eq(infraNodes.joinTokenHash, hashToken(joinToken))).limit(1)
-  if (!node) return null
   const agentToken = newToken(AGENT_TOKEN_PREFIX)
+  // docs/BARE_HOST.md B0 (ported from the public edition) — consume in ONE conditional
+  // UPDATE. Looking the row up and then writing it let two agents racing on one pasted
+  // token both pass the lookup and both walk away with an agent token; the WHERE is now
+  // the single-use check, and the expiry is read by the database clock so an expired
+  // token is the same "no row" as a wrong one.
   const [updated] = await db
     .update(infraNodes)
-    .set({ agentTokenHash: hashToken(agentToken), joinTokenHash: null, agentVersion })
-    .where(eq(infraNodes.id, node.id))
+    .set({
+      agentTokenHash: hashToken(agentToken),
+      joinTokenHash: null,
+      joinTokenExpiresAt: null,
+      agentVersion,
+      ...(hints.publicAddress ? { publicAddress: hints.publicAddress } : {}),
+    })
+    .where(
+      and(
+        eq(infraNodes.joinTokenHash, hashToken(joinToken)),
+        or(isNull(infraNodes.joinTokenExpiresAt), gt(infraNodes.joinTokenExpiresAt, sql`now()`)),
+      ),
+    )
     .returning()
   // P1: a re-enrollment replaces the agent token; the old one must stop resolving now
   if (updated) await publishTokenRevocation({ nodeId: updated.id })

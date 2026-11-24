@@ -421,6 +421,44 @@ export const appVarsCopySchema = z.object({
   redeploy: z.boolean().default(false),
 })
 
+// ---- guided "New environment" setup (env-setup.ts) ------------------------------------------
+
+const setupVar = z.object({
+  key: ENV_KEY,
+  value: z.string().max(65536),
+  isSecret: z.boolean().default(false),
+})
+
+export const envSetupPreviewQuerySchema = z.object({
+  fromEnvironmentId: z.string().uuid().optional(),
+  name: z.string().max(80).default(''),
+})
+
+/**
+ * One request for the whole wizard. Only the environment row is all-or-nothing;
+ * settings, domain and the first deploy each report their own outcome.
+ */
+export const envSetupSchema = z.object({
+  name: z.string().trim().min(1).max(80),
+  slot: z.enum(APP_ENV_SLOTS),
+  branchPattern: z.string().min(1).max(200),
+  autoDeploy: z.boolean().default(true),
+  targetId: z.string().uuid().nullable().optional(),
+  requiresApproval: z.boolean().default(false),
+  settings: z
+    .object({
+      fromEnvironmentId: z.string().uuid(),
+      keys: z.array(ENV_KEY).max(500).optional(),
+      overrides: z.array(setupVar).max(200).default([]),
+    })
+    .nullable()
+    .optional(),
+  vars: z.array(setupVar).max(200).default([]),
+  domain: z.string().max(460).nullable().optional(),
+  deploy: z.boolean().default(true),
+})
+export type EnvSetupInput = z.infer<typeof envSetupSchema>
+
 // ---- A5: domains + SSL (§17) ------------------------------------------------------------------
 
 export const APP_DOMAIN_PROVIDERS = ['manual', 'cloudflare'] as const

@@ -29,7 +29,7 @@ import {
   type RuleEvalState,
 } from './schemas.js'
 import { cancelEscalation, removeAlertSchedule, syncAlertSchedule } from './scheduling.js'
-import { createAlertRule, validateRefs } from './create.js'
+import { copyRuleToServices, createAlertRule, validateRefs } from './create.js'
 import { acknowledgeAlert, silenceAlert } from './instance-actions.js'
 import { listTransitions, recordTransitions } from './transitions.js'
 import { compareValue, extractConditionValue, loadAlert, loadRule, type AlertRow, type AlertRuleRow } from './service.js'
@@ -180,6 +180,27 @@ export async function alertRoutes(app: FastifyInstance): Promise<void> {
     // runs exactly this code path, guards included
     const row = await createAlertRule({ workspaceId: req.workspaceId!, userId: req.auth!.userId, ip: req.ip }, body)
     return reply.status(201).send(serializeRule(row))
+  })
+
+  /**
+   * Copy a metric rule onto other services — the "apply to similar services" batch.
+   * Each service gets its own result; one that does not collect the metric is skipped.
+   */
+  app.post('/alert-rules/:id/copy', { preHandler: write }, async (req) => {
+    const { id } = req.params as { id: string }
+    const body = z.object({ serviceIds: z.array(z.string().uuid()).min(1).max(100) }).parse(req.body)
+    const source = await loadRule(req.workspaceId!, id)
+    const results = await copyRuleToServices(
+      { workspaceId: req.workspaceId!, userId: req.auth!.userId, ip: req.ip },
+      source,
+      body.serviceIds,
+    )
+    return {
+      results,
+      created: results.filter((r) => r.status === 'created').length,
+      skipped: results.filter((r) => r.status === 'skipped').length,
+      failed: results.filter((r) => r.status === 'failed').length,
+    }
   })
 
   app.get('/alert-rules/:id', { preHandler: read }, async (req) => {

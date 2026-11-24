@@ -53,6 +53,15 @@ export const COMMAND_ACTIONS = [
    * replaces the program that executes every other command, so it is not a routine action.
    */
   'agent-upgrade',
+  /**
+   * docs/PLAN.md §5.4 — point hostnames at one application's upstream through Caddy.
+   * Structured params only (an app name and a hostname list); the agent renders the
+   * site file itself, so this can route a name to an app and do nothing else. Not
+   * dual control: the code behind the upstream is the approved deploy script's.
+   */
+  'caddy-site',
+  /** docs/PLAN.md §5.4 — read what Caddy holds and last said for some hostnames. Read-only. */
+  'caddy-certs',
 ] as const
 export type CommandAction = (typeof COMMAND_ACTIONS)[number]
 
@@ -61,7 +70,7 @@ export type CommandAction = (typeof COMMAND_ACTIONS)[number]
  * `file-list` is deliberately excluded: any file action leaks host layout, so it
  * requires an explicit `allowedPaths` entry like the mutating file actions do.
  */
-export const ALWAYS_ALLOWED_ACTIONS: readonly CommandAction[] = ['logs', 'service-status', 'collect']
+export const ALWAYS_ALLOWED_ACTIONS: readonly CommandAction[] = ['logs', 'service-status', 'collect', 'caddy-certs']
 
 /** RCE-grade actions — off by default, per-node opt-in plus a second approver (§2.4). */
 export const DUAL_CONTROL_ACTIONS: readonly CommandAction[] = ['run-script', 'run-powershell', 'reboot']
@@ -123,6 +132,13 @@ const serviceParams = z.object({ service: unitName })
 const dockerParams = z.object({ container: containerRef })
 const pm2Params = z.object({ process: z.string().min(1).max(255) })
 
+/** the agent re-checks both with the same patterns (agent-go/caddy.go) */
+const siteName = z.string().regex(/^[a-z0-9][a-z0-9-]{0,62}$/, 'invalid site name')
+const hostname = z
+  .string()
+  .max(253)
+  .regex(/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/, 'invalid hostname')
+
 export const commandParamsByAction = {
   // v1 compatibility: log streaming keeps the requestId relay contract (§14.1)
   logs: z
@@ -156,6 +172,12 @@ export const commandParamsByAction = {
     script: z.string().min(1).max(64_000),
     shell: z.enum(['bash', 'sh']).default('bash'),
     cwd: absPath.optional(),
+    /**
+     * docs/PLAN.md §5.3 — also send the output as it is written
+     * (POST /infra/agent/commands/:id/output). An agent below 2.8.0 ignores it and
+     * answers once at the end, exactly as before.
+     */
+    stream: z.boolean().optional(),
   }),
   'run-powershell': z.object({ script: z.string().min(1).max(64_000), cwd: absPath.optional() }),
   'file-list': z.object({ path: absPath }),
@@ -225,6 +247,12 @@ export const commandParamsByAction = {
     /** the new binary must pass its own enrollment check within this window, or it is rolled back */
     timeoutSeconds: z.number().int().min(60).max(3600).default(300),
   }),
+  'caddy-site': z.object({
+    name: siteName,
+    hosts: z.array(hostname).max(100),
+    remove: z.boolean().optional(),
+  }),
+  'caddy-certs': z.object({ hosts: z.array(hostname).min(1).max(100) }),
 } as const satisfies Record<CommandAction, z.ZodTypeAny>
 
 /** Validate params for an action known only at runtime (rule-triggered issues). */

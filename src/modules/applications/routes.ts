@@ -85,6 +85,7 @@ import {
   templateInputFor,
 } from './pipeline.js'
 import { enqueueDomainCheck } from './scheduling.js'
+import { createEnvironment, setupEnvironment, setupPreview } from './env-setup.js'
 import { findFailureByRef, listFailures, loadFailure, seedBuiltinFailureRules, serializeFailure } from './explain.js'
 import { latestAttempt, loadLogs, simplify } from './logs.js'
 import {
@@ -126,6 +127,8 @@ import {
   commitDiffQuerySchema,
   appVarDeleteSchema,
   appVarsCopySchema,
+  envSetupPreviewQuerySchema,
+  envSetupSchema,
   appVarsDiffQuerySchema,
   appVarsPutSchema,
   autofixRequestSchema,
@@ -953,33 +956,62 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
     const { id } = req.params as { id: string }
     const body = createEnvironmentSchema.parse(req.body)
     const appRow = await loadApplication(req.workspaceId!, id)
-    const existing = await listEnvironments(req.workspaceId!, id)
-    if (existing.some((e) => e.name.toLowerCase() === body.name.toLowerCase())) {
-      throw errors.conflict('environment_exists', `Environment "${body.name}" already exists`)
-    }
     const targetId = body.targetId ?? (await resolveDefaultTargetId(req.workspaceId!))
-    await assertRuntimeCompatible(req.workspaceId!, runtimeOf(appRow.config), targetId)
     await assertTrafficRouterCompatible(req.workspaceId!, targetId, body.trafficRouter)
-    const [row] = await db
-      .insert(appEnvironments)
-      .values({
-        workspaceId: req.workspaceId!,
-        appId: id,
-        name: body.name,
-        slot: body.slot,
-        branchPattern: body.branchPattern,
-        autoDeploy: body.autoDeploy,
-        targetId,
-        trafficRouter: body.trafficRouter,
-        requiresApproval: body.requiresApproval,
-        order: body.order,
-      })
-      .returning()
-    if (!row) throw errors.internal('app environment insert failed')
-    await syncEnvironmentBranches(appRow)
+    const row = await createEnvironment(appRow, { ...body, targetId })
     await audit(req, 'application.environment_create', id, { environmentId: row.id, name: row.name, slot: row.slot })
     return reply.status(201).send(serializeEnvironment(row))
   })
+
+  /**
+   * The guided "New environment" wizard, read half: the source environment's
+   * settings with a per-key hint ("usually differs here") and a web address to
+   * start from. Secret values are never in it — a secret's hint is from its key.
+   */
+  app.get('/applications/:id/environments/setup/preview', { preHandler: read }, async (req) => {
+    const { id } = req.params as { id: string }
+    const query = envSetupPreviewQuerySchema.parse(req.query ?? {})
+    const appRow = await loadApplication(req.workspaceId!, id)
+    const from = query.fromEnvironmentId ? await loadEnvironment(req.workspaceId!, id, query.fromEnvironmentId) : null
+    return setupPreview(appRow, { from, name: query.name })
+  })
+
+  /**
+   * The wizard, write half — create, copy settings, add the web address, first
+   * deploy. Only the row is all-or-nothing; every later step reports its own
+   * outcome so a failed domain never costs the settings already copied.
+   */
+  app.post(
+    '/applications/:id/environments/setup',
+    { preHandler: write, config: { requireIdempotency: true } },
+    async (req, reply) => {
+      const { id } = req.params as { id: string }
+      const body = envSetupSchema.parse(req.body)
+      const appRow = await loadApplication(req.workspaceId!, id)
+      assertAppWritable(appRow)
+      if (body.settings) await loadEnvironment(req.workspaceId!, id, body.settings.fromEnvironmentId)
+      const result = await setupEnvironment(appRow, body, req.auth!.userId)
+      await audit(req, 'application.environment_create', id, {
+        environmentId: result.environment.id,
+        name: result.environment.name,
+        slot: result.environment.slot,
+        guided: true,
+        // keys, never values
+        copiedFrom: body.settings?.fromEnvironmentId ?? null,
+        setKeys: [...(body.settings?.overrides ?? []), ...body.vars].map((v) => v.key),
+        domain: body.domain?.trim() || null,
+        steps: result.steps.map((s) => `${s.step}:${s.status}`),
+      })
+      if (result.deploy) {
+        await audit(req, 'application.deploy', id, {
+          environment: result.environment.slot,
+          runId: result.deploy.runId,
+          deploymentId: result.deploy.deploymentId,
+        })
+      }
+      return reply.status(201).send(result)
+    },
+  )
 
   app.patch('/applications/:id/environments/:envId', { preHandler: write }, async (req) => {
     const { id, envId } = req.params as { id: string; envId: string }

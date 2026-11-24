@@ -1,4 +1,6 @@
 import type { FastifyInstance, FastifyRequest, preHandlerHookHandler } from 'fastify'
+import { appendCommandOutput, commandOutputSchema } from './command-output.js'
+import { completeOnboarding, onboardingOf } from './onboarding.js'
 import { listScope } from '../teams/list-scope.js'
 import { and, desc, eq, lt, or } from 'drizzle-orm'
 import { z } from 'zod'
@@ -228,6 +230,7 @@ export async function infraRoutes(app: FastifyInstance): Promise<void> {
     // needed to enroll through a fleet token.
     const result = await registerAgent(body.joinToken, body.agentVersion, {
       hostName: body.resource?.['host.name'] ?? null,
+      publicAddress: req.ip,
     })
     if (!result) throw errors.unauthorized('Invalid, consumed, expired or exhausted enrollment token')
     // A fleet token can carry the environment for hosts booted from an image that has
@@ -260,6 +263,13 @@ export async function infraRoutes(app: FastifyInstance): Promise<void> {
     const credential = body.publicKey
       ? await issueNodeCredential(result.node.workspaceId, result.node.id, body.publicKey)
       : null
+    // docs/BARE_HOST.md B0 — a server Ibrahim created becomes usable the moment it
+    // enrolls. Best-effort: it records its own failure on the node.
+    if (onboardingOf(result.node) && !onboardingOf(result.node)?.completedAt) {
+      await completeOnboarding(result.node, req.log).catch((err: Error) =>
+        req.log.warn({ err: err.message, nodeId: result.node.id }, 'server onboarding failed'),
+      )
+    }
     return reply.status(201).send({
       nodeId: result.node.id,
       agentToken: result.agentToken,
@@ -381,6 +391,15 @@ export async function infraRoutes(app: FastifyInstance): Promise<void> {
     const body = agentCommandResultSchema.parse(req.body)
     const { duplicate } = await recordCommandResult(app.redis, node.id, id, body)
     return { ok: true, duplicate }
+  })
+
+  // agent → plane: live output of a streaming run-script (agent ≥ 2.8.0)
+  app.post('/infra/agent/commands/:id/output', async (req) => {
+    const node = await authAgent(req)
+    const { id } = req.params as { id: string }
+    if (!UUID_RE.test(id)) throw errors.badRequest('invalid_command', 'commandId must be a uuid')
+    const body = commandOutputSchema.parse(req.body)
+    return { ok: true, ...(await appendCommandOutput(app.redis, node.id, id, body.lines)) }
   })
 
   // agent → relay: log lines for an in-flight request → SSE subscribers
@@ -581,7 +600,7 @@ export async function infraRoutes(app: FastifyInstance): Promise<void> {
     const join = mintJoinToken()
     await db
       .update(infraNodes)
-      .set({ joinTokenHash: join.hash, agentTokenHash: null })
+      .set({ joinTokenHash: join.hash, joinTokenExpiresAt: null, agentTokenHash: null })
       .where(and(eq(infraNodes.id, id), eq(infraNodes.workspaceId, req.workspaceId!)))
     // P1: the old agent token is dead — evict it from every ingest token cache
     await publishTokenRevocation({ nodeId: id })

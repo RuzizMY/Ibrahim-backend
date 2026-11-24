@@ -76,6 +76,51 @@ export interface RuntimeSample {
   restarts: number | null
 }
 
+/**
+ * Why CPU and memory are empty, when they are. Instances and restarts come from
+ * the Deployment and the pods; usage needs `metrics.k8s.io`, which is an add-on
+ * (metrics-server) that a vanilla cluster does not ship. A blank chart that says
+ * "nothing is measuring this" sends somebody looking at the app, when the fix is
+ * one install on the cluster.
+ */
+export type UsageGapReason =
+  | 'not_cluster' // the target is not Kubernetes — an ssh/agent host has no pod metrics
+  | 'unreachable' // the cluster or the Deployment could not be read
+  | 'metrics_server_missing' // metrics.k8s.io answered 404 / 503: metrics-server not installed or not ready
+  | 'metrics_forbidden' // 403: the target's credential may not read metrics.k8s.io
+  | 'no_samples' // metrics-server answered, but has no sample for these pods yet (~1 min after start)
+  | 'metrics_error'
+
+export interface UsageGap {
+  reason: UsageGapReason
+  message: string
+}
+
+const USAGE_GAP_MESSAGE: Record<UsageGapReason, string> = {
+  not_cluster: 'CPU and memory are read from Kubernetes; this environment does not deploy to a cluster.',
+  unreachable: 'The cluster could not be reached, so nothing was sampled.',
+  metrics_server_missing:
+    'The cluster has no metrics-server, so it does not report CPU or memory. Install it once and these charts fill in.',
+  metrics_forbidden:
+    "The cluster's credential is not allowed to read pod metrics (metrics.k8s.io). Grant get/list on pods.metrics.k8s.io.",
+  no_samples: 'metrics-server has no sample for these pods yet — it reports about a minute after a pod starts.',
+  metrics_error: 'The cluster refused the metrics request.',
+}
+
+const usageGap = (reason: UsageGapReason, detail?: string): UsageGap => ({
+  reason,
+  message: detail ? `${USAGE_GAP_MESSAGE[reason]} (${detail})` : USAGE_GAP_MESSAGE[reason],
+})
+
+/** ApiException carries `code`; anything else is a transport failure. */
+function classifyMetricsError(err: unknown): UsageGap {
+  const code = Number((err as { code?: unknown })?.code)
+  if (code === 404 || code === 503) return usageGap('metrics_server_missing')
+  if (code === 401 || code === 403) return usageGap('metrics_forbidden')
+  const message = err instanceof Error ? err.message.slice(0, 160) : undefined
+  return usageGap('metrics_error', message)
+}
+
 // ---- the sampler ---------------------------------------------------------------------------
 
 const kubeFor = async (ctx: AppDeployContext) =>
@@ -124,13 +169,21 @@ export async function sampleAppRuntime(
   app: ApplicationRow,
   environment: AppEnvironmentRow,
 ): Promise<RuntimeSample | null> {
+  return (await sampleAppRuntimeDetailed(app, environment)).sample
+}
+
+/** The sample plus, when CPU/memory are empty, the reason — what the metrics page explains. */
+export async function sampleAppRuntimeDetailed(
+  app: ApplicationRow,
+  environment: AppEnvironmentRow,
+): Promise<{ sample: RuntimeSample | null; usageGap: UsageGap | null }> {
   let ctx: AppDeployContext
   try {
     ctx = await resolveAppTarget(app, environment)
   } catch {
-    return null
+    return { sample: null, usageGap: usageGap('unreachable') }
   }
-  if (ctx.target.type !== 'kubernetes') return null
+  if (ctx.target.type !== 'kubernetes') return { sample: null, usageGap: usageGap('not_cluster') }
 
   try {
     const kc = await kubeFor(ctx)
@@ -138,7 +191,7 @@ export async function sampleAppRuntime(
       .makeApiClient(AppsV1Api)
       .readNamespacedDeployment({ name: ctx.deploymentName, namespace: ctx.namespace })
     const selector = deployment.spec?.selector?.matchLabels ?? {}
-    if (Object.keys(selector).length === 0) return null
+    if (Object.keys(selector).length === 0) return { sample: null, usageGap: usageGap('unreachable') }
 
     const pods = await kc
       .makeApiClient(CoreV1Api)
@@ -150,9 +203,10 @@ export async function sampleAppRuntime(
     )
 
     // metrics.k8s.io is optional: a cluster without metrics-server still reports
-    // instances and restarts rather than nothing at all
+    // instances and restarts rather than nothing at all — and says why the rest is empty
     let cpu: number | null = null
     let memory: number | null = null
+    let gap: UsageGap | null = null
     try {
       const podMetrics = await new Metrics(kc).getPodMetrics(ctx.namespace)
       const names = new Set(pods.items.map((p) => p.metadata?.name))
@@ -170,19 +224,25 @@ export async function sampleAppRuntime(
       if (seen > 0) {
         cpu = Math.round(cpuTotal)
         memory = memTotal
+      } else if (pods.items.length > 0) {
+        gap = usageGap('no_samples')
       }
-    } catch {
-      // no metrics-server — leave the two gauges null, do not invent a zero
+    } catch (err) {
+      // never invent a zero — leave the two gauges null and name the cause
+      gap = classifyMetricsError(err)
     }
 
     return {
-      cpu,
-      memory,
-      instances: deployment.status?.readyReplicas ?? deployment.spec?.replicas ?? 0,
-      restarts,
+      sample: {
+        cpu,
+        memory,
+        instances: deployment.status?.readyReplicas ?? deployment.spec?.replicas ?? 0,
+        restarts,
+      },
+      usageGap: gap,
     }
   } catch {
-    return null
+    return { sample: null, usageGap: usageGap('unreachable') }
   }
 }
 
@@ -375,6 +435,8 @@ export interface AppMetrics {
   /** where each series came from, so the UI can explain an empty chart */
   sources: Record<AppMetricKey, 'runtime' | 'probe' | 'none'>
   current: RuntimeSample
+  /** why CPU/memory are empty right now; null when they were read */
+  usageGap: UsageGap | null
   /** the observe service backing the probe series, when one exists */
   monitoredServiceId: string | null
   /** deployments into this environment inside the window — chart annotations */
@@ -423,7 +485,7 @@ export async function appMetrics(
           range,
         )
       : Promise.resolve({ series: {} as Record<string, SeriesPoint[]>, step: 0 }),
-    sampleAppRuntime(app, environment),
+    sampleAppRuntimeDetailed(app, environment),
     deployMarkers(app, environment, range),
     loadTestRunMarkers(app, range),
   ])
@@ -445,7 +507,8 @@ export async function appMetrics(
     step: runtime.step,
     series,
     sources,
-    current: current ?? { cpu: null, memory: null, instances: null, restarts: null },
+    current: current.sample ?? { cpu: null, memory: null, instances: null, restarts: null },
+    usageGap: current.usageGap,
     monitoredServiceId: monitored?.id ?? null,
     deployMarkers: markers,
     loadTestMarkers,

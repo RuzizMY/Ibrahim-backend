@@ -19,6 +19,7 @@ import { authRoutes } from './auth/routes.js'
 import { calendarRoutes } from './calendar/routes.js'
 import { ciInsightsRoutes } from './ci-insights/routes.js'
 import { cloudAccountRoutes } from './cloud-accounts/routes.js'
+import { cloudServerRoutes } from './cloud-servers/routes.js'
 import { cloudRoutes } from './cloud/routes.js'
 import { cloudflareRoutes } from './cloudflare/routes.js'
 import { dashboardRoutes } from './dashboards/routes.js'
@@ -97,6 +98,8 @@ export const apiModules: RoutePlugin[] = [
   appsRoutes,
   infraRoutes,
   cloudAccountRoutes,
+  // docs/BARE_HOST.md B0 — servers Ibrahim creates in a customer's cloud account (approved writes)
+  cloudServerRoutes,
   cloudRoutes,
   pageRoutes,
   remediationRoutes,
@@ -152,6 +155,7 @@ export const pluginModules = new Map<RoutePlugin, ModuleKey>([
   [sheddingRoutes, 'fleet'],
   [k8sRoutes, 'kubernetes'],
   [cloudAccountRoutes, 'cloud'],
+  [cloudServerRoutes, 'cloud'],
   [cloudRoutes, 'cloud'],
   [topologyRoutes, 'cloud'],
   [cloudflareRoutes, 'cloudflare'],

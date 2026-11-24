@@ -123,6 +123,37 @@ export const hostReportSchema = z.object({
    * an older agent carries a `host` without it, which reads as "no capabilities" on purpose.
    */
   capabilities: z.array(z.string().max(64)).max(32).optional(),
+  /**
+   * docs/BARE_HOST.md B0 (ported from the public edition; agent ≥ 2.7.0) — free disk where
+   * builds and images land (`diskTotalGb` says how big the disk is, not how full), and
+   * whether Docker and Caddy are there and running. Older agents omit all three, which
+   * reads as "not reported yet".
+   */
+  diskFreeGb: z.number().min(0).optional(),
+  docker: z
+    .object({
+      ok: z.boolean(),
+      version: z.string().max(80).nullable(),
+      error: z.string().max(500).nullable().optional(),
+    })
+    .optional(),
+  caddy: z
+    .object({
+      installed: z.boolean(),
+      version: z.string().max(80).nullable(),
+      active: z.boolean(),
+    })
+    .optional(),
+  /**
+   * docs/BARE_HOST.md B0 (agent ≥ 2.10.0) — what a host install needs to know first:
+   * "ubuntu" · "24.04" · "debian" · "apt". Absent = not reported, and host installs are
+   * refused until it is (never read as "no package manager").
+   */
+  distro: z.string().max(40).optional(),
+  distroVersion: z.string().max(40).optional(),
+  distroFamily: z.string().max(40).optional(),
+  // a string, not an enum: one unexpected value from a newer agent must not fail the heartbeat
+  packageManager: z.string().max(20).optional(),
 })
 export type HostReport = z.infer<typeof hostReportSchema>
 

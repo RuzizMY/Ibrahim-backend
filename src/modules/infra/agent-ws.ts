@@ -1,4 +1,5 @@
 import { URL } from 'node:url'
+import { appendCommandOutput, commandOutputSchema } from './command-output.js'
 import type { FastifyInstance } from 'fastify'
 import { pino } from 'pino'
 import { WebSocket, WebSocketServer } from 'ws'
@@ -234,6 +235,9 @@ export function setupAgentWebSocket(app: FastifyInstance): void {
         case 'logs':
           await onLogs(frame)
           return
+        case 'output':
+          await onOutput(frame)
+          return
         case 'terminal':
           await onTerminal(frame)
           return
@@ -294,6 +298,14 @@ export function setupAgentWebSocket(app: FastifyInstance): void {
       const { duplicate } = await recordCommandResult(app.redis, node.id, commandId, body)
       // ack so the agent can drop the command from its retry queue
       ws.send(JSON.stringify({ type: 'result-ack', commandId, duplicate }))
+    }
+
+    /** live run-script output (agent ≥ 2.8.0); same checks as the HTTP door */
+    async function onOutput(frame: Record<string, unknown>): Promise<void> {
+      const commandId = typeof frame.commandId === 'string' ? frame.commandId : null
+      if (!commandId) return
+      const body = commandOutputSchema.parse(frame)
+      await appendCommandOutput(app.redis, node.id, commandId, body.lines).catch(() => undefined)
     }
 
     async function onLogs(frame: Record<string, unknown>): Promise<void> {

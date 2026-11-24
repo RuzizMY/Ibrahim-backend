@@ -69,6 +69,20 @@ export const infraNodes = dbSchema.table(
      * than sprawl a new one on every restart.
      */
     fleetTokenId: uuid('fleet_token_id'),
+    /**
+     * docs/BARE_HOST.md B0 (ported from the public edition's PLAN §5.2): when the one-time
+     * join token stops working. Null = no expiry (every token minted by `POST /infra/nodes`);
+     * a token minted for a server Ibrahim creates is short-lived.
+     */
+    joinTokenExpiresAt: timestamp('join_token_expires_at', { withTimezone: true, mode: 'string' }),
+    /**
+     * Onboarding intent, acted on when the agent enrolls:
+     * `{ startedBy, startedAt, makeDefaultTarget, completedAt?, targetId?, madeDefault?, error? }`.
+     * Null for a node enrolled the old way, which therefore gets no policy or target.
+     */
+    onboarding: jsonb('onboarding'),
+    /** the address the agent enrolled from */
+    publicAddress: text('public_address'),
     createdBy: uuid('created_by'),
     createdAt: createdAt(),
     updatedAt: updatedAt(),

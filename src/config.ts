@@ -473,6 +473,18 @@ const envSchema = z.object({
   CLOUDFLARE_API_BASE: z.string().default('https://api.cloudflare.com'),
   /** AWS: blank → real regional endpoints (sts/ec2/rds/ce.<region>.amazonaws.com); set to one base to redirect all AWS calls (tests) */
   AWS_API_BASE: z.string().default(''),
+  /**
+   * docs/BARE_HOST.md B0 (public PLAN §7A N2) — the platform's own AWS identity (an IAM role
+   * or user ARN) that assumes a customer's provisioning role. The CloudFormation template
+   * trusts exactly this principal. Blank = "create a server in your AWS" is switched off.
+   */
+  AWS_PROVISIONING_PRINCIPAL_ARN: z.string().default(''),
+  /**
+   * S3 https URL where the operator published the provisioning template
+   * (`GET /cloud-servers/aws/template`). CloudFormation's quick-create link only takes an
+   * S3 URL; blank = the connect screen offers the template as a download instead.
+   */
+  AWS_PROVISIONING_TEMPLATE_URL: z.string().default(''),
   GCP_API_BASE: z.string().default('https://www.googleapis.com'),
   GCP_OAUTH_BASE: z.string().default('https://oauth2.googleapis.com'),
   /** GKE's API is not served from www.googleapis.com; tests point both at one mock */
@@ -683,6 +695,11 @@ const envSchema = z.object({
   AGENT_ROLLOUT_TICK_MS: z.coerce.number().int().min(1000).default(15_000),
   /** oldest agent that can upgrade itself — anything below has no `agent-upgrade` handler */
   AGENT_UPGRADE_MIN_VERSION: z.string().default('2.5.0'),
+  /**
+   * docs/BARE_HOST.md B0 — how long the one-time join token minted for a server Ibrahim
+   * creates keeps working. Short on purpose: it rides in cloud-init user-data.
+   */
+  INFRA_ONBOARDING_TOKEN_TTL_MINUTES: z.coerce.number().int().min(5).max(24 * 60).default(60),
   /** presigned binary URL lifetime inside an `agent-upgrade` command */
   AGENT_RELEASE_URL_TTL_SECONDS: z.coerce.number().int().min(60).max(24 * 3600).default(900),
   /**

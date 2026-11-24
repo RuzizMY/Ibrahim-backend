@@ -160,3 +160,93 @@ export async function createAlertRule(ctx: ActorContext, input: CreateAlertRuleI
   })
   return row
 }
+
+// ---- copy one rule onto other services -------------------------------------------------------
+
+export interface CopyRuleResult {
+  serviceId: string
+  serviceName: string | null
+  status: 'created' | 'skipped' | 'failed'
+  ruleId?: string
+  /** why it was skipped or failed, in a sentence */
+  reason?: string
+}
+
+/** The rule's name for another service: the source service's name swapped, else the target appended. */
+export function copiedRuleName(name: string, from: string | null, to: string): string {
+  const out =
+    from && name.toLowerCase().includes(from.toLowerCase())
+      ? name.replace(new RegExp(from.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi'), to)
+      : `${name} — ${to}`
+  return out.slice(0, 120)
+}
+
+/**
+ * "Apply this rule to these services too." Only a METRIC rule can be copied:
+ * it is the one kind whose subject is a monitored service, so "the same rule on
+ * another service" has a single meaning — the same metric key, read from that
+ * service. Each copy goes through `createAlertRule`, so the role gate, the
+ * reference checks and the audit row are the ones a hand-made rule gets.
+ *
+ * Per service, never all-or-nothing: a service that does not collect the metric
+ * is SKIPPED by name rather than failing the batch, because the alternative is
+ * creating a rule that can never produce a value.
+ */
+export async function copyRuleToServices(
+  ctx: ActorContext,
+  source: AlertRuleRow,
+  serviceIds: string[],
+): Promise<CopyRuleResult[]> {
+  const condition = source.condition as AlertCondition
+  const query = condition.query as { kind: string; serviceId?: string; metric?: string }
+  if (query.kind !== 'metric' || !query.serviceId || !query.metric) {
+    throw errors.badRequest('copy_unsupported', 'Only a metric rule on a service can be copied to other services.')
+  }
+  const from = await loadService(ctx.workspaceId, query.serviceId).catch(() => null)
+  const labels = (source.labels ?? {}) as Record<string, string>
+  const results: CopyRuleResult[] = []
+
+  for (const serviceId of [...new Set(serviceIds)]) {
+    if (serviceId === query.serviceId) {
+      results.push({ serviceId, serviceName: from?.name ?? null, status: 'skipped', reason: 'This is the service the rule already watches.' })
+      continue
+    }
+    try {
+      const target = await loadService(ctx.workspaceId, serviceId)
+      const mapping = ((target.scrape as { mapping?: Record<string, unknown> } | null)?.mapping ?? {}) as Record<string, unknown>
+      if (!(query.metric in mapping)) {
+        results.push({
+          serviceId,
+          serviceName: target.name,
+          status: 'skipped',
+          reason: `${target.name} does not collect "${query.metric}".`,
+        })
+        continue
+      }
+      // the labels that tie a rule to its service follow it; everything else is copied as is
+      const nextLabels: Record<string, string> = { ...labels, service: target.slug, serviceId: target.id, env: String(target.env) }
+      if (target.team) nextLabels.team = target.team
+      else delete nextLabels.team
+      const row = await createAlertRule(ctx, {
+        name: copiedRuleName(source.name, from?.name ?? null, target.name),
+        description: source.description ?? '',
+        severity: source.severity as CreateAlertRuleInput['severity'],
+        enabled: source.enabled,
+        condition: { ...condition, query: { ...(condition.query as object), serviceId: target.id } } as AlertCondition,
+        channels: (source.channels ?? []) as AlertChannel[],
+        escalation: (source.escalation ?? null) as AlertEscalation | null,
+        labels: nextLabels,
+        autoResolve: source.autoResolve,
+      })
+      results.push({ serviceId, serviceName: target.name, status: 'created', ruleId: row.id })
+    } catch (err) {
+      results.push({
+        serviceId,
+        serviceName: null,
+        status: 'failed',
+        reason: err instanceof Error ? err.message : 'Could not create the copy',
+      })
+    }
+  }
+  return results
+}
