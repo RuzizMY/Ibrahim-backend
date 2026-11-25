@@ -1,7 +1,7 @@
 import { config } from '../src/config.js'
 import { closeDb, db } from '../src/db/index.js'
 import { workspaces } from '../src/db/schema/auth.js'
-import { esClient } from '../src/events/index.js'
+import { esClient } from '../src/telemetry-store/es/client.js'
 import { METRIC_INDEX } from '../src/modules/observe/service.js'
 import { closeTelemetryGuards, readUsage } from '../src/modules/telemetry/guards.js'
 
