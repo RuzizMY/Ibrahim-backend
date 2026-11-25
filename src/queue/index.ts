@@ -2,7 +2,7 @@ import { Queue, Worker, type BackoffStrategy, type Processor } from 'bullmq'
 import type { Redis } from 'ioredis'
 import { pino } from 'pino'
 import { config } from '../config.js'
-import { createRedis } from '../redis.js'
+import { createQueueRedis } from '../redis.js'
 import { cappedExponentialStrategy } from './backoff.js'
 import { policyJobOptions, queuePolicy } from './policies.js'
 import { withProcessorTimeout } from './timeout.js'
@@ -27,7 +27,7 @@ const FINISHED_JOB_RETENTION = {
 }
 
 function getConnection(): Redis {
-  if (!connection) connection = createRedis('bullmq')
+  if (!connection) connection = createQueueRedis('bullmq')
   return connection
 }
 
@@ -68,7 +68,7 @@ export function createWorker<N extends QueueName>(
     )
   })
   return new Worker(name, wrapped, {
-    connection: createRedis(`worker:${name}`),
+    connection: createQueueRedis(`worker:${name}`),
     concurrency: opts.concurrency ?? 5,
     lockDuration: opts.lockDuration ?? config.WORKER_LOCK_DURATION_MS,
     stalledInterval: opts.stalledInterval ?? config.WORKER_STALLED_INTERVAL_MS,
@@ -77,6 +77,17 @@ export function createWorker<N extends QueueName>(
     // never hit BullMQ's "Unknown backoff strategy" on whichever worker picks it up
     settings: { backoffStrategy: opts.backoffStrategy ?? cappedExponentialStrategy },
   })
+}
+
+/**
+ * Ping the queue Redis (QUEUE_REDIS_URL, or REDIS_URL when not set apart) — /readyz's
+ * `queue` check. Uses the shared Queue connection rather than opening one per probe.
+ */
+export async function pingQueueRedis(): Promise<boolean> {
+  return getConnection()
+    .ping()
+    .then(() => true)
+    .catch(() => false)
 }
 
 export async function closeQueues(): Promise<void> {

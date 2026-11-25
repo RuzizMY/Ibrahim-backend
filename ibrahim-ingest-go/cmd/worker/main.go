@@ -79,6 +79,20 @@ func run(cfg *config.Config, log *slog.Logger) error {
 	rdb := redis.NewClient(redisOpts)
 	defer rdb.Close()
 
+	// QUEUE_REDIS_URL: the BullMQ worker reads the queue Redis; tail, discovery and the
+	// realtime stream stay on REDIS_URL, where the Node side reads them
+	qrdb := rdb
+	if cfg.QueueRedisURL != cfg.RedisURL {
+		queueOpts, err := redis.ParseURL(cfg.QueueRedisURL)
+		if err != nil {
+			return fmt.Errorf("QUEUE_REDIS_URL: %w", err)
+		}
+		queueOpts.ClientName = "ibrahim:telemetry-worker-go:queue"
+		queueOpts.PoolSize = cfg.WorkerConcurrency + 16
+		qrdb = redis.NewClient(queueOpts)
+		defer qrdb.Close()
+	}
+
 	consumer := telemetry.NewConsumer(cfg, db, rdb, es.New(cfg.ESURL), log)
 	// P1 DLQ: final failures and per-document rejects go to the platform bucket
 	if objects, err := objstore.New(cfg); err != nil {
@@ -88,7 +102,7 @@ func run(cfg *config.Config, log *slog.Logger) error {
 	} else {
 		log.Error("S3 is not configured — telemetry dead letters cannot be persisted (set S3_ENDPOINT/S3_ACCESS_KEY/S3_SECRET_KEY)")
 	}
-	worker := bullmq.NewWorker(rdb, cfg.BullMQPrefix, telemetry.QueueName, consumer.Process, bullmq.WorkerOptions{
+	worker := bullmq.NewWorker(qrdb, cfg.BullMQPrefix, telemetry.QueueName, consumer.Process, bullmq.WorkerOptions{
 		// each job is one bulk request, so the limit here is ES's bulk queue, not ours, and
 		// a shallow pool is how an ingest burst turns into a backlog instead of throughput
 		Concurrency:     cfg.WorkerConcurrency,

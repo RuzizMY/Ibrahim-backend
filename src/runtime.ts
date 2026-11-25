@@ -11,6 +11,7 @@ import { logOptions, registerHttpMetrics } from './lib/observability.js'
 import { closeFastify, httpServerOptions, installGracefulShutdown, installProcessErrorHandlers, isShuttingDown } from './lib/shutdown.js'
 import { closeAllPools } from './modules/data-sources/pools.js'
 import { runtimeModules } from './modules/runtime-modules.js'
+import { isModuleEnabled } from './lib/enabled-modules.js'
 import { registerDeprecation } from './plugins/deprecation.js'
 import { registerErrorHandler } from './plugins/error-handler.js'
 import { registerWorkspaceScope } from './plugins/workspace.js'
@@ -56,7 +57,8 @@ export async function buildRuntimeApp(opts: BuildRuntimeAppOptions = {}): Promis
   registerWorkspaceScope(app)
   registerDeprecation(app)
 
-  for (const plugin of runtimeModules) await app.register(plugin)
+  // ENABLED_MODULES: the runtimes are the API Builder's data plane — off with it
+  if (isModuleEnabled('api')) for (const plugin of runtimeModules) await app.register(plugin)
 
   app.get('/healthz', async () => ({ ok: true }))
   // Redis is reported, not required: rate limiting and the redis cache both fail open

@@ -44,6 +44,42 @@ export function resolveDbSettings(env: typeof config = config) {
 
 export const dbSettings = resolveDbSettings()
 
+export interface PoolBudgetReport {
+  /** per-process pool cap, in DB_POOL_ROLES order */
+  processes: Array<{ role: ProcessRole; max: number }>
+  planned: number
+  reserve: number
+  budget: number
+  /** null when no budget is configured */
+  fits: boolean | null
+}
+
+/**
+ * Sum the pools every process of this deployment may open against the pooler's
+ * client limit. Pure — the boot log and tests read the same answer.
+ */
+export function poolBudgetReport(env: typeof config = config): PoolBudgetReport {
+  const roles = env.DB_POOL_ROLES.split(',')
+    .map((r) => r.trim())
+    .filter(Boolean)
+  const processes = roles.map((r) => {
+    if (r !== 'api' && r !== 'worker' && r !== 'ingest' && r !== 'runtime') {
+      throw new Error(`DB_POOL_ROLES: unknown role "${r}" (api, worker, ingest, runtime)`)
+    }
+    const role = r as ProcessRole
+    return { role, max: resolveDbSettings({ ...env, PROCESS_ROLE: role }).max }
+  })
+  const planned = processes.reduce((n, p) => n + p.max, 0)
+  const budget = env.DB_POOL_BUDGET
+  return {
+    processes,
+    planned,
+    reserve: env.DB_POOL_RESERVE,
+    budget,
+    fits: budget > 0 ? planned + env.DB_POOL_RESERVE <= budget : null,
+  }
+}
+
 const log = pino({ level: isTest ? 'silent' : config.LOG_LEVEL, base: { component: 'db' } })
 
 // Supabase Postgres: all app tables live in the `ibrahim` schema. search_path is
@@ -100,6 +136,18 @@ if (!isTest) {
       : 'db pool configured',
   )
   if (dbSettings.transactionPooling) void verifySessionDefaults()
+  try {
+    const budget = poolBudgetReport()
+    if (budget.fits === false) {
+      log.error(
+        budget,
+        `db pool plan oversubscribes the pooler: ${budget.planned} pooled + ${budget.reserve} reserve > ` +
+          `DB_POOL_BUDGET ${budget.budget}. Lower DB_POOL_MAX_<ROLE>, or move to the transaction pooler (:6543)`,
+      )
+    }
+  } catch (err) {
+    log.error({ err }, 'DB_POOL_ROLES is invalid')
+  }
 }
 
 /**

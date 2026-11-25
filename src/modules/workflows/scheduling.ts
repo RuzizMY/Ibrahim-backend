@@ -1,4 +1,5 @@
 import { and, eq } from 'drizzle-orm'
+import { isModuleEnabled } from '../../lib/enabled-modules.js'
 import type { Redis } from 'ioredis'
 import { pino } from 'pino'
 import { config } from '../../config.js'
@@ -192,7 +193,12 @@ export async function admitRun(
   const capacity = workflow.maxActiveRuns ?? 1
   let skipReason: string | null = null
 
-  if (policy !== 'allow' && !opts.dryRun) {
+  // ENABLED_MODULES: with `workflows` off no worker consumes workflow-runs, so a run a
+  // support/alert trigger or a state machine asks for would sit on the queue forever.
+  // Record it as skipped instead — the row says why, and nothing lands in Redis.
+  if (!isModuleEnabled('workflows')) {
+    skipReason = 'the workflows module is disabled on this deployment (ENABLED_MODULES)'
+  } else if (policy !== 'allow' && !opts.dryRun) {
     // W4: "already active" became "already at capacity" — one run is just the
     // default capacity, not the only one the engine can express
     const full = (await activeRunCount(redis, workflow.id)) >= capacity

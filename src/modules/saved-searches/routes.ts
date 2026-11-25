@@ -1,9 +1,11 @@
-import type { FastifyInstance, preHandlerHookHandler } from 'fastify'
+import type { FastifyInstance, preValidationHookHandler } from 'fastify'
+import type { ZodTypeProvider } from 'fastify-type-provider-zod'
 import { and, desc, eq, lt, or } from 'drizzle-orm'
 import { z } from 'zod'
 import { db } from '../../db/index.js'
 import { savedSearches } from '../../db/schema/saved-searches.js'
 import { errors } from '../../lib/errors.js'
+import { idParams } from '../../lib/route-schemas.js'
 import { DEFAULT_LIMIT, MAX_LIMIT, decodeCursor, toPage } from '../../lib/pagination.js'
 import { loadSource } from '../data-sources/service.js'
 import { loadSavedSearch, parseDslQueryText, type SavedSearchRow } from './service.js'
@@ -70,12 +72,16 @@ const serialize = (row: SavedSearchRow) => ({
   updatedAt: row.updatedAt,
 })
 
-export async function savedSearchRoutes(app: FastifyInstance): Promise<void> {
-  const read: preHandlerHookHandler[] = [app.requireRole('viewer'), app.requireScope('read:searches')]
-  const write: preHandlerHookHandler[] = [app.requireRole('editor'), app.requireScope('write:searches')]
+const tags = ['saved-searches']
 
-  app.get('/saved-searches', { preHandler: read }, async (req) => {
-    const query = listQuerySchema.parse(req.query)
+export async function savedSearchRoutes(base: FastifyInstance): Promise<void> {
+  const app = base.withTypeProvider<ZodTypeProvider>()
+  // preValidation, not preHandler: the guards answer 401/403 before the route schema answers 400
+  const read: preValidationHookHandler[] = [app.requireRole('viewer'), app.requireScope('read:searches')]
+  const write: preValidationHookHandler[] = [app.requireRole('editor'), app.requireScope('write:searches')]
+
+  app.get('/saved-searches', { preValidation: read, schema: { tags, querystring: listQuerySchema } }, async (req) => {
+    const query = req.query
     const conds = [eq(savedSearches.workspaceId, req.workspaceId!)]
     if (query.sourceId) conds.push(eq(savedSearches.sourceId, query.sourceId))
     if (query.cursor) {
@@ -97,8 +103,8 @@ export async function savedSearchRoutes(app: FastifyInstance): Promise<void> {
     return { items: page.items.map(serialize), nextCursor: page.nextCursor }
   })
 
-  app.post('/saved-searches', { preHandler: write }, async (req, reply) => {
-    const body = createSchema.parse(req.body)
+  app.post('/saved-searches', { preValidation: write, schema: { tags, body: createSchema } }, async (req, reply) => {
+    const body = req.body
     await requireEsSource(req.workspaceId!, body.sourceId)
     validateQueryText(body.queryLanguage, body.queryText)
     const [row] = await db
@@ -121,14 +127,14 @@ export async function savedSearchRoutes(app: FastifyInstance): Promise<void> {
     return reply.status(201).send(serialize(row))
   })
 
-  app.get('/saved-searches/:id', { preHandler: read }, async (req) => {
-    const { id } = req.params as { id: string }
+  app.get('/saved-searches/:id', { preValidation: read, schema: { tags, params: idParams } }, async (req) => {
+    const { id } = req.params
     return serialize(await loadSavedSearch(req.workspaceId!, id))
   })
 
-  app.patch('/saved-searches/:id', { preHandler: write }, async (req) => {
-    const { id } = req.params as { id: string }
-    const body = patchSchema.parse(req.body)
+  app.patch('/saved-searches/:id', { preValidation: write, schema: { tags, params: idParams, body: patchSchema } }, async (req) => {
+    const { id } = req.params
+    const body = req.body
     const existing = await loadSavedSearch(req.workspaceId!, id)
     if (body.sourceId !== undefined && body.sourceId !== existing.sourceId) {
       await requireEsSource(req.workspaceId!, body.sourceId)
@@ -145,8 +151,8 @@ export async function savedSearchRoutes(app: FastifyInstance): Promise<void> {
     return serialize(row ?? existing)
   })
 
-  app.delete('/saved-searches/:id', { preHandler: write }, async (req, reply) => {
-    const { id } = req.params as { id: string }
+  app.delete('/saved-searches/:id', { preValidation: write, schema: { tags, params: idParams } }, async (req, reply) => {
+    const { id } = req.params
     await loadSavedSearch(req.workspaceId!, id)
     await db
       .delete(savedSearches)

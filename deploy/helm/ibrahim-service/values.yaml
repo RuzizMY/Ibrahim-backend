@@ -26,6 +26,8 @@ images:
 imagePullSecrets: []
 
 # Existing Secret with DATABASE_URL, REDIS_URL, ES_URL, S3_*, VAULT_MASTER_KEY, ... —
+# optionally QUEUE_REDIS_URL: BullMQ on its own Redis (blank/absent = REDIS_URL). Recommended
+# in production — the queue Redis on `maxmemory-policy noeviction`, REDIS_URL on `allkeys-lru`.
 # ignored when externalSecrets.enabled (the ExternalSecret's target is used instead).
 existingSecret: ibrahim-service-env
 
@@ -54,6 +56,11 @@ env:
   # INGEST_INLINE defaults off in production: the ingest role below takes ingest traffic.
   # RUNTIME_INLINE defaults on: the api also serves /x/* and /m/* until the ingress sends
   # them to the runtime Service — only then set RUNTIME_INLINE: "0".
+  # Product modules this deployment loads, schedules and exposes — set the SAME value on
+  # every role (api, worker, runtime). Blank/unset = all. Keys: apps, observe, alerts,
+  # remediation, fleet, kubernetes, cloud, cloudflare, workflows, data, dashboards, api,
+  # models, assistant, support, pages, security, testing. An unknown key fails startup.
+  # ENABLED_MODULES: "apps,observe,alerts,fleet"
 
 serviceAccount:
   create: true

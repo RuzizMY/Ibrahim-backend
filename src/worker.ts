@@ -82,6 +82,7 @@ import { startFailedSetMonitor } from './queue/failed-monitor.js'
 import type { QueuePayloads } from './queue/types.js'
 import { createRedis } from './redis.js'
 import { logOptions } from './lib/observability.js'
+import { disabledModules, isModuleEnabled as on } from './lib/enabled-modules.js'
 
 const log = pino({ name: 'worker', level: config.LOG_LEVEL, ...logOptions() })
 installProcessErrorHandlers(log)
@@ -152,12 +153,14 @@ workers.push(createWorker('health-checks', processHealthCheck))
 // sla.breached workflows. Cheap bounded scan, rides on every role like the
 // node sweep so breach detection never depends on which roles are deployed.
 // P1: lockedSweep — concurrency 1 is per process; the Redis lock makes it per fleet.
-workers.push(createWorker('support-sla-sweep', lockedSweep('support-sla-sweep', async () => sweepSlaBreaches()), { concurrency: 1 }))
+// ENABLED_MODULES: every module-owned worker below is gated on its module; the cross-cutting
+// ones (health checks, retention, beacons, node sweep, telemetry, notifications) are not.
+if (on('support')) workers.push(createWorker('support-sla-sweep', lockedSweep('support-sla-sweep', async () => sweepSlaBreaches()), { concurrency: 1 }))
 
 // PLAN_10 Phase 8: support retention. Runs far less often than the SLA tick and
 // deletes rather than stamps, so it gets its own queue — a purge must never be
 // stuck behind a minute-by-minute backlog.
-workers.push(createWorker('support-jobs', lockedSweep('support-jobs', async () => runSupportRetentionSweep()), { concurrency: 1 }))
+if (on('support')) workers.push(createWorker('support-jobs', lockedSweep('support-jobs', async () => runSupportRetentionSweep()), { concurrency: 1 }))
 
 // P1: platform Postgres retention (bounded-batch deletes) and the analytics beacon
 // drain (Redis pageview buffer → multi-row INSERT). Fleet-wide, one at a time.
@@ -169,16 +172,18 @@ workers.push(createWorker('analytics-beacons', lockedSweep('analytics-beacons', 
 // reaches Jira must not depend on which roles are deployed. Their own Redis
 // connection: the inbound handler fans out to workflows.
 let trackerRedis: ReturnType<typeof createRedis> | null = null
-workers.push(
-  createWorker('tracker-sync', async (job) => processTrackerJob((trackerRedis ??= createRedis('tracker-sync')), job.data), { concurrency: 4 }),
-)
-workers.push(
-  createWorker(
-    'tracker-reconcile',
-    lockedSweep('tracker-reconcile', async () => reconcileTrackers((trackerRedis ??= createRedis('tracker-sync')))),
-    { concurrency: 1 },
-  ),
-)
+if (on('support')) {
+  workers.push(
+    createWorker('tracker-sync', async (job) => processTrackerJob((trackerRedis ??= createRedis('tracker-sync')), job.data), { concurrency: 4 }),
+  )
+  workers.push(
+    createWorker(
+      'tracker-reconcile',
+      lockedSweep('tracker-reconcile', async () => reconcileTrackers((trackerRedis ??= createRedis('tracker-sync')))),
+      { concurrency: 1 },
+    ),
+  )
+}
 
 // plan 16: heartbeat-timeout sweep — cheap single-row update, rides on every role
 workers.push(
@@ -198,15 +203,17 @@ workers.push(
 // issues upgrade commands, and two overlapping ticks must never start one stage twice. Its own
 // Redis connection: issueCommand publishes to the agent socket fan-out.
 let rolloutRedis: ReturnType<typeof createRedis> | null = null
-workers.push(
-  createWorker(
-    'agent-rollout-ticks',
-    async () => tickAgentRollouts((rolloutRedis ??= createRedis('agent-rollouts'))),
-    { concurrency: 1 },
-  ),
-)
+if (on('fleet')) {
+  workers.push(
+    createWorker(
+      'agent-rollout-ticks',
+      async () => tickAgentRollouts((rolloutRedis ??= createRedis('agent-rollouts'))),
+      { concurrency: 1 },
+    ),
+  )
+}
 
-if (has('workflow')) {
+if (has('workflow') && on('workflows')) {
   // plan 06: source → transform → action pipeline; per-run isolation (NFR 7.3)
   workers.push(createWorker('workflow-runs', processWorkflowRun, { concurrency: 10 }))
   // plan 13: state machine transition actions — at-least-once, idempotent executors (§17.2)
@@ -224,24 +231,25 @@ if (has('workflow')) {
 }
 if (has('alert')) {
   // plan 07: evaluator + notification delivery — needs only DB + query-proxy
-  // internals + channel drivers, boots without the api service (NFR 7.3)
-  workers.push(createWorker('alert-evals', processAlertEval, { concurrency: 10 }))
+  // internals + channel drivers, boots without the api service (NFR 7.3).
+  // Notifications stay on without the alerts module: SLO burn and other senders use the queue.
+  if (on('alerts')) workers.push(createWorker('alert-evals', processAlertEval, { concurrency: 10 }))
   workers.push(createWorker('notifications', processAlertNotification, { concurrency: 10 }))
 }
 if (has('pipeline')) {
   // plan 09: Docker job runner — one queue job per run, DAG inside (§12.3)
-  workers.push(createWorker('pipeline-jobs', processPipelineRun, { concurrency: 5 }))
+  if (on('apps')) workers.push(createWorker('pipeline-jobs', processPipelineRun, { concurrency: 5 }))
   // K6_TESTING L0: load generators are Docker containers too, so they ride the
   // role that already has a Docker host. A job holds its slot for the whole test.
-  workers.push(createWorker('loadtest-runs', processLoadTestRun, { concurrency: 4 }))
+  if (on('testing')) workers.push(createWorker('loadtest-runs', processLoadTestRun, { concurrency: 4 }))
   // BURPSUITE Phase 4: active security runs ride the same role and queue machinery as load
   // tests — both are "this deployment sends traffic at a target somebody approved".
-  workers.push(createWorker('pentest-runs', dispatchPentestJob, { concurrency: 2 }))
+  if (on('security')) workers.push(createWorker('pentest-runs', dispatchPentestJob, { concurrency: 2 }))
   // BURPSUITE Phase 7: scheduled scans. One tick starts everything that is due; it sits beside
   // the runner because a scan it starts with nobody to run it would only queue forever.
-  workers.push(createWorker('pentest-schedules', lockedSweep('pentest-schedules', async () => sweepSchedules()), { concurrency: 1 }))
+  if (on('security')) workers.push(createWorker('pentest-schedules', lockedSweep('pentest-schedules', async () => sweepSchedules()), { concurrency: 1 }))
 }
-if (has('deploy')) {
+if (has('deploy') && on('apps')) {
   // plan 10: deploy driver runner — health monitoring can hold a slot for the
   // whole watch window, so give it headroom (§13.3)
   workers.push(createWorker('deployments', processDeployment, { concurrency: 5 }))
@@ -260,12 +268,13 @@ if (has('deploy')) {
     ),
   )
 }
-if (has('deploy')) {
+if (has('deploy') && on('apps')) {
   // docs/CI_GAPS.md B6 — PR previews: deploy / remove one, plus the 15-minute expiry sweep.
   // A deploy watches a rollout, so a few at a time; they never touch each other's namespace.
   workers.push(createWorker('app-previews', processPreviewJob, { concurrency: 3 }))
 }
-if (has('apps')) {
+// `apps` role = the marketplace installer (appsRoutes), which belongs to the `data` module
+if (has('apps') && on('data')) {
   // plan 14: app installer — DDL jobs into target SQL sources (§18). Low volume,
   // each job is a short schema-create burst.
   workers.push(createWorker('app-installs', processAppInstall, { concurrency: 3 }))
@@ -273,7 +282,7 @@ if (has('apps')) {
   // and settles queued events. Low concurrency protects the core banking API.
   workers.push(createWorker('fineract-streams', processFineractStreamJob, { concurrency: 1 }))
 }
-if (has('observe')) {
+if (has('observe') && on('observe')) {
   // plan 15: metric scraper — prometheus/es drivers → ibrahim-metrics datastream
   workers.push(createWorker('metric-scrapes', processMetricScrape, { concurrency: 10 }))
 }
@@ -281,10 +290,10 @@ if (has('remediation')) {
   // PLAN_2 P4: policy engine. Low concurrency on purpose — a step list can hold a
   // slot for minutes (wait → verify → escalate), and the thing being throttled is
   // simultaneous actuation across the fleet, not throughput.
-  workers.push(createWorker('remediation-runs', processRemediationRun, { concurrency: 4 }))
+  if (on('remediation')) workers.push(createWorker('remediation-runs', processRemediationRun, { concurrency: 4 }))
   // PLAN_2 P5: load-shedding controller. Concurrency 1 — the job IS the fleet
   // walk, and two overlapping ticks would race the per-node dwell timer.
-  workers.push(createWorker('shedding-ticks', lockedSweep('shedding-ticks', async () => runSheddingTick()), { concurrency: 1 }))
+  if (on('fleet')) workers.push(createWorker('shedding-ticks', lockedSweep('shedding-ticks', async () => runSheddingTick()), { concurrency: 1 }))
 }
 if (has('telemetry')) {
   // PLAN_7 T0: the ONLY writer into ibrahim-logs / ibrahim-traces. Concurrency 20 —
@@ -295,7 +304,7 @@ if (has('telemetry')) {
   // window, and a second one would find it already renamed away.
   workers.push(createWorker('telemetry-discovery', lockedSweep('telemetry-discovery', async () => drainDiscovery()), { concurrency: 1 }))
 }
-if (has('assistant')) {
+if (has('assistant') && on('assistant')) {
   const lockedRetention = lockedSweep('assistant-jobs:retention', async () => runRetentionSweep())
   const lockedReindex = lockedSweep('assistant-jobs:reindex', async () => runReindexSweep())
   // PLAN_9 N4/N5: documentation indexing and the retention sweep, one queue, one
@@ -318,7 +327,7 @@ if (has('assistant')) {
     ),
   )
 }
-if (has('k8s')) {
+if (has('k8s') && on('kubernetes')) {
   // PLAN_5 K0/K1: cluster health probes + resource-cache polling. Concurrency 1 —
   // the job IS the fleet walk, and two overlapping cache ticks would race the
   // seenAt sweep that turns "not seen this pass" into a delete.
@@ -337,29 +346,39 @@ if (schedulerRedis) {
   scheduler = startSchedulerLeader(schedulerRedis, log, async () => {
     // reconcile repeatable jobs from DB — plan 02 (health checks), plan 06
     // (workflow schedules), plan 07 (alert evals) done; 15 (scrapes) appends here
+    // ENABLED_MODULES: a disabled module's schedules are not reconciled. One already in
+    // Redis from an earlier boot leaves at most one delayed job behind (BullMQ adds the
+    // next repetition only when a worker picks the current one up).
     await reconcileHealthSchedulers()
-    await reconcileWorkflowSchedulers()
-    // W6: a worker restart mid-backfill would otherwise strand its remaining
-    // intervals — the tick job that releases them died with the process
-    await reconcileBackfills()
-    await reconcileAlertSchedulers()
-    await reconcilePipelineSchedulers()
-    await reconcilePentestSchedulers()
-    await reconcileScrapeSchedulers()
+    if (on('workflows')) {
+      await reconcileWorkflowSchedulers()
+      // W6: a worker restart mid-backfill would otherwise strand its remaining
+      // intervals — the tick job that releases them died with the process
+      await reconcileBackfills()
+    }
+    if (on('alerts')) await reconcileAlertSchedulers()
+    if (on('apps')) await reconcilePipelineSchedulers()
+    if (on('security')) await reconcilePentestSchedulers()
+    if (on('observe')) await reconcileScrapeSchedulers()
+    // node sweep (always) + agent rollout ticks (fleet) — the sweep keeps the agent channel honest for every module
     await reconcileInfraSchedulers()
-    await reconcileRemediationSchedulers()
-    await reconcileSheddingSchedulers()
-    await reconcileK8sSchedulers()
-    await reconcileApplicationSchedulers()
-    await reconcilePreviewScheduler()
+    if (on('remediation')) await reconcileRemediationSchedulers()
+    if (on('fleet')) await reconcileSheddingSchedulers()
+    if (on('kubernetes')) await reconcileK8sSchedulers()
+    if (on('apps')) {
+      await reconcileApplicationSchedulers()
+      await reconcilePreviewScheduler()
+    }
     // the Go telemetry worker flushes discovery on its own timer; a schedule nobody
     // consumes would leave one job waiting in the queue forever
     if (excluded.has('telemetry')) await removeTelemetrySchedulers()
     else await reconcileTelemetrySchedulers()
-    await reconcileAssistantSchedulers()
-    await reconcileSupportSchedulers()
-    await reconcileTrackerSchedulers()
-    await reconcileFineractSchedulers()
+    if (on('assistant')) await reconcileAssistantSchedulers()
+    if (on('support')) {
+      await reconcileSupportSchedulers()
+      await reconcileTrackerSchedulers()
+    }
+    if (on('data')) await reconcileFineractSchedulers()
     await reconcilePlatformSchedulers()
   })
 }
@@ -379,7 +398,7 @@ healthServer.listen(config.WORKER_HEALTH_PORT, () => {
   log.info({ port: config.WORKER_HEALTH_PORT }, 'worker healthz up')
 })
 
-log.info({ role, excluded: [...excluded], workers: workers.length }, 'worker up')
+log.info({ role, excluded: [...excluded], disabledModules: disabledModules(), workers: workers.length }, 'worker up')
 
 // no load balancer in front of a worker, so no drain delay: BullMQ's worker.close()
 // already lets in-flight jobs finish. A second signal is ignored; a hang hard-exits.

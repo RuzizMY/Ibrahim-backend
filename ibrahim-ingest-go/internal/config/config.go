@@ -22,7 +22,10 @@ type Config struct {
 	DBPoolMax         int
 	DBPoolIdleTimeout int // seconds
 	RedisURL          string
-	ESURL             string
+	// QueueRedisURL is where the BullMQ telemetry queue lives (config.ts QUEUE_REDIS_URL).
+	// Blank = RedisURL, so a one-Redis deployment is unchanged.
+	QueueRedisURL string
+	ESURL         string
 
 	IngestPort        int
 	IngestGRPCEnabled bool
@@ -215,6 +218,7 @@ func Load() (*Config, error) {
 		DBPoolMax:         int(l.int("DB_POOL_MAX", 4, 1, noMax)),
 		DBPoolIdleTimeout: int(l.int("DB_POOL_IDLE_TIMEOUT", 20, 1, noMax)),
 		RedisURL:          l.str("REDIS_URL", "redis://localhost:6379"),
+		QueueRedisURL:     os.Getenv("QUEUE_REDIS_URL"),
 		ESURL:             l.str("ES_URL", "http://localhost:9200"),
 		IngestPort:        int(l.int("INGEST_PORT", 4318, 0, 65535)),
 		IngestGRPCEnabled: l.flag("INGEST_GRPC_ENABLED", true),
@@ -293,6 +297,9 @@ func Load() (*Config, error) {
 		}
 	}
 
+	if strings.TrimSpace(c.QueueRedisURL) == "" {
+		c.QueueRedisURL = c.RedisURL
+	}
 	if (c.IngestGRPCTLSCert == "") != (c.IngestGRPCTLSKey == "") {
 		l.errs = append(l.errs, "INGEST_GRPC_TLS_CERT and INGEST_GRPC_TLS_KEY must be set together")
 	}

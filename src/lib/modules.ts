@@ -45,6 +45,29 @@ export const minLevel = (a: Level, b: Level): Level => (LEVEL_ORDER[a] <= LEVEL_
 export const isModuleKey = (value: string): value is ModuleKey => (MODULE_KEYS as readonly string[]).includes(value)
 
 /**
+ * ENABLED_MODULES — which modules THIS DEPLOYMENT sells. Different from the access
+ * model below: access is per user and per workspace; this is per process, decided
+ * by whoever runs it, and a disabled module is never loaded, scheduled or exposed.
+ *
+ * Comma-separated keys; blank (or unset) = every module, which is the default and
+ * keeps every existing deployment unchanged. An unknown key is an error naming it —
+ * a typo silently switching a module off is the failure this refuses.
+ * Returns null for "all".
+ */
+export function parseEnabledModules(raw: string | undefined | null): ModuleKey[] | null {
+  const keys = (raw ?? '')
+    .split(',')
+    .map((k) => k.trim().toLowerCase())
+    .filter(Boolean)
+  if (!keys.length) return null
+  const unknown = keys.filter((k) => !isModuleKey(k))
+  if (unknown.length) {
+    throw new Error(`ENABLED_MODULES: unknown module ${unknown.map((k) => `"${k}"`).join(', ')} (known: ${MODULE_KEYS.join(', ')})`)
+  }
+  return MODULE_KEYS.filter((k) => keys.includes(k))
+}
+
+/**
  * D1 — the workspace role is the ceiling. An editor can reach `manage` because an
  * editor configures modules today; a viewer never writes, whatever a team holds.
  * Admins and owners are not listed: they always pass (they administer the grants).

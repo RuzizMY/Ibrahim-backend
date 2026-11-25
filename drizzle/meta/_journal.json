@@ -729,6 +729,13 @@
 			"when": 1791752400000,
 			"tag": "0103_cloud_servers",
 			"breakpoints": true
+		},
+		{
+			"idx": 104,
+			"version": "7",
+			"when": 1791838800000,
+			"tag": "0104_partition_append_only",
+			"breakpoints": true
 		}
 	]
 }

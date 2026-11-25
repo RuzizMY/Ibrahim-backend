@@ -34,7 +34,8 @@
     "telemetry:backfill-metrics": "tsx --tsconfig tsconfig.runtime.json scripts/telemetry-backfill-metrics.ts",
     "telemetry:cutover": "tsx --tsconfig tsconfig.runtime.json scripts/telemetry-cutover.ts",
     "telemetry:archive-runs-to-s3": "tsx --tsconfig tsconfig.runtime.json scripts/telemetry-archive-runs-to-s3.ts",
-    "iql:audit": "tsx --tsconfig tsconfig.runtime.json scripts/iql-audit.ts"
+    "iql:audit": "tsx --tsconfig tsconfig.runtime.json scripts/iql-audit.ts",
+    "openapi:coverage": "tsx --tsconfig tsconfig.runtime.json scripts/openapi-coverage.ts"
   },
   "dependencies": {
     "@aws-sdk/client-auto-scaling": "^3.1080.0",

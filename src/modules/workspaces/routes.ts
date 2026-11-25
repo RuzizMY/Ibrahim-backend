@@ -1,4 +1,5 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify'
+import type { ZodTypeProvider } from 'fastify-type-provider-zod'
 import { publishTokenRevocation } from '../telemetry/token-cache.js'
 import { z } from 'zod'
 import argon2 from 'argon2'
@@ -6,6 +7,7 @@ import { and, eq, inArray, sql } from 'drizzle-orm'
 import { db } from '../../db/index.js'
 import { users, workspaces, workspaceMembers } from '../../db/schema/auth.js'
 import { AppError, errors } from '../../lib/errors.js'
+import { idParams } from '../../lib/route-schemas.js'
 import { writeAudit } from '../../lib/audit.js'
 import { ROLE_ORDER, getMemberRole, type Role } from '../../plugins/auth.js'
 import { createWorkspaceWithOwner } from '../auth/routes.js'
@@ -34,6 +36,7 @@ const addMemberSchema = z
   })
 const resetPasswordSchema = z.object({ password: passwordSchema })
 const patchMemberSchema = z.object({ role: roleSchema })
+const memberParams = z.object({ id: z.string(), userId: z.string() })
 
 /**
  * Workspace routes take the workspace id from the path (not X-Workspace-Id),
@@ -135,8 +138,14 @@ async function passwordResetBlocks(
   return out
 }
 
-export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
-  app.get('/workspaces', { preHandler: app.requireAuth }, async (req) => {
+const tags = ['workspaces']
+
+export async function workspaceRoutes(base: FastifyInstance): Promise<void> {
+  const app = base.withTypeProvider<ZodTypeProvider>()
+  // preValidation, not preHandler: a signed-out caller hears 401 before the schema answers 400.
+  // The /:id routes check membership in the handler, AFTER the body is validated — as they
+  // did when the handler parsed it — so their order is unchanged by the route schema.
+  app.get('/workspaces', { preValidation: app.requireAuth, schema: { tags } }, async (req) => {
     const items = await db
       .select({ id: workspaces.id, name: workspaces.name, slug: workspaces.slug, role: workspaceMembers.role })
       .from(workspaceMembers)
@@ -145,8 +154,8 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
     return { items }
   })
 
-  app.post('/workspaces', { preHandler: app.requireAuth }, async (req, reply) => {
-    const body = createSchema.parse(req.body)
+  app.post('/workspaces', { preValidation: app.requireAuth, schema: { tags, body: createSchema } }, async (req, reply) => {
+    const body = req.body
     const ws = await createWorkspaceWithOwner(body.name, req.auth!.userId)
     await writeAudit({
       workspaceId: ws.id,
@@ -160,8 +169,8 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
   })
 
   // workspace deletion is owner-only (§4.2)
-  app.delete('/workspaces/:id', async (req, reply) => {
-    const { id } = req.params as { id: string }
+  app.delete('/workspaces/:id', { schema: { tags, params: idParams } }, async (req, reply) => {
+    const { id } = req.params
     await requireMembership(req, id, 'owner')
     await db.delete(workspaces).where(eq(workspaces.id, id))
     // P1: every ingest credential of the workspace went with it (cascade)
@@ -177,8 +186,8 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
     return reply.status(204).send()
   })
 
-  app.get('/workspaces/:id/members', async (req) => {
-    const { id } = req.params as { id: string }
+  app.get('/workspaces/:id/members', { schema: { tags, params: idParams } }, async (req) => {
+    const { id } = req.params
     const actorRole = await requireMembership(req, id, 'viewer')
     const rows = await db
       .select({
@@ -204,9 +213,9 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
     return { items }
   })
 
-  app.post('/workspaces/:id/members', async (req, reply) => {
-    const { id } = req.params as { id: string }
-    const body = addMemberSchema.parse(req.body)
+  app.post('/workspaces/:id/members', { schema: { tags, params: idParams, body: addMemberSchema } }, async (req, reply) => {
+    const { id } = req.params
+    const body = req.body
     const actorRole = await requireMembership(req, id, 'admin')
     // only an owner grants the owner role (§4.2)
     if (body.role === 'owner' && actorRole !== 'owner') throw errors.forbidden('Only an owner can grant the owner role')
@@ -265,9 +274,9 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
     return reply.status(201).send({ userId, role: body.role, accountCreated })
   })
 
-  app.patch('/workspaces/:id/members/:userId', async (req) => {
-    const { id, userId } = req.params as { id: string; userId: string }
-    const body = patchMemberSchema.parse(req.body)
+  app.patch('/workspaces/:id/members/:userId', { schema: { tags, params: memberParams, body: patchMemberSchema } }, async (req) => {
+    const { id, userId } = req.params
+    const body = req.body
     const actorRole = await requireMembership(req, id, 'admin')
 
     const currentRole = await getMemberRole(id, userId)
@@ -305,9 +314,10 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
     return { userId, role: body.role }
   })
 
-  app.post('/workspaces/:id/members/:userId/password', async (req) => {
-    const { id, userId } = req.params as { id: string; userId: string }
-    const body = resetPasswordSchema.parse(req.body)
+  const passwordRoute = { tags, params: memberParams, body: resetPasswordSchema }
+  app.post('/workspaces/:id/members/:userId/password', { schema: passwordRoute }, async (req) => {
+    const { id, userId } = req.params
+    const body = req.body
     const actorRole = await requireMembership(req, id, 'admin')
     if (!(await getMemberRole(id, userId))) throw errors.notFound('member')
 
@@ -330,8 +340,8 @@ export async function workspaceRoutes(app: FastifyInstance): Promise<void> {
     return { userId, signedOut: true }
   })
 
-  app.delete('/workspaces/:id/members/:userId', async (req, reply) => {
-    const { id, userId } = req.params as { id: string; userId: string }
+  app.delete('/workspaces/:id/members/:userId', { schema: { tags, params: memberParams } }, async (req, reply) => {
+    const { id, userId } = req.params
     if (!req.auth) throw errors.unauthorized()
     const selfLeave = req.auth.userId === userId
     const actorRole = selfLeave ? await requireMembership(req, id, 'viewer') : await requireMembership(req, id, 'admin')

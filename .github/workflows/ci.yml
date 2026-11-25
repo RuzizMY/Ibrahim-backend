@@ -96,6 +96,9 @@ jobs:
       - run: npm run db:check
       # every migration from zero, so a migration that only works on a drifted DB fails here
       - run: npm run db:migrate
+      # docs/OPENAPI.md — route-level schema coverage may only go up. Raise --min when a
+      # change converts more routes; the script prints the number to raise it to.
+      - run: NODE_ENV=test npm run openapi:coverage -- --min=22
       - run: npm run test:coverage
       - name: Upload coverage
         if: ${{ !cancelled() }}

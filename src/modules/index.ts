@@ -1,204 +1,126 @@
-import { oidcRoutes } from './pipelines/oidc.js'
 import type { FastifyInstance } from 'fastify'
 import type { ModuleKey } from '../lib/modules.js'
-import { alertRoutes } from './alerts/routes.js'
-import { analyticsRoutes } from './analytics/routes.js'
-import { apiBuilderRoutes } from './api-builder/routes.js'
-import { apiCatalogRoutes } from './api-catalog/routes.js'
-import { apiEnvironmentRoutes } from './api-builder/environments.js'
-import { mockServerRoutes } from './api-builder/mock-servers.js'
-import { applicationRoutes } from './applications/routes.js'
-import { appStoryRoutes } from './applications/story-routes.js'
-import { previewRoutes } from './applications/preview-routes.js'
-import { appsRoutes } from './apps/routes.js'
-import { assistantRoutes } from './assistant/routes.js'
-import { mcpRoutes } from './mcp/routes.js'
-import { mcpOAuthRoutes } from './mcp/oauth-routes.js'
-import { apiTokenRoutes } from './api-tokens/routes.js'
-import { authRoutes } from './auth/routes.js'
-import { calendarRoutes } from './calendar/routes.js'
-import { ciInsightsRoutes } from './ci-insights/routes.js'
-import { cloudAccountRoutes } from './cloud-accounts/routes.js'
-import { cloudServerRoutes } from './cloud-servers/routes.js'
-import { cloudRoutes } from './cloud/routes.js'
-import { cloudflareRoutes } from './cloudflare/routes.js'
-import { dashboardRoutes } from './dashboards/routes.js'
-import { sharedDashboardRoutes } from './dashboards/shared-routes.js'
-import { embedDashboardRoutes } from './dashboards/embed-routes.js'
-import { dataSourceRoutes } from './data-sources/routes.js'
-import { deploymentRoutes } from './deployments/routes.js'
-import { datasetRoutes } from './datasets/routes.js'
-import { healthRoutes } from './health/routes.js'
-import { infraRoutes } from './infra/routes.js'
-import { agentInstallRoutes } from './infra/install-routes.js'
-import { k8sRoutes } from './k8s/routes.js'
-import { loadTestRoutes } from './loadtests/routes.js'
-import { modelRoutes } from './models/routes.js'
-import { observeRoutes } from './observe/routes.js'
-import { overviewRoutes } from './overview/routes.js'
-import { pageRoutes } from './pages/routes.js'
-import { pageTemplateRoutes } from './pages/template-routes.js'
-import { pageDatabaseRoutes } from './page-databases/routes.js'
-import { pentestRoutes } from './pentest/routes.js'
-import { pipelineRoutes } from './pipelines/routes.js'
-import { staticAssetRoutes } from './pipelines/asset-routes.js'
-import { queryProxyRoutes } from './query-proxy/routes.js'
-import { realtimeRoutes } from './realtime/routes.js'
-import { remediationRoutes } from './remediation/routes.js'
-import { savedSearchRoutes } from './saved-searches/routes.js'
-import { sqlScriptRoutes } from './sql-scripts/routes.js'
-import { sheddingRoutes } from './shedding/routes.js'
-import { sloRoutes } from './slos/routes.js'
-import { secretRoutes } from './secrets/routes.js'
-import { stateMachineRoutes } from './state-machines/routes.js'
-import { supportRoutes } from './support/routes.js'
-import { telemetryRoutes } from './telemetry/routes.js'
-import { topologyRoutes } from './topology/routes.js'
-import { trackerRoutes } from './trackers/routes.js'
-import { visualizationRoutes } from './visualizations/routes.js'
-import { workflowRoutes } from './workflows/routes.js'
-import { workspaceRoutes } from './workspaces/routes.js'
-import { teamRoutes } from './teams/routes.js'
-import { scimRoutes } from './teams/scim.js'
-import { oncallRoutes } from './teams/oncall.js'
 
-type RoutePlugin = (app: FastifyInstance) => Promise<void>
+export type RoutePlugin = (app: FastifyInstance) => Promise<void>
+
+/**
+ * One route plugin, loaded on demand. `module` is the docs/TEAMS.md §5 module the
+ * plugin belongs to: the access gate (`teams/gate.ts`) is installed per plugin from
+ * it, and ENABLED_MODULES decides whether the plugin is imported at all. `null` =
+ * core (auth, workspaces, tokens, secrets, realtime, overview, calendar, teams),
+ * gated by role only and always mounted.
+ *
+ * The import is deferred so a deployment that turns a module off never loads its
+ * code — that is where the memory and attack-surface saving comes from. A static
+ * import here would pull every feature module into every process.
+ */
+export interface PluginEntry {
+  name: string
+  module: ModuleKey | null
+  load: () => Promise<RoutePlugin>
+}
+
+function lazy<M>(name: string, module: ModuleKey | null, imp: () => Promise<M>, pick: (m: M) => RoutePlugin): PluginEntry {
+  return { name, module, load: async () => pick(await imp()) }
+}
 
 /**
  * Feature route registry. Each plan appends ONE entry (append-only — safe for
- * parallel waves). Routes here are mounted under /api/v1 except health, which
- * is mounted at root by app.ts.
+ * parallel waves). Mounted under /api/v1 by app.ts, each in its own gated scope.
  */
-export const apiModules: RoutePlugin[] = [
-  authRoutes,
-  workspaceRoutes,
-  apiTokenRoutes,
-  dataSourceRoutes,
-  secretRoutes,
-  queryProxyRoutes,
-  savedSearchRoutes,
-  sqlScriptRoutes,
-  overviewRoutes,
-  observeRoutes,
-  realtimeRoutes,
-  workflowRoutes,
-  alertRoutes,
-  datasetRoutes,
-  analyticsRoutes,
-  visualizationRoutes,
-  dashboardRoutes,
-  topologyRoutes,
-  pipelineRoutes,
-  deploymentRoutes,
-  apiBuilderRoutes,
-  apiEnvironmentRoutes,
-  mockServerRoutes,
-  modelRoutes,
-  stateMachineRoutes,
-  appsRoutes,
-  infraRoutes,
-  cloudAccountRoutes,
+export const apiPlugins: PluginEntry[] = [
+  lazy('authRoutes', null, () => import('./auth/routes.js'), (m) => m.authRoutes),
+  lazy('workspaceRoutes', null, () => import('./workspaces/routes.js'), (m) => m.workspaceRoutes),
+  lazy('apiTokenRoutes', null, () => import('./api-tokens/routes.js'), (m) => m.apiTokenRoutes),
+  lazy('dataSourceRoutes', 'data', () => import('./data-sources/routes.js'), (m) => m.dataSourceRoutes),
+  lazy('secretRoutes', null, () => import('./secrets/routes.js'), (m) => m.secretRoutes),
+  lazy('queryProxyRoutes', 'data', () => import('./query-proxy/routes.js'), (m) => m.queryProxyRoutes),
+  lazy('savedSearchRoutes', 'data', () => import('./saved-searches/routes.js'), (m) => m.savedSearchRoutes),
+  lazy('sqlScriptRoutes', 'data', () => import('./sql-scripts/routes.js'), (m) => m.sqlScriptRoutes),
+  lazy('overviewRoutes', null, () => import('./overview/routes.js'), (m) => m.overviewRoutes),
+  lazy('observeRoutes', 'observe', () => import('./observe/routes.js'), (m) => m.observeRoutes),
+  lazy('realtimeRoutes', null, () => import('./realtime/routes.js'), (m) => m.realtimeRoutes),
+  lazy('workflowRoutes', 'workflows', () => import('./workflows/routes.js'), (m) => m.workflowRoutes),
+  lazy('alertRoutes', 'alerts', () => import('./alerts/routes.js'), (m) => m.alertRoutes),
+  lazy('datasetRoutes', 'data', () => import('./datasets/routes.js'), (m) => m.datasetRoutes),
+  lazy('analyticsRoutes', 'data', () => import('./analytics/routes.js'), (m) => m.analyticsRoutes),
+  lazy('visualizationRoutes', 'dashboards', () => import('./visualizations/routes.js'), (m) => m.visualizationRoutes),
+  lazy('dashboardRoutes', 'dashboards', () => import('./dashboards/routes.js'), (m) => m.dashboardRoutes),
+  lazy('topologyRoutes', 'cloud', () => import('./topology/routes.js'), (m) => m.topologyRoutes),
+  lazy('pipelineRoutes', 'apps', () => import('./pipelines/routes.js'), (m) => m.pipelineRoutes),
+  lazy('deploymentRoutes', 'apps', () => import('./deployments/routes.js'), (m) => m.deploymentRoutes),
+  lazy('apiBuilderRoutes', 'api', () => import('./api-builder/routes.js'), (m) => m.apiBuilderRoutes),
+  lazy('apiEnvironmentRoutes', 'api', () => import('./api-builder/environments.js'), (m) => m.apiEnvironmentRoutes),
+  lazy('mockServerRoutes', 'api', () => import('./api-builder/mock-servers.js'), (m) => m.mockServerRoutes),
+  lazy('modelRoutes', 'models', () => import('./models/routes.js'), (m) => m.modelRoutes),
+  lazy('stateMachineRoutes', 'workflows', () => import('./state-machines/routes.js'), (m) => m.stateMachineRoutes),
+  lazy('appsRoutes', 'data', () => import('./apps/routes.js'), (m) => m.appsRoutes),
+  lazy('infraRoutes', 'fleet', () => import('./infra/routes.js'), (m) => m.infraRoutes),
+  lazy('cloudAccountRoutes', 'cloud', () => import('./cloud-accounts/routes.js'), (m) => m.cloudAccountRoutes),
   // docs/BARE_HOST.md B0 — servers Ibrahim creates in a customer's cloud account (approved writes)
-  cloudServerRoutes,
-  cloudRoutes,
-  pageRoutes,
-  remediationRoutes,
-  sheddingRoutes,
-  apiCatalogRoutes,
-  k8sRoutes,
-  applicationRoutes,
-  previewRoutes,
+  lazy('cloudServerRoutes', 'cloud', () => import('./cloud-servers/routes.js'), (m) => m.cloudServerRoutes),
+  lazy('cloudRoutes', 'cloud', () => import('./cloud/routes.js'), (m) => m.cloudRoutes),
+  lazy('pageRoutes', 'pages', () => import('./pages/routes.js'), (m) => m.pageRoutes),
+  lazy('remediationRoutes', 'remediation', () => import('./remediation/routes.js'), (m) => m.remediationRoutes),
+  lazy('sheddingRoutes', 'fleet', () => import('./shedding/routes.js'), (m) => m.sheddingRoutes),
+  lazy('apiCatalogRoutes', 'api', () => import('./api-catalog/routes.js'), (m) => m.apiCatalogRoutes),
+  lazy('k8sRoutes', 'kubernetes', () => import('./k8s/routes.js'), (m) => m.k8sRoutes),
+  lazy('applicationRoutes', 'apps', () => import('./applications/routes.js'), (m) => m.applicationRoutes),
+  lazy('previewRoutes', 'apps', () => import('./applications/preview-routes.js'), (m) => m.previewRoutes),
   // docs/APPS.md — overview, unified timeline and the identity contract
-  appStoryRoutes,
-  telemetryRoutes,
-  cloudflareRoutes,
-  assistantRoutes,
-  mcpRoutes,
-  supportRoutes,
-  pageTemplateRoutes,
-  pageDatabaseRoutes,
+  lazy('appStoryRoutes', 'apps', () => import('./applications/story-routes.js'), (m) => m.appStoryRoutes),
+  lazy('telemetryRoutes', 'observe', () => import('./telemetry/routes.js'), (m) => m.telemetryRoutes),
+  lazy('cloudflareRoutes', 'cloudflare', () => import('./cloudflare/routes.js'), (m) => m.cloudflareRoutes),
+  lazy('assistantRoutes', 'assistant', () => import('./assistant/routes.js'), (m) => m.assistantRoutes),
+  lazy('mcpRoutes', 'assistant', () => import('./mcp/routes.js'), (m) => m.mcpRoutes),
+  lazy('supportRoutes', 'support', () => import('./support/routes.js'), (m) => m.supportRoutes),
+  lazy('pageTemplateRoutes', 'pages', () => import('./pages/template-routes.js'), (m) => m.pageTemplateRoutes),
+  lazy('pageDatabaseRoutes', 'pages', () => import('./page-databases/routes.js'), (m) => m.pageDatabaseRoutes),
   // TRACKER_SYNC.md step 1 — external issue trackers (Jira) linked from cases
-  trackerRoutes,
+  lazy('trackerRoutes', 'support', () => import('./trackers/routes.js'), (m) => m.trackerRoutes),
   // K6_TESTING L0 — performance tests, runs and load generator hosts
-  loadTestRoutes,
+  lazy('loadTestRoutes', 'testing', () => import('./loadtests/routes.js'), (m) => m.loadTestRoutes),
   // BURPSUITE Phase 1 — security targets, passive runs and findings under /security
-  pentestRoutes,
+  lazy('pentestRoutes', 'security', () => import('./pentest/routes.js'), (m) => m.pentestRoutes),
   // P4 — SLO objects, error budgets and burn-rate alert rules
-  sloRoutes,
+  lazy('sloRoutes', 'observe', () => import('./slos/routes.js'), (m) => m.sloRoutes),
   // deployments, support cases and alerts on one time axis — a read, no table
-  calendarRoutes,
+  lazy('calendarRoutes', null, () => import('./calendar/routes.js'), (m) => m.calendarRoutes),
   // docs/CI.md — CI health: job health, flakiness, queue, runners, cost, approved auto-retry
-  ciInsightsRoutes,
+  lazy('ciInsightsRoutes', 'apps', () => import('./ci-insights/routes.js'), (m) => m.ciInsightsRoutes),
   // docs/TEAMS.md — teams, module access, ownership, per-object grants (TM1-TM3)
-  teamRoutes,
+  lazy('teamRoutes', null, () => import('./teams/routes.js'), (m) => m.teamRoutes),
   // docs/TEAMS.md TM4 — on-call rotations; SCIM 2.0 group/user sync for identity providers
-  oncallRoutes,
-  scimRoutes,
+  lazy('oncallRoutes', null, () => import('./teams/oncall.js'), (m) => m.oncallRoutes),
+  lazy('scimRoutes', null, () => import('./teams/scim.js'), (m) => m.scimRoutes),
   // one-line agent installer (curl | sh, irm | iex) — public, no session; NOT in
   // pluginModules, because a host that has not enrolled has no workspace to gate on
-  agentInstallRoutes,
+  lazy('agentInstallRoutes', null, () => import('./infra/install-routes.js'), (m) => m.agentInstallRoutes),
 ]
 
-/**
- * docs/TEAMS.md §5 — which MODULE each route plugin belongs to. The access gate
- * (`teams/gate.ts`) is installed per plugin from this map; a plugin absent from
- * it is core (auth, workspaces, tokens, secrets, realtime, overview, calendar,
- * teams) and is gated by role only, as before.
- */
-export const pluginModules = new Map<RoutePlugin, ModuleKey>([
-  [observeRoutes, 'observe'],
-  [sloRoutes, 'observe'],
-  [telemetryRoutes, 'observe'],
-  [alertRoutes, 'alerts'],
-  [remediationRoutes, 'remediation'],
-  [infraRoutes, 'fleet'],
-  [sheddingRoutes, 'fleet'],
-  [k8sRoutes, 'kubernetes'],
-  [cloudAccountRoutes, 'cloud'],
-  [cloudServerRoutes, 'cloud'],
-  [cloudRoutes, 'cloud'],
-  [topologyRoutes, 'cloud'],
-  [cloudflareRoutes, 'cloudflare'],
-  [workflowRoutes, 'workflows'],
-  [stateMachineRoutes, 'workflows'],
-  [dataSourceRoutes, 'data'],
-  [queryProxyRoutes, 'data'],
-  [savedSearchRoutes, 'data'],
-  [sqlScriptRoutes, 'data'],
-  [datasetRoutes, 'data'],
-  [analyticsRoutes, 'data'],
-  [dashboardRoutes, 'dashboards'],
-  [visualizationRoutes, 'dashboards'],
-  [apiBuilderRoutes, 'api'],
-  [apiEnvironmentRoutes, 'api'],
-  [mockServerRoutes, 'api'],
-  [apiCatalogRoutes, 'api'],
-  [modelRoutes, 'models'],
-  [assistantRoutes, 'assistant'],
-  [mcpRoutes, 'assistant'],
-  [supportRoutes, 'support'],
-  [trackerRoutes, 'support'],
-  [pageRoutes, 'pages'],
-  [pageTemplateRoutes, 'pages'],
-  [pageDatabaseRoutes, 'pages'],
-  [pentestRoutes, 'security'],
-  [loadTestRoutes, 'testing'],
-  [applicationRoutes, 'apps'],
-  [appStoryRoutes, 'apps'],
-  [previewRoutes, 'apps'],
-  [appsRoutes, 'data'],
-  [deploymentRoutes, 'apps'],
-  [pipelineRoutes, 'apps'],
-  [ciInsightsRoutes, 'apps'],
-])
-
-export const rootModules: RoutePlugin[] = [
-  healthRoutes,
-  mcpOAuthRoutes,
-  sharedDashboardRoutes,
-  embedDashboardRoutes,
+/** Mounted at the root (no /api/v1 prefix, no module gate) — skipped when their module is off. */
+export const rootPlugins: PluginEntry[] = [
+  lazy('healthRoutes', null, () => import('./health/routes.js'), (m) => m.healthRoutes),
+  lazy('mcpOAuthRoutes', 'assistant', () => import('./mcp/oauth-routes.js'), (m) => m.mcpOAuthRoutes),
+  lazy('sharedDashboardRoutes', 'dashboards', () => import('./dashboards/shared-routes.js'), (m) => m.sharedDashboardRoutes),
+  lazy('embedDashboardRoutes', 'dashboards', () => import('./dashboards/embed-routes.js'), (m) => m.embedDashboardRoutes),
   // PLAN_11 R6 §30 — per-release static assets, served to browsers at the root
-  staticAssetRoutes,
+  lazy('staticAssetRoutes', 'apps', () => import('./pipelines/asset-routes.js'), (m) => m.staticAssetRoutes),
   // docs/CI_GAPS.md G11 — the OIDC issuer clouds fetch keys from (no session)
-  oidcRoutes,
+  lazy('oidcRoutes', 'apps', () => import('./pipelines/oidc.js'), (m) => m.oidcRoutes),
 ]
+
+/** Resolves the plugins whose module is enabled, in registry order. */
+export async function loadPlugins(
+  entries: readonly PluginEntry[],
+  enabled: (module: ModuleKey) => boolean,
+): Promise<Array<{ name: string; module: ModuleKey | null; plugin: RoutePlugin }>> {
+  const out: Array<{ name: string; module: ModuleKey | null; plugin: RoutePlugin }> = []
+  // one at a time, in registry order: the module graph is cyclic, and concurrent dynamic
+  // imports into a cycle can deadlock some loaders (vitest's does)
+  for (const e of entries) {
+    if (e.module !== null && !enabled(e.module)) continue
+    out.push({ name: e.name, module: e.module, plugin: await e.load() })
+  }
+  return out
+}

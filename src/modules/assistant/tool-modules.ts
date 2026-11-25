@@ -9,6 +9,7 @@ import { ASSISTANT_SUPPORT_TOOLS } from './tools.support.js'
 import { ASSISTANT_TRACKER_TOOLS } from './tools.trackers.js'
 import { ASSISTANT_WORKFLOW_TOOLS } from './tools.workflows.js'
 import type { AssistantTool } from './tools.js'
+import { isModuleEnabled } from '../../lib/enabled-modules.js'
 
 /**
  * docs/TEAMS.md §6.3 — which module each assistant tool reads or writes. A tool is
@@ -157,8 +158,10 @@ export const toolModule = (name: string): ModuleKey | null => table().get(name) 
 
 /** May this caller use `tool`? `access` null = not loaded / not a member — the role guard already decided. */
 export function toolAllowed(tool: Pick<AssistantTool<never>, 'name' | 'risk'>, access: EffectiveAccess | null | undefined): boolean {
-  if (!access) return true
   const module = toolModule(tool.name)
+  // ENABLED_MODULES: a tool over a module this deployment does not run is never offered
+  if (module && !isModuleEnabled(module)) return false
+  if (!access) return true
   if (!module) return true
   return canUse(access, module, tool.risk === 'read' ? 'view' : 'operate')
 }
@@ -166,4 +169,4 @@ export function toolAllowed(tool: Pick<AssistantTool<never>, 'name' | 'risk'>, a
 export const filterToolsByAccess = <T extends Pick<AssistantTool<never>, 'name' | 'risk'>>(
   tools: T[],
   access: EffectiveAccess | null | undefined,
-): T[] => (access ? tools.filter((t) => toolAllowed(t, access)) : tools)
+): T[] => tools.filter((t) => toolAllowed(t, access))

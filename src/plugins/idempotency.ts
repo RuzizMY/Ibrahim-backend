@@ -17,6 +17,8 @@ declare module 'fastify' {
   interface FastifyRequest {
     idemKey: string | null
     idemReplay: boolean
+    /** hash of the request AS SENT — taken before route-level schema validation rewrites `body` */
+    idemHash: string | null
   }
   interface FastifyContextConfig {
     /** read-only POSTs (e.g. a query with a JSON body) — never store their responses */
@@ -47,6 +49,15 @@ export function registerIdempotency(app: FastifyInstance, redis: Redis, opts: Id
   const enforce = opts.enforce ?? config.IDEMPOTENCY_ENFORCE
   app.decorateRequest('idemKey', null)
   app.decorateRequest('idemReplay', false)
+  app.decorateRequest('idemHash', null)
+
+  // preValidation runs after the body is parsed and BEFORE a route-level zod schema
+  // replaces `req.body` with its parsed value (defaults filled, unknown keys stripped).
+  // Hashing here keeps "same payload" meaning the bytes the client sent, whether the
+  // route validates in a `schema` or in its handler (docs/OPENAPI.md).
+  app.addHook('preValidation', async (req) => {
+    if (MUTATING.has(req.method)) req.idemHash = requestHash(req)
+  })
 
   app.addHook('preHandler', async (req, reply) => {
     if (!MUTATING.has(req.method)) return
@@ -73,7 +84,7 @@ export function registerIdempotency(app: FastifyInstance, redis: Redis, opts: Id
     if (!existing) return
 
     const stored: StoredResponse = JSON.parse(existing)
-    if (stored.hash !== requestHash(req)) {
+    if (stored.hash !== (req.idemHash ?? requestHash(req))) {
       req.idemKey = null
       return reply.status(409).send({
         error: {
@@ -90,7 +101,7 @@ export function registerIdempotency(app: FastifyInstance, redis: Redis, opts: Id
   app.addHook('onSend', async (req, reply, payload) => {
     if (!req.idemKey || req.idemReplay) return payload
     const stored: StoredResponse = {
-      hash: requestHash(req),
+      hash: req.idemHash ?? requestHash(req),
       status: reply.statusCode,
       contentType: reply.getHeader('content-type') as string | undefined,
       body: typeof payload === 'string' ? payload : '',

@@ -6,7 +6,9 @@ import { pingDb } from '../../db/index.js'
 import { pingEventStore } from '../../events/index.js'
 import { pingClickHouse } from '../../lib/clickhouse.js'
 import { isShuttingDown } from '../../lib/shutdown.js'
+import { pingQueueRedis } from '../../queue/index.js'
 import { registerQueueDepthMetrics } from '../../queue/metrics.js'
+import { queueRedisIsSeparate } from '../../redis.js'
 
 collectDefaultMetrics({ register })
 // the API holds a BullMQ connection and serves /metrics, so it reports queue depth for
@@ -31,7 +33,7 @@ export async function healthRoutes(app: FastifyInstance): Promise<void> {
   app.get('/readyz', async (req, reply) => {
     // SIGTERM received: fail readiness first so the load balancer drains us
     if (isShuttingDown()) return reply.status(503).send({ ready: false, shuttingDown: true })
-    const [dbOk, redisOk, esOk, chOk] = await Promise.all([
+    const [dbOk, redisOk, esOk, chOk, separateQueueOk] = await Promise.all([
       pingDb(),
       app.redis
         .ping()
@@ -39,13 +41,16 @@ export async function healthRoutes(app: FastifyInstance): Promise<void> {
         .catch(() => false),
       pingEventStore(),
       pingClickHouse(),
+      // QUEUE_REDIS_URL set apart: the queue is its own dependency and must answer too
+      queueRedisIsSeparate() ? pingQueueRedis() : Promise.resolve(null),
     ])
+    const queueOk = separateQueueOk ?? redisOk
     // ES is degraded-mode tolerable (events drop, NFR 7.3) — report but don't fail readiness on it.
     // ClickHouse is reported the same way (docs/CLICKHOUSE.md); `null` = not configured.
-    const ready = dbOk && redisOk
+    const ready = dbOk && redisOk && queueOk
     return reply.status(ready ? 200 : 503).send({
       ready,
-      checks: { db: dbOk, redis: redisOk, queue: redisOk, eventStore: esOk, telemetryStore: chOk },
+      checks: { db: dbOk, redis: redisOk, queue: queueOk, eventStore: esOk, telemetryStore: chOk },
     })
   })
 

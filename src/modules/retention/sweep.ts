@@ -9,6 +9,7 @@ import { pentestExchanges } from '../../db/schema/pentest.js'
 import { analyticsEvents, pipelineRuns, releases, scanRuns, testRuns } from '../../db/schema/pipelines.js'
 import { sheddingEvents } from '../../db/schema/shedding.js'
 import { workflowRuns, workflowTaskRuns } from '../../db/schema/workflows.js'
+import { dropExpiredPartitions, ensureMonthlyPartitions, PARTITIONED, type PartitionedTable } from './partitions.js'
 
 /**
  * P1 — platform Postgres retention.
@@ -30,8 +31,12 @@ import { workflowRuns, workflowTaskRuns } from '../../db/schema/workflows.js'
  * of every workflow / project always survive, and a pipeline run a release still
  * points at is never deleted (rollback reads it).
  *
- * Partitioning (monthly ranges + DROP PARTITION, e.g. pg_partman) would make the
- * append-only tables cheaper still; that is a separate migration.
+ * analytics_events, audit_logs and pentest_exchanges are monthly-partitioned
+ * (migration 0104, partitions.ts): each sweep first makes sure the next
+ * PARTITIONS_AHEAD months exist, then DROPs every month partition wholly older
+ * than the window, and only then runs the batched DELETE — which is left with the
+ * partly-expired month and the DEFAULT partition. Partition drops are fleet-wide,
+ * so a workspace-scoped sweep never drops one.
  */
 
 const log = pino({ name: 'platform-retention', level: config.LOG_LEVEL })
@@ -49,6 +54,10 @@ export type RetentionTable =
 export interface PlatformRetentionReport {
   /** rows deleted per table; a table whose window is 0 (keep forever) is absent */
   deleted: Partial<Record<RetentionTable, number>>
+  /** month partitions dropped whole (partitioned tables only) */
+  droppedPartitions: Partial<Record<RetentionTable, string[]>>
+  /** month partitions created ahead of time */
+  createdPartitions: Partial<Record<RetentionTable, string[]>>
   /** tables that hit RETENTION_MAX_BATCHES — more remains for the next sweep */
   incomplete: RetentionTable[]
   errors: Partial<Record<RetentionTable, string>>
@@ -66,6 +75,8 @@ export interface RetentionOptions {
    * workspace column (infra_command_results) are skipped in this mode.
    */
   workspaceId?: string
+  /** restrict the sweep to these tables (tests, a manual purge) */
+  only?: RetentionTable[]
 }
 
 /** Append-only tables: (table, time column). The column is a constant, never input. */
@@ -110,14 +121,21 @@ async function runBatch(statement: SQL): Promise<number> {
   })
 }
 
-/** Batch statement for an append-only table: delete up to `limit` rows older than `cutoff` by ctid. */
+/**
+ * Batch statement for an append-only table: delete up to `limit` rows older than
+ * `cutoff` by physical address. A ctid is only unique WITHIN one relation, so on a
+ * partitioned table (0104) the address is (tableoid, ctid) — ctid alone would also
+ * delete the row at the same slot of every other partition. The repeated time
+ * predicate lets the planner prune partitions that cannot hold a victim.
+ */
 export function simpleBatch(table: SQL, timeCol: string, cutoff: string, limit: number, workspaceId?: string): SQL {
   const col = sql.raw(`"${timeCol}"`)
   const scope = workspaceId ? sql`and workspace_id = ${workspaceId}` : sql``
   return sql`
     with del as (
       delete from ${table}
-      where ctid in (select ctid from ${table} where ${col} < ${cutoff} ${scope} limit ${limit})
+      where ${col} < ${cutoff}
+        and (tableoid, ctid) in (select tableoid, ctid from ${table} where ${col} < ${cutoff} ${scope} limit ${limit})
       returning 1
     )
     select count(*)::int as n from del`
@@ -208,7 +226,8 @@ export async function runPlatformRetentionSweep(opts: RetentionOptions = {}): Pr
   const batchSize = opts.batchSize ?? config.RETENTION_BATCH_SIZE
   const maxBatches = opts.maxBatches ?? config.RETENTION_MAX_BATCHES
   const keep = opts.keepLatestRuns ?? config.RETENTION_RUNS_KEEP_LATEST
-  const report: PlatformRetentionReport = { deleted: {}, incomplete: [], errors: {} }
+  const report: PlatformRetentionReport = { deleted: {}, droppedPartitions: {}, createdPartitions: {}, incomplete: [], errors: {} }
+  const included = (name: RetentionTable) => !opts.only || opts.only.includes(name)
 
   const jobs: Array<{ name: RetentionTable; days: number; build: (cutoff: string) => SQL }> = [
     ...SIMPLE.filter((t) => !(opts.workspaceId && t.noWorkspace)).map((t) => ({
@@ -228,11 +247,28 @@ export async function runPlatformRetentionSweep(opts: RetentionOptions = {}): Pr
     },
   ]
 
+  // future months first, whatever the window — inserts must have somewhere to land
+  for (const table of Object.keys(PARTITIONED) as PartitionedTable[]) {
+    if (!included(table)) continue
+    try {
+      const created = await ensureMonthlyPartitions(table, now)
+      if (created.length > 0) report.createdPartitions[table] = created
+    } catch (err) {
+      report.errors[table] = (err as Error).message
+      log.warn({ table, err: (err as Error).message }, 'partition ensure failed')
+    }
+  }
+
   for (const job of jobs) {
+    if (!included(job.name)) continue
     // 0 = keep forever — the audit trail's compliance escape hatch, and the safe default for anything unset
     if (!(job.days > 0)) continue
     const cutoff = cutoffFor(job.days, now)
     try {
+      if (job.name in PARTITIONED && !opts.workspaceId) {
+        const dropped = await dropExpiredPartitions(job.name as PartitionedTable, new Date(cutoff))
+        if (dropped.length > 0) report.droppedPartitions[job.name] = dropped
+      }
       const { deleted, complete } = await drain(() => job.build(cutoff), batchSize, maxBatches)
       report.deleted[job.name] = deleted
       if (!complete) report.incomplete.push(job.name)
@@ -246,6 +282,9 @@ export async function runPlatformRetentionSweep(opts: RetentionOptions = {}): Pr
   const total = Object.values(report.deleted).reduce((a, b) => a + (b ?? 0), 0)
   if (total > 0 || report.incomplete.length > 0) {
     log.info({ deleted: report.deleted, incomplete: report.incomplete }, 'platform retention sweep')
+  }
+  if (Object.keys(report.droppedPartitions).length > 0 || Object.keys(report.createdPartitions).length > 0) {
+    log.info({ dropped: report.droppedPartitions, created: report.createdPartitions }, 'platform retention partitions')
   }
   return report
 }

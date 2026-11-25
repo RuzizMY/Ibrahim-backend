@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { parseEnabledModules } from './lib/modules.js'
 
 // Load .env into process.env for local dev/prod runs (Node ≥20.12). Skipped
 // under test (vitest sets NODE_ENV=test + its own env) and when DATABASE_URL is
@@ -59,6 +60,24 @@ const envSchema = z.object({
   /** Hard exit if shutdown has not finished by then. Keep below pm2/k8s kill_timeout. */
   SHUTDOWN_TIMEOUT_MS: z.coerce.number().int().min(1_000).default(25_000),
   /**
+   * Which product modules this deployment loads, schedules and exposes (src/lib/modules.ts
+   * MODULE_KEYS), comma-separated — e.g. `apps,observe,alerts,fleet`. Blank = all. A
+   * disabled module's routes are never mounted (404), its workers and schedulers never
+   * start, and `/me/access` reports it under `disabledModules`. Core routes (auth,
+   * workspaces, tokens, secrets, teams, realtime) are always on. An unknown key fails startup.
+   */
+  ENABLED_MODULES: z
+    .string()
+    .optional()
+    .transform((v, ctx) => {
+      try {
+        return parseEnabledModules(v)
+      } catch (err) {
+        ctx.addIssue({ code: 'custom', message: (err as Error).message })
+        return z.NEVER
+      }
+    }),
+  /**
    * @fastify/under-pressure on the API: past any of these, requests get 503 +
    * Retry-After (health and metrics exempt). 0 disables a check; always off in test.
    */
@@ -99,6 +118,21 @@ const envSchema = z.object({
   DB_POOL_MAX_INGEST: z.coerce.number().int().min(1).optional(),
   DB_POOL_MAX_RUNTIME: z.coerce.number().int().min(1).optional(),
   /**
+   * The pooler's client limit (Supabase session mode: 15; transaction mode: much
+   * higher, see the dashboard). 0 = unknown, no check. When set, every process sums
+   * the per-role pools of DB_POOL_ROLES at boot and logs an error if the plan cannot
+   * fit — `EMAXCONNSESSION` at 3am is the same arithmetic, found later.
+   */
+  DB_POOL_BUDGET: z.coerce.number().int().min(0).default(0),
+  /**
+   * The Node processes this deployment runs, comma-separated (one entry per process;
+   * repeat a role per replica, e.g. `api,api,worker,runtime`). Go processes and
+   * one-off sessions are what DB_POOL_RESERVE is for.
+   */
+  DB_POOL_ROLES: z.string().default('api,worker'),
+  /** Connections kept free for migrations, psql, the Go processes and a restart overlap. */
+  DB_POOL_RESERVE: z.coerce.number().int().min(0).default(3),
+  /**
    * postgres-js named prepared statements. A transaction-mode pooler (Supabase :6543,
    * PgBouncer pool_mode=transaction) hands each transaction a different server
    * connection, so a statement prepared on one is missing on the next — must be false
@@ -117,6 +151,18 @@ const envSchema = z.object({
   SUPABASE_SECRET_KEY: z.string().optional(),
   SUPABASE_JWKS_URL: z.string().optional(),
   REDIS_URL: z.string().default('redis://localhost:6379'),
+  /**
+   * Where BullMQ lives — every Queue/Worker connection, the queue depth + `INFO memory`
+   * read ingest sheds on, and the queue maintenance scripts. Blank = REDIS_URL, so a
+   * one-Redis deployment is unchanged. Set apart so a cache/session memory spike cannot
+   * OOM every queue: run this one with `maxmemory-policy noeviction` (BullMQ must never
+   * have a key evicted) and REDIS_URL with `allkeys-lru`. Sessions, caches, locks, rate
+   * limits and pub/sub stay on REDIS_URL. The Go ingest reads the same variable.
+   */
+  QUEUE_REDIS_URL: z
+    .string()
+    .optional()
+    .transform((v) => (v === undefined || v.trim() === '' ? undefined : v.trim())),
   ES_URL: z.string().default('http://localhost:9200'),
   /**
    * docs/CLICKHOUSE.md — the platform telemetry store. Blank = not configured: nothing is

@@ -1,11 +1,19 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { eq } from 'drizzle-orm'
+import { eq, sql } from 'drizzle-orm'
 import { closeDb, db } from '../src/db/index.js'
 import { auditLogs } from '../src/db/schema/auth.js'
 import { analyticsEvents, pipelineRuns, releases, testRuns } from '../src/db/schema/pipelines.js'
 import { workflowRuns, workflowTaskRuns } from '../src/db/schema/workflows.js'
 import { newId } from '../src/lib/ids.js'
-import { runPlatformRetentionSweep } from '../src/modules/retention/sweep.js'
+import { runPlatformRetentionSweep, simpleBatch } from '../src/modules/retention/sweep.js'
+import {
+  createMonthPartition,
+  ensureMonthlyPartitions,
+  listPartitions,
+  monthStart,
+  partitionName,
+  PARTITIONS_AHEAD,
+} from '../src/modules/retention/partitions.js'
 import { ensurePipelineRunPartitions } from '../src/modules/pipelines/service.js'
 import { ensureRunPartitions } from '../src/modules/workflows/service.js'
 
@@ -24,7 +32,15 @@ beforeAll(async () => {
   await ensurePipelineRunPartitions().catch(() => {})
 })
 
+/** partitions this suite creates in 2001–2002 — far from any month real rows live in */
+const dropTestPartitions = async () => {
+  for (const p of await listPartitions('analytics_events')) {
+    if (/^analytics_events_200[12]_/.test(p.name)) await db.execute(sql.raw(`DROP TABLE IF EXISTS "ibrahim"."${p.name}"`))
+  }
+}
+
 afterAll(async () => {
+  await dropTestPartitions()
   await db.delete(auditLogs).where(eq(auditLogs.workspaceId, ws))
   await db.delete(analyticsEvents).where(eq(analyticsEvents.workspaceId, ws))
   await db.delete(workflowRuns).where(eq(workflowRuns.workspaceId, ws))
@@ -126,6 +142,8 @@ describe('platform retention sweep', () => {
     const report = await runPlatformRetentionSweep({
       workspaceId: ws,
       now: new Date(Date.now() + 200 * 86_400_000),
+      // the shifted clock must not create partitions 200 days out on the shared test DB
+      only: ['workflow_runs', 'pipeline_runs'],
       keepLatestRuns: 2,
       days: { workflow_runs: 90, pipeline_runs: 90, audit_logs: 0, analytics_events: 0 },
     })
@@ -144,5 +162,107 @@ describe('platform retention sweep', () => {
     expect(leftP.map((r) => r.number).sort()).toEqual([1, 3, 4])
     const leftTests = await db.select().from(testRuns).where(eq(testRuns.workspaceId, ws))
     expect(leftTests).toHaveLength(0)
+  })
+
+  it('simpleBatch addresses a row by (tableoid, ctid), never ctid alone', () => {
+    const q = db.dialect.sqlToQuery(simpleBatch(sql`${analyticsEvents}`, 'ts', '2001-01-01T00:00:00.000Z', 10))
+    expect(q.sql).toContain('(tableoid, ctid) in (select tableoid, ctid')
+  })
+})
+
+describe('monthly partitions (migration 0104)', () => {
+  const at = (iso: string) => new Date(iso).toISOString()
+  const where = async (path: string) => {
+    const rows = (await db.execute(
+      sql`select tableoid::regclass::text as part from ${analyticsEvents} where workspace_id = ${ws} and path = ${path}`,
+    )) as unknown as Array<{ part: string }>
+    return rows.map((r) => r.part.replace(/^.*\./, '').replace(/"/g, ''))
+  }
+
+  beforeAll(dropTestPartitions)
+
+  it('keeps the current month plus the next months and DEFAULT in place', async () => {
+    const now = new Date()
+    await ensureMonthlyPartitions('audit_logs', now)
+    const names = (await listPartitions('audit_logs')).map((p) => p.name)
+    for (let i = 0; i <= PARTITIONS_AHEAD; i++) expect(names).toContain(partitionName('audit_logs', monthStart(now, i)))
+    expect(names).toContain('audit_logs_default')
+    // idempotent
+    expect(await ensureMonthlyPartitions('audit_logs', now)).toEqual([])
+  })
+
+  it('moves rows stranded in DEFAULT into a new month, drops whole expired months, deletes the rest in batches', async () => {
+    const projectId = newId()
+    const row = (path: string, ts: string) => ({ workspaceId: ws, projectId, visitorId: 'v', path, ts: at(ts) })
+    // no 2001 partition exists yet → all of these land in DEFAULT
+    await db.insert(analyticsEvents).values([
+      row('/jan-a', '2001-01-10T00:00:00Z'),
+      row('/jan-a', '2001-01-11T00:00:00Z'),
+      row('/jan-a', '2001-01-12T00:00:00Z'),
+      row('/feb', '2001-02-10T00:00:00Z'),
+    ])
+    expect(await where('/feb')).toEqual(['analytics_events_default'])
+
+    // the sweep's clock in Feb 2001: Feb..Jun are created, and February's row is moved out of DEFAULT
+    const first = await runPlatformRetentionSweep({
+      only: ['analytics_events'],
+      now: new Date('2001-02-02T00:00:00Z'),
+      days: { analytics_events: 1 },
+    })
+    expect(first.errors).toEqual({})
+    expect(first.createdPartitions.analytics_events).toEqual([
+      'analytics_events_2001_02',
+      'analytics_events_2001_03',
+      'analytics_events_2001_04',
+      'analytics_events_2001_05',
+    ])
+    expect(await where('/feb')).toEqual(['analytics_events_2001_02'])
+    // January has no partition: the old rows sat in DEFAULT and went by batched DELETE
+    expect(first.droppedPartitions.analytics_events).toBeUndefined()
+    expect(first.deleted.analytics_events).toBe(3)
+    expect(await where('/jan-a')).toEqual([])
+
+    // a January partition, with rows in it
+    expect(await createMonthPartition('analytics_events', new Date('2001-01-01T00:00:00Z'))).toBe(true)
+    expect(await createMonthPartition('analytics_events', new Date('2001-01-01T00:00:00Z'))).toBe(false)
+    await db.insert(analyticsEvents).values([row('/jan-b', '2001-01-05T00:00:00Z'), row('/jan-b', '2001-01-20T00:00:00Z')])
+    expect(await where('/jan-b')).toEqual(['analytics_events_2001_01', 'analytics_events_2001_01'])
+
+    // a workspace-scoped sweep never drops a partition: other workspaces share it
+    const scoped = await runPlatformRetentionSweep({
+      workspaceId: ws,
+      only: ['analytics_events'],
+      now: new Date('2001-03-05T00:00:00Z'),
+      days: { analytics_events: 30 },
+    })
+    expect(scoped.droppedPartitions.analytics_events).toBeUndefined()
+    expect(scoped.createdPartitions.analytics_events).toEqual(['analytics_events_2001_06'])
+    expect(scoped.deleted.analytics_events).toBe(2)
+    await db.insert(analyticsEvents).values([row('/jan-c', '2001-01-05T00:00:00Z')])
+
+    // cutoff 2001-02-03: January ends before it → dropped whole; February straddles it → kept
+    const second = await runPlatformRetentionSweep({
+      only: ['analytics_events'],
+      now: new Date('2001-03-05T00:00:00Z'),
+      days: { analytics_events: 30 },
+    })
+    expect(second.errors).toEqual({})
+    expect(second.droppedPartitions.analytics_events).toEqual(['analytics_events_2001_01'])
+    expect(second.deleted.analytics_events).toBe(0)
+    expect(await where('/jan-c')).toEqual([])
+    expect(await where('/feb')).toEqual(['analytics_events_2001_02'])
+    const names = (await listPartitions('analytics_events')).map((p) => p.name)
+    expect(names).not.toContain('analytics_events_2001_01')
+    expect(names).toContain('analytics_events_default')
+  })
+
+  it('0 days never drops a partition', async () => {
+    const report = await runPlatformRetentionSweep({
+      only: ['analytics_events'],
+      now: new Date('2001-12-01T00:00:00Z'),
+      days: { analytics_events: 0 },
+    })
+    expect(report.droppedPartitions.analytics_events).toBeUndefined()
+    expect((await listPartitions('analytics_events')).map((p) => p.name)).toContain('analytics_events_2001_02')
   })
 })

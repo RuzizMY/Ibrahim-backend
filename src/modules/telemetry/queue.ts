@@ -119,7 +119,8 @@ export async function checkBackpressure(): Promise<Backpressure> {
   const depth = await telemetryQueueDepth().catch(() => 0)
   if (depth >= config.TELEMETRY_QUEUE_MAX) return { shed: true, depth, retryAfterSeconds: 15 }
   // P1: depth counts jobs, not bytes — 50k jobs of 5k docs is far past any Redis.
-  // Shed on memory too, before an OOM stalls every BullMQ queue on the instance.
+  // Shed on memory too, before an OOM stalls every BullMQ queue on the instance. This reads
+  // the QUEUE Redis (QUEUE_REDIS_URL) through the queue's own client — the backlog lives there.
   const memory = await redisMemoryPressure()
   return { shed: memory.over, depth, retryAfterSeconds: 15, ...(memory.over ? { memory } : {}) }
 }

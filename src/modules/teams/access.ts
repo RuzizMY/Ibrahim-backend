@@ -16,6 +16,7 @@ import {
   type ModuleKey,
 } from '../../lib/modules.js'
 import { getMemberRole, type Role } from '../../plugins/auth.js'
+import { isModuleEnabled } from '../../lib/enabled-modules.js'
 
 /**
  * docs/TEAMS.md §6.1 — effective access, resolved once per (workspace, user).
@@ -166,6 +167,12 @@ export async function computeAccess(
   const modules = {} as Record<ModuleKey, Level>
   const sources: Partial<Record<ModuleKey, AccessGrantSource[]>> = {}
   for (const key of MODULE_KEYS) {
+    // ENABLED_MODULES: a module this deployment does not run is `none` for everyone,
+    // admins included — there is nothing there to reach
+    if (!isModuleEnabled(key)) {
+      modules[key] = 'none'
+      continue
+    }
     if (privileged || !restricted.includes(key)) {
       modules[key] = ceiling
       if (opts.explain) sources[key] = [{ kind: 'role', id: null, name: role, level: ceiling as GrantLevel }]
@@ -213,13 +220,23 @@ export async function computeAccess(
   }
 }
 
+/**
+ * The cache is shared through Redis, and two processes may run different
+ * ENABLED_MODULES during a rollout — so the deployment switch is re-applied on read
+ * rather than trusted from whichever process wrote the entry.
+ */
+function withDeploymentModules(access: EffectiveAccess): EffectiveAccess {
+  for (const key of MODULE_KEYS) if (!isModuleEnabled(key)) access.modules[key] = 'none'
+  return access
+}
+
 /** Cached effective access; null = not a member of the workspace. */
 export async function getAccess(workspaceId: string, userId: string): Promise<EffectiveAccess | null> {
   try {
     const raw = await redis().hget(cacheKey(workspaceId), userId)
     if (raw) {
       const parsed = JSON.parse(raw) as EffectiveAccess
-      if (parsed.validUntil === null || parsed.validUntil > Date.now()) return parsed
+      if (parsed.validUntil === null || parsed.validUntil > Date.now()) return withDeploymentModules(parsed)
     }
   } catch {
     // a cache outage costs a query, never an answer

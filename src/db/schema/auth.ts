@@ -89,7 +89,8 @@ export const apiTokens = dbSchema.table(
 export const auditLogs = dbSchema.table(
   'audit_logs',
   {
-    id: id(),
+    // monthly RANGE partitions on created_at (migration 0104) → the PK carries the partition key
+    id: uuid('id').notNull().$defaultFn(newId),
     workspaceId: uuid('workspace_id').notNull(),
     actorId: uuid('actor_id'),
     action: text('action').notNull(),
@@ -100,6 +101,7 @@ export const auditLogs = dbSchema.table(
     createdAt: createdAt(),
   },
   (t) => [
+    primaryKey({ columns: [t.id, t.createdAt] }),
     index('audit_logs_ws_created_idx').on(t.workspaceId, t.createdAt),
     // P1 retention sweep — oldest rows across every workspace
     index('audit_logs_created_idx').on(t.createdAt),

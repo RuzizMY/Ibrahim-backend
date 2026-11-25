@@ -140,6 +140,15 @@ function gateFor(module: ModuleKey | null, url: string): preHandlerHookHandler {
 export function installAccessGate(scope: FastifyInstance, module: ModuleKey | null): void {
   scope.addHook('onRoute', (opts) => {
     const gate = gateFor(module, opts.url ?? opts.path ?? '')
+    // A route converted to a route-level `schema` keeps its guards in preValidation,
+    // so they still answer 401/403/404 before the schema answers 400 (docs/OPENAPI.md).
+    // The gate follows them there — otherwise a malformed body would reach the
+    // validator before a restricted module said 403.
+    if (opts.preValidation) {
+      const guards = Array.isArray(opts.preValidation) ? opts.preValidation : [opts.preValidation]
+      opts.preValidation = [...guards, gate]
+      return
+    }
     const existing = opts.preHandler ? (Array.isArray(opts.preHandler) ? opts.preHandler : [opts.preHandler]) : []
     opts.preHandler = [...existing, gate]
   })

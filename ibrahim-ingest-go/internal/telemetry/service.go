@@ -74,9 +74,12 @@ func unauthorized(message string) *AppError {
 }
 
 type Service struct {
-	cfg   *config.Config
-	db    DB
+	cfg *config.Config
+	db  DB
+	// rdb is the general Redis (guards, token revocations); qrdb is the queue Redis
+	// (QUEUE_REDIS_URL) — the backlog and its memory live there. They may be one client.
 	rdb   redis.UniversalClient
+	qrdb  redis.UniversalClient
 	queue *bullmq.Queue
 	log   *slog.Logger
 	emit  func(Event)
@@ -106,12 +109,15 @@ type Service struct {
 	tokens *tokenCache
 }
 
-func NewService(cfg *config.Config, db DB, rdb redis.UniversalClient, log *slog.Logger, emit func(Event)) *Service {
+// NewService takes the general Redis and the queue Redis separately; pass the same client
+// twice when QUEUE_REDIS_URL is not set apart.
+func NewService(cfg *config.Config, db DB, rdb, qrdb redis.UniversalClient, log *slog.Logger, emit func(Event)) *Service {
 	return &Service{
 		cfg:   cfg,
 		db:    db,
 		rdb:   rdb,
-		queue: bullmq.New(rdb, cfg.BullMQPrefix, queueName),
+		qrdb:  qrdb,
+		queue: bullmq.New(qrdb, cfg.BullMQPrefix, queueName),
 		log:   log,
 		emit:  emit,
 		Normalizer: Normalizer{
@@ -426,7 +432,7 @@ func (s *Service) backpressure(ctx context.Context) (depth int64, shed bool) {
 		return depth, true
 	}
 	// P1: depth counts jobs, not bytes — shed on Redis memory too, before an OOM stalls
-	// every BullMQ queue on the instance
+	// every BullMQ queue on the instance. That is the QUEUE Redis: the backlog lives there.
 	return depth, s.redisMemoryOver(ctx)
 }
 
@@ -441,7 +447,7 @@ func (s *Service) redisMemoryOver(ctx context.Context) bool {
 		return s.memOver
 	}
 	s.memAt = time.Now()
-	info, err := s.rdb.Info(ctx, "memory").Result()
+	info, err := s.qrdb.Info(ctx, "memory").Result()
 	if err != nil {
 		s.memOver = false
 		if time.Since(s.memErrorLog) > time.Minute {

@@ -1,4 +1,4 @@
-import Fastify, { type FastifyInstance } from 'fastify'
+import Fastify, { type FastifyInstance, type RouteOptions } from 'fastify'
 import cookie from '@fastify/cookie'
 import cors from '@fastify/cors'
 import rateLimit from '@fastify/rate-limit'
@@ -17,11 +17,9 @@ import { httpServerOptions } from './lib/shutdown.js'
 import { registerWorkspaceScope } from './plugins/workspace.js'
 import { createRedis } from './redis.js'
 import { RealtimeHub } from './realtime/hub.js'
-import { setupTerminalWebSocket } from './modules/infra/terminal.js'
-import { setupK8sExecWebSocket } from './modules/k8s/exec.js'
-import { setupPipelineDebug } from './modules/pipelines/debug.js'
 import { setupAgentWebSocket } from './modules/infra/agent-ws.js'
-import { apiModules, pluginModules, rootModules } from './modules/index.js'
+import { apiPlugins, loadPlugins, rootPlugins } from './modules/index.js'
+import { isModuleEnabled } from './lib/enabled-modules.js'
 import { installAccessGate } from './modules/teams/gate.js'
 import { runtimeModules } from './modules/runtime-modules.js'
 import { telemetryIngestRoutes } from './modules/telemetry/ingest-routes.js'
@@ -39,9 +37,20 @@ export interface BuildAppOptions {
   tokenRateLimitPerMinute?: number
   /** register @fastify/under-pressure even under test (it is off there by default) */
   underPressure?: boolean
+  /**
+   * Observe every route as it is registered — `scripts/openapi-coverage.ts` uses it
+   * to count schema coverage per plugin (docs/OPENAPI.md). `pluginName` is Fastify's
+   * encapsulation chain, so the owning route plugin's function name is in it.
+   */
+  onRoute?: (route: RouteOptions, pluginName: string) => void
 }
 
 export async function buildApp(opts: BuildAppOptions = {}): Promise<FastifyInstance> {
+  // ENABLED_MODULES: a disabled module's plugins are never imported, so its routes 404.
+  // Resolved before any register: the imports can take longer than avvio's plugin timeout.
+  const rootLoaded = await loadPlugins(rootPlugins, isModuleEnabled)
+  const apiLoaded = await loadPlugins(apiPlugins, isModuleEnabled)
+
   const app = Fastify({
     logger: isTest ? false : { level: config.LOG_LEVEL, ...logOptions() },
     genReqId: () => newId(),
@@ -91,6 +100,12 @@ export async function buildApp(opts: BuildAppOptions = {}): Promise<FastifyInsta
   registerIdempotency(app, redis)
   // onRoute hook — must precede every route registration below
   registerDeprecation(app)
+  if (opts.onRoute) {
+    const observe = opts.onRoute
+    app.addHook('onRoute', function (route) {
+      observe(route, this.pluginName)
+    })
+  }
 
   await app.register(rateLimit, {
     global: false, // opt-in per route
@@ -118,10 +133,10 @@ export async function buildApp(opts: BuildAppOptions = {}): Promise<FastifyInsta
     async () => app.swagger(),
   )
 
-  for (const plugin of rootModules) await app.register(plugin)
+  for (const { plugin } of rootLoaded) await app.register(plugin)
   // IBRAHIM_RUNTIME Phase 1: `/x/*` and `/m/*` normally run as their own process
   // (src/runtime.ts). Inline until the proxy is cut over, so a deploy never drops them.
-  if (config.RUNTIME_INLINE) for (const plugin of runtimeModules) await app.register(plugin)
+  if (config.RUNTIME_INLINE && isModuleEnabled('api')) for (const plugin of runtimeModules) await app.register(plugin)
   // PLAN_7 T0: the ingest routes normally run as their own process (src/ingest.ts).
   // Inline registration keeps dev and test to one server; production leaves it off so
   // a telemetry flood cannot cost the CRUD API its event loop (D5).
@@ -129,9 +144,9 @@ export async function buildApp(opts: BuildAppOptions = {}): Promise<FastifyInsta
   await app.register(
     async (scoped) => {
       // docs/TEAMS.md §6.2 — each plugin gets its own scope carrying the module gate
-      for (const plugin of apiModules) {
+      for (const { plugin, module } of apiLoaded) {
         await scoped.register(async (gated) => {
-          installAccessGate(gated, pluginModules.get(plugin) ?? null)
+          installAccessGate(gated, module)
           await gated.register(plugin)
         })
       }
@@ -140,14 +155,15 @@ export async function buildApp(opts: BuildAppOptions = {}): Promise<FastifyInsta
   )
 
   // plan 16: SSH terminal WS bridge on the underlying http server (bypasses routing)
-  setupTerminalWebSocket(app)
+  if (isModuleEnabled('fleet')) (await import('./modules/infra/terminal.js')).setupTerminalWebSocket(app)
   // PLAN_2 P1: persistent agent channel — both handlers filter on pathname, so they
-  // coexist on the one `upgrade` event
+  // coexist on the one `upgrade` event. Always on: besides the fleet, deploys onto an
+  // `agent` target, remediation and workflow host executors all speak through it.
   setupAgentWebSocket(app)
   // PLAN_5 K2: pod exec + kubectl interpreter — third handler on the same event
-  setupK8sExecWebSocket(app)
+  if (isModuleEnabled('kubernetes')) (await import('./modules/k8s/exec.js')).setupK8sExecWebSocket(app)
   // docs/CI_GAPS.md G7 — the "Debug this job" terminal and its reaper
-  setupPipelineDebug(app)
+  if (isModuleEnabled('apps')) (await import('./modules/pipelines/debug.js')).setupPipelineDebug(app)
 
   return app
 }

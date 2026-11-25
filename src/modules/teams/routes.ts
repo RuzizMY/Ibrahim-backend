@@ -12,6 +12,7 @@ import { hashToken, newApiToken } from '../../plugins/auth.js'
 import { TOKEN_SCOPES } from '../api-tokens/routes.js'
 import { RESOURCE_TYPES, computeAccess, invalidateAccess, isResourceType } from './access.js'
 import { loadRequestAccess } from './gate.js'
+import { disabledModules, isModuleEnabled } from '../../lib/enabled-modules.js'
 import {
   OWNABLE,
   OWNABLE_TYPES,
@@ -436,6 +437,8 @@ export async function teamRoutes(app: FastifyInstance): Promise<void> {
       privileged: access.privileged,
       modules: access.modules,
       restricted: access.restricted,
+      // ENABLED_MODULES — modules this deployment does not run; `modules` already reads `none` for each
+      disabledModules: disabledModules(),
       teams: access.teams,
     }
   })
@@ -456,6 +459,7 @@ export async function teamRoutes(app: FastifyInstance): Promise<void> {
         name: MODULES[key].name,
         description: MODULES[key].description,
         restricted: restricted.has(key),
+        disabled: !isModuleEnabled(key),
         grants: grants
           .filter((g) => g.module === key)
           .map((g) => ({

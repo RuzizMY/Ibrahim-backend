@@ -35,8 +35,13 @@ export function registerErrorHandler(app: FastifyInstance): void {
     if (err instanceof ZodError) {
       return clientError(400, 'validation_error', 'Request failed schema validation', { issues: err.issues })
     }
+    // route-level `schema: { body, querystring, params }` (docs/OPENAPI.md). The type
+    // provider wraps each zod issue as an ajv-shaped error with the original under
+    // `params.issue`; unwrap it so a converted route answers byte-for-byte what the
+    // in-handler `.parse()` above answered — clients key on `details.issues[].path`.
     if (hasZodFastifySchemaValidationErrors(err)) {
-      return clientError(400, 'validation_error', 'Request failed schema validation', { issues: err.validation })
+      const issues = err.validation.map((v) => v.params.issue)
+      return clientError(400, 'validation_error', 'Request failed schema validation', { issues })
     }
     /**
      * The pooler is out of client slots. Nothing is wrong with the request and

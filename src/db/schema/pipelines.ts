@@ -354,7 +354,8 @@ export const firewallRules = dbSchema.table(
 export const analyticsEvents = dbSchema.table(
   'analytics_events',
   {
-    id: uuid('id').primaryKey().$defaultFn(newId),
+    // monthly RANGE partitions on ts (migration 0104) → the PK carries the partition key
+    id: uuid('id').notNull().$defaultFn(newId),
     workspaceId: uuid('workspace_id').notNull(),
     projectId: uuid('project_id').notNull(),
     ts: timestamp('ts', { withTimezone: true, mode: 'string' }).notNull().defaultNow(),
@@ -366,7 +367,11 @@ export const analyticsEvents = dbSchema.table(
     browser: text('browser'),
     country: text('country'),
   },
-  (t) => [index('analytics_events_project_ts_idx').on(t.projectId, t.ts), index('analytics_events_ts_idx').on(t.ts)],
+  (t) => [
+    primaryKey({ columns: [t.id, t.ts] }),
+    index('analytics_events_project_ts_idx').on(t.projectId, t.ts),
+    index('analytics_events_ts_idx').on(t.ts),
+  ],
 )
 
 /**

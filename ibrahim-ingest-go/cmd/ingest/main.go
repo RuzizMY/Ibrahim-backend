@@ -12,6 +12,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -79,7 +80,20 @@ func run(cfg *config.Config, log *slog.Logger) error {
 	rdb := redis.NewClient(redisOpts)
 	defer rdb.Close()
 
-	svc := telemetry.NewService(cfg, db, rdb, log, events.NewEmitter(cfg.ESURL, log).Emit)
+	// QUEUE_REDIS_URL: the telemetry queue (and the memory it is shed on) may live on its own
+	// Redis; the same URL reuses the one client
+	qrdb := rdb
+	if cfg.QueueRedisURL != cfg.RedisURL {
+		queueOpts, err := redis.ParseURL(cfg.QueueRedisURL)
+		if err != nil {
+			return fmt.Errorf("QUEUE_REDIS_URL: %w", err)
+		}
+		queueOpts.ClientName = "ibrahim:ingest-go:queue"
+		qrdb = redis.NewClient(queueOpts)
+		defer qrdb.Close()
+	}
+
+	svc := telemetry.NewService(cfg, db, rdb, qrdb, log, events.NewEmitter(cfg.ESURL, log).Emit)
 	prepareCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	if err := svc.Prepare(prepareCtx); err != nil {
 		// not fatal: ingest must come up through a Redis blip, and the first enqueue

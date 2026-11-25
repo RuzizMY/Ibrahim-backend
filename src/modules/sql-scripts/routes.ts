@@ -1,9 +1,11 @@
-import type { FastifyInstance, preHandlerHookHandler } from 'fastify'
+import type { FastifyInstance, preValidationHookHandler } from 'fastify'
+import type { ZodTypeProvider } from 'fastify-type-provider-zod'
 import { and, desc, eq, ilike, lt, or } from 'drizzle-orm'
 import { z } from 'zod'
 import { db } from '../../db/index.js'
 import { sqlScripts } from '../../db/schema/sql-scripts.js'
 import { errors } from '../../lib/errors.js'
+import { idParams } from '../../lib/route-schemas.js'
 import { DEFAULT_LIMIT, MAX_LIMIT, decodeCursor, encodeCursor } from '../../lib/pagination.js'
 import { isSqlConsoleType, SQL_CONSOLE_TYPES } from '../data-sources/registry.js'
 import { loadSource } from '../data-sources/service.js'
@@ -54,14 +56,18 @@ const serialize = (row: SqlScriptRow) => ({
   updatedAt: row.updatedAt,
 })
 
-export async function sqlScriptRoutes(app: FastifyInstance): Promise<void> {
-  const read: preHandlerHookHandler[] = [app.requireRole('viewer'), app.requireScope('read:searches')]
-  const write: preHandlerHookHandler[] = [app.requireRole('editor'), app.requireScope('write:searches')]
+const tags = ['sql-scripts']
+
+export async function sqlScriptRoutes(base: FastifyInstance): Promise<void> {
+  const app = base.withTypeProvider<ZodTypeProvider>()
+  // preValidation, not preHandler: the guards answer 401/403 before the route schema answers 400
+  const read: preValidationHookHandler[] = [app.requireRole('viewer'), app.requireScope('read:searches')]
+  const write: preValidationHookHandler[] = [app.requireRole('editor'), app.requireScope('write:searches')]
 
   // Most-recently-edited first: the console's library is a "what did I write
   // last" list, so the cursor pages on updated_at, not created_at.
-  app.get('/sql-scripts', { preHandler: read }, async (req) => {
-    const query = listQuerySchema.parse(req.query)
+  app.get('/sql-scripts', { preValidation: read, schema: { tags, querystring: listQuerySchema } }, async (req) => {
+    const query = req.query
     const conds = [eq(sqlScripts.workspaceId, req.workspaceId!)]
     if (query.sourceId) conds.push(eq(sqlScripts.sourceId, query.sourceId))
     if (query.q) conds.push(ilike(sqlScripts.name, `%${query.q}%`))
@@ -92,8 +98,8 @@ export async function sqlScriptRoutes(app: FastifyInstance): Promise<void> {
     return { items: items.map(serialize), nextCursor }
   })
 
-  app.post('/sql-scripts', { preHandler: write }, async (req, reply) => {
-    const body = createSchema.parse(req.body)
+  app.post('/sql-scripts', { preValidation: write, schema: { tags, body: createSchema } }, async (req, reply) => {
+    const body = req.body
     if (body.sourceId) await requireSqlSource(req.workspaceId!, body.sourceId)
     try {
       const [row] = await db
@@ -117,14 +123,14 @@ export async function sqlScriptRoutes(app: FastifyInstance): Promise<void> {
     }
   })
 
-  app.get('/sql-scripts/:id', { preHandler: read }, async (req) => {
-    const { id } = req.params as { id: string }
+  app.get('/sql-scripts/:id', { preValidation: read, schema: { tags, params: idParams } }, async (req) => {
+    const { id } = req.params
     return serialize(await loadSqlScript(req.workspaceId!, id))
   })
 
-  app.patch('/sql-scripts/:id', { preHandler: write }, async (req) => {
-    const { id } = req.params as { id: string }
-    const body = patchSchema.parse(req.body)
+  app.patch('/sql-scripts/:id', { preValidation: write, schema: { tags, params: idParams, body: patchSchema } }, async (req) => {
+    const { id } = req.params
+    const body = req.body
     const existing = await loadSqlScript(req.workspaceId!, id)
     if (body.sourceId) await requireSqlSource(req.workspaceId!, body.sourceId)
     if (Object.keys(body).length === 0) return serialize(existing)
@@ -143,8 +149,8 @@ export async function sqlScriptRoutes(app: FastifyInstance): Promise<void> {
     }
   })
 
-  app.delete('/sql-scripts/:id', { preHandler: write }, async (req, reply) => {
-    const { id } = req.params as { id: string }
+  app.delete('/sql-scripts/:id', { preValidation: write, schema: { tags, params: idParams } }, async (req, reply) => {
+    const { id } = req.params
     await loadSqlScript(req.workspaceId!, id)
     await db
       .delete(sqlScripts)

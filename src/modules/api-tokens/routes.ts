@@ -1,9 +1,11 @@
 import type { FastifyInstance } from 'fastify'
+import type { ZodTypeProvider } from 'fastify-type-provider-zod'
 import { z } from 'zod'
 import { and, eq, isNull } from 'drizzle-orm'
 import { db } from '../../db/index.js'
 import { apiTokens } from '../../db/schema/auth.js'
 import { errors } from '../../lib/errors.js'
+import { idParams } from '../../lib/route-schemas.js'
 import { writeAudit } from '../../lib/audit.js'
 import { hashToken, newApiToken } from '../../plugins/auth.js'
 import { publishTokenRevocation } from '../telemetry/token-cache.js'
@@ -67,9 +69,13 @@ const tokenMeta = {
   createdAt: apiTokens.createdAt,
 }
 
-export async function apiTokenRoutes(app: FastifyInstance): Promise<void> {
+const tags = ['api-tokens']
+
+export async function apiTokenRoutes(base: FastifyInstance): Promise<void> {
+  const app = base.withTypeProvider<ZodTypeProvider>()
   // token management is credential-class (§4.2): admin+, session auth only —
   // a token cannot mint or revoke tokens (no such scope exists in §4.3).
+  // preValidation, not preHandler: the guards answer before the route schema does.
   const guard = [
     app.requireRole('admin'),
     async (req: Parameters<typeof app.requireAuth>[0]) => {
@@ -77,7 +83,7 @@ export async function apiTokenRoutes(app: FastifyInstance): Promise<void> {
     },
   ]
 
-  app.get('/api-tokens', { preHandler: guard }, async (req) => {
+  app.get('/api-tokens', { preValidation: guard, schema: { tags } }, async (req) => {
     const items = await db
       .select(tokenMeta)
       .from(apiTokens)
@@ -85,8 +91,8 @@ export async function apiTokenRoutes(app: FastifyInstance): Promise<void> {
     return { items }
   })
 
-  app.post('/api-tokens', { preHandler: guard }, async (req, reply) => {
-    const body = createSchema.parse(req.body)
+  app.post('/api-tokens', { preValidation: guard, schema: { tags, body: createSchema } }, async (req, reply) => {
+    const body = req.body
     const token = newApiToken()
     const [row] = await db
       .insert(apiTokens)
@@ -113,9 +119,10 @@ export async function apiTokenRoutes(app: FastifyInstance): Promise<void> {
     return reply.status(201).send({ ...row, token })
   })
 
-  app.patch('/api-tokens/:id', { preHandler: guard }, async (req) => {
-    const { id } = req.params as { id: string }
-    const body = updateSchema.parse(req.body)
+  const patchSchema = { tags, params: idParams, body: updateSchema }
+  app.patch('/api-tokens/:id', { preValidation: guard, schema: patchSchema }, async (req) => {
+    const { id } = req.params
+    const body = req.body
     const active = and(
       eq(apiTokens.id, id),
       eq(apiTokens.workspaceId, req.workspaceId!),
@@ -151,8 +158,8 @@ export async function apiTokenRoutes(app: FastifyInstance): Promise<void> {
     return row
   })
 
-  app.delete('/api-tokens/:id', { preHandler: guard }, async (req, reply) => {
-    const { id } = req.params as { id: string }
+  app.delete('/api-tokens/:id', { preValidation: guard, schema: { tags, params: idParams } }, async (req, reply) => {
+    const { id } = req.params
     const [row] = await db
       .update(apiTokens)
       .set({ revokedAt: new Date().toISOString() })
