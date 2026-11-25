@@ -196,7 +196,7 @@ function mergeColumns(
 export async function listMongoCollections(source: Source, secrets: Secrets): Promise<MongoCollectionInfo[]> {
   const pool = getPool(source.id, source.type, source.config, secrets)
   if (pool.kind !== 'mongodb') throw new Error('not a mongodb source')
-  const dbo = pool.client.db(source.config.database)
+  const dbo = pool.client.db(source.config.database || undefined)
   const collections = await dbo.listCollections({}, { nameOnly: true }).toArray()
   const out: MongoCollectionInfo[] = []
   for (const coll of collections) {

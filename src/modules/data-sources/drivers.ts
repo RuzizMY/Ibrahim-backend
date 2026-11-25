@@ -377,7 +377,7 @@ async function pingByType(type: string, config: Config, secrets: Secrets, ctx: P
     case 'mongodb': {
       const client = buildMongoClient(config, secrets, 1)
       try {
-        await client.db(config.database).command({ ping: 1 })
+        await client.db(config.database || undefined).command({ ping: 1 })
         return 'ping ok'
       } finally {
         await client.close()

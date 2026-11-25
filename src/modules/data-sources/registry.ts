@@ -185,7 +185,8 @@ export const CONNECTOR_REGISTRY: Record<string, ConnectorSpec> = {
     category: 'data',
     config: z
       .object({
-        database: z.string().min(1),
+        // Optional: blank means "the database named in the connection URI" (mongodb://…/<db>).
+        database: str(),
         authSource: str('admin'),
         username: str(),
         ssl: boolStr('false'),
@@ -231,6 +232,9 @@ export const CONNECTOR_REGISTRY: Record<string, ConnectorSpec> = {
         bucket: z.string().min(1),
         prefix: str(),
         endpoint: str(),
+        // the settings form shows both for every object store; .strict() refused them
+        region: str('auto'),
+        forcePathStyle: boolStr('true'),
       })
       .strict(),
     secretKeys: ['accessKeyId', 'secretAccessKey'],
@@ -245,6 +249,7 @@ export const CONNECTOR_REGISTRY: Record<string, ConnectorSpec> = {
         region: str('us-east-1'),
         prefix: str(),
         forcePathStyle: boolStr('true'),
+        sslVerify: boolStr('true'),
       })
       .strict(),
     secretKeys: ['accessKeyId', 'secretAccessKey'],

@@ -15,7 +15,7 @@ interface Source {
 function mongoDb(source: Source, secrets: Secrets) {
   const pool = getPool(source.id, source.type, source.config, secrets)
   if (pool.kind !== 'mongodb') throw errors.badRequest('wrong_source_type', 'Endpoint requires a mongodb source')
-  return pool.client.db(source.config.database)
+  return pool.client.db(source.config.database || undefined)
 }
 
 export interface MongoFindRequest {
