@@ -60,6 +60,8 @@ export const apiPlugins: PluginEntry[] = [
   // docs/BARE_HOST.md B0 — servers Ibrahim creates in a customer's cloud account (approved writes)
   lazy('cloudServerRoutes', 'cloud', () => import('./cloud-servers/routes.js'), (m) => m.cloudServerRoutes),
   lazy('cloudRoutes', 'cloud', () => import('./cloud/routes.js'), (m) => m.cloudRoutes),
+  // docs/CCC.md — Cost Intelligence: CCC + catalogue pricing, Terraform estimate / diff, cross-cloud candidates
+  lazy('costIntelligenceRoutes', 'cloud', () => import('./cost-intelligence/routes.js'), (m) => m.costIntelligenceRoutes),
   lazy('pageRoutes', 'pages', () => import('./pages/routes.js'), (m) => m.pageRoutes),
   lazy('remediationRoutes', 'remediation', () => import('./remediation/routes.js'), (m) => m.remediationRoutes),
   lazy('sheddingRoutes', 'fleet', () => import('./shedding/routes.js'), (m) => m.sheddingRoutes),

@@ -570,6 +570,19 @@ const envSchema = z.object({
   CLOUD_CATALOG_TIMEOUT_MS: z.coerce.number().int().min(1000).default(300_000),
   /** the EC2 feed is ~320 MB today; refuse a feed that has grown far past it */
   CLOUD_CATALOG_MAX_BYTES: z.coerce.number().int().min(1).default(1_000_000_000),
+  /**
+   * docs/CCC.md — Compare Cloud Costs pricing API, one adapter behind Cost
+   * Intelligence. Blank key = not configured: estimates are priced from the
+   * Vantage catalogue alone and say so. The key never leaves the server.
+   */
+  CCC_API_KEY: z.string().optional(),
+  CCC_API_BASE_URL: z.string().url().default('https://comparecloudcosts.com'),
+  CCC_TIMEOUT_MS: z.coerce.number().int().min(500).default(8_000),
+  CCC_MAX_RETRIES: z.coerce.number().int().min(0).max(5).default(2),
+  /** how long one pricing answer counts as current (doc §5: 6–24h) */
+  CCC_CACHE_TTL_SECONDS: z.coerce.number().int().min(60).default(21_600),
+  /** how long it is still kept to answer as STALE while CCC is unreachable */
+  CCC_STALE_TTL_SECONDS: z.coerce.number().int().min(60).default(7 * 86_400),
   /** CLOUDFLARE C0 — read cache TTL for the Cloudflare REST API (per account + path) */
   CLOUDFLARE_CACHE_TTL_MS: z.coerce.number().int().min(0).default(60_000),
   /** CLOUDFLARE C0 — self-imposed ceiling per account per 5 min. Cloudflare's own
