@@ -159,6 +159,19 @@ describe('deploy config follows the runtime', () => {
     expect(out.deployScript).toBe(mine)
   })
 
+  it('points a web site that proxies to the app at the release port, only when one exists (BARE_HOST W4)', () => {
+    const pm2 = scriptDeployScript('pm2', { slug: 'shop', cfg: { ...cfg, port: 4100 } })
+    expect(pm2).toContain("ibrahim-agent upstream 'shop' 4100")
+    // guarded on the placeholder the agent writes when a site names the app
+    expect(pm2).toContain("[ -d '/srv/ibrahim/apps/shop' ] || [ -e '/etc/traefik/dynamic/ibrahim-app-shop.yml' ]")
+    expect(pm2).toContain('command -v ibrahim-agent')
+    // the recipe's own default port when the config names none
+    expect(scriptDeployScript('java_jar', { slug: 'api', cfg: { ...cfg, port: undefined } })).toContain("upstream 'api' 8080")
+    expect(scriptDeployScript('python_venv', { slug: 'py', cfg: { ...cfg, port: undefined } })).toContain("upstream 'py' 8000")
+    // the upstream comes after the process was started
+    expect(pm2.indexOf('pm2 save')).toBeLessThan(pm2.indexOf('ibrahim-agent upstream'))
+  })
+
   it('fails a script deploy loudly when the build published nothing to fetch', () => {
     // the alternative is a "successful" deploy that restarted the previous release
     expect(scriptDeployScript('pm2', { slug: 'shop', cfg })).toContain('no artifact was published by this build')

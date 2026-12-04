@@ -208,6 +208,25 @@ const ciQuerySchema = z.object({
 export type CiAlertQuery = z.infer<typeof ciQuerySchema>
 
 /**
+ * docs/BARE_HOST.md BK — a condition over host backups (the platform's own run rows).
+ *
+ * - `hours-since-success` — the oldest "last good backup" among the matching enabled
+ *   policies, in hours; a policy that never succeeded counts from when it was made
+ * - `failed-runs` — failed runs in `window`
+ *
+ * No matching enabled policy throws: no answer, never a pass.
+ */
+export const BACKUP_ALERT_CHECKS = ['hours-since-success', 'failed-runs'] as const
+const backupQuerySchema = z.object({
+  kind: z.literal('backup'),
+  check: z.enum(BACKUP_ALERT_CHECKS),
+  policyId: z.string().uuid().optional(),
+  nodeId: z.string().uuid().optional(),
+  window: durationField.default('24h'),
+})
+export type BackupAlertQuery = z.infer<typeof backupQuerySchema>
+
+/**
  * PLAN_7 × alerts — a condition over the logs the platform collected itself.
  *
  * The query half is `{ q, filters }`, the SAME structured shape `/logs` searches
@@ -379,6 +398,7 @@ export const conditionQuerySchema = z.discriminatedUnion('kind', [
   workflowQuerySchema,
   loadTestQuerySchema,
   ciQuerySchema,
+  backupQuerySchema,
   logsQuerySchema,
   tracesQuerySchema,
   z.object({
@@ -423,7 +443,7 @@ export const conditionQuerySchema = z.discriminatedUnion('kind', [
  * `analytics` reads a customer source, but names it through its DATASET, so a
  * `sourceId` beside it would be a second answer to the same question.
  */
-export const OWN_STORE_QUERY_KINDS = ['metric', 'k8s', 'workflow', 'loadtest', 'ci', 'logs', 'traces', 'analytics', 'composite', 'slo'] as const
+export const OWN_STORE_QUERY_KINDS = ['metric', 'k8s', 'workflow', 'loadtest', 'ci', 'backup', 'logs', 'traces', 'analytics', 'composite', 'slo'] as const
 
 /**
  * O4 — the kinds whose value is a measurement on a scale, so "close to the threshold"

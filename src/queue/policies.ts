@@ -69,6 +69,7 @@ export const QUEUE_POLICIES: Partial<Record<QueueName, QueuePolicy>> = {
   'machine-actions': { attempts: 5, backoffMs: 5_000, timeoutMs: 5 * MIN },
   'infra-node-sweep': TICK,
   'agent-rollout-ticks': TICK,
+  'backup-ticks': TICK,
   // restarts / prunes on customer nodes — never repeat an actuation
   'remediation-runs': { attempts: 1, timeoutMs: 60 * MIN },
   'shedding-ticks': TICK,

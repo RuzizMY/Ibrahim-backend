@@ -13,6 +13,9 @@ import { isActuationHalted } from '../remediation/service.js'
 import { pushCommand, pushCommandToSocket } from './commands.js'
 import {
   AGENT_UPGRADE_ACTION,
+  ALWAYS_DUAL_ACTIONS,
+  BACKUP_ACTIONS,
+  HOST_HARDEN_ACTION,
   ALWAYS_ALLOWED_ACTIONS,
   DUAL_CONTROL_ACTIONS,
   PATH_ACTIONS,
@@ -191,6 +194,8 @@ export interface IssueCommandArgs {
    * a user pick an action can never name it: its params must come from a verified release.
    */
   fromRollout?: boolean
+  /** docs/BARE_HOST.md H1 — `host-harden` is refused unless the admin host route issues it */
+  fromHostRoute?: boolean
 }
 
 export interface IssuedCommand {
@@ -201,6 +206,18 @@ export interface IssuedCommand {
 export async function issueCommand(args: IssueCommandArgs): Promise<IssuedCommand> {
   if (args.action === AGENT_UPGRADE_ACTION && !args.fromRollout) {
     throw errors.badRequest('agent_upgrade_via_rollout', 'Agent upgrades are issued by a rollout — start one from Fleet Agents → Updates')
+  }
+  if (args.action === HOST_HARDEN_ACTION && !args.fromHostRoute) {
+    throw errors.badRequest('host_harden_via_security', 'Host hardening is applied from the node\'s Security page')
+  }
+  if (BACKUP_ACTIONS.includes(args.action) && !args.fromHostRoute) {
+    throw errors.badRequest('backup_via_backups', `"${args.action}" is run from the node's Backups page`)
+  }
+  if (ALWAYS_DUAL_ACTIONS.includes(args.action) && !args.fromHostRoute) {
+    throw errors.badRequest('host_action_via_approval', `"${args.action}" is applied through its approval on the node's Web or Processes page`)
+  }
+  if (ALWAYS_DUAL_ACTIONS.includes(args.action) && !args.approvedBy) {
+    throw errors.conflict('approval_required', `Action "${args.action}" requires a second approver`)
   }
   const params = parseParams(args.action, args.params)
 

@@ -659,3 +659,37 @@ export const runtimeScriptSchema = z.object({
   /** what detection found, when the caller has it — Next standalone changes the script */
   detected: detectedSchema.optional(),
 })
+
+// ---- docs/APP_STORAGE.md: persistent disks ------------------------------------------------
+
+export const storageQuerySchema = z.object({
+  environmentId: z.string().uuid().optional(),
+})
+
+export const storagePutSchema = z
+  .object({
+    environmentId: z.string().uuid().optional(),
+    confirmEnvironment: z.string().optional(),
+    mountPath: z.string().min(1).max(256),
+    sizeGb: z.number().int().min(1).max(1024),
+    /** null / omitted = the cluster's default class */
+    storageClass: z
+      .string()
+      .regex(/^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$/, 'not a storage class name')
+      .nullable()
+      .default(null),
+    accessMode: z.enum(['ReadWriteOnce', 'ReadWriteMany']).default('ReadWriteOnce'),
+    /** pod securityContext.fsGroup — the group a non-root app writes the disk as */
+    fsGroup: z.number().int().min(1).max(2_147_483_647).nullable().default(null),
+  })
+  .strict()
+
+export const storageDeleteSchema = z.object({
+  environmentId: z.string().uuid().optional(),
+  confirmEnvironment: z.string().optional(),
+})
+
+export const storageDeleteDataSchema = storageDeleteSchema.extend({
+  /** the disk's name typed back */
+  confirmName: z.string(),
+})

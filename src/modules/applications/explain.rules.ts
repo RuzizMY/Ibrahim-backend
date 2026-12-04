@@ -630,6 +630,97 @@ export const BUILTIN_FAILURE_RULES: FailureRuleDef[] = [
     },
     autofix: null,
   },
+  // ---- docs/APP_STORAGE.md S3 — persistent disks ------------------------------------
+  // The kubernetes driver writes `storage <name>: <sentence>` into the deploy log
+  // when a deploy with disks fails (volumes.ts → problemLogLines), and refuses a
+  // claim it did not create in words of its own. These rules give those lines the
+  // full what / why / fix. They outrank `health_check_timeout`: the rollout timed
+  // out BECAUSE of the disk, and that is the sentence worth reading.
+  {
+    cause: 'storage_no_class',
+    priority: 98,
+    confidence: 95,
+    matcher: {
+      pattern: String.raw`storage ([a-z][a-z0-9-]*): \1 cannot be created: (?:the cluster has no default storage class|its storage class[^\n]* does not exist)`,
+      flags: 'i',
+      sources: ['deployment', 'k8s'],
+    },
+    copy: {
+      what: 'The disk $1 could not be created.',
+      why: 'The cluster has no storage class that can create it — either there is no default class, or the one this disk names does not exist.',
+      fixText: 'Mark a storage class as the cluster default, or detach the disk and add it again with a class the cluster has (Scaling & storage).',
+      simple: 'The disk $1 could not be created on the cluster.',
+    },
+    autofix: null,
+  },
+  {
+    cause: 'storage_provisioning_failed',
+    priority: 97,
+    confidence: 85,
+    matcher: {
+      pattern: String.raw`storage ([a-z][a-z0-9-]*): (?:The storage provider refused to create|\1 cannot be created: the namespace's storage quota)`,
+      flags: 'i',
+      sources: ['deployment', 'k8s'],
+    },
+    copy: {
+      what: 'The storage provider did not create the disk $1.',
+      why: 'The cluster asked its storage provider for the disk and was refused — usually a quota, a permission, or a size or zone the provider does not offer.',
+      fixText: 'Read the provider’s message in the deploy log, fix that on the cluster or the cloud account, and deploy again.',
+      simple: 'The disk $1 was refused by the storage provider.',
+    },
+    autofix: null,
+  },
+  {
+    cause: 'storage_multi_attach',
+    priority: 98,
+    confidence: 90,
+    matcher: {
+      pattern: String.raw`storage ([a-z][a-z0-9-]*): \1 is still attached to another copy|Multi-Attach error for volume`,
+      flags: 'i',
+      sources: ['deployment', 'k8s'],
+    },
+    copy: {
+      what: 'The new copy of the app could not attach its disk.',
+      why: 'A single-node disk can be attached to one copy at a time, and another copy still held it — the old one had not stopped, or more than one instance was running.',
+      fixText: 'Make sure this environment runs one instance and deploys stop the old copy first (Ibrahim sets this for single-node disks), then deploy again. To run several copies, use a shared disk.',
+      simple: 'The disk was still in use by another copy of the app.',
+    },
+    autofix: { action: 'retry', target: 'deployment', label: 'Deploy again' },
+  },
+  {
+    cause: 'storage_mount_failed',
+    priority: 96,
+    confidence: 80,
+    matcher: {
+      pattern: String.raw`storage ([a-z][a-z0-9-]*): (?:\1 could not be mounted into the app|The storage behind \1 is gone)`,
+      flags: 'i',
+      sources: ['deployment', 'k8s'],
+    },
+    copy: {
+      what: 'The disk $1 could not be mounted into the app.',
+      why: 'The disk exists, but the node the app was scheduled on could not attach or mount it — or the storage behind it was deleted outside Ibrahim.',
+      fixText: 'Read the cluster’s message in the deploy log. If the storage is gone, detach the disk and add a new one.',
+      simple: 'The disk $1 could not be mounted.',
+    },
+    autofix: null,
+  },
+  {
+    cause: 'storage_foreign_claim',
+    priority: 99,
+    confidence: 95,
+    matcher: {
+      pattern: String.raw`PersistentVolumeClaim (\S+) (?:already exists and was not created by Ibrahim|belongs to another application|belongs to the \S+ environment)`,
+      flags: 'i',
+      sources: ['deployment', 'k8s'],
+    },
+    copy: {
+      what: 'A disk with the same name already exists and is not this environment’s.',
+      why: 'The claim $1 was made by someone else, another application or another environment. Ibrahim never mounts a disk it did not create for this environment, so another app’s data cannot end up in this one.',
+      fixText: 'Detach the disk and add it again under another name, or remove the other claim if nobody needs it.',
+      simple: 'A disk with this name already belongs to something else.',
+    },
+    autofix: null,
+  },
 ]
 
 /** Every cause the catalog can produce, plus the honest fallback. */

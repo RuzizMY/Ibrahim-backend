@@ -28,6 +28,17 @@ import { agentDriver } from './agent.js'
  * in via `secrets` — read from the vault by the caller, never from target.config.
  */
 
+import {
+  applyVolumePatch,
+  diagnoseVolumes,
+  ensureVolumes,
+  problemLogLines,
+  needsRecreate,
+  newWorkloadVolumeFields,
+  volumePatchFor,
+  type WorkloadVolume,
+} from './volumes.js'
+
 export type DeployLogSink = (stream: 'stdout' | 'stderr' | 'system', line: string) => void
 
 export interface DeployContext {
@@ -52,6 +63,13 @@ export interface DeployContext {
    * whatever the Deployment already carries stays.
    */
   resources?: { requests: Record<string, string>; limits?: Record<string, string> }
+  /**
+   * docs/APP_STORAGE.md — the persistent disks this environment of the
+   * application mounts. Absent = the service belongs to no Application and the
+   * driver leaves volumes alone; an EMPTY list means "none of ours", so a disk
+   * that was detached is unmounted.
+   */
+  volumes?: WorkloadVolume[]
   log: DeployLogSink
   isCanceled?: () => boolean
   /**
@@ -525,8 +543,10 @@ export function newDeploymentBody(
     identity?: DeployContext['identity']
     resources?: DeployContext['resources']
     pullPolicy?: 'IfNotPresent' | 'Always'
+    volumes?: WorkloadVolume[]
   },
 ): V1Deployment {
+  const vol = opts.volumes?.length ? newWorkloadVolumeFields(name, opts.volumes) : null
   // the selector is IMMUTABLE once created, so it carries only what will never
   // need to change — never the identity labels, which a redeploy rewrites
   const selector = { 'app.kubernetes.io/name': name, 'app.kubernetes.io/managed-by': 'ibrahim' }
@@ -534,14 +554,22 @@ export function newDeploymentBody(
   return {
     apiVersion: 'apps/v1',
     kind: 'Deployment',
-    metadata: { name, namespace, labels: selector },
+    metadata: {
+      name,
+      namespace,
+      labels: selector,
+      ...(vol && Object.keys(vol.annotations).length ? { annotations: vol.annotations } : {}),
+    },
     spec: {
       replicas: opts.replicas ?? 1,
       selector: { matchLabels: selector },
+      ...(vol?.strategy ? { strategy: vol.strategy } : {}),
       template: {
         metadata: { labels: identityUnderSelector(opts.identity, selector)?.labels ?? selector },
         spec: {
           ...(opts.imagePullSecret ? { imagePullSecrets: [{ name: opts.imagePullSecret }] } : {}),
+          ...(vol ? { volumes: vol.podVolumes } : {}),
+          ...(vol?.securityContext ? { securityContext: vol.securityContext } : {}),
           containers: [
             {
               name: containerName,
@@ -562,6 +590,7 @@ export function newDeploymentBody(
               ...(Object.keys(opts.identity?.env ?? {}).length
                 ? { env: Object.entries(opts.identity!.env).map(([k, v]) => ({ name: k, value: v })) }
                 : {}),
+              ...(vol ? { volumeMounts: vol.mounts } : {}),
             },
           ],
         },
@@ -612,6 +641,7 @@ async function ensureWorkload(
       identity: ctx.identity,
       resources: ctx.resources,
       pullPolicy,
+      volumes: ctx.volumes,
     }),
   })
 
@@ -672,20 +702,30 @@ async function setDeploymentImage(
     (current?.envFrom ?? []) as unknown as Array<Record<string, unknown>>,
     ctx,
   )
+  const body = deploymentPatchBody(
+    containerName,
+    image,
+    identityUnderSelector(ctx.identity, dep.spec?.selector?.matchLabels),
+    drain,
+    portMove,
+    envSecret,
+    ctx.resources,
+    pullPolicy,
+  )
+  if (ctx.volumes) {
+    const patch = volumePatchFor(name, ctx.volumes, dep, containerName)
+    applyVolumePatch(body, patch, containerName)
+    if (patch.strategy?.type === 'Recreate' && dep.spec?.strategy?.type !== 'Recreate') {
+      ctx.log('system', 'this app has a single-node disk, so each deploy now stops the old copy before starting the new one (a few seconds of downtime)')
+    } else if (patch.strategy?.type === 'RollingUpdate') {
+      ctx.log('system', 'no single-node disk left — deploys roll one copy at a time again')
+    }
+  }
   await apps.patchNamespacedDeployment(
     {
       name,
       namespace,
-      body: deploymentPatchBody(
-        containerName,
-        image,
-        identityUnderSelector(ctx.identity, dep.spec?.selector?.matchLabels),
-        drain,
-        portMove,
-        envSecret,
-        ctx.resources,
-        pullPolicy,
-      ),
+      body,
     },
     setHeaderOptions('Content-Type', PatchStrategy.StrategicMergePatch),
   )
@@ -854,19 +894,41 @@ const kubernetesDriver: DeployDriver = {
     const pin = pinnedImage(cfg.image.replaceAll('{version}', ctx.deployment.version), ctx.releaseImage)
     if (!pin.pinned) ctx.log('system', `no release digest for ${pin.image} — imagePullPolicy=Always`)
     const container = typeof cfg.container === 'string' && cfg.container ? cfg.container : undefined
-    // first deploy into an empty namespace: make the workload the patch below
-    // needs, instead of 404ing on something nobody was told to create by hand
-    await ensureWorkload(kc, namespace, cfg.deployment, container ?? cfg.deployment, pin.image, cfg, ctx, pin.pullPolicy)
-    await setDeploymentImage(
-      kc,
-      namespace,
-      cfg.deployment,
-      container,
-      pin.image,
-      ctx,
-      typeof cfg.port === 'number' ? cfg.port : undefined,
-      pin.pullPolicy,
-    )
+    if (ctx.volumes?.length) {
+      // a canary or blue/green runs two versions at once; the second cannot
+      // attach a single-node disk the first still holds, so the rollout would hang
+      if (needsRecreate(ctx.volumes) && ctx.deployment.strategy !== 'rolling') {
+        throw new Error(
+          `this environment has a single-node disk, which cannot be shared by the two versions a ${ctx.deployment.strategy} deploy runs — use a rolling deploy or make the disk shared (ReadWriteMany)`,
+        )
+      }
+      await ensureVolumes(kc, namespace, cfg.deployment, ctx.volumes, ctx.log)
+    }
+    try {
+      // first deploy into an empty namespace: make the workload the patch below
+      // needs, instead of 404ing on something nobody was told to create by hand
+      await ensureWorkload(kc, namespace, cfg.deployment, container ?? cfg.deployment, pin.image, cfg, ctx, pin.pullPolicy)
+      await setDeploymentImage(
+        kc,
+        namespace,
+        cfg.deployment,
+        container,
+        pin.image,
+        ctx,
+        typeof cfg.port === 'number' ? cfg.port : undefined,
+        pin.pullPolicy,
+      )
+    } catch (err) {
+      // docs/APP_STORAGE.md S3 — a rollout that times out says nothing about why;
+      // when the app has disks, the reason is usually one of them, so ask the
+      // cluster and put the answer where the failure catalog and the user read
+      if (!ctx.volumes?.length) throw err
+      const diagnosis = await diagnoseVolumes(kc, namespace, cfg.deployment, ctx.volumes).catch(() => null)
+      const lines = diagnosis ? problemLogLines(diagnosis.problems) : []
+      for (const line of lines) ctx.log('system', line)
+      if (!lines.length) throw err
+      throw new Error(`${(err as Error).message} — ${lines[0]}`)
+    }
   },
 
   async probeTrafficRouting(target, secrets) {

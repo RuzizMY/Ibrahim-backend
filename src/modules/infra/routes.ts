@@ -1,6 +1,10 @@
 import type { FastifyInstance, FastifyRequest, preHandlerHookHandler } from 'fastify'
 import { appendCommandOutput, commandOutputSchema } from './command-output.js'
 import { completeOnboarding, onboardingOf } from './onboarding.js'
+import { registerHostRoutes } from './host.js'
+import { registerWebRoutes } from './host-web.js'
+import { registerProcessRoutes } from './host-processes.js'
+import { registerBackupRoutes } from '../backups/routes.js'
 import { listScope } from '../teams/list-scope.js'
 import { and, desc, eq, lt, or } from 'drizzle-orm'
 import { z } from 'zod'
@@ -745,6 +749,14 @@ export async function infraRoutes(app: FastifyInstance): Promise<void> {
     })
     return policy
   })
+
+  // ---- host security (docs/BARE_HOST.md H1) -----------------------------------------------
+  registerHostRoutes(app, { read, admin })
+  // ---- web hosting (docs/BARE_HOST.md W1 + W2) ---------------------------------------------
+  registerWebRoutes(app, { read, write, admin })
+  registerProcessRoutes(app, { read, write, admin })
+  // ---- backups to the customer's own storage (docs/BARE_HOST.md BK) ----------------------
+  registerBackupRoutes(app, { read, write, admin }, authAgent)
 
   // ---- agent upgrades (DATADOG_IMPLT_2 O5) ------------------------------------------------
   //

@@ -120,6 +120,8 @@ export type SecretOwnerType =
   | 'platform'
   /** variables an application was given before its deploy service existed — see applications/environments.ts */
   | 'application'
+  /** docs/BARE_HOST.md BK — the customer's S3 key for a backup destination; never sent to a host */
+  | 'backup_destination'
 
 export const vault = {
   async put(workspaceId: string, ownerType: SecretOwnerType, ownerId: string, key: string, plaintext: string): Promise<void> {

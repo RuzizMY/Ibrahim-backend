@@ -18,6 +18,12 @@ export async function reconcileInfraSchedulers(): Promise<void> {
     { every },
     { name: 'infra-node-sweep', data: { meta: { workspaceId: 'system', enqueuedAt: new Date().toISOString() } } },
   )
+  // docs/BARE_HOST.md BK: once a minute — backups run on a cron, so a minute is the resolution
+  await getQueue('backup-ticks').upsertJobScheduler(
+    'backup-ticks',
+    { every: 60_000 },
+    { name: 'backup-ticks', data: { meta: { workspaceId: 'system', enqueuedAt: new Date().toISOString() } } },
+  )
   // DATADOG_IMPLT_2 O5: one fleet-wide tick; each rollout is advanced under its own lock
   await getQueue('agent-rollout-ticks').upsertJobScheduler(
     'agent-rollout-ticks',

@@ -407,3 +407,80 @@ export const agentRolloutNodes = dbSchema.table(
     index('agent_rollout_nodes_node_idx').on(t.nodeId, t.updatedAt),
   ],
 )
+
+// ---- docs/BARE_HOST.md W1 + W2: web hosting on a Fleet Agent host ----------------------------
+
+/** One row per node Ibrahim runs a web server on; `server` owns ports 80/443. */
+export const hostWeb = dbSchema.table('host_web', {
+  nodeId: uuid('node_id').primaryKey(),
+  workspaceId: uuid('workspace_id').notNull(),
+  server: text('server').notNull(),
+  settings: jsonb('settings').notNull().default({}),
+  createdAt: createdAt(),
+  updatedAt: updatedAt(),
+})
+
+/**
+ * A site the operator asked for. Typed (`kind` + `spec` + `options`), never config text:
+ * the agent renders the nginx file and PHP pool from these. The basic-auth password is
+ * stored only as the crypt hash the agent writes.
+ */
+export const hostSites = dbSchema.table(
+  'host_sites',
+  {
+    id: id(),
+    workspaceId: uuid('workspace_id').notNull(),
+    nodeId: uuid('node_id').notNull(),
+    name: text('name').notNull(),
+    hosts: text('hosts').array().notNull().default(sql`'{}'::text[]`),
+    kind: text('kind').notNull(),
+    spec: jsonb('spec').notNull().default({}),
+    options: jsonb('options').notNull().default({}),
+    tls: jsonb('tls'),
+    appId: uuid('app_id'),
+    appliedHash: text('applied_hash'),
+    /** applied · failed · unknown (sent, no answer yet) · pending */
+    status: text('status').notNull().default('pending'),
+    lastError: text('last_error'),
+    appliedAt: timestamp('applied_at', { withTimezone: true, mode: 'string' }),
+    createdBy: uuid('created_by'),
+    /** W4: approved custom directives (nginx/Apache), dual control */
+    snippet: text('snippet'),
+    snippetBy: uuid('snippet_by'),
+    snippetApproval: jsonb('snippet_approval'),
+    snippetAppliedHash: text('snippet_applied_hash'),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (t) => [uniqueIndex('host_sites_node_name_idx').on(t.nodeId, t.name), index('host_sites_workspace_idx').on(t.workspaceId)],
+)
+
+/**
+ * docs/BARE_HOST.md W4 — a command run as a systemd unit on a host. Dual control: the
+ * approval pins the hash of {command, cwd, user, env}; an edit that changes it leaves the
+ * approval no longer matching. Env values are stored in the clear — not for secrets.
+ */
+export const hostProcesses = dbSchema.table(
+  'host_processes',
+  {
+    id: id(),
+    workspaceId: uuid('workspace_id').notNull(),
+    nodeId: uuid('node_id').notNull(),
+    name: text('name').notNull(),
+    user: text('user'),
+    cwd: text('cwd').notNull(),
+    command: text('command').notNull(),
+    env: jsonb('env').notNull().default({}),
+    approval: jsonb('approval'),
+    appliedHash: text('applied_hash'),
+    /** draft · applied · failed · unknown */
+    status: text('status').notNull().default('draft'),
+    lastError: text('last_error'),
+    appliedAt: timestamp('applied_at', { withTimezone: true, mode: 'string' }),
+    createdBy: uuid('created_by'),
+    updatedBy: uuid('updated_by'),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (t) => [uniqueIndex('host_processes_node_name_idx').on(t.nodeId, t.name)],
+)

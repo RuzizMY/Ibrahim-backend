@@ -16,6 +16,7 @@ import { loadCluster } from '../k8s/service.js'
 import { appMetrics, type AppMetrics } from './metrics.js'
 import { appRelationSet, appServiceName, type AppRelation, type RelationSet } from './relations.js'
 import type { ApplicationRow, AppEnvironmentRow } from './service.js'
+import { storageView, volumeLikesFor } from './storage.js'
 
 /**
  * docs/APPS.md — the application as one story: an overview that answers "what is
@@ -57,6 +58,8 @@ export type EvidenceLink =
   | { to: 'cloudflare_zone'; zoneId: string; hostname?: string }
   | { to: 'domains' }
   | { to: 'ci' }
+  /** docs/APP_STORAGE.md — the environment's disks (Scaling & storage) */
+  | { to: 'storage' }
 
 // ---- the unified timeline ---------------------------------------------------------------------
 
@@ -75,6 +78,7 @@ export type StoryKind =
   | 'k8s_operation'
   | 'k8s_event'
   | 'edge_change'
+  | 'storage_change'
 
 export interface StoryEntry {
   id: string
@@ -510,12 +514,13 @@ export async function appStory(
   }
 
   // ---- runtime + edge changes: k8s actions taken here, live k8s warnings, Cloudflare changes made here
-  const [k8sOps, k8sWarnings, edgeChanges] = await Promise.all([
+  const [k8sOps, k8sWarnings, edgeChanges, storageChanges] = await Promise.all([
     k8sOperationEntries(app.workspaceId, relations, { from, to }).catch(swallow('Kubernetes operations')),
     k8sWarningEntries(app.workspaceId, relations, { from, to }, gaps),
     edgeChangeEntries(app.workspaceId, relations, { from, to }).catch(swallow('Cloudflare changes')),
+    storageChangeEntries(app, { from, to }).catch(swallow('Disk changes')),
   ])
-  entries.push(...capped(k8sOps), ...capped(k8sWarnings), ...capped(edgeChanges))
+  entries.push(...capped(k8sOps), ...capped(k8sWarnings), ...capped(edgeChanges), ...capped(storageChanges))
 
   entries.sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : 0))
   if (entries.length > MAX_ENTRIES) truncated = true
@@ -725,6 +730,71 @@ async function edgeChangeEntries(
     })
   }
   return out
+}
+
+/**
+ * docs/APP_STORAGE.md S3 — disk changes made here, from the audit log. What the
+ * cluster did with them (created, grown, failed to mount) is in the deploy that
+ * applied them and in the live Kubernetes warnings, so it is not repeated here.
+ */
+async function storageChangeEntries(app: ApplicationRow, window: { from: string; to: string }): Promise<StoryEntry[]> {
+  const rows = await db
+    .select()
+    .from(auditLogs)
+    .where(
+      and(
+        eq(auditLogs.workspaceId, app.workspaceId),
+        eq(auditLogs.resourceType, 'application'),
+        eq(auditLogs.resourceId, app.id),
+        like(auditLogs.action, 'app_volume.%'),
+        gte(auditLogs.createdAt, window.from),
+        lte(auditLogs.createdAt, window.to),
+      ),
+    )
+    .orderBy(desc(auditLogs.createdAt))
+    .limit(PER_SOURCE)
+  return rows.map((row) => {
+    const m = (row.metadata ?? {}) as {
+      volume?: string
+      environment?: string
+      environmentId?: string
+      mountPath?: string
+      sizeGb?: number
+      previousSizeGb?: number | null
+      accessMode?: string
+    }
+    const name = m.volume ?? 'a disk'
+    const where = m.environment ? ` on ${m.environment}` : ''
+    const title =
+      row.action === 'app_volume.create'
+        ? `Disk ${name} added${where}`
+        : row.action === 'app_volume.update'
+          ? m.previousSizeGb != null && m.sizeGb != null && m.sizeGb > m.previousSizeGb
+            ? `Disk ${name} grown from ${m.previousSizeGb} GB to ${m.sizeGb} GB${where}`
+            : `Disk ${name} changed${where}`
+          : row.action === 'app_volume.detach'
+            ? `Disk ${name} detached${where} — data kept`
+            : row.action === 'app_volume.delete_data'
+              ? `Disk ${name}'s data deleted${where}`
+              : `${row.action.replace(/^app_volume\./, 'Disk ').replace(/_/g, ' ')} ${name}`
+    return {
+      id: `storage:${row.id}`,
+      at: row.createdAt,
+      kind: 'storage_change' as const,
+      title,
+      detail:
+        row.action === 'app_volume.create' || row.action === 'app_volume.update'
+          ? [m.sizeGb != null ? `${m.sizeGb} GB` : null, m.mountPath ? `at ${m.mountPath}` : null, m.accessMode === 'ReadWriteMany' ? 'shared' : m.accessMode ? 'single node' : null]
+              .filter(Boolean)
+              .join(' · ') || null
+          : null,
+      tone: row.action === 'app_volume.delete_data' ? ('warn' as const) : ('info' as const),
+      environmentId: m.environmentId ?? null,
+      version: null,
+      commitSha: null,
+      link: { to: 'storage' as const },
+    }
+  })
 }
 
 const rel = (set: RelationSet, type: AppRelation['entity']['type']) => set.relations.filter((r) => r.entity.type === type)
@@ -1063,6 +1133,48 @@ export async function appOverview(
     })
   }
   if (current && current.instances != null) freshness.push({ source: 'Kubernetes', observedAt: generatedAt })
+
+  // ---- docs/APP_STORAGE.md S3 — a disk that is stuck, lost or nearly full.
+  // Read only when the environment HAS disks, and bounded like the metrics read.
+  if ((await volumeLikesFor(app.id, env.id).catch(() => [])).length) {
+    const view = await withTimeout(storageView(app, env), METRICS_TIMEOUT_MS).catch(() => {
+      gaps.push('Disks could not be read from the cluster in time')
+      return null
+    })
+    for (const v of view?.volumes ?? []) {
+      if (v.problem && v.problem.severity !== 'info') {
+        attention.push({
+          id: `storage:${v.name}`,
+          area: 'runtime',
+          severity: v.problem.severity,
+          title: v.problem.title,
+          evidence: v.problem.detail ?? v.problem.fix,
+          link: { to: 'storage' },
+        })
+      } else if (v.usage && v.usage.capacityBytes > 0) {
+        const full = Math.round((v.usage.usedBytes / v.usage.capacityBytes) * 100)
+        if (full >= 85) {
+          attention.push({
+            id: `storage-full:${v.name}`,
+            area: 'runtime',
+            severity: full >= 95 ? 'error' : 'warn',
+            title: `Disk ${v.name} is ${full}% full`,
+            evidence: `${(v.usage.usedBytes / 1024 ** 3).toFixed(1)} of ${(v.usage.capacityBytes / 1024 ** 3).toFixed(1)} GB used — grow it before the app cannot write`,
+            link: { to: 'storage' },
+          })
+        }
+      } else if (v.lastError) {
+        attention.push({
+          id: `storage-error:${v.name}`,
+          area: 'runtime',
+          severity: 'warn',
+          title: `The last deploy could not apply disk ${v.name}`,
+          evidence: v.lastError,
+          link: { to: 'storage' },
+        })
+      }
+    }
+  }
 
   // ---- alerts firing on this app's observe service
   const observeIds = rel(relationSet, 'observe_service').map((r) => r.entity.id)

@@ -80,7 +80,7 @@ const get = <T>(s: DoSession, path: string) => call<T>(s, 'GET', path).then((r) 
 interface DoAccount {
   account?: { status?: string; email_verified?: boolean; droplet_limit?: number; status_message?: string; team?: { name?: string } }
 }
-interface DoSize {
+export interface DoSize {
   slug: string
   available: boolean
   regions: string[]
@@ -96,7 +96,7 @@ interface DoDroplet {
   networks?: { v4?: Array<{ ip_address: string; type: string }> }
 }
 
-async function listSizes(s: DoSession): Promise<DoSize[]> {
+export async function listSizes(s: DoSession): Promise<DoSize[]> {
   const out: DoSize[] = []
   for (let page = 1; page <= 5; page += 1) {
     const r = await get<{ sizes?: DoSize[]; links?: { pages?: { next?: string } } }>(s, `/v2/sizes?per_page=200&page=${page}`)
@@ -199,13 +199,15 @@ async function ensureTag(s: DoSession, name: string): Promise<void> {
 export interface DoCreateArgs {
   name: string
   serverTag: string
+  /** docs/BARE_HOST.md C1 — SSH from this one block only; absent = no SSH at all */
+  sshCidr?: string | null
   plan: Record<string, string>
   tags: string[]
   userData: string
 }
 
 /**
- * Tags, then a firewall bound to the server's tag (80 + 443 in, nothing else — no SSH;
+ * Tags, then a firewall bound to the server's tag (80 + 443 in, 22 only from the one block a request named;
  * every port out, because a DigitalOcean firewall with no outbound rule blocks all of it),
  * then the Droplet carrying that tag, so it is covered from its first second. A refused
  * Droplet deletes the firewall again: a failed create leaves nothing but tags.
@@ -218,6 +220,7 @@ export async function createDroplet(s: DoSession, args: DoCreateArgs): Promise<{
     inbound_rules: [
       { protocol: 'tcp', ports: '80', sources: everywhere },
       { protocol: 'tcp', ports: '443', sources: everywhere },
+      ...(args.sshCidr ? [{ protocol: 'tcp', ports: '22', sources: { addresses: [args.sshCidr] } }] : []),
     ],
     outbound_rules: [
       { protocol: 'tcp', ports: 'all', destinations: everywhere },

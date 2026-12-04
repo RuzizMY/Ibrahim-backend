@@ -69,6 +69,7 @@ export const apiPlugins: PluginEntry[] = [
   lazy('k8sRoutes', 'kubernetes', () => import('./k8s/routes.js'), (m) => m.k8sRoutes),
   lazy('applicationRoutes', 'apps', () => import('./applications/routes.js'), (m) => m.applicationRoutes),
   lazy('previewRoutes', 'apps', () => import('./applications/preview-routes.js'), (m) => m.previewRoutes),
+  lazy('storageRoutes', 'apps', () => import('./applications/storage-routes.js'), (m) => m.storageRoutes),
   // docs/APPS.md — overview, unified timeline and the identity contract
   lazy('appStoryRoutes', 'apps', () => import('./applications/story-routes.js'), (m) => m.appStoryRoutes),
   lazy('telemetryRoutes', 'observe', () => import('./telemetry/routes.js'), (m) => m.telemetryRoutes),

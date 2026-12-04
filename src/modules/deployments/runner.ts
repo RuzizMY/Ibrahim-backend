@@ -31,6 +31,7 @@ import { workloadForEnvironment } from '../applications/env-workload.js'
 import { retestOnDeploy } from '../pentest/auto-assess.js'
 import { containerResources, resourcesForService } from '../applications/scaling.js'
 import { appIdentityForService } from '../applications/telemetry.js'
+import { markVolumesApplied, volumesForService } from '../applications/storage.js'
 import { describeObservation, judge, observe, type CanaryVerdict } from './canary.js'
 import {
   prepareAwsAlbCanary,
@@ -407,6 +408,9 @@ async function artifactsForDeploy(
     // what the Scaling tab asked each instance to request — best-effort, a deploy
     // must not fail because a placement hint could not be read
     const instanceResources = await resourcesForService(service.id, deployment.environment).catch(() => null)
+    // docs/APP_STORAGE.md — NOT best-effort: deploying without a disk the app
+    // expects would start it against an empty folder, which reads as data loss
+    const volumes = await volumesForService(service.id, deployment.environment)
     logger = new DeployLog(
       r,
       deployment.id,
@@ -422,10 +426,17 @@ async function artifactsForDeploy(
       // template instead — the T5 kubernetes filter reads it off the labels
       identity: identity ? { labels: identity.labels, env: identity.env } : undefined,
       resources: instanceResources ? containerResources(instanceResources) : undefined,
+      volumes: target.type === 'kubernetes' ? volumes : undefined,
       log: ((stream, line) => logger.write(stream, line)) satisfies DeployLogSink,
       ...(workload.approvalScript !== null ? { approvalScript: workload.approvalScript } : {}),
     }
     if (workload.name) logger.write('system', `${deployment.environment} runs as ${workload.name} on ${target.name}`)
+    if (volumes?.length && target.type !== 'kubernetes') {
+      logger.write(
+        'system',
+        `this environment has ${volumes.length} disk${volumes.length === 1 ? '' : 's'} configured, but disks are only mounted on Kubernetes targets — ${target.type} deploys without them`,
+      )
+    }
     for (const note of workload.notes) logger.write('system', note)
     // what CI built, fetchable by a host that does not run containers
     ctx.artifacts = await artifactsForDeploy(deployment, target.type, ctx.log)
@@ -473,6 +484,12 @@ async function artifactsForDeploy(
       durationMs: new Date(finishedAt).getTime() - new Date(startedAt).getTime(),
       data: { environment: deployment.environment, version: deployment.version, status },
     })
+
+    if (ctx.volumes?.length) {
+      await markVolumesApplied(service.id, deployment.environment, status === 'healthy' ? null : (error ?? `deployment ${status}`)).catch(
+        () => undefined,
+      )
+    }
 
     if (status === 'healthy') {
       // live now → monitored now: creates the observe service (probe when a domain is

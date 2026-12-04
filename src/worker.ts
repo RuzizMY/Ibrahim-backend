@@ -44,6 +44,7 @@ import { reconcileTelemetrySchedulers, removeTelemetrySchedulers } from './modul
 import { closeTelemetryTail } from './modules/telemetry/tail.js'
 import { reconcileScrapeSchedulers } from './modules/observe/scheduling.js'
 import { reconcileInfraSchedulers } from './modules/infra/scheduling.js'
+import { tickBackups } from './modules/backups/service.js'
 import { reconcileSupportSchedulers, sweepSlaBreaches } from './modules/support/scheduling.js'
 import { reconcileTrackerSchedulers } from './modules/trackers/scheduling.js'
 import { processTrackerJob, reconcileAll as reconcileTrackers } from './modules/trackers/sync.js'
@@ -208,6 +209,19 @@ if (on('fleet')) {
     createWorker(
       'agent-rollout-ticks',
       async () => tickAgentRollouts((rolloutRedis ??= createRedis('agent-rollouts'))),
+      { concurrency: 1 },
+    ),
+  )
+}
+
+// docs/BARE_HOST.md BK: backups. Locked fleet-wide: a due policy is claimed by a conditional
+// update anyway, but the settle pass completes uploads and must not run twice at once.
+let backupRedis: ReturnType<typeof createRedis> | null = null
+if (on('fleet')) {
+  workers.push(
+    createWorker(
+      'backup-ticks',
+      lockedSweep('backup-ticks', async () => tickBackups((backupRedis ??= createRedis('backups')))),
       { concurrency: 1 },
     ),
   )

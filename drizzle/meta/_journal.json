@@ -736,6 +736,41 @@
 			"when": 1791838800000,
 			"tag": "0104_partition_append_only",
 			"breakpoints": true
+		},
+		{
+			"idx": 105,
+			"version": "7",
+			"when": 1791925200000,
+			"tag": "0105_app_volumes",
+			"breakpoints": true
+		},
+		{
+			"idx": 106,
+			"version": "7",
+			"when": 1792011600000,
+			"tag": "0106_host_web",
+			"breakpoints": true
+		},
+		{
+			"idx": 107,
+			"version": "7",
+			"when": 1792098000000,
+			"tag": "0107_host_processes",
+			"breakpoints": true
+		},
+		{
+			"idx": 108,
+			"version": "7",
+			"when": 1792184400000,
+			"tag": "0108_backups",
+			"breakpoints": true
+		},
+		{
+			"idx": 109,
+			"version": "7",
+			"when": 1792270800000,
+			"tag": "0109_cloud_server_setup",
+			"breakpoints": true
 		}
 	]
 }

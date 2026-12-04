@@ -15,6 +15,8 @@ import { vault } from '../../lib/vault.js'
 import { kubeClientFor } from '../deployments/drivers.js'
 import type { DeployEnvironment, DrainConfig, TargetSecrets } from '../deployments/schemas.js'
 import { instanceResourcesSchema, type InstanceResources } from './schemas.js'
+import { assertSingleInstance } from './storage-rules.js'
+import { volumeLikesFor } from './storage.js'
 import { resolveAppTarget, type AppDeployContext, type ApplicationRow, type AppEnvironmentRow } from './service.js'
 
 /**
@@ -159,6 +161,9 @@ export async function saveScaling(
   resources?: InstanceResources | null,
 ): Promise<AppScalingRow> {
   validateIntent(intent)
+  // docs/APP_STORAGE.md §4 — the other side of the disk rule: a single-node disk
+  // pins the environment at one instance, whichever screen is saved second
+  assertSingleInstance(await volumeLikesFor(app.id, environment.id), intent)
   const [row] = await db
     .insert(appScaling)
     .values({

@@ -297,10 +297,12 @@ export interface CreateArgs {
   plan: { subnetId: string; imageId: string; vpcId: string }
   tags: Record<string, string>
   userData: string
+  /** docs/BARE_HOST.md C1 — SSH from this one block only; absent = no SSH at all */
+  sshCidr?: string | null
 }
 
 /**
- * Security group (80 + 443 in, nothing else — no SSH), then the instance. If the instance
+ * Security group (80 + 443 in, plus 22 from one block only when the request asked for SSH), then the instance. If the instance
  * is refused, the group made for it is deleted again, so a failed create leaves nothing.
  */
 export async function createServer(s: AwsSession, args: CreateArgs): Promise<{ instanceId: string; securityGroupId: string }> {
@@ -323,7 +325,17 @@ export async function createServer(s: AwsSession, args: CreateArgs): Promise<{ i
       IpRanges: [{ CidrIp: '0.0.0.0/0' }],
       Ipv6Ranges: [{ CidrIpv6: '::/0' }],
     })
-    await s.ec2.send(new AuthorizeSecurityGroupIngressCommand({ GroupId: securityGroupId, IpPermissions: [web(80), web(443)] }))
+    const ssh = args.sshCidr
+      ? [
+          {
+            IpProtocol: 'tcp',
+            FromPort: 22,
+            ToPort: 22,
+            ...(args.sshCidr.includes(':') ? { Ipv6Ranges: [{ CidrIpv6: args.sshCidr }] } : { IpRanges: [{ CidrIp: args.sshCidr }] }),
+          },
+        ]
+      : []
+    await s.ec2.send(new AuthorizeSecurityGroupIngressCommand({ GroupId: securityGroupId, IpPermissions: [web(80), web(443), ...ssh] }))
     const run = await s.ec2.send(
       new RunInstancesCommand({
         ImageId: args.plan.imageId,

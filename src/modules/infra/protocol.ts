@@ -62,6 +62,59 @@ export const COMMAND_ACTIONS = [
   'caddy-site',
   /** docs/PLAN.md §5.4 — read what Caddy holds and last said for some hostnames. Read-only. */
   'caddy-certs',
+  /**
+   * docs/BARE_HOST.md H1 — read the host's security state: distro, listening ports, UFW,
+   * fail2ban, automatic upgrades, the effective sshd settings, and which login users
+   * have an SSH key. Read-only, so always allowed.
+   */
+  'host-inspect',
+  /**
+   * docs/BARE_HOST.md H1 — apply items from a closed list (firewall, fail2ban, automatic
+   * upgrades, SSH lockdown). Typed, so not dual control; but it is issued ONLY through
+   * POST /infra/nodes/:id/host/harden (admin), never the generic command route, so a
+   * workflow or remediation picker can never name it. The agent also needs --allow-harden.
+   */
+  'host-harden',
+  /**
+   * docs/BARE_HOST.md W1 — install or remove one item of the agent's closed catalog (nginx,
+   * php@8.1–8.4, composer). The plane can only NAME an id; the repository, its pinned
+   * signing key and the secure defaults live in the agent. Needs --allow-web.
+   */
+  'host-package',
+  /**
+   * docs/BARE_HOST.md W1 + W2 — one nginx site from structured params (static · proxy ·
+   * redirect · php). The agent renders the server block and, for PHP, an FPM pool running
+   * as the site's own user; nothing here is config text, so it is not dual control.
+   */
+  'web-site',
+  /** docs/BARE_HOST.md W1 — reload / restart the web server after `nginx -t` passes. */
+  'web-server',
+  /** docs/BARE_HOST.md W1 — read-only: server, config test, managed + unmanaged sites, PHP, catalog. */
+  'web-status',
+  /**
+   * docs/BARE_HOST.md W4 — free-text directives inside one managed site (nginx/Apache).
+   * DUAL CONTROL, and issued only by the approve route, pinned to a hash of the text.
+   */
+  'web-snippet',
+  /**
+   * docs/BARE_HOST.md W4 — a long-running command as a systemd unit, as a non-root user.
+   * The command is arbitrary code: DUAL CONTROL, issued only by the approve route.
+   */
+  'host-process',
+  /** docs/BARE_HOST.md W4 — start/stop/restart a process Ibrahim wrote. Runs nothing new. */
+  'host-process-control',
+  /**
+   * docs/BARE_HOST.md BK — dump one database or some site paths, gzip (and age-encrypt to the
+   * operator's PUBLIC key), and stream it into presigned part URLs on the customer's storage.
+   * Issued only by the backup scheduler / Run now route; the agent also needs --allow-backup.
+   */
+  'host-backup',
+  /**
+   * docs/BARE_HOST.md BK — restore a run: a database in place (dual control on the plane), files
+   * beside the live ones (`<path>.restore-<id>`), and a separate `swap` op that puts them in.
+   * Issued only by the restore routes.
+   */
+  'host-restore',
 ] as const
 export type CommandAction = (typeof COMMAND_ACTIONS)[number]
 
@@ -70,10 +123,24 @@ export type CommandAction = (typeof COMMAND_ACTIONS)[number]
  * `file-list` is deliberately excluded: any file action leaks host layout, so it
  * requires an explicit `allowedPaths` entry like the mutating file actions do.
  */
-export const ALWAYS_ALLOWED_ACTIONS: readonly CommandAction[] = ['logs', 'service-status', 'collect', 'caddy-certs']
+export const ALWAYS_ALLOWED_ACTIONS: readonly CommandAction[] = [
+  'logs',
+  'service-status',
+  'collect',
+  'caddy-certs',
+  'host-inspect',
+  'web-status',
+]
 
 /** RCE-grade actions — off by default, per-node opt-in plus a second approver (§2.4). */
-export const DUAL_CONTROL_ACTIONS: readonly CommandAction[] = ['run-script', 'run-powershell', 'reboot']
+export const DUAL_CONTROL_ACTIONS: readonly CommandAction[] = ['run-script', 'run-powershell', 'reboot', 'web-snippet', 'host-process']
+
+/**
+ * Free text that becomes code or config on a host. These need a second approver no
+ * matter what a node's stored policy says (a policy row saved before they existed lists
+ * no `requiresApproval` for them), and only their own approve routes may issue them.
+ */
+export const ALWAYS_DUAL_ACTIONS: readonly CommandAction[] = ['web-snippet', 'host-process']
 
 /** Actions whose params name a service/unit, checked against policy.allowedServices. */
 export const SERVICE_ACTIONS: readonly CommandAction[] = [
@@ -116,6 +183,48 @@ export const TELEMETRY_APPLY_ACTION: CommandAction = 'telemetry-apply'
 /** DATADOG_IMPLT_2 O5 — in-place binary upgrade; rollouts are its only issuer. */
 export const AGENT_UPGRADE_ACTION: CommandAction = 'agent-upgrade'
 
+/** docs/BARE_HOST.md H1 — host hardening; the admin host route is its only issuer. */
+export const HOST_HARDEN_ACTION: CommandAction = 'host-harden'
+
+/** docs/BARE_HOST.md BK — issued only by the backup module, never the generic command route. */
+export const BACKUP_ACTIONS: readonly CommandAction[] = ['host-backup', 'host-restore']
+export const BACKUP_KINDS = ['mysql', 'postgres', 'files'] as const
+export type BackupKind = (typeof BACKUP_KINDS)[number]
+/** an age X25519 recipient (public key) */
+export const AGE_RECIPIENT_RE = /^age1[02-9ac-hj-np-z]{58}$/
+export const BACKUP_DB_RE = /^[A-Za-z0-9_][A-Za-z0-9_$-]{0,63}$/
+
+/** The closed list `host-harden` accepts, in the order the agent applies them. */
+export const HARDEN_ITEMS = ['unattended', 'fail2ban', 'ssh-no-root-password', 'ssh-keys-only', 'ufw'] as const
+export type HardenItem = (typeof HARDEN_ITEMS)[number]
+
+/** docs/BARE_HOST.md W1 + W2 — the ids `host-package` accepts (agent-go/catalog.go). */
+export const CATALOG_IDS = [
+  'nginx',
+  'apache',
+  'caddy',
+  'traefik',
+  'php@8.1',
+  'php@8.2',
+  'php@8.3',
+  'php@8.4',
+  'node@20',
+  'node@22',
+  'node@24',
+  'java@17',
+  'java@21',
+  'composer',
+] as const
+export const WEB_SERVERS = ['nginx', 'apache', 'caddy', 'traefik'] as const
+export type WebServer = (typeof WEB_SERVERS)[number]
+export type CatalogId = (typeof CATALOG_IDS)[number]
+
+export const SITE_KINDS = ['static', 'proxy', 'redirect', 'php'] as const
+export const PHP_VERSIONS = ['8.1', '8.2', '8.3', '8.4'] as const
+export const PHP_PRESETS = ['plain', 'laravel', 'wordpress'] as const
+/** a document root stays under one of these (the agent re-checks) */
+export const WEB_ROOTS = ['/srv/www', '/var/www'] as const
+
 // ---- per-action params ---------------------------------------------------------------
 
 const unitName = z.string().min(1).max(255).regex(/^[A-Za-z0-9._@\-\\ ]+$/, 'invalid service name')
@@ -138,6 +247,88 @@ const hostname = z
   .string()
   .max(253)
   .regex(/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/, 'invalid hostname')
+
+/** a clean absolute path under a web root, no `.`/`..` segments (agent-go/web_nginx.go validRoot) */
+export const webRoot = z
+  .string()
+  .max(255)
+  .regex(/^\/[A-Za-z0-9._/-]+$/, 'root must be an absolute path of letters, digits, . _ - /')
+  .refine((p) => !p.split('/').some((seg) => seg === '.' || seg === '..'), 'root must not contain . or ..')
+  .refine((p) => !p.endsWith('/') && !p.includes('//'), 'root must be a clean path')
+  .refine((p) => WEB_ROOTS.some((base) => p.startsWith(`${base}/`)), `root must be under ${WEB_ROOTS.join(' or ')}`)
+
+/**
+ * What the agent accepts for one site — mirrors `decodeSite`. Every value here can reach
+ * an nginx file, so each is a pattern, never free text.
+ */
+const webSiteParams = z
+  .object({
+    /** optional: the agent uses whichever one server the host runs, and refuses a mismatch */
+    server: z.enum(WEB_SERVERS).optional(),
+    name: siteName,
+    hosts: z.array(hostname).max(100),
+    kind: z.enum(SITE_KINDS).optional(),
+    spec: z
+      .object({
+        root: webRoot.optional(),
+        port: z.number().int().min(1).max(65535).optional(),
+        /** W4: proxy to whatever port `ibrahim-agent upstream <app>` last set */
+        app: siteName.optional(),
+        to: z
+          .string()
+          .max(500)
+          .regex(/^https?:\/\/[A-Za-z0-9.-]+(:[0-9]{1,5})?(\/[A-Za-z0-9._~%/+=&?#-]*)?$/, 'redirect target must be a plain http(s) URL')
+          .optional(),
+        code: z.union([z.literal(301), z.literal(302), z.literal(307), z.literal(308)]).optional(),
+        keepPath: z.boolean().optional(),
+        phpVersion: z.enum(PHP_VERSIONS).optional(),
+        preset: z.enum(PHP_PRESETS).optional(),
+      })
+      .strict()
+      .optional(),
+    options: z
+      .object({
+        maxUploadMb: z.number().int().min(1).max(2048).optional(),
+        securityHeaders: z.boolean().optional(),
+        basicAuth: z
+          .object({
+            user: z.string().regex(/^[A-Za-z0-9._-]{1,64}$/),
+            /** a crypt hash ($6$ SHA-512 or bcrypt), never a password */
+            hash: z.string().regex(/^(\$6\$(rounds=[0-9]{4,9}\$)?[./A-Za-z0-9]{1,16}\$[./A-Za-z0-9]{86}|\$2[aby]\$[0-9]{2}\$[./A-Za-z0-9]{53})$/),
+          })
+          .optional(),
+      })
+      .strict()
+      .optional(),
+    /** T1: agent ACME for nginx/Apache; Caddy and Traefik use their own */
+    tls: z
+      .object({
+        enabled: z.boolean(),
+        forceHttps: z.boolean().optional(),
+        email: z.string().email().max(254).optional(),
+        ca: z.enum(['letsencrypt', 'letsencrypt-staging']).optional(),
+      })
+      .strict()
+      .optional(),
+    remove: z.boolean().optional(),
+  })
+  .superRefine((p, ctx) => {
+    if (p.remove) return
+    if (p.hosts.length === 0) ctx.addIssue({ code: 'custom', path: ['hosts'], message: 'a site needs at least one hostname' })
+    if (!p.kind) ctx.addIssue({ code: 'custom', path: ['kind'], message: 'kind is required' })
+  })
+
+/** docs/BARE_HOST.md BK — what a backup reads; the agent re-checks both shapes */
+const backupPath = z
+  .string()
+  .max(255)
+  .regex(/^\/[A-Za-z0-9._/-]+$/)
+  .refine((p) => !p.split('/').some((s) => s === '.' || s === '..') && !p.endsWith('/') && !p.includes('//'), 'a clean path')
+  .refine((p) => WEB_ROOTS.some((b) => p.startsWith(`${b}/`)), `under ${WEB_ROOTS.join(' or ')}`)
+export const backupTarget = z
+  .object({ database: z.string().regex(BACKUP_DB_RE).optional(), paths: z.array(backupPath).min(1).max(20).optional() })
+  .strict()
+  .refine((t) => Boolean(t.database) !== Boolean(t.paths), 'name a database or some paths, not both')
 
 export const commandParamsByAction = {
   // v1 compatibility: log streaming keeps the requestId relay contract (§14.1)
@@ -253,6 +444,50 @@ export const commandParamsByAction = {
     remove: z.boolean().optional(),
   }),
   'caddy-certs': z.object({ hosts: z.array(hostname).min(1).max(100) }),
+  'host-inspect': z.object({}),
+  'host-package': z.object({ id: z.enum(CATALOG_IDS), remove: z.boolean().optional() }),
+  'web-site': webSiteParams,
+  'web-server': z.object({ server: z.enum(WEB_SERVERS).optional(), op: z.enum(['reload', 'restart', 'defaults', 'renew']) }),
+  'web-status': z.object({}),
+  'web-snippet': z.object({ name: siteName, text: z.string().max(16_384) }),
+  'host-process': z.object({
+    name: z.string().regex(/^[a-z0-9][a-z0-9-]{0,27}$/),
+    remove: z.boolean().optional(),
+    user: z
+      .string()
+      .regex(/^[a-z_][a-z0-9_-]{0,31}$/)
+      .refine((u) => u !== 'root', 'never root')
+      .optional(),
+    cwd: z.string().max(255).optional(),
+    command: z.string().max(4096).optional(),
+    env: z.record(z.string().regex(/^[A-Z_][A-Z0-9_]{0,63}$/), z.string().max(4096).regex(/^[^\n\r\0]*$/)).optional(),
+  }),
+  'host-process-control': z.object({
+    name: z.string().regex(/^[a-z0-9][a-z0-9-]{0,27}$/),
+    op: z.enum(['start', 'stop', 'restart', 'remove']),
+  }),
+  'host-backup': z.object({
+    runId: z.string().uuid(),
+    kind: z.enum(BACKUP_KINDS),
+    target: backupTarget,
+    encryptTo: z.string().regex(AGE_RECIPIENT_RE).optional(),
+    /** the first part URLs; the agent asks POST /infra/agent/backups/:runId/parts for more */
+    parts: z.array(z.object({ n: z.number().int().min(1).max(10_000), url: z.string().url().max(8192) })).max(64),
+  }),
+  'host-restore': z.object({
+    runId: z.string().uuid(),
+    kind: z.enum(BACKUP_KINDS),
+    target: backupTarget,
+    op: z.enum(['restore', 'swap']),
+    url: z.string().url().max(8192).optional(),
+    sha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+    encrypted: z.boolean().optional(),
+  }),
+  'host-harden': z.object({
+    items: z.array(z.enum(HARDEN_ITEMS)).min(1).max(HARDEN_ITEMS.length),
+    /** extra inbound TCP ports UFW should allow beside SSH (and 80/443 when a web server is there) */
+    extraPorts: z.array(z.number().int().min(1).max(65535)).max(20).optional(),
+  }),
 } as const satisfies Record<CommandAction, z.ZodTypeAny>
 
 /** Validate params for an action known only at runtime (rule-triggered issues). */

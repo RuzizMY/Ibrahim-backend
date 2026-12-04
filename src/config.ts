@@ -702,6 +702,12 @@ const envSchema = z.object({
    * certificate is on its way that nothing will ever issue.
    */
   APP_ACME_CLUSTER_ISSUER: z.string().default(''),
+  /**
+   * docs/BARE_HOST.md T1 — which CA Fleet Agent hosts ask for nginx/Apache site
+   * certificates. `letsencrypt-staging` issues untrusted certificates without the
+   * production rate limits, for trying the flow on a test VM.
+   */
+  HOST_ACME_CA: z.enum(['letsencrypt', 'letsencrypt-staging']).default('letsencrypt'),
   /** ingressClassName for generated Ingresses — blank uses the cluster default */
   APP_INGRESS_CLASS: z.string().default(''),
   /** base interval of the DNS check sweep; per-domain backoff multiplies it */

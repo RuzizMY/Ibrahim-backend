@@ -337,6 +337,42 @@ export const appScaling = dbSchema.table(
 )
 
 /**
+ * docs/APP_STORAGE.md — a persistent disk for one environment of an application.
+ *
+ * The row is the INTENT; the PersistentVolumeClaim the deploy driver creates is
+ * the fact, read back live and never stored here. Deleting the row DETACHES the
+ * disk on the next deploy and keeps the claim — data is only ever deleted by its
+ * own explicit action, never as a side effect of removing a setting.
+ */
+export const appVolumes = dbSchema.table(
+  'app_volumes',
+  {
+    id: id(),
+    workspaceId: uuid('workspace_id').notNull(),
+    appId: uuid('app_id').notNull(),
+    environmentId: uuid('environment_id').notNull(),
+    /** [a-z0-9-], ≤ 20 — part of the claim name */
+    name: text('name').notNull(),
+    mountPath: text('mount_path').notNull(),
+    sizeGb: integer('size_gb').notNull(),
+    /** null = the cluster's default StorageClass */
+    storageClass: text('storage_class'),
+    /** 'ReadWriteOnce' | 'ReadWriteMany' */
+    accessMode: text('access_mode').notNull().default('ReadWriteOnce'),
+    /** pod securityContext.fsGroup; null = not set */
+    fsGroup: integer('fs_group'),
+    appliedAt: timestamp('applied_at', { withTimezone: true, mode: 'string' }),
+    lastError: text('last_error'),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (t) => [
+    uniqueIndex('app_volumes_env_name_idx').on(t.appId, t.environmentId, t.name),
+    uniqueIndex('app_volumes_env_mount_idx').on(t.appId, t.environmentId, t.mountPath),
+  ],
+)
+
+/**
  * A7 §11 — the approval gate the **Safe** and **Enterprise** templates need.
  *
  * The gate itself is `app_environments.requiresApproval` (A4). This table is the

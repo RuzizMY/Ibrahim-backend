@@ -83,6 +83,8 @@ export interface QueuePayloads {
   'infra-node-sweep': { meta: JobMeta }
   /** DATADOG_IMPLT_2 O5: advance running agent rollouts and settle in-flight upgrades */
   'agent-rollout-ticks': { meta: JobMeta }
+  /** docs/BARE_HOST.md BK: start due backups, settle finished runs and restores */
+  'backup-ticks': { meta: JobMeta }
   /**
    * PLAN_2 P4: two shapes on one queue — `{ policyId }` is an evaluation tick for
    * a metric-triggered policy, `{ policyId, nodeId }` executes it on that host.
@@ -226,6 +228,7 @@ export const QUEUE_NAMES: QueueName[] = [
   'machine-actions',
   'infra-node-sweep',
   'agent-rollout-ticks',
+  'backup-ticks',
   'remediation-runs',
   'shedding-ticks',
   'k8s-sync',

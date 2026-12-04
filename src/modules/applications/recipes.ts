@@ -313,7 +313,41 @@ export function staticDeployScript(input: RecipeInput & { webRoot?: string }): s
   ].join('\n')
 }
 
+/** The port each recipe starts the process on when the config names none. */
+const RECIPE_DEFAULT_PORT: Record<Exclude<ScriptRecipe, 'custom'>, number> = {
+  pm2: 3000,
+  systemd: 3000,
+  plain: 3000,
+  python_venv: 8000,
+  java_jar: 8080,
+}
+
+/**
+ * docs/BARE_HOST.md W4 §3.1 — when a site on this host proxies to this app
+ * (`spec.app`), point it at the port this release listens on, in whichever web
+ * server's dialect the host runs. The agent wrote a placeholder include when the
+ * site was created, so its presence is the test: a host with no such site — or no
+ * agent, or no web server — skips this and the deploy is exactly what it was.
+ * The helper tests the server's config before reloading and keeps the previous
+ * port when refused, so a failure here fails the deploy loudly instead of
+ * leaving the site pointing nowhere.
+ */
+export function upstreamTail(slug: string, port: number): string {
+  const traefik = `/etc/traefik/dynamic/ibrahim-app-${slug}.yml`
+  return [
+    `if command -v ibrahim-agent >/dev/null 2>&1 && { [ -d ${shq(`/srv/ibrahim/apps/${slug}`)} ] || [ -e ${shq(traefik)} ]; }; then`,
+    `  if [ "$(id -u)" -eq 0 ]; then ibrahim-agent upstream ${shq(slug)} ${port}; else sudo ibrahim-agent upstream ${shq(slug)} ${port}; fi`,
+    'fi',
+  ].join('\n')
+}
+
 export function scriptDeployScript(recipe: ScriptRecipe, input: RecipeInput): string {
+  if (recipe === 'custom') return recipeBody(recipe, input)
+  const port = input.cfg.port ?? RECIPE_DEFAULT_PORT[recipe]
+  return `${recipeBody(recipe, input)}\n${upstreamTail(input.slug, port)}`
+}
+
+function recipeBody(recipe: ScriptRecipe, input: RecipeInput): string {
   switch (recipe) {
     case 'pm2':
       return pm2Script(input)

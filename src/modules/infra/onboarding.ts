@@ -8,6 +8,7 @@ import { writeAudit } from '../../lib/audit.js'
 import type { CommandAction } from './protocol.js'
 import { getNodePolicy, putNodePolicy } from './command-service.js'
 import type { InfraNodeRow } from './service.js'
+import { setupActions, type SetupState } from '../cloud-servers/setup.js'
 
 /**
  * docs/PLAN.md §5.2 — what happens when a server enrolled through the onboarding
@@ -45,6 +46,11 @@ export interface OnboardingState {
   environmentId?: string | null
   environmentAssigned?: boolean
   cloudServerId?: string | null
+  /**
+   * docs/BARE_HOST.md C1 — the stack preset + hardening a created server was approved with.
+   * Its steps are sent by `tickServerSetup` once the agent reports it can take them.
+   */
+  setup?: SetupState
 }
 
 /** The actions a deploy onto this host needs — the bare-host recipes, container restarts, unit status. */
@@ -119,7 +125,7 @@ export async function completeOnboarding(
   try {
     const policy = await getNodePolicy(node.workspaceId, node.id)
     await putNodePolicy(node.workspaceId, node.id, {
-      allowedActions: [...new Set([...policy.allowedActions, ...ONBOARDING_ACTIONS])],
+      allowedActions: [...new Set([...policy.allowedActions, ...ONBOARDING_ACTIONS, ...(state.setup ? setupActions(state.setup) : [])])],
       // dual control stays exactly as it was: allowed to run is not approved to run
       requiresApproval: policy.requiresApproval,
     })
