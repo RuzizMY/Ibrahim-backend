@@ -126,6 +126,8 @@ export const COST_CAPABILITIES: Record<Provider, CostCapabilities> = {
     reason: null,
   },
   linode: NO_DETAIL('Linode invoices expose totals per invoice, not a cost dimension API'),
+  hetzner: NO_DETAIL('Hetzner exposes no billing API'),
+  vultr: NO_DETAIL('Vultr exposes account balance and invoices, not a cost dimension API'),
   gcp: NO_DETAIL('GCP cost requires a BigQuery billing export; there is no live cost API to break down'),
   cloudflare: NO_DETAIL('Cloudflare exposes no per-account billing API on the standard plan'),
 }

@@ -18,7 +18,7 @@ export const PRICE_CATALOG_VERSION = '2026-10-19.1'
 /** AWS and DigitalOcean both bill a month as 730 hours. */
 export const HOURS_PER_MONTH = 730
 
-export type PriceProvider = 'ibrahim' | 'digitalocean' | 'aws-ec2' | 'aws-fargate' | 'aws-lambda'
+export type PriceProvider = 'ibrahim' | 'digitalocean' | 'aws-ec2' | 'aws-fargate' | 'aws-lambda' | 'linode' | 'vultr'
 
 /** A server you rent whole: a droplet, an EC2 instance, a managed server. */
 export interface ServerPrice {
@@ -92,6 +92,29 @@ const droplet = (name: string, vcpu: number, memoryGb: number, monthly: number):
   note: 'Basic droplet (shared CPU)',
 })
 
+/**
+ * docs/BARE_HOST.md C2 — Linode and Vultr publish one monthly price per plan, the same in
+ * every region, like DigitalOcean. Hetzner is NOT here: it bills in EUR per location, so its
+ * wizard shows Hetzner's own answer instead of a converted figure.
+ */
+const LINODE_SOURCE = 'https://www.linode.com/pricing/'
+const VULTR_SOURCE = 'https://www.vultr.com/pricing/'
+const C2_AS_OF = '2025-06-01'
+const flat = (provider: 'linode' | 'vultr', name: string, vcpu: number, memoryGb: number, monthly: number, note: string): ServerPrice => ({
+  kind: 'server',
+  id: `${provider}:${name}`,
+  provider,
+  name,
+  region: 'any',
+  vcpu,
+  memoryGb,
+  sustainedCpuShare: 1,
+  hourlyUsd: Math.round((monthly / HOURS_PER_MONTH) * 100_000) / 100_000,
+  asOf: C2_AS_OF,
+  source: provider === 'linode' ? LINODE_SOURCE : VULTR_SOURCE,
+  note,
+})
+
 const ec2 = (name: string, vcpu: number, memoryGb: number, hourly: number, sustainedCpuShare = 1): ServerPrice => ({
   kind: 'server',
   id: `aws-ec2:us-east-1:${name}`,
@@ -126,6 +149,17 @@ export const PRICE_CATALOG: readonly PriceEntry[] = [
     source: 'docs/PLAN.md §10 #7',
     note: 'Not offered yet — price set when the provider is chosen',
   },
+
+  flat('linode', 'g6-nanode-1', 1, 1, 5, 'Shared CPU'),
+  flat('linode', 'g6-standard-1', 1, 2, 12, 'Shared CPU'),
+  flat('linode', 'g6-standard-2', 2, 4, 24, 'Shared CPU'),
+  flat('linode', 'g6-standard-4', 4, 8, 48, 'Shared CPU'),
+  flat('linode', 'g6-standard-6', 6, 16, 96, 'Shared CPU'),
+  flat('vultr', 'vc2-1c-1gb', 1, 1, 5, 'Regular Cloud Compute'),
+  flat('vultr', 'vc2-1c-2gb', 1, 2, 10, 'Regular Cloud Compute'),
+  flat('vultr', 'vc2-2c-4gb', 2, 4, 20, 'Regular Cloud Compute'),
+  flat('vultr', 'vc2-4c-8gb', 4, 8, 40, 'Regular Cloud Compute'),
+  flat('vultr', 'vc2-6c-16gb', 6, 16, 80, 'Regular Cloud Compute'),
 
   droplet('s-1vcpu-1gb', 1, 1, 6),
   droplet('s-1vcpu-2gb', 1, 2, 12),
@@ -191,6 +225,9 @@ const PROVIDER_ALIASES: Record<string, PriceProvider> = {
   amazon: 'aws-ec2',
   digitalocean: 'digitalocean',
   do: 'digitalocean',
+  linode: 'linode',
+  akamai: 'linode',
+  vultr: 'vultr',
 }
 
 /**

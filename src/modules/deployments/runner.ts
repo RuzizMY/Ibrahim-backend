@@ -90,6 +90,13 @@ export function closeDeploymentRunner(): void {
 
 const nowIso = (): string => new Date().toISOString()
 
+/**
+ * Set by `POST /deployments/:id/cancel`. The runner polls it into `ctx.isCanceled`,
+ * which every driver already checks between its steps.
+ */
+export const deployCancelKey = (deploymentId: string): string => `deploy-cancel:${deploymentId}`
+const CANCEL_POLL_MS = 3000
+
 // ---- log plumbing (mirrors the pipeline RunLog, §22.7 scrubbed) ---------------------
 
 interface DeployLogLine {
@@ -447,6 +454,20 @@ async function artifactsForDeploy(
     return
   }
 
+  let canceled = false
+  const cancelPoll = setInterval(() => {
+    r.exists(deployCancelKey(deployment.id))
+      .then((n) => {
+        if (n > 0 && !canceled) {
+          canceled = true
+          logger.write('system', 'cancel requested — stopping at the next step')
+        }
+      })
+      .catch(() => undefined)
+  }, CANCEL_POLL_MS)
+  cancelPoll.unref()
+  ctx.isCanceled = () => canceled
+
   const startedAt = nowIso()
   await patchDeployment(deployment.id, { status: 'in_progress', startedAt })
   logger.status({ deploymentId: deployment.id, status: 'in_progress' })
@@ -465,6 +486,11 @@ async function artifactsForDeploy(
   )
 
   const finish = async (status: 'healthy' | 'unhealthy' | 'failed', error: string | null): Promise<void> => {
+    clearInterval(cancelPoll)
+    if (canceled && status !== 'healthy') {
+      status = 'failed'
+      error = 'canceled'
+    }
     const finishedAt = nowIso()
     const logRef = await archiveDeployment(deployment, service, status, logger.lines, startedAt, finishedAt)
     await patchDeployment(deployment.id, { status, error, finishedAt, logRef })

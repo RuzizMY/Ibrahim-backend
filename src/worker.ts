@@ -45,6 +45,7 @@ import { closeTelemetryTail } from './modules/telemetry/tail.js'
 import { reconcileScrapeSchedulers } from './modules/observe/scheduling.js'
 import { reconcileInfraSchedulers } from './modules/infra/scheduling.js'
 import { tickBackups } from './modules/backups/service.js'
+import { tickServerSetup } from './modules/cloud-servers/setup.js'
 import { reconcileSupportSchedulers, sweepSlaBreaches } from './modules/support/scheduling.js'
 import { reconcileTrackerSchedulers } from './modules/trackers/scheduling.js'
 import { processTrackerJob, reconcileAll as reconcileTrackers } from './modules/trackers/sync.js'
@@ -222,6 +223,14 @@ if (on('fleet')) {
     createWorker(
       'backup-ticks',
       lockedSweep('backup-ticks', async () => tickBackups((backupRedis ??= createRedis('backups')))),
+      { concurrency: 1 },
+    ),
+  )
+  // docs/BARE_HOST.md C1: one step per node per tick; locked so a step is never sent twice
+  workers.push(
+    createWorker(
+      'server-setup-ticks',
+      lockedSweep('server-setup-ticks', async () => tickServerSetup((backupRedis ??= createRedis('backups')))),
       { concurrency: 1 },
     ),
   )

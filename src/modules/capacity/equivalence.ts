@@ -14,7 +14,7 @@ import type { PriceProvider } from './prices.js'
  * with no console and no SSH — and never two at a time.
  */
 
-export type Cloud = 'aws' | 'digitalocean' | 'azure' | 'gcp' | 'linode' | 'ibrahim'
+export type Cloud = 'aws' | 'digitalocean' | 'azure' | 'gcp' | 'linode' | 'hetzner' | 'vultr' | 'ibrahim'
 export type Runtime = 'vm' | 'serverless_container' | 'function' | 'kubernetes'
 
 export interface Equivalent {
@@ -68,10 +68,10 @@ export const EQUIVALENCE: readonly CloudEntry[] = [
   {
     cloud: 'azure',
     name: 'Azure',
-    grant: 'Service principal + role assignment on one resource group (needs a tenant admin)',
+    grant: 'Service principal with Contributor on the subscription — Ibrahim makes one resource group per server and deletes only those',
     scoping: 'good',
     equivalents: [
-      { runtime: 'vm', product: 'Virtual Machines', priceProvider: null, provisionable: false },
+      { runtime: 'vm', product: 'Virtual Machines', priceProvider: null, provisionable: true, note: 'Prices differ per region — not in the catalog' },
       { runtime: 'serverless_container', product: 'Container Apps', priceProvider: null, provisionable: false },
       { runtime: 'function', product: 'Functions', priceProvider: null, provisionable: false },
       { runtime: 'kubernetes', product: 'AKS', priceProvider: null, provisionable: false },
@@ -80,10 +80,10 @@ export const EQUIVALENCE: readonly CloudEntry[] = [
   {
     cloud: 'gcp',
     name: 'Google Cloud',
-    grant: 'Workload Identity Federation into a dedicated project (keys are often blocked by org policy)',
+    grant: 'Service-account key for a dedicated project (keys are often blocked by org policy — Workload Identity Federation is not supported yet)',
     scoping: 'good',
     equivalents: [
-      { runtime: 'vm', product: 'Compute Engine', priceProvider: null, provisionable: false },
+      { runtime: 'vm', product: 'Compute Engine', priceProvider: null, provisionable: true, note: 'Prices differ per region — not in the catalog' },
       { runtime: 'serverless_container', product: 'Cloud Run', priceProvider: null, provisionable: false },
       { runtime: 'function', product: 'Cloud Run functions', priceProvider: null, provisionable: false },
       { runtime: 'kubernetes', product: 'GKE', priceProvider: null, provisionable: false },
@@ -95,10 +95,34 @@ export const EQUIVALENCE: readonly CloudEntry[] = [
     grant: 'API token with scopes — use an account that holds only what Ibrahim runs',
     scoping: 'weak',
     equivalents: [
-      { runtime: 'vm', product: 'Linode', priceProvider: null, provisionable: false },
+      { runtime: 'vm', product: 'Linode', priceProvider: 'linode', provisionable: true, note: 'Same price in every region' },
       { runtime: 'serverless_container', product: null, provisionable: false, priceProvider: null, note: 'Linode has no serverless container product' },
       { runtime: 'function', product: null, provisionable: false, priceProvider: null, note: 'Linode has no functions product' },
       { runtime: 'kubernetes', product: 'LKE', priceProvider: null, provisionable: false },
+    ],
+  },
+  {
+    cloud: 'hetzner',
+    name: 'Hetzner',
+    grant: 'Read & Write API token for one Hetzner project — a project for Ibrahim alone',
+    scoping: 'weak',
+    equivalents: [
+      { runtime: 'vm', product: 'Cloud server', priceProvider: null, provisionable: true, note: 'Billed in EUR per location — the wizard shows Hetzner’s own price' },
+      { runtime: 'serverless_container', product: null, provisionable: false, priceProvider: null, note: 'Hetzner has no serverless container product' },
+      { runtime: 'function', product: null, provisionable: false, priceProvider: null, note: 'Hetzner has no functions product' },
+      { runtime: 'kubernetes', product: null, provisionable: false, priceProvider: null, note: 'Hetzner has no managed Kubernetes' },
+    ],
+  },
+  {
+    cloud: 'vultr',
+    name: 'Vultr',
+    grant: 'API key — all or nothing, optionally limited to the plane’s IP addresses',
+    scoping: 'weak',
+    equivalents: [
+      { runtime: 'vm', product: 'Cloud Compute', priceProvider: 'vultr', provisionable: true, note: 'Same price in every region' },
+      { runtime: 'serverless_container', product: null, provisionable: false, priceProvider: null, note: 'Vultr has no serverless container product' },
+      { runtime: 'function', product: null, provisionable: false, priceProvider: null, note: 'Vultr has no functions product' },
+      { runtime: 'kubernetes', product: 'VKE', priceProvider: null, provisionable: false },
     ],
   },
   {

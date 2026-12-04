@@ -516,6 +516,8 @@ const envSchema = z.object({
   /** §14.2 cloud-account provider drivers — overridable so tests can point them at mock servers */
   DO_API_BASE: z.string().default('https://api.digitalocean.com'),
   LINODE_API_BASE: z.string().default('https://api.linode.com'),
+  HETZNER_API_BASE: z.string().default('https://api.hetzner.cloud'),
+  VULTR_API_BASE: z.string().default('https://api.vultr.com'),
   CLOUDFLARE_API_BASE: z.string().default('https://api.cloudflare.com'),
   /** AWS: blank → real regional endpoints (sts/ec2/rds/ce.<region>.amazonaws.com); set to one base to redirect all AWS calls (tests) */
   AWS_API_BASE: z.string().default(''),
@@ -537,6 +539,8 @@ const envSchema = z.object({
   GCP_CONTAINER_API_BASE: z.string().default('https://container.googleapis.com'),
   /** Cloud Monitoring (observed CPU for Compare & plan) lives on its own host too */
   GCP_MONITORING_API_BASE: z.string().default('https://monitoring.googleapis.com'),
+  /** docs/BARE_HOST.md C3 — projects.testIamPermissions */
+  GCP_RESOURCE_MANAGER_BASE: z.string().default('https://cloudresourcemanager.googleapis.com'),
   AZURE_API_BASE: z.string().default('https://management.azure.com'),
   AZURE_LOGIN_BASE: z.string().default('https://login.microsoftonline.com'),
   /** §14.2 cloud provider call wall-clock cap (ping/resources/cost) */

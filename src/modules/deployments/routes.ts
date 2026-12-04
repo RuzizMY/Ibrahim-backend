@@ -15,6 +15,8 @@ import { openStream } from '../realtime/routes.js'
 import { loadRelease } from '../pipelines/releases.js'
 import { hashScript } from './agent.js'
 import { rollbackDeployment } from './rollback.js'
+import { deployCancelKey } from './runner.js'
+import { emitForService } from '../applications/timeline.js'
 import { NO_SOURCE, deploymentSources, type DeploymentSource } from './source.js'
 import { deployDrivers } from './drivers.js'
 import {
@@ -611,6 +613,45 @@ export async function deploymentRoutes(app: FastifyInstance): Promise<void> {
       id,
     )
     return reply.status(202).send(serializeDeployment(rollback))
+  })
+
+  // Cancel a deployment that has not finished. The runner polls the flag and stops at its
+  // next step; the row is ALSO finished here, because a deployment whose worker died
+  // (a crash, a restart mid-rollout) has nobody left to read the flag and would read
+  // "deploying" forever. A runner that is still alive finishes it the same way.
+  app.post('/deployments/:id/cancel', { preHandler: write }, async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const row = await loadDeployment(req.workspaceId!, id)
+    if (row.status !== 'pending' && row.status !== 'in_progress') {
+      throw errors.conflict('deployment_finished', `Deployment is already ${row.status}`)
+    }
+    await app.redis.set(deployCancelKey(id), '1', 'EX', 3600)
+    const finishedAt = new Date().toISOString()
+    const closed = await db
+      .update(deployments)
+      .set({ status: 'failed', error: 'canceled', finishedAt })
+      .where(and(eq(deployments.id, id), or(eq(deployments.status, 'pending'), eq(deployments.status, 'in_progress'))))
+      .returning({ id: deployments.id })
+    if (closed.length > 0) {
+      // the application page reads "a deploy is in flight" from the timeline
+      await emitForService(row.serviceId, {
+        deploymentId: id,
+        type: 'DeploymentFailed',
+        phase: 'failed',
+        status: 'failed',
+        message: 'Deployment canceled',
+        data: { environment: row.environment, version: row.version, status: 'failed', canceled: true },
+      }).catch(() => undefined)
+    }
+    await writeAudit({
+      workspaceId: req.workspaceId!,
+      actorId: req.auth!.userId,
+      action: 'deployment.cancel',
+      resourceType: 'deployment',
+      resourceId: id,
+      ip: req.ip,
+    }).catch(() => undefined)
+    return reply.status(202).send({ deploymentId: id, canceling: true })
   })
 
   // ---- env vars (§13.4) ---------------------------------------------------------------

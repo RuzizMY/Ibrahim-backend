@@ -387,6 +387,8 @@ export interface ManagedInstance {
   publicIp: string | null
   launchedAt: string | null
   tags: Record<string, string>
+  /** docs/BARE_HOST.md C3 — the cloud refused the create after accepting it (an Azure deployment that failed) */
+  failure?: string
 }
 
 const toManaged = (i: Instance): ManagedInstance => ({

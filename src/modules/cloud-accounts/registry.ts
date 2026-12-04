@@ -6,7 +6,7 @@ import { z } from 'zod'
  * of secret keys stored in the vault. Secret material never appears here.
  */
 
-export const PROVIDERS = ['aws', 'gcp', 'azure', 'digitalocean', 'linode', 'cloudflare'] as const
+export const PROVIDERS = ['aws', 'gcp', 'azure', 'digitalocean', 'linode', 'hetzner', 'vultr', 'cloudflare'] as const
 export type Provider = (typeof PROVIDERS)[number]
 
 export interface ProviderSpec {
@@ -70,6 +70,18 @@ export const REGISTRY: Record<Provider, ProviderSpec> = {
     requiredSecrets: ['token'],
   },
   linode: {
+    config: emptyConfig,
+    secretKeys: ['token'],
+    requiredSecrets: ['token'],
+  },
+  // docs/BARE_HOST.md C2 — token clouds; a provisioning account adds `region` + `provisioning`
+  // through /cloud-servers, never through this schema
+  hetzner: {
+    config: emptyConfig,
+    secretKeys: ['token'],
+    requiredSecrets: ['token'],
+  },
+  vultr: {
     config: emptyConfig,
     secretKeys: ['token'],
     requiredSecrets: ['token'],

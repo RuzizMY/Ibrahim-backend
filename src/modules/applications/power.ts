@@ -48,6 +48,19 @@ const strategicMerge = setHeaderOptions('Content-Type', PatchStrategy.StrategicM
 const shq = (v: string): string => `'${v.replace(/'/g, `'\\''`)}'`
 const str = (v: unknown): string | null => (typeof v === 'string' && v.trim() ? v.trim() : null)
 
+/** The kubernetes client throws an ApiException carrying the HTTP status as `code`. */
+const isNotFound = (err: unknown): boolean => {
+  const e = err as { code?: unknown; statusCode?: unknown; response?: { statusCode?: unknown } } | null
+  return e?.code === 404 || e?.statusCode === 404 || e?.response?.statusCode === 404
+}
+
+/**
+ * Every environment but production runs as its own `<slug>-<slot>` Deployment, created
+ * by that environment's first deploy. Until then there is nothing to stop or start.
+ */
+const notDeployedReason = (ctx: AppDeployContext, environment: AppEnvironmentRow): string =>
+  `There is no Deployment named ${ctx.deploymentName} in namespace ${ctx.namespace}: ${environment.name} has not been deployed yet, so there is nothing running to stop or start. Deploy it first.`
+
 const secretsOf = async (ctx: AppDeployContext): Promise<TargetSecrets> =>
   (await vault.getAll('deployment', ctx.target.id)) as TargetSecrets
 
@@ -120,6 +133,11 @@ export async function readPower(app: ApplicationRow, environment: AppEnvironment
       const dep = await kc
         .makeApiClient(AppsV1Api)
         .readNamespacedDeployment({ name: ctx.deploymentName, namespace: ctx.namespace })
+        .catch((err: unknown) => {
+          if (isNotFound(err)) return null
+          throw err
+        })
+      if (!dep) return { ...base, supported: false, reason: notDeployedReason(ctx, environment), state: 'unknown', detail: null }
       const want = dep.spec?.replicas ?? 1
       const ready = dep.status?.readyReplicas ?? 0
       return { ...base, state: want === 0 ? 'stopped' : 'running', detail: `${ready} of ${want} instances ready` }
@@ -169,6 +187,10 @@ export async function stopApplication(app: ApplicationRow, environment: AppEnvir
         { name: ctx.deploymentName, namespace: ctx.namespace, body: { spec: { replicas: 0 } } },
         strategicMerge,
       )
+      .catch((err: unknown) => {
+        if (isNotFound(err)) throw errors.conflict('not_deployed', notDeployedReason(ctx, environment))
+        throw err
+      })
     message = `Stopped ${environment.name}: scaled to 0 instances. The Deployment, its config and its domains are kept.`
   } else if (ctx.target.type === 'docker_swarm') {
     const cfg = (ctx.service.deployConfig ?? {}) as Record<string, unknown>
@@ -191,7 +213,12 @@ export async function startApplication(app: ApplicationRow, environment: AppEnvi
   if (ctx.target.type === 'kubernetes') {
     // the scaling row is the intent; replaying it restores the HPA or the count
     const intent = intentOf(await loadScaling(app, environment.id))
-    const result = await applyScaling(app, environment, { ...intent, instances: Math.max(1, intent.instances) })
+    const result = await applyScaling(app, environment, { ...intent, instances: Math.max(1, intent.instances) }).catch(
+      (err: unknown) => {
+        if (isNotFound(err)) throw errors.conflict('not_deployed', notDeployedReason(ctx, environment))
+        throw err
+      },
+    )
     message = `Started ${environment.name}. ${result.message}`
   } else if (ctx.target.type === 'docker_swarm') {
     const cfg = (ctx.service.deployConfig ?? {}) as Record<string, unknown>

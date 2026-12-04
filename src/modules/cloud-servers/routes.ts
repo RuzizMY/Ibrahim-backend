@@ -1,5 +1,5 @@
 import type { FastifyInstance, preHandlerHookHandler } from 'fastify'
-import { and, desc, eq } from 'drizzle-orm'
+import { and, desc, eq, isNotNull } from 'drizzle-orm'
 import { z } from 'zod'
 import { config } from '../../config.js'
 import { forWorkspace, scopedDb } from '../../db/scoped.js'
@@ -12,7 +12,10 @@ import { loadAccount, type CloudAccountRow } from '../cloud-accounts/service.js'
 import { EQUIVALENCE, EQUIVALENCE_VERSION, provisionableClouds } from '../capacity/equivalence.js'
 import { isRoleArn, mintExternalId, provisioningPolicy, provisioningTemplate, quickCreateUrl, STACK_NAME } from './aws-grant.js'
 import { DO_REGIONS, DO_TOKEN_SCOPES } from './do-grant.js'
-import { driverFor } from './driver.js'
+import { AWS_REGIONS, TOKEN_CLOUDS, driverFor, type Capability, type TokenCloud } from './driver.js'
+import { serverSetupSchema } from './setup.js'
+import { AZURE_ACTIONS, AZURE_LOCATIONS } from './azure-api.js'
+import { GCP_PERMISSIONS, GCP_ZONES } from './gcp-api.js'
 import {
   accountConfig,
   adoptOrphan,
@@ -21,6 +24,8 @@ import {
   loadProvisioningAccount,
   nodesFor,
   openSession,
+  assertRegion,
+  serverName,
   provisioningReady,
   refreshServers,
   requestCreate,
@@ -45,27 +50,34 @@ import {
  * cloud, and `driver.ts` does the rest.
  */
 
-const AWS_REGIONS = [
-  'us-east-1', 'us-east-2', 'us-west-1', 'us-west-2', 'ca-central-1',
-  'eu-west-1', 'eu-west-2', 'eu-west-3', 'eu-central-1', 'eu-north-1',
-  'ap-south-1', 'ap-southeast-1', 'ap-southeast-2', 'ap-northeast-1', 'ap-northeast-2', 'sa-east-1',
-] as const
-
 const connectSchema = z.object({
   name: z.string().min(1).max(200),
   region: z.enum(AWS_REGIONS),
 })
 const roleSchema = z.object({ roleArn: z.string().min(20).max(2048) })
-const preflightQuery = z.object({ cloudAccountId: z.string().uuid(), instanceType: z.string().min(2).max(40) })
-const createSchema = z.object({
+const preflightQuery = z.object({
   cloudAccountId: z.string().uuid(),
-  applicationId: z.string().uuid(),
-  environmentId: z.string().uuid(),
   instanceType: z.string().min(2).max(40),
-  reportId: z.string().uuid().optional(),
+  region: z.string().min(2).max(40).optional(),
 })
+const createSchema = z
+  .object({
+    cloudAccountId: z.string().uuid(),
+    // docs/BARE_HOST.md C1: both or neither — a server on its own, or one for an app environment
+    applicationId: z.string().uuid().optional(),
+    environmentId: z.string().uuid().optional(),
+    instanceType: z.string().min(2).max(40),
+    reportId: z.string().uuid().optional(),
+    name: z.string().trim().min(1).max(60).optional(),
+    region: z.string().min(2).max(40).optional(),
+    setup: serverSetupSchema.optional(),
+  })
+  .refine((b) => Boolean(b.applicationId) === Boolean(b.environmentId), { message: 'applicationId and environmentId go together', path: ['environmentId'] })
+  .refine((b) => Boolean(b.applicationId) || Boolean(b.name), { message: 'a server on its own needs a name', path: ['name'] })
+const sizesQuery = z.object({ cloudAccountId: z.string().uuid(), region: z.string().min(2).max(40).optional() })
+const terminateSchema = z.object({ confirm: z.string().max(80).optional() })
 const listQuery = z.object({ applicationId: z.string().uuid().optional() })
-const orphanQuery = z.object({ cloudAccountId: z.string().uuid() })
+const orphanQuery = z.object({ cloudAccountId: z.string().uuid(), region: z.string().min(2).max(40).optional() })
 // the account's driver checks the id's shape (an EC2 instance id, a Droplet number)
 const adoptSchema = z.object({ cloudAccountId: z.string().uuid(), instanceId: z.string().min(1).max(40) })
 const doConnectSchema = z.object({
@@ -76,6 +88,43 @@ const doConnectSchema = z.object({
   acknowledgeTokenReach: z.literal(true),
 })
 const doTokenSchema = z.object({ token: z.string().min(20).max(200) })
+// docs/BARE_HOST.md C3 — a service-account key (GCP) or a service principal (Azure)
+const gcpKeySchema = z
+  .string()
+  .min(50)
+  .max(20_000)
+  .refine((v) => {
+    try {
+      const k = JSON.parse(v) as { client_email?: unknown; private_key?: unknown }
+      return typeof k.client_email === 'string' && typeof k.private_key === 'string'
+    } catch {
+      return false
+    }
+  }, 'paste the whole JSON key file (it has client_email and private_key)')
+const gcpConnectSchema = z.object({
+  name: z.string().min(1).max(200),
+  projectId: z.string().regex(/^[a-z][a-z0-9-]{4,28}[a-z0-9]$/, 'a GCP project id'),
+  region: z.enum(GCP_ZONES),
+  serviceAccountJson: gcpKeySchema,
+})
+const azureCredential = {
+  tenantId: z.string().uuid(),
+  clientId: z.string().uuid(),
+  clientSecret: z.string().min(8).max(300),
+}
+const azureConnectSchema = z.object({
+  name: z.string().min(1).max(200),
+  subscriptionId: z.string().uuid(),
+  region: z.enum(AZURE_LOCATIONS),
+  ...azureCredential,
+})
+// docs/BARE_HOST.md C2 — Linode, Hetzner, Vultr connect the same way, region checked per cloud
+const tokenConnectSchema = z.object({
+  name: z.string().min(1).max(200),
+  region: z.string().min(2).max(40),
+  token: z.string().min(20).max(300),
+  acknowledgeTokenReach: z.literal(true),
+})
 
 export async function cloudServerRoutes(app: FastifyInstance): Promise<void> {
   const read: preHandlerHookHandler[] = [app.requireRole('viewer'), app.requireScope('read:infra')]
@@ -107,9 +156,11 @@ export async function cloudServerRoutes(app: FastifyInstance): Promise<void> {
     const ready = provisioningReady(row)
     return {
       id: row.id,
-      provider: row.provider as 'aws' | 'digitalocean',
+      provider: row.provider as 'aws' | 'digitalocean' | TokenCloud | 'gcp' | 'azure',
       name: row.name,
       region: c.region ?? (row.provider === 'aws' ? 'us-east-1' : ''),
+      // docs/BARE_HOST.md C1 — the wizard's region list
+      regions: [...driverFor(row.provider).regions],
       roleArn: c.roleArn ?? null,
       externalId: c.externalId ?? null,
       provisioningReady: ready,
@@ -177,6 +228,8 @@ export async function cloudServerRoutes(app: FastifyInstance): Promise<void> {
   })
 
   const runTest = async (row: CloudAccountRow) => {
+    // a new Test is a new answer for the wizard too
+    await app.redis.del(`cloud-server-cap:${row.id}`).catch(() => 0)
     const checks = await driverFor(row.provider).test(row)
     const missing = checks.filter((c) => !c.ok)
     const [updated] = await forWorkspace(row.workspaceId)
@@ -282,6 +335,168 @@ export async function cloudServerRoutes(app: FastifyInstance): Promise<void> {
     return runTest(row)
   })
 
+  // ---- Linode · Hetzner · Vultr (docs/BARE_HOST.md C2) ----------------------------------
+
+  const tokenCloudOf = (raw: string): TokenCloud => {
+    if (!(TOKEN_CLOUDS as readonly string[]).includes(raw)) throw errors.notFound('token cloud', raw)
+    return raw as TokenCloud
+  }
+
+  /** What each token cloud's connect form shows: regions, the token to create and its reach. */
+  app.get('/cloud-servers/token-clouds', { preHandler: read }, async () => ({
+    items: TOKEN_CLOUDS.filter((c) => (provisionableClouds() as string[]).includes(c)).map((cloud) => {
+      const d = driverFor(cloud)
+      return { cloud, label: d.label, regions: [...d.regions], ...d.tokenHelp! }
+    }),
+  }))
+
+  app.post('/cloud-servers/token/:cloud/accounts', { preHandler: connect }, async (req, reply) => {
+    const cloud = tokenCloudOf((req.params as { cloud: string }).cloud)
+    const body = tokenConnectSchema.parse(req.body)
+    const driver = driverFor(cloud)
+    assertRegion(driver, body.region)
+    const [row] = await scopedDb(req)
+      .insert(cloudAccounts, {
+        name: body.name,
+        provider: cloud,
+        config: { region: body.region, provisioning: 'true' },
+        status: 'unknown',
+        statusMessage: 'Not tested yet',
+        createdBy: req.auth!.userId,
+      })
+      .returning()
+    if (!row) throw errors.internal('cloud account insert failed')
+    await vault.put(req.workspaceId!, 'cloud', row.id, 'token', body.token.trim())
+    await auditAccount(req, 'cloud_account.create', row.id, { provider: cloud, purpose: 'provisioning', region: body.region, acknowledgedTokenReach: true })
+    return reply.status(201).send(await runTest(row))
+  })
+
+  app.put('/cloud-servers/token/:cloud/accounts/:id/token', { preHandler: connect }, async (req) => {
+    const { cloud: raw, id } = req.params as { cloud: string; id: string }
+    const cloud = tokenCloudOf(raw)
+    const { token } = doTokenSchema.parse(req.body)
+    const row = await loadAccount(req.workspaceId!, id)
+    if (row.provider !== cloud || accountConfig(row).provisioning !== 'true') {
+      throw errors.conflict('not_a_provisioning_account', `Only an account connected from "Create in my ${driverFor(cloud).label}" takes a token here`)
+    }
+    await vault.put(req.workspaceId!, 'cloud', id, 'token', token.trim())
+    await auditAccount(req, 'cloud_account.update', id, { fields: ['token'] })
+    return runTest(row)
+  })
+
+  // ---- Google Cloud · Azure (docs/BARE_HOST.md C3) ---------------------------------------
+
+  /** What the two connect forms ask for: zones/locations and the permissions to grant. */
+  app.get('/cloud-servers/key-clouds', { preHandler: read }, async () => ({
+    gcp: { regions: [...GCP_ZONES], permissions: [...GCP_PERMISSIONS] },
+    azure: { regions: [...AZURE_LOCATIONS], actions: [...AZURE_ACTIONS] },
+  }))
+
+  const insertProvisioningAccount = async (workspaceId: string, userId: string, provider: 'gcp' | 'azure', name: string, cfg: Record<string, string>) => {
+    const [row] = await forWorkspace(workspaceId)
+      .insert(cloudAccounts, { name, provider, config: { ...cfg, provisioning: 'true' }, status: 'unknown', statusMessage: 'Not tested yet', createdBy: userId })
+      .returning()
+    if (!row) throw errors.internal('cloud account insert failed')
+    return row
+  }
+  const loadKeyAccount = async (workspaceId: string, id: string, provider: 'gcp' | 'azure') => {
+    const row = await loadAccount(workspaceId, id)
+    if (row.provider !== provider || accountConfig(row).provisioning !== 'true') {
+      throw errors.conflict('not_a_provisioning_account', `Only an account connected from "Create in my ${driverFor(provider).label}" takes a credential here`)
+    }
+    return row
+  }
+
+  app.post('/cloud-servers/gcp/accounts', { preHandler: connect }, async (req, reply) => {
+    const body = gcpConnectSchema.parse(req.body)
+    const row = await insertProvisioningAccount(req.workspaceId!, req.auth!.userId, 'gcp', body.name, { projectId: body.projectId, region: body.region })
+    await vault.put(req.workspaceId!, 'cloud', row.id, 'serviceAccountJson', body.serviceAccountJson.trim())
+    await auditAccount(req, 'cloud_account.create', row.id, { provider: 'gcp', purpose: 'provisioning', projectId: body.projectId, region: body.region })
+    return reply.status(201).send(await runTest(row))
+  })
+
+  app.put('/cloud-servers/gcp/accounts/:id/key', { preHandler: connect }, async (req) => {
+    const { id } = req.params as { id: string }
+    const { serviceAccountJson } = z.object({ serviceAccountJson: gcpKeySchema }).parse(req.body)
+    const row = await loadKeyAccount(req.workspaceId!, id, 'gcp')
+    await vault.put(req.workspaceId!, 'cloud', id, 'serviceAccountJson', serviceAccountJson.trim())
+    await auditAccount(req, 'cloud_account.update', id, { fields: ['serviceAccountJson'] })
+    return runTest(row)
+  })
+
+  app.post('/cloud-servers/azure/accounts', { preHandler: connect }, async (req, reply) => {
+    const body = azureConnectSchema.parse(req.body)
+    const row = await insertProvisioningAccount(req.workspaceId!, req.auth!.userId, 'azure', body.name, { subscriptionId: body.subscriptionId, region: body.region })
+    for (const k of ['tenantId', 'clientId', 'clientSecret'] as const) await vault.put(req.workspaceId!, 'cloud', row.id, k, body[k].trim())
+    await auditAccount(req, 'cloud_account.create', row.id, { provider: 'azure', purpose: 'provisioning', subscriptionId: body.subscriptionId, region: body.region })
+    return reply.status(201).send(await runTest(row))
+  })
+
+  app.put('/cloud-servers/azure/accounts/:id/credential', { preHandler: connect }, async (req) => {
+    const { id } = req.params as { id: string }
+    const body = z.object(azureCredential).parse(req.body)
+    const row = await loadKeyAccount(req.workspaceId!, id, 'azure')
+    for (const k of ['tenantId', 'clientId', 'clientSecret'] as const) await vault.put(req.workspaceId!, 'cloud', id, k, body[k].trim())
+    await auditAccount(req, 'cloud_account.update', id, { fields: ['tenantId', 'clientId', 'clientSecret'] })
+    return runTest(row)
+  })
+
+  // ---- C1: the wizard's reads ------------------------------------------------------------
+
+  /**
+   * "From my IP": the address the plane sees this request come from, as a one-address block.
+   * Behind a proxy that is not trusted it is the proxy's — the wizard shows it editable.
+   */
+  app.get('/cloud-servers/my-ip', { preHandler: read }, async (req) => {
+    const ip = req.ip.replace(/^::ffff:/, '')
+    return { ip, cidr: ip.includes(':') ? `${ip}/128` : `${ip}/32` }
+  })
+
+  /** Sizes offered in a region, with list prices. Read-only, but it signs in: editor, like preflight. */
+  app.get('/cloud-servers/sizes', { preHandler: write }, async (req) => {
+    const q = sizesQuery.parse(req.query)
+    const account = await loadProvisioningAccount(req.workspaceId!, q.cloudAccountId)
+    const driver = driverFor(account.provider)
+    if (q.region) assertRegion(driver, q.region)
+    try {
+      const { session } = await openSession(account, q.region)
+      return { region: session.region, regions: [...driver.regions], sizes: await driver.sizes(account, session) }
+    } catch (err) {
+      if (err instanceof AppError) throw err
+      throw errors.conflict('account_unreachable', `Could not sign in to the ${driver.label} account: ${driver.message(err)}`)
+    }
+  })
+
+  /**
+   * May this account create a server — `ok · denied · unknown`, with the permission to grant
+   * when denied. Read before Create is offered; cached 10 minutes like the Cloudflare probes
+   * (an AWS dry run is two API calls), `?refresh=1` reads again.
+   */
+  app.get('/cloud-servers/accounts/:id/capability', { preHandler: read }, async (req) => {
+    const { id } = req.params as { id: string }
+    const refresh = ['1', 'true'].includes(String((req.query as { refresh?: unknown }).refresh ?? ''))
+    const row = await loadAccount(req.workspaceId!, id)
+    const driver = driverFor(row.provider)
+    const key = `cloud-server-cap:${row.id}`
+    if (!refresh) {
+      const cached = await app.redis.get(key).catch(() => null)
+      if (cached) return JSON.parse(cached) as { capability: Capability; checkedAt: string }
+    }
+    let capability: Capability
+    if (!driver.ready(row)) {
+      capability = { state: 'denied', missing: 'finishing the account connection', detail: 'This account was not connected for creating servers yet.' }
+    } else {
+      const checks = await driver.test(row)
+      const [made] = await scopedDb(req)
+        .pick({ id: cloudServers.id }, cloudServers, and(eq(cloudServers.cloudAccountId, row.id), isNotNull(cloudServers.instanceId))!)
+        .limit(1)
+      capability = driver.capability(checks, Boolean(made))
+    }
+    const out = { capability, checkedAt: new Date().toISOString() }
+    await app.redis.set(key, JSON.stringify(out), 'EX', 600).catch(() => {})
+    return out
+  })
+
   // ---- preflight + requests -------------------------------------------------------------
 
   app.get('/cloud-servers/preflight', { preHandler: write }, async (req) => {
@@ -291,8 +506,9 @@ export async function cloudServerRoutes(app: FastifyInstance): Promise<void> {
     if (!driver.sizeAllowed(q.instanceType)) {
       throw errors.badRequest('instance_type_not_allowed', `${q.instanceType} is not a size Ibrahim creates in ${driver.label} (${driver.sizeRule})`)
     }
+    if (q.region) assertRegion(driver, q.region)
     try {
-      const { session } = await openSession(account)
+      const { session } = await openSession(account, q.region)
       return { preflight: await session.preflight(q.instanceType), price: driver.price(q.instanceType, session.region) }
     } catch (err) {
       if (err instanceof AppError) throw err
@@ -317,16 +533,16 @@ export async function cloudServerRoutes(app: FastifyInstance): Promise<void> {
 
   app.post('/cloud-servers', { preHandler: write }, async (req, reply) => {
     const body = createSchema.parse(req.body)
-    const app_ = await loadApplication(req.workspaceId!, body.applicationId)
-    const env = await loadEnvironment(req.workspaceId!, app_.id, body.environmentId)
     // docs/BARE_HOST.md B0: the private edition has no Capacity Reports, so a `reportId`
     // is refused rather than stored unchecked (the column stays, always null here).
     if (body.reportId) throw errors.badRequest('report_unsupported', 'Capacity reports are not available in this edition')
-    const row = await requestCreate(actorOf(req), {
-      ...body,
-      appSlug: app_.slug,
-      envName: env.name,
-    })
+    let name = body.name ?? ''
+    if (body.applicationId && body.environmentId) {
+      const app_ = await loadApplication(req.workspaceId!, body.applicationId)
+      const env = await loadEnvironment(req.workspaceId!, app_.id, body.environmentId)
+      name ||= `${app_.slug}-${env.name}`
+    }
+    const row = await requestCreate(actorOf(req), { ...body, name: serverName(name) })
     const [out] = await withNodes(req.workspaceId!, [row])
     return reply.status(201).send(out)
   })
@@ -347,7 +563,8 @@ export async function cloudServerRoutes(app: FastifyInstance): Promise<void> {
 
   app.post('/cloud-servers/:id/terminate', { preHandler: write }, async (req) => {
     const { id } = req.params as { id: string }
-    const row = await requestTerminate(actorOf(req), id)
+    const { confirm } = terminateSchema.parse(req.body ?? {})
+    const row = await requestTerminate(actorOf(req), id, confirm)
     const [out] = await withNodes(req.workspaceId!, [row])
     return out
   })
@@ -357,7 +574,7 @@ export async function cloudServerRoutes(app: FastifyInstance): Promise<void> {
   app.get('/cloud-servers/orphans', { preHandler: read }, async (req) => {
     const q = orphanQuery.parse(req.query)
     try {
-      return { items: await findOrphans(req.workspaceId!, q.cloudAccountId) }
+      return { items: await findOrphans(req.workspaceId!, q.cloudAccountId, q.region) }
     } catch (err) {
       if (err instanceof AppError) throw err
       const account = await loadAccount(req.workspaceId!, q.cloudAccountId)

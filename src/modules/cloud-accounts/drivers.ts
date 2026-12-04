@@ -389,6 +389,110 @@ const linodeDriver: CloudDriver = {
   },
 }
 
+// --- Hetzner + Vultr (docs/BARE_HOST.md C2) ------------------------------------
+// Read drivers only: ping and an inventory of servers and firewalls. Neither exposes a
+// cost dimension API, so getCost says so rather than drawing zero.
+
+const hetznerDriver: CloudDriver = {
+  async ping(_config, secrets) {
+    return measurePing(async () => {
+      requireSecrets(secrets, ['token'])
+      const body = await jsonFetch<{ meta?: { pagination?: { total_entries?: number } } }>(
+        'hetzner',
+        `${config.HETZNER_API_BASE}/v1/servers?per_page=1`,
+        { headers: { authorization: `Bearer ${secrets.token!}` } },
+      )
+      return `project ok · ${body.meta?.pagination?.total_entries ?? 0} servers`
+    })
+  },
+  async listResources(_config, secrets, filter) {
+    requireSecrets(secrets, ['token'])
+    const h = { authorization: `Bearer ${secrets.token!}` }
+    const servers = await jsonFetch<{ servers?: Array<{ id: number; name: string; status: string; server_type?: { name?: string }; datacenter?: { location?: { name?: string } }; labels?: Record<string, string>; public_net?: { ipv4?: { ip?: string } } }> }>(
+      'hetzner',
+      `${config.HETZNER_API_BASE}/v1/servers?per_page=50`,
+      { headers: h },
+    )
+    const firewalls = await jsonFetch<{ firewalls?: Array<{ id: number; name: string; labels?: Record<string, string>; applied_to?: unknown[] }> }>(
+      'hetzner',
+      `${config.HETZNER_API_BASE}/v1/firewalls?per_page=50`,
+      { headers: h },
+    ).catch(() => ({ firewalls: [] }))
+    const out: CloudResource[] = [
+      ...(servers.servers ?? []).map((v) => ({
+        id: String(v.id),
+        type: 'compute' as const,
+        name: v.name,
+        region: v.datacenter?.location?.name ?? '',
+        status: v.status,
+        metadata: { serverType: v.server_type?.name, publicIp: v.public_net?.ipv4?.ip ?? null, labels: v.labels ?? {} },
+      })),
+      ...(firewalls.firewalls ?? []).map((f) => ({
+        id: `firewall:${f.id}`,
+        type: 'network' as const,
+        name: f.name,
+        region: 'global',
+        status: 'active',
+        metadata: { kind: 'firewall', labels: f.labels ?? {}, appliedTo: (f.applied_to ?? []).length },
+      })),
+    ]
+    return applyFilter(out, filter)
+  },
+  async getCost() {
+    throw new ProviderError('billing_scope_missing', 'Hetzner exposes no billing API')
+  },
+}
+
+const vultrDriver: CloudDriver = {
+  async ping(_config, secrets) {
+    return measurePing(async () => {
+      requireSecrets(secrets, ['token'])
+      const body = await jsonFetch<{ account?: { email?: string; name?: string } }>(
+        'vultr',
+        `${config.VULTR_API_BASE}/v2/account`,
+        { headers: { authorization: `Bearer ${secrets.token!}` } },
+      )
+      return `account ${body.account?.name || body.account?.email || 'ok'}`
+    })
+  },
+  async listResources(_config, secrets, filter) {
+    requireSecrets(secrets, ['token'])
+    const h = { authorization: `Bearer ${secrets.token!}` }
+    const inst = await jsonFetch<{ instances?: Array<{ id: string; label: string; region: string; status: string; power_status?: string; plan?: string; main_ip?: string; tags?: string[] }> }>(
+      'vultr',
+      `${config.VULTR_API_BASE}/v2/instances?per_page=100`,
+      { headers: h },
+    )
+    const fws = await jsonFetch<{ firewall_groups?: Array<{ id: string; description?: string; instance_count?: number }> }>(
+      'vultr',
+      `${config.VULTR_API_BASE}/v2/firewalls?per_page=100`,
+      { headers: h },
+    ).catch(() => ({ firewall_groups: [] }))
+    const out: CloudResource[] = [
+      ...(inst.instances ?? []).map((v) => ({
+        id: v.id,
+        type: 'compute' as const,
+        name: v.label || v.id,
+        region: v.region,
+        status: v.status === 'active' ? (v.power_status ?? 'running') : v.status,
+        metadata: { plan: v.plan, publicIp: v.main_ip ?? null, tags: v.tags ?? [] },
+      })),
+      ...(fws.firewall_groups ?? []).map((f) => ({
+        id: `firewall:${f.id}`,
+        type: 'network' as const,
+        name: f.description || f.id,
+        region: 'global',
+        status: 'active',
+        metadata: { kind: 'firewall', instances: f.instance_count ?? 0 },
+      })),
+    ]
+    return applyFilter(out, filter)
+  },
+  async getCost() {
+    throw new ProviderError('billing_scope_missing', 'Vultr exposes no cost dimension API for this account')
+  },
+}
+
 // --- Cloudflare -----------------------------------------------------------
 
 const cloudflareDriver: CloudDriver = {
@@ -729,6 +833,8 @@ const DRIVERS: Record<Provider, CloudDriver> = {
   azure: azureDriver,
   digitalocean: doDriver,
   linode: linodeDriver,
+  hetzner: hetznerDriver,
+  vultr: vultrDriver,
   cloudflare: cloudflareDriver,
 }
 

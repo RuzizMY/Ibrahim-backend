@@ -19,6 +19,12 @@ import {
 import { DO_MANAGED_TAG, DO_REGIONS, DO_TOKEN_SCOPES, DROPLET_ID, doAppTag, doEnvTag, doServerTag, doWorkspaceTag, dropletSizeAllowed } from './do-grant.js'
 import { createDroplet, deleteDoFirewall, describeDroplets, destroyDroplet, doMessage, doPreflight, listSizes, testDoGrant, type DoSession } from './do-api.js'
 import type { PreflightResult } from './preflight.js'
+import { hetznerApi } from './hetzner-api.js'
+import { linodeApi } from './linode-api.js'
+import { tokenCloudMessage, type TokenCloudApi } from './token-cloud.js'
+import { vultrApi } from './vultr-api.js'
+import { AZURE_GROUP, AZURE_LOCATIONS, azureCapability, azureGroupGone, azurePreflight, azureSizeAllowed, azureSizes, azureWriteToken, createAzureServer, deleteAzureServer, describeAzure, testAzureGrant, type AzureSession } from './azure-api.js'
+import { GCP_INSTANCE, GCP_ZONES, createGcpInstance, deleteGcpFirewalls, deleteGcpInstance, describeGcp, gcpCapability, gcpPreflight, gcpSizeAllowed, gcpSizes, gcpWriteToken, testGcpGrant, type GcpSession } from './gcp-api.js'
 
 /**
  * docs/PLAN.md §7A N4 — one seam per cloud under the N2 write path. Everything that is
@@ -28,7 +34,7 @@ import type { PreflightResult } from './preflight.js'
  * provisionable, so the two can never disagree (`driverFor` refuses otherwise).
  */
 
-export type ServerCloud = 'aws' | 'digitalocean'
+export type ServerCloud = 'aws' | 'digitalocean' | 'linode' | 'hetzner' | 'vultr' | 'gcp' | 'azure'
 
 /** Who and what a server belongs to — each driver spells it as its cloud's tags. */
 export interface ServerOwnership {
@@ -111,6 +117,8 @@ export interface ServerDriver {
   instanceIdPattern: RegExp
   price(size: string, region: string): PriceQuote
   message(err: unknown): string
+  /** docs/BARE_HOST.md C2 — a cloud connected with one pasted token: what to create and its reach */
+  tokenHelp?: TokenCloudApi['tokenHelp']
 }
 
 /** Regions the AWS wizard offers — the connect screen's list. */
@@ -281,13 +289,163 @@ const doDriver: ServerDriver = {
   },
 }
 
-const DRIVERS: Record<ServerCloud, ServerDriver> = { aws: awsDriver, digitalocean: doDriver }
+/**
+ * docs/BARE_HOST.md C2 — Linode, Hetzner, Vultr: one adapter over each cloud's API file.
+ * Connected like DigitalOcean (a pasted token, `config.provisioning = 'true'` + a region).
+ */
+export function tokenDriver(api: TokenCloudApi): ServerDriver {
+  const tokenOf = async (row: CloudAccountRow) => {
+    const token = (await loadAccountSecrets(row.id)).token
+    if (!token) throw new Error(`The ${api.label} account has no token stored`)
+    return token
+  }
+  return {
+    cloud: api.cloud,
+    label: api.label,
+    ready: (row) => row.provider === api.cloud && config(row).provisioning === 'true' && Boolean(config(row).region),
+    sizeAllowed: api.sizeAllowed,
+    sizeRule: api.sizeRule,
+    instanceIdPattern: api.idPattern,
+    message: tokenCloudMessage,
+    regions: api.regions,
+    defaultRegion: (row) => config(row).region || api.defaultRegion,
+    tokenHelp: api.tokenHelp,
+    sizes: async (row, session) => api.sizes(await tokenOf(row), session.region),
+    capability: (checks, proven) => api.capability(checks, proven),
+    price: (size, region) => api.price(size, region),
+    async test(row) {
+      const token = (await loadAccountSecrets(row.id)).token
+      if (!token) return [{ id: 'token', label: 'Token', ok: false, detail: 'No token is stored for this account — paste one again.' }]
+      return api.test(token, config(row).region || api.defaultRegion)
+    },
+    async open(row, region) {
+      const token = await tokenOf(row)
+      const r = region || config(row).region || api.defaultRegion
+      return {
+        region: r,
+        preflight: (size) => api.preflight(token, r, size),
+        create: ({ name, plan, owner, userData, sshCidr }) => api.create(token, { name, plan, owner, userData, sshCidr }),
+        terminate: (ws, id) => api.destroy(token, ws, id),
+        deleteFirewall: (id, serverId) => api.deleteFirewall(token, id, serverId),
+        describeManaged: (ws, ids) => api.describe(token, ws, ids),
+      }
+    },
+  }
+}
+
+/** A cloud with no dated catalog price: the size list says where to compare instead. */
+const unpriced = (label: string) => (size: string): PriceQuote => ({
+  price: null,
+  monthlyUsd: null,
+  note: `${size}: ${label} prices differ per region and are not in the price catalog — compare it in Cloud → Compare & plan`,
+})
+
+/**
+ * docs/BARE_HOST.md C3 — Google Compute Engine. `region` is a ZONE (an instance lives in
+ * one); the key's permissions are asked of Google, so the capability is ok or denied.
+ */
+const gcpDriver: ServerDriver = {
+  cloud: 'gcp',
+  label: 'Google Cloud',
+  ready: (row) => row.provider === 'gcp' && config(row).provisioning === 'true' && Boolean(config(row).region && config(row).projectId),
+  sizeAllowed: gcpSizeAllowed,
+  sizeRule: 'an e2 or n2-standard machine type',
+  instanceIdPattern: GCP_INSTANCE,
+  message: tokenCloudMessage,
+  regions: GCP_ZONES,
+  defaultRegion: (row) => config(row).region || 'us-central1-a',
+  price: unpriced('Google Cloud'),
+  capability: (checks) => gcpCapability(checks),
+  async test(row) {
+    try {
+      const s = await gcpDriver.open(row)
+      return testGcpGrant((s as unknown as { raw: GcpSession }).raw)
+    } catch (err) {
+      return [{ id: 'project', label: 'Sign in', ok: false, detail: tokenCloudMessage(err) }]
+    }
+  },
+  sizes: async (_row, session) => gcpSizes((session as unknown as { raw: GcpSession }).raw),
+  async open(row, region) {
+    const json = (await loadAccountSecrets(row.id)).serviceAccountJson
+    if (!json) throw new Error('The Google Cloud account has no service-account key stored')
+    const s: GcpSession = { projectId: config(row).projectId!, zone: region || config(row).region || 'us-central1-a', token: await gcpWriteToken(json) }
+    const session: CloudSession & { raw: GcpSession } = {
+      raw: s,
+      region: s.zone,
+      preflight: (size) => gcpPreflight(s, size),
+      create: ({ plan, owner, userData, sshCidr }) => createGcpInstance(s, { plan, owner, userData, sshCidr }),
+      terminate: (ws, id) => deleteGcpInstance(s, ws, id),
+      deleteFirewall: (id) => deleteGcpFirewalls(s, id),
+      describeManaged: (ws, ids) => describeGcp(s, ws, ids),
+    }
+    return session
+  },
+}
+
+/**
+ * docs/BARE_HOST.md C3 — Azure. One resource group per server, made and tagged by us; the
+ * firewall (NSG) lives inside it, so it is gone when the group is.
+ */
+const azureDriver: ServerDriver = {
+  cloud: 'azure',
+  label: 'Azure',
+  ready: (row) => row.provider === 'azure' && config(row).provisioning === 'true' && Boolean(config(row).region && config(row).subscriptionId),
+  sizeAllowed: azureSizeAllowed,
+  sizeRule: 'a B-series or Dsv5 size',
+  instanceIdPattern: AZURE_GROUP,
+  message: tokenCloudMessage,
+  regions: AZURE_LOCATIONS,
+  defaultRegion: (row) => config(row).region || 'eastus',
+  price: unpriced('Azure'),
+  capability: (checks) => azureCapability(checks),
+  async test(row) {
+    try {
+      const s = await azureDriver.open(row)
+      return testAzureGrant((s as unknown as { raw: AzureSession }).raw)
+    } catch (err) {
+      return [{ id: 'subscription', label: 'Sign in', ok: false, detail: tokenCloudMessage(err) }]
+    }
+  },
+  sizes: async (_row, session) => azureSizes((session as unknown as { raw: AzureSession }).raw),
+  async open(row, region) {
+    const s: AzureSession = {
+      subscriptionId: config(row).subscriptionId!,
+      location: region || config(row).region || 'eastus',
+      token: await azureWriteToken(await loadAccountSecrets(row.id)),
+    }
+    const session: CloudSession & { raw: AzureSession } = {
+      raw: s,
+      region: s.location,
+      preflight: (size) => azurePreflight(s, size),
+      create: ({ name, plan, owner, userData, sshCidr }) => createAzureServer(s, { name, plan, owner, userData, sshCidr }),
+      terminate: (ws, id) => deleteAzureServer(s, ws, id),
+      deleteFirewall: (id) => azureGroupGone(s, id),
+      describeManaged: (ws, ids) => describeAzure(s, ws, ids),
+    }
+    return session
+  },
+}
+
+const DRIVERS: Record<ServerCloud, ServerDriver> = {
+  gcp: gcpDriver,
+  azure: azureDriver,
+  aws: awsDriver,
+  digitalocean: doDriver,
+  linode: tokenDriver(linodeApi),
+  hetzner: tokenDriver(hetznerApi),
+  vultr: tokenDriver(vultrApi),
+}
+
+/** Clouds connected with one pasted token (DigitalOcean has its own route, kept as shipped). */
+export const TOKEN_CLOUDS = ['linode', 'hetzner', 'vultr'] as const
+export type TokenCloud = (typeof TOKEN_CLOUDS)[number]
 
 /** The driver for an account's provider — refused unless the equivalence table makes it provisionable. */
 export function driverFor(provider: string): ServerDriver {
   const d = DRIVERS[provider as ServerCloud]
   if (!d || !provisionableClouds().includes(d.cloud)) {
-    throw errors.badRequest('provider_unsupported', `Servers can be created in ${provisionableClouds().map((c) => DRIVERS[c as ServerCloud]?.label ?? c).join(' and ')} accounts only for now`)
+    const labels = provisionableClouds().map((c) => DRIVERS[c as ServerCloud]?.label ?? c)
+    throw errors.badRequest('provider_unsupported', `Servers can be created in ${labels.slice(0, -1).join(', ')}${labels.length > 1 ? ' and ' : ''}${labels.at(-1)} accounts only for now`)
   }
   return d
 }

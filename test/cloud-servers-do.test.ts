@@ -24,7 +24,7 @@ const WS = '11111111-1111-4111-8111-111111111111'
 
 describe('equivalence table (N4)', () => {
   it('AWS and DigitalOcean are the clouds a server can be created in — nothing else', () => {
-    expect(provisionableClouds()).toEqual(['aws', 'digitalocean'])
+    expect(provisionableClouds()).toEqual(['aws', 'digitalocean', 'azure', 'gcp', 'linode', 'hetzner', 'vultr'])
   })
 
   it('every catalog provider maps to one cloud and runtime', () => {
@@ -37,7 +37,7 @@ describe('equivalence table (N4)', () => {
   })
 
   it('a cloud with no driver is refused by name', () => {
-    expect(() => driverFor('azure')).toThrow(/AWS and DigitalOcean/)
+    expect(() => driverFor('cloudflare')).toThrow(/AWS, DigitalOcean, .* and Vultr/)
     expect(driverFor('digitalocean').label).toBe('DigitalOcean')
   })
 })
@@ -119,9 +119,8 @@ describe('DigitalOcean grant + price (N4)', () => {
     expect(p.note).toMatch(/disk included/)
   })
 
-  it('user data locks the mailed root password on a Droplet', () => {
-    expect(userDataFor('https://p/api/v1', 'ibrjoin_x', { lockRootPassword: true })).toContain('passwd -l root')
-    expect(userDataFor('https://p/api/v1', 'ibrjoin_x')).not.toContain('passwd')
+  it('user data always locks the root password (C1 — a Droplet would mail one otherwise)', () => {
+    expect(userDataFor('https://p/api/v1', 'ibrjoin_x')).toContain('passwd -l root')
   })
 })
 

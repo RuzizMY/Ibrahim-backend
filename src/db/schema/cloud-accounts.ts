@@ -86,6 +86,11 @@ export const cloudServers = dbSchema.table(
      * null = always on. Written only by an approved `schedule` cost action.
      */
     schedule: jsonb('schedule'),
+    /**
+     * docs/BARE_HOST.md C1 — `{ preset, harden, ssh: { mode, cidr?, publicKey? } }`, chosen in
+     * the wizard and approved with the request; null = a B0 request (no SSH, no preset).
+     */
+    setup: jsonb('setup'),
     requestedBy: uuid('requested_by'),
     createdAt: createdAt(),
     updatedAt: updatedAt(),

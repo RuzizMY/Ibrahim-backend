@@ -14,8 +14,10 @@ import { APP_TAG } from './aws-grant.js'
 import { awsSession, type AwsSession, type ManagedInstance } from './aws-ec2.js'
 import { driverFor, isServerCloud, type CloudSession, type PriceQuote, type ServerDriver } from './driver.js'
 import type { PreflightResult } from './preflight.js'
+import { DEFAULT_SETUP, PRESET_LABEL, readSetup, setupSteps, sshCidrOf, userDataFor, type ServerSetup, type SetupState } from './setup.js'
 
 export { GP3_GB_MONTH_USD } from './driver.js'
+export { userDataFor } from './setup.js'
 
 /**
  * docs/PLAN.md §7A N2 — the first cloud WRITE path. A server in the customer's account
@@ -78,6 +80,11 @@ export const provisioningReady = (row: CloudAccountRow): boolean => isServerClou
 const NOT_READY: Record<string, string> = {
   aws: 'This AWS account has no provisioning role yet — finish Connect AWS and press Test',
   digitalocean: 'This DigitalOcean account was not connected for creating servers — connect it from "Create in my DigitalOcean"',
+  linode: 'This Linode account was not connected for creating servers — connect it from "Create in my Linode"',
+  hetzner: 'This Hetzner account was not connected for creating servers — connect it from "Create in my Hetzner"',
+  vultr: 'This Vultr account was not connected for creating servers — connect it from "Create in my Vultr"',
+  gcp: 'This Google Cloud account was not connected for creating servers — connect it from "Create in my Google Cloud"',
+  azure: 'This Azure account was not connected for creating servers — connect it from "Create in my Azure"',
 }
 
 export async function loadProvisioningAccount(workspaceId: string, id: string): Promise<CloudAccountRow> {
@@ -88,9 +95,16 @@ export async function loadProvisioningAccount(workspaceId: string, id: string): 
 }
 
 /** A signed-in session on the account's own cloud. */
-export async function openSession(row: CloudAccountRow): Promise<{ driver: ServerDriver; session: CloudSession }> {
+export async function openSession(row: CloudAccountRow, region?: string): Promise<{ driver: ServerDriver; session: CloudSession }> {
   const driver = driverFor(row.provider)
-  return { driver, session: await driver.open(row) }
+  return { driver, session: await driver.open(row, region) }
+}
+
+/** A region the wizard may name for this account's cloud — refused by name otherwise. */
+export function assertRegion(driver: ServerDriver, region: string): void {
+  if (!driver.regions.includes(region)) {
+    throw errors.badRequest('region_not_offered', `${region} is not a ${driver.label} region Ibrahim creates in (${driver.regions.join(', ')})`)
+  }
 }
 
 /** The AWS session itself — for N3's resize and schedule, which are AWS-only. */
@@ -107,7 +121,16 @@ export function priceFor(instanceType: string, region: string, provider: string 
 
 // ---- serialize --------------------------------------------------------------------------
 
-export function serializeServer(row: CloudServerRow, extra?: { node?: { id: string; name: string; status: string } | null }) {
+export interface ServerNodeInfo {
+  id: string
+  name: string
+  status: string
+  /** the preset's steps, as the node runs them */
+  setup: SetupState | null
+}
+
+export function serializeServer(row: CloudServerRow, extra?: { node?: ServerNodeInfo | null }) {
+  const setup = row.setup ? readSetup(row.setup) : null
   return {
     id: row.id,
     cloudAccountId: row.cloudAccountId,
@@ -124,7 +147,17 @@ export function serializeServer(row: CloudServerRow, extra?: { node?: { id: stri
     instanceId: row.instanceId,
     publicIp: row.publicIp,
     nodeId: row.nodeId,
-    node: extra?.node ?? null,
+    node: extra?.node ? { id: extra.node.id, name: extra.node.name, status: extra.node.status } : null,
+    // what was asked for (never the key itself — only whether one was given)
+    setup: setup
+      ? {
+          preset: setup.preset,
+          presetLabel: PRESET_LABEL[setup.preset],
+          harden: setup.harden,
+          ssh: { mode: setup.ssh.mode, cidr: setup.ssh.cidr ?? null, hasKey: Boolean(setup.ssh.publicKey) },
+        }
+      : null,
+    progress: extra?.node?.setup ?? null,
     preflight: row.preflight as PreflightResult | null,
     approval: row.approval as Approval | null,
     error: row.error,
@@ -138,12 +171,16 @@ export function serializeServer(row: CloudServerRow, extra?: { node?: { id: stri
 
 export interface CreateRequest {
   cloudAccountId: string
-  applicationId: string
-  environmentId: string
+  /** docs/BARE_HOST.md C1 — a server may be asked for on its own, not only for an app environment */
+  applicationId?: string | null
+  environmentId?: string | null
   instanceType: string
   reportId?: string
-  appSlug: string
-  envName: string
+  /** the server's name; derived from the app + environment when created for one */
+  name: string
+  /** a region other than the account's default */
+  region?: string
+  setup?: ServerSetup
 }
 
 export async function requestCreate(actor: Actor, req: CreateRequest): Promise<CloudServerRow> {
@@ -152,10 +189,11 @@ export async function requestCreate(actor: Actor, req: CreateRequest): Promise<C
   if (!driver.sizeAllowed(req.instanceType)) {
     throw errors.badRequest('instance_type_not_allowed', `${req.instanceType} is not a size Ibrahim creates in ${driver.label} (${driver.sizeRule})`)
   }
+  if (req.region) assertRegion(driver, req.region)
   let session: CloudSession
   let pre: PreflightResult
   try {
-    session = await driver.open(account)
+    session = await driver.open(account, req.region)
     pre = await session.preflight(req.instanceType)
   } catch (err) {
     throw errors.conflict('account_unreachable', `Could not sign in to the ${driver.label} account: ${driver.message(err)}`)
@@ -168,13 +206,14 @@ export async function requestCreate(actor: Actor, req: CreateRequest): Promise<C
   const [row] = await forWorkspace(actor.workspaceId)
     .insert(cloudServers, {
       cloudAccountId: account.id,
-      applicationId: req.applicationId,
-      environmentId: req.environmentId,
+      applicationId: req.applicationId ?? null,
+      environmentId: req.environmentId ?? null,
       reportId: req.reportId ?? null,
       provider: driver.cloud,
       region: session.region,
       instanceType: req.instanceType,
-      name: `${req.appSlug}-${req.envName}`.toLowerCase().replace(/[^a-z0-9-]+/g, '-').slice(0, 60),
+      name: serverName(req.name),
+      setup: req.setup ?? DEFAULT_SETUP,
       status: 'pending_create',
       priceId: price?.id ?? null,
       monthlyUsd,
@@ -189,14 +228,30 @@ export async function requestCreate(actor: Actor, req: CreateRequest): Promise<C
     instanceType: req.instanceType,
     region: session.region,
     monthlyUsd,
-    applicationId: req.applicationId,
-    environmentId: req.environmentId,
+    applicationId: req.applicationId ?? null,
+    environmentId: req.environmentId ?? null,
+    preset: (req.setup ?? DEFAULT_SETUP).preset,
+    harden: (req.setup ?? DEFAULT_SETUP).harden,
+    ssh: (req.setup ?? DEFAULT_SETUP).ssh.mode,
   })
   return row
 }
 
-export async function requestTerminate(actor: Actor, id: string): Promise<CloudServerRow> {
+/** A hostname-safe server name: lower case, letters, digits and dashes, at most 60. */
+export const serverName = (raw: string): string =>
+  raw
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 60) || 'server'
+
+export async function requestTerminate(actor: Actor, id: string, confirm?: string): Promise<CloudServerRow> {
   const s = forWorkspace(actor.workspaceId)
+  // docs/BARE_HOST.md C1 — the name typed back, before anything is even asked
+  if (confirm !== undefined) {
+    const current = await s.get(cloudServers, eq(cloudServers.id, id), 'cloud_server', id)
+    if (confirm !== current.name) throw errors.badRequest('confirm_mismatch', `Type ${current.name} to tear this server down`)
+  }
   const approval: Approval = { action: 'terminate', requestedBy: actor.userId, requestedAt: new Date().toISOString() }
   const [row] = await s
     .update(cloudServers, { status: 'pending_terminate', approval, error: null }, and(eq(cloudServers.id, id), inArray(cloudServers.status, ['running', 'failed']))!)
@@ -302,26 +357,6 @@ const fail = async (actor: Actor, row: CloudServerRow, status: ServerStatus, err
   return updated ?? row
 }
 
-/**
- * docs/BARE_HOST.md B0 — the private edition has no `/install` server installer; a created
- * server runs the ordinary one-line agent installer (`/agent/install.sh`), which verifies the
- * binary's sha256 and enrolls with the join token. cloud-init runs as root, so no sudo.
- * `planeApi` is `<PUBLIC_URL>/api/v1`; the installer is served under it.
- */
-export function userDataFor(planeApi: string, joinToken: string, opts: { lockRootPassword?: boolean } = {}): string {
-  // the token is single use and expires (INFRA_ONBOARDING_TOKEN_TTL_MINUTES); user data is
-  // readable by whoever can describe the instance in THEIR account, nobody else
-  return [
-    '#!/bin/sh',
-    'set -eu',
-    // a Droplet made with no SSH key gets a root password mailed to the account owner;
-    // the firewall already shuts SSH, and this makes the password useless too
-    ...(opts.lockRootPassword ? ['passwd -l root || true'] : []),
-    `curl -fsSL ${planeApi}/agent/install.sh | sh -s -- --url ${planeApi} --join-token ${joinToken}`,
-    '',
-  ].join('\n')
-}
-
 async function executeCreate(actor: Actor, row: CloudServerRow, ctx: CreateContext): Promise<CloudServerRow> {
   const s = forWorkspace(actor.workspaceId)
   let nodeId: string | null = null
@@ -329,7 +364,7 @@ async function executeCreate(actor: Actor, row: CloudServerRow, ctx: CreateConte
   let session: CloudSession
   try {
     const account = await loadProvisioningAccount(actor.workspaceId, row.cloudAccountId)
-    ;({ driver, session } = await openSession(account))
+    ;({ driver, session } = await openSession(account, row.region))
     // the quota may have moved since the request: read it again, refuse before anything exists
     const pre = await session.preflight(row.instanceType)
     if (!pre.ok || !pre.plan) {
@@ -339,12 +374,15 @@ async function executeCreate(actor: Actor, row: CloudServerRow, ctx: CreateConte
 
     const join = mintJoinToken()
     const price = driver.price(row.instanceType, session.region)
+    const setup = row.setup ? readSetup(row.setup) : DEFAULT_SETUP
+    const steps = setupSteps(setup)
     const onboarding: OnboardingState = {
       startedBy: row.requestedBy ?? actor.userId,
       startedAt: new Date().toISOString(),
       makeDefaultTarget: true,
       environmentId: row.environmentId,
       cloudServerId: row.id,
+      ...(steps.length ? { setup: { preset: setup.preset, harden: setup.harden, approvedBy: actor.userId, steps } } : {}),
     }
     const [node] = await s
       .insert(infraNodes, {
@@ -371,7 +409,8 @@ async function executeCreate(actor: Actor, row: CloudServerRow, ctx: CreateConte
       size: row.instanceType,
       plan: pre.plan,
       owner: { workspaceId: actor.workspaceId, serverId: row.id, applicationId: row.applicationId, environmentId: row.environmentId },
-      userData: userDataFor(ctx.installUrl, join.token, { lockRootPassword: driver.cloud === 'digitalocean' }),
+      userData: userDataFor(ctx.installUrl, join.token, setup),
+      sshCidr: sshCidrOf(setup),
     })
     const [updated] = await s
       .update(
@@ -393,7 +432,7 @@ async function executeTerminate(actor: Actor, row: CloudServerRow): Promise<Clou
   let driver: ServerDriver = driverFor(row.provider)
   try {
     const account = await loadProvisioningAccount(actor.workspaceId, row.cloudAccountId)
-    const opened = await openSession(account)
+    const opened = await openSession(account, row.region)
     driver = opened.driver
     if (row.instanceId) await opened.session.terminate(actor.workspaceId, row.instanceId)
     // the host is going away: its agent credential must not outlive it
@@ -422,17 +461,20 @@ export async function refreshServers(workspaceId: string, rows: CloudServerRow[]
   if (live.length === 0) return rows
   const s = forWorkspace(workspaceId)
   const byAccount = new Map<string, CloudServerRow[]>()
-  for (const r of live) byAccount.set(r.cloudAccountId, [...(byAccount.get(r.cloudAccountId) ?? []), r])
+  // a session is one region: rows are read per account AND region
+  const key = (r: CloudServerRow) => `${r.cloudAccountId}|${r.region}`
+  for (const r of live) byAccount.set(key(r), [...(byAccount.get(key(r)) ?? []), r])
   const updated = new Map<string, CloudServerRow>()
 
   await Promise.all(
-    [...byAccount.entries()].map(async ([accountId, group]) => {
+    [...byAccount.values()].map(async (group) => {
+      const { cloudAccountId: accountId, region } = group[0]!
       let session: CloudSession
       let found: ManagedInstance[]
       try {
         const [account] = await s.select(cloudAccounts, eq(cloudAccounts.id, accountId))
         if (!account || !provisioningReady(account)) return
-        ;({ session } = await openSession(account))
+        ;({ session } = await openSession(account, region))
         found = await session.describeManaged(workspaceId, group.map((r) => r.instanceId!))
       } catch {
         return
@@ -443,6 +485,8 @@ export async function refreshServers(workspaceId: string, rows: CloudServerRow[]
         const gone = !inst || inst.state === 'terminated'
         const patch: Partial<typeof cloudServers.$inferInsert> = {}
         if (inst?.publicIp && inst.publicIp !== r.publicIp) patch.publicIp = inst.publicIp
+        // accepted, then refused by the cloud: said on the row; Terminate removes what is left
+        if (inst?.failure && r.error !== inst.failure) patch.error = inst.failure
         if (gone) {
           const groupGone = r.securityGroupId ? await session.deleteFirewall(r.securityGroupId, r.id) : true
           if (r.status === 'terminating') {
@@ -463,9 +507,10 @@ export async function refreshServers(workspaceId: string, rows: CloudServerRow[]
 }
 
 /** Instances tagged managed for this workspace that no live row accounts for. */
-export async function findOrphans(workspaceId: string, cloudAccountId: string): Promise<ManagedInstance[]> {
+export async function findOrphans(workspaceId: string, cloudAccountId: string, region?: string): Promise<ManagedInstance[]> {
   const account = await loadProvisioningAccount(workspaceId, cloudAccountId)
-  const { session } = await openSession(account)
+  if (region) assertRegion(driverFor(account.provider), region)
+  const { session } = await openSession(account, region)
   const found = await session.describeManaged(workspaceId)
   const known = await forWorkspace(workspaceId).pick(
     { instanceId: cloudServers.instanceId },
@@ -477,13 +522,18 @@ export async function findOrphans(workspaceId: string, cloudAccountId: string): 
 }
 
 /** Node names + statuses for a page of rows, in one read. */
-export async function nodesFor(workspaceId: string, rows: CloudServerRow[]) {
+export async function nodesFor(workspaceId: string, rows: CloudServerRow[]): Promise<Map<string, ServerNodeInfo>> {
   const ids = [...new Set(rows.map((r) => r.nodeId).filter((x): x is string => Boolean(x)))]
-  if (ids.length === 0) return new Map<string, { id: string; name: string; status: string }>()
+  if (ids.length === 0) return new Map()
   const nodes = await forWorkspace(workspaceId).pick(
-    { id: infraNodes.id, name: infraNodes.name, status: infraNodes.status },
+    { id: infraNodes.id, name: infraNodes.name, status: infraNodes.status, onboarding: infraNodes.onboarding },
     infraNodes,
     inArray(infraNodes.id, ids),
   )
-  return new Map(nodes.map((n) => [n.id, { id: n.id, name: n.name, status: String(n.status) }]))
+  return new Map(
+    nodes.map((n) => [
+      n.id,
+      { id: n.id, name: n.name, status: String(n.status), setup: ((n.onboarding as OnboardingState | null)?.setup ?? null) as SetupState | null },
+    ]),
+  )
 }
