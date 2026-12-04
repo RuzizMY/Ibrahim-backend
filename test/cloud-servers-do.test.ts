@@ -23,7 +23,7 @@ import { priceFor, userDataFor } from '../src/modules/cloud-servers/service.js'
 const WS = '11111111-1111-4111-8111-111111111111'
 
 describe('equivalence table (N4)', () => {
-  it('AWS and DigitalOcean are the clouds a server can be created in — nothing else', () => {
+  it('the clouds a server can be created in — the equivalence table decides (docs/BARE_HOST.md C1–C3)', () => {
     expect(provisionableClouds()).toEqual(['aws', 'digitalocean', 'azure', 'gcp', 'linode', 'hetzner', 'vultr'])
   })
 
