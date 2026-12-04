@@ -511,6 +511,32 @@ function bitbucket(token: string, baseUrl?: string | null, username?: string | n
   const headers = { authorization, 'user-agent': 'ibrahim-service' }
   const get = (path: string) => request('bitbucket', base + path, headers)
 
+  /**
+   * Bitbucket's `/src/{commit}/…` and `/get/{ref}.tar.gz` read the FIRST path
+   * segment as the ref, so a branch named `feature/x` — encoded or not — is
+   * answered with a 404 and every file in the repository looks missing. Such a
+   * ref is resolved to its commit hash once per driver; a ref without a slash,
+   * or one that is already a hash, goes through untouched. A failed lookup
+   * falls back to the ref as given, which is no worse than before.
+   */
+  const resolved = new Map<string, Promise<string>>()
+  const srcRef = (repo: string, ref: string): Promise<string> => {
+    if (!ref.includes('/') || /^[0-9a-f]{7,40}$/i.test(ref)) return Promise.resolve(ref)
+    const key = `${repo}@${ref}`
+    let hit = resolved.get(key)
+    if (!hit) {
+      const lookup = async (kind: 'branches' | 'tags'): Promise<string | null> => {
+        const r = (await get(`/repositories/${repo}/refs/${kind}/${encodeURIComponent(ref)}`).catch(() => null)) as {
+          target?: { hash?: string }
+        } | null
+        return r?.target?.hash ?? null
+      }
+      hit = (async () => (await lookup('branches')) ?? (await lookup('tags')) ?? ref)()
+      resolved.set(key, hit)
+    }
+    return hit
+  }
+
   const toCommit = (c: Record<string, any>, branch: string | null): CommitInfo => ({
     sha: c.hash,
     shortSha: String(c.hash).slice(0, 7),
@@ -618,14 +644,16 @@ function bitbucket(token: string, baseUrl?: string | null, username?: string | n
       return finishDiff({ base: baseSha ?? null, head: sha, url: '', commits: null, files, providerTruncated: Boolean(stat.next) })
     },
     async fetchFile(repo, ref, path) {
-      const res = await gitFetch(`${base}/repositories/${repo}/src/${encodeURIComponent(ref)}/${path}`, { headers })
+      const commit = await srcRef(repo, ref)
+      const res = await gitFetch(`${base}/repositories/${repo}/src/${encodeURIComponent(commit)}/${path}`, { headers })
       if (res.status === 404) return null
       if (!res.ok) throw providerError('bitbucket', res, await res.text().catch(() => ''))
       return res.text()
     },
     async listDir(repo, ref, path) {
       const dir = path ? `${path.replace(/\/+$/, '')}/` : ''
-      const res = await gitFetch(`${base}/repositories/${repo}/src/${encodeURIComponent(ref)}/${dir}?pagelen=100`, { headers })
+      const commit = await srcRef(repo, ref)
+      const res = await gitFetch(`${base}/repositories/${repo}/src/${encodeURIComponent(commit)}/${dir}?pagelen=100`, { headers })
       if (res.status === 404) return null
       if (!res.ok) throw providerError('bitbucket', res, await res.text().catch(() => ''))
       const page = (await res.json().catch(() => null)) as { values?: Array<Record<string, any>> } | null
@@ -635,10 +663,11 @@ function bitbucket(token: string, baseUrl?: string | null, username?: string | n
         type: r.type === 'commit_directory' ? 'dir' : 'file',
       }))
     },
-    downloadArchive(repo, ref) {
+    async downloadArchive(repo, ref) {
       // bitbucket serves archives from the web host, not the API host
       const web = base.replace('api.bitbucket.org/2.0', 'bitbucket.org')
-      return requestStream('bitbucket', `${web}/${repo}/get/${encodeURIComponent(ref)}.tar.gz`, headers)
+      const commit = await srcRef(repo, ref)
+      return requestStream('bitbucket', `${web}/${repo}/get/${encodeURIComponent(commit)}.tar.gz`, headers)
     },
     async upsertPullRequestComment(repo, pr, body, commentId) {
       const comments = `${base}/repositories/${repo}/pullrequests/${pr}/comments`
