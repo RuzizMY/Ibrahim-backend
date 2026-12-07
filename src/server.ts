@@ -10,6 +10,7 @@ import { bootstrapTelemetryStore } from './clickhouse/bootstrap.js'
 import { closeClickHouse } from './lib/clickhouse.js'
 import { bootstrapEventStore } from './events/index.js'
 import { closeTelemetryGuards } from './modules/telemetry/guards.js'
+import { closeRumGuards } from './modules/rum/guards.js'
 import { startOtlpGrpcServer, type OtlpGrpcServer } from './modules/telemetry/otlp-grpc.js'
 import { closeQueues } from './queue/index.js'
 import { closeFastify, installGracefulShutdown, installProcessErrorHandlers } from './lib/shutdown.js'
@@ -51,6 +52,7 @@ installGracefulShutdown({
   close: async () => {
     await otlpGrpc?.close()
     closeTelemetryGuards()
+    closeRumGuards()
     await closeFastify(app)
     // PLAN_9 N4/N6 — the assistant's own Redis handles are opened lazily on first
     // use, so the API process may or may not hold them; closing is a no-op if not

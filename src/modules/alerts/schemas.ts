@@ -227,6 +227,72 @@ const backupQuerySchema = z.object({
 export type BackupAlertQuery = z.infer<typeof backupQuerySchema>
 
 /**
+ * A condition over application deployments — the deploy runner's own rows
+ * (`deployments`), so like `ci` it carries no data source. Every check is a
+ * COUNT, so `> 0` reads as "any":
+ *
+ * - `failed` — deployments that finished `failed` or `unhealthy` inside `window`
+ * - `rolled-back` — deployments that were rolled back inside `window`
+ * - `stuck` — deployments still `pending`/`in_progress` after `stuckMinutes`
+ *   (no window: one that hangs is counted until it ends)
+ *
+ * `appId` narrows to one application's deploy service; an application that has
+ * never deployed has no deployments and answers 0, which is the truth.
+ */
+export const DEPLOY_ALERT_CHECKS = ['failed', 'rolled-back', 'stuck'] as const
+export type DeployAlertCheck = (typeof DEPLOY_ALERT_CHECKS)[number]
+
+const deployQuerySchema = z.object({
+  kind: z.literal('deploy'),
+  check: z.enum(DEPLOY_ALERT_CHECKS),
+  /** an application; omit for every deployment in the workspace */
+  appId: z.string().uuid().optional(),
+  /** the environment slot; omit for every environment */
+  environment: z.enum(['dev', 'staging', 'production']).optional(),
+  /** `failed` / `rolled-back`: how far back the count looks */
+  window: durationField.default('1h'),
+  /** `stuck`: minutes a deployment may run before it counts */
+  stuckMinutes: z.number().int().min(5).max(1440).default(30),
+})
+export type DeployAlertQuery = z.infer<typeof deployQuerySchema>
+
+/**
+ * docs/ANALYTICS.md R5 — a condition over real-user monitoring (`ibrahim-rum*`) for ONE
+ * application. Own store, so no data source; the application is required because a RUM
+ * rate across every app in a workspace would average a busy shop with an idle admin page.
+ *
+ * - `error-rate` — % of sessions in `window` that saw an error (0–100). Fewer than
+ *   `minSessions` sessions THROWS: two sessions and one error is not "50% of users".
+ * - `errors` — error events in `window`; 0 is a real answer
+ * - `vital-p75` — p75 of `vital` in `window` (ms; CLS is unitless). No samples throws.
+ * - `sessions-drop` — how far sessions fell against the window before, in % (+60 = 60%
+ *   fewer). "Traffic dropped after the deploy" is an ops question. An empty previous
+ *   window throws: there is nothing to have dropped from.
+ *
+ * `env` / `version` are RUM's own free-text values (what the snippet's `data-env` /
+ * `data-version` said), the same filters the Real users screens offer.
+ */
+export const RUM_ALERT_CHECKS = ['error-rate', 'errors', 'vital-p75', 'sessions-drop'] as const
+export type RumAlertCheck = (typeof RUM_ALERT_CHECKS)[number]
+export const RUM_ALERT_VITALS = ['LCP', 'INP', 'CLS', 'FCP', 'TTFB'] as const
+/** RUM reads are capped at 30 days; `sessions-drop` reads two windows, so one is at most a day */
+export const MAX_RUM_ALERT_WINDOW = '24h'
+
+const rumQuerySchema = z.object({
+  kind: z.literal('rum'),
+  check: z.enum(RUM_ALERT_CHECKS),
+  appId: z.string().uuid(),
+  env: z.string().min(1).max(64).optional(),
+  version: z.string().min(1).max(128).optional(),
+  /** `vital-p75` only */
+  vital: z.enum(RUM_ALERT_VITALS).default('LCP'),
+  window: durationField.default('15m'),
+  /** `error-rate` only: sessions needed before a rate means anything */
+  minSessions: z.number().int().min(1).max(100_000).default(20),
+})
+export type RumAlertQuery = z.infer<typeof rumQuerySchema>
+
+/**
  * PLAN_7 × alerts — a condition over the logs the platform collected itself.
  *
  * The query half is `{ q, filters }`, the SAME structured shape `/logs` searches
@@ -399,6 +465,8 @@ export const conditionQuerySchema = z.discriminatedUnion('kind', [
   loadTestQuerySchema,
   ciQuerySchema,
   backupQuerySchema,
+  deployQuerySchema,
+  rumQuerySchema,
   logsQuerySchema,
   tracesQuerySchema,
   z.object({
@@ -443,14 +511,14 @@ export const conditionQuerySchema = z.discriminatedUnion('kind', [
  * `analytics` reads a customer source, but names it through its DATASET, so a
  * `sourceId` beside it would be a second answer to the same question.
  */
-export const OWN_STORE_QUERY_KINDS = ['metric', 'k8s', 'workflow', 'loadtest', 'ci', 'backup', 'logs', 'traces', 'analytics', 'composite', 'slo'] as const
+export const OWN_STORE_QUERY_KINDS = ['metric', 'k8s', 'workflow', 'loadtest', 'ci', 'backup', 'deploy', 'rum', 'logs', 'traces', 'analytics', 'composite', 'slo'] as const
 
 /**
  * O4 — the kinds whose value is a measurement on a scale, so "close to the threshold"
  * means something. k8s and workflow count offending objects (one is already the problem),
  * http extracts an arbitrary number, and a composite counts rules.
  */
-export const WARNING_KINDS = ['metric', 'logs', 'traces', 'analytics', 'es', 'sql', 'slo'] as const
+export const WARNING_KINDS = ['metric', 'logs', 'traces', 'analytics', 'es', 'sql', 'slo', 'rum'] as const
 
 export const OPERATORS = ['>', '>=', '<', '<=', '==', '!='] as const
 export type Operator = (typeof OPERATORS)[number]
@@ -605,6 +673,13 @@ export const conditionSchema = z
           message: 'a burn-rate condition alerts on burning too fast — use ">" or ">="',
         })
       }
+    }
+    if (c.query.kind === 'rum' && parseDuration(c.query.window) > parseDuration(MAX_RUM_ALERT_WINDOW)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['query', 'window'],
+        message: `a real-user window is at most ${MAX_RUM_ALERT_WINDOW}`,
+      })
     }
     if (c.query.kind === 'k8s' && c.query.check === 'version-below' && !c.query.minVersion) {
       ctx.addIssue({

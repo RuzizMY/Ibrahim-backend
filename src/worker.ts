@@ -39,6 +39,7 @@ import { closeAppLogs } from './modules/applications/logs.js'
 import { closeMachineActions, processMachineAction } from './modules/state-machines/actions.js'
 import { processMetricScrape } from './modules/observe/scraper.js'
 import { processTelemetryIngest } from './modules/telemetry/queue.js'
+import { processRumIngest } from './modules/rum/queue.js'
 import { closeTelemetryDiscovery, drainDiscovery } from './modules/telemetry/discovery.js'
 import { reconcileTelemetrySchedulers, removeTelemetrySchedulers } from './modules/telemetry/scheduling.js'
 import { closeTelemetryTail } from './modules/telemetry/tail.js'
@@ -52,6 +53,7 @@ import { processTrackerJob, reconcileAll as reconcileTrackers } from './modules/
 import { runSupportRetentionSweep } from './modules/support/settings.js'
 import { runPlatformRetentionSweep } from './modules/retention/sweep.js'
 import { reconcilePlatformSchedulers } from './modules/retention/scheduling.js'
+import { sweepReplays } from './modules/rum/replay-store.js'
 import { beaconDrainRedis, closeBeaconDrainRedis, drainPageviews } from './modules/pipelines/beacon-buffer.js'
 import { reconcileK8sSchedulers, runK8sTick } from './modules/k8s/scheduling.js'
 import { closeK8sSync } from './modules/k8s/watch.js'
@@ -167,6 +169,8 @@ if (on('support')) workers.push(createWorker('support-jobs', lockedSweep('suppor
 // P1: platform Postgres retention (bounded-batch deletes) and the analytics beacon
 // drain (Redis pageview buffer → multi-row INSERT). Fleet-wide, one at a time.
 workers.push(createWorker('platform-retention', lockedSweep('platform-retention', async () => runPlatformRetentionSweep()), { concurrency: 1 }))
+// docs/ANALYTICS.md R4 — session replay retention in object storage
+workers.push(createWorker('rum-replay-sweep', lockedSweep('rum-replay-sweep', async () => sweepReplays()), { concurrency: 1 }))
 workers.push(createWorker('analytics-beacons', lockedSweep('analytics-beacons', async () => drainPageviews(beaconDrainRedis())), { concurrency: 1 }))
 
 // TRACKER_SYNC.md §7 — outbound pushes + inbound events on one queue (pushes carry the
@@ -326,6 +330,8 @@ if (has('telemetry')) {
   // T4: the discovery flush. Concurrency 1 — the job IS the drain of one Redis
   // window, and a second one would find it already renamed away.
   workers.push(createWorker('telemetry-discovery', lockedSweep('telemetry-discovery', async () => drainDiscovery()), { concurrency: 1 }))
+  // docs/ANALYTICS.md R0: the only writer into ibrahim-rum
+  workers.push(createWorker('rum-ingest', processRumIngest, { concurrency: 8 }))
 }
 if (has('assistant') && on('assistant')) {
   const lockedRetention = lockedSweep('assistant-jobs:retention', async () => runRetentionSweep())

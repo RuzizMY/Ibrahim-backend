@@ -10,6 +10,8 @@ import { evaluateWorkflowCheck } from '../workflows/alerts.js'
 import { evaluateLoadTestCheck } from '../loadtests/alerts.js'
 import { evaluateCiCheck } from '../ci-insights/alerts.js'
 import { evaluateBackupCheck } from '../backups/service.js'
+import { evaluateDeployCheck } from '../deployments/alerts.js'
+import { evaluateRumCheck } from '../rum/alerts.js'
 import { evaluateSloCheck } from '../slos/alerts.js'
 import { evaluateLogsCheck, evaluateTracesCheck } from '../telemetry/alerts.js'
 import { registerRecentAlertsProvider } from '../overview/registry.js'
@@ -266,6 +268,10 @@ export async function extractConditionValue(workspaceId: string, condition: Aler
   if (query.kind === 'loadtest') return evaluateLoadTestCheck(workspaceId, query)
   // docs/CI.md: CI health over pipeline runs — the same numbers `/ci` draws
   if (query.kind === 'ci') return evaluateCiCheck(workspaceId, query)
+  // application deployments that failed, were rolled back or hung — the deploy runner's rows
+  if (query.kind === 'deploy') return evaluateDeployCheck(workspaceId, query)
+  // docs/ANALYTICS.md R5: real-user error rate, vitals and traffic for one application
+  if (query.kind === 'rum') return evaluateRumCheck(workspaceId, query)
   // docs/BARE_HOST.md BK: host backups — the backup module's own run rows
   if (query.kind === 'backup')
     return evaluateBackupCheck(workspaceId, {

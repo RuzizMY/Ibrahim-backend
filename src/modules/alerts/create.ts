@@ -1,6 +1,7 @@
-import { eq } from 'drizzle-orm'
+import { and, eq } from 'drizzle-orm'
 import { db } from '../../db/index.js'
 import { alertRules } from '../../db/schema/alerts.js'
+import { applications } from '../../db/schema/applications.js'
 import { writeAudit } from '../../lib/audit.js'
 import { errors } from '../../lib/errors.js'
 import { requireMemberRole } from '../../plugins/auth.js'
@@ -62,6 +63,14 @@ export async function validateRefs(
   } else if (condition.query.kind === 'ci' && condition.query.projectId) {
     // a pipeline in another workspace is indistinguishable from one that does not exist
     await loadProject(workspaceId, condition.query.projectId)
+  } else if ((condition.query.kind === 'deploy' || condition.query.kind === 'rum') && condition.query.appId) {
+    // an application in another workspace is indistinguishable from one that does not exist
+    const [app] = await db
+      .select({ id: applications.id })
+      .from(applications)
+      .where(and(eq(applications.id, condition.query.appId), eq(applications.workspaceId, workspaceId)))
+      .limit(1)
+    if (!app) throw errors.notFound('application', condition.query.appId)
   } else if (condition.query.kind === 'slo') {
     // an SLO in another workspace is indistinguishable from one that does not exist
     await loadSlo(workspaceId, condition.query.sloId)

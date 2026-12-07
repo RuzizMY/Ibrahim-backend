@@ -10,10 +10,17 @@ import { getQueue } from '../../queue/index.js'
 
 const RETENTION_SCHEDULER_ID = 'platform-retention'
 const BEACON_SCHEDULER_ID = 'analytics-beacon-drain'
+const REPLAY_SWEEP_SCHEDULER_ID = 'rum-replay-sweep'
 
 const meta = () => ({ workspaceId: 'system', enqueuedAt: new Date().toISOString() })
 
 export async function reconcilePlatformSchedulers(): Promise<void> {
+  // docs/ANALYTICS.md R4 — session replay recordings past their retention
+  await getQueue('rum-replay-sweep').upsertJobScheduler(
+    REPLAY_SWEEP_SCHEDULER_ID,
+    { every: config.RUM_REPLAY_SWEEP_INTERVAL_MS },
+    { name: REPLAY_SWEEP_SCHEDULER_ID, data: { meta: meta() }, opts: { removeOnComplete: { count: 10 }, removeOnFail: { count: 50 } } },
+  )
   await getQueue('platform-retention').upsertJobScheduler(
     RETENTION_SCHEDULER_ID,
     { every: config.RETENTION_INTERVAL_MS },

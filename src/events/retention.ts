@@ -67,6 +67,8 @@ export function retentionForStream(stream: string): string | undefined {
       return config.TELEMETRY_RETENTION_METRICS
     case 'ibrahim-events':
       return config.EVENTS_RETENTION
+    case 'ibrahim-rum':
+      return config.TELEMETRY_RETENTION_RUM
     default:
       return undefined
   }

@@ -33,6 +33,7 @@ import { containerResources, resourcesForService } from '../applications/scaling
 import { appIdentityForService } from '../applications/telemetry.js'
 import { markVolumesApplied, volumesForService } from '../applications/storage.js'
 import { describeObservation, judge, observe, type CanaryVerdict } from './canary.js'
+import { analyzeRumCanary } from '../rum/canary.js'
 import {
   prepareAwsAlbCanary,
   promoteAwsAlb,
@@ -618,27 +619,61 @@ async function runStrategy(
         for (const check of verdict.checks) {
           logger.write('system', `  ${check.ok ? 'ok' : 'FAIL'} ${check.name}: ${check.value} (limit ${check.limit})`)
         }
+        // docs/ANALYTICS.md R5 — real users of THIS release against the other versions live
+        // in the same hold. It can only fail a step; inconclusive is logged and never holds.
+        const rumVerdict = analysis.rum
+          ? await analyzeRumCanary({
+              workspaceId: ctx.deployment.workspaceId,
+              serviceId: ctx.service.id,
+              deployment: { version: ctx.deployment.version, commitSha: ctx.deployment.commitSha },
+              cfg: analysis.rum,
+              from: holdStart,
+              to: new Date(),
+            })
+          : null
+        if (rumVerdict) {
+          logger.write('system', `  real users: ${rumVerdict.outcome} — ${rumVerdict.reason}`)
+          for (const check of rumVerdict.checks) {
+            logger.write('system', `  ${check.ok ? 'ok' : 'FAIL'} ${check.name}: ${check.value} (limit ${check.limit})`)
+          }
+        }
+        const failed = verdict.outcome === 'fail' || rumVerdict?.outcome === 'fail'
         // the measured numbers ride on the timeline beside their limits, so the
         // canary strip can show what was seen and not only what was decided
         await emitForService(ctx.service.id, {
           deploymentId: ctx.deployment.id,
           type: 'CanaryAnalysis',
-          phase: verdict.outcome === 'fail' ? 'failed' : 'deploying',
-          status: verdict.outcome === 'pass' ? 'success' : verdict.outcome === 'fail' ? 'failed' : 'info',
-          message: `${label}: ${verdict.reason}`,
+          phase: failed ? 'failed' : 'deploying',
+          status: failed ? 'failed' : verdict.outcome === 'pass' ? 'success' : 'info',
+          message: `${label}: ${verdict.outcome === 'fail' || rumVerdict?.outcome !== 'fail' ? verdict.reason : rumVerdict.reason}`,
           data: {
             weightPct: step.weightPct,
-            outcome: verdict.outcome,
+            outcome: failed ? 'fail' : verdict.outcome,
             checks: verdict.checks,
             samples: verdict.observed.samples,
             errorRatePct: verdict.observed.errorRatePct,
             latencyP95Ms: verdict.observed.latencyP95Ms,
             source: verdict.observed.source,
+            ...(rumVerdict
+              ? {
+                  rum: {
+                    outcome: rumVerdict.outcome,
+                    reason: rumVerdict.reason,
+                    checks: rumVerdict.checks,
+                    versions: rumVerdict.versions,
+                    sessions: rumVerdict.canary?.sessions ?? 0,
+                    stableSessions: rumVerdict.stable?.sessions ?? 0,
+                  },
+                }
+              : {}),
           },
         })
         if (verdict.outcome === 'fail') {
           // §27: rolls back on being WRONG, with no probe having gone red
           return finish('unhealthy', `${label} failed analysis — ${verdict.reason}`)
+        }
+        if (rumVerdict?.outcome === 'fail') {
+          return finish('unhealthy', `${label} failed real-user analysis — ${rumVerdict.reason}`)
         }
         if (verdict.outcome === 'inconclusive') {
           if (analysis.onInconclusive === 'fail') {

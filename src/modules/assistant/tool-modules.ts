@@ -89,6 +89,10 @@ const BY_NAME: Record<string, ModuleKey> = {
   listDeployments: 'apps',
   getDeployment: 'apps',
   listDeployTargets: 'apps',
+  // tools.rum.ts — real-user reads ride the application's own module, like the routes
+  searchRumSessions: 'apps',
+  getRumSession: 'apps',
+  getRumVitals: 'apps',
   // tools.infra.ts
   listNodes: 'fleet',
   getNodeMetrics: 'fleet',

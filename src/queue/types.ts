@@ -139,6 +139,12 @@ export interface QueuePayloads {
    */
   'telemetry-discovery': { meta: JobMeta }
   /**
+   * docs/ANALYTICS.md R0: one bulk-write of already-scrubbed RUM documents into
+   * `ibrahim-rum`. Same shape of reasoning as telemetry-ingest: an ES outage is a backlog,
+   * never a 5xx at the browser.
+   */
+  'rum-ingest': { meta: JobMeta; docs: unknown[] }
+  /**
    * PLAN_9 N4/N5: two shapes on one queue. `index` is one documentation pass for
    * ONE workspace (per workspace, not per document — the chunk-level hash check
    * makes a full pass cheap when nothing moved, and per-document jobs would each
@@ -164,6 +170,8 @@ export interface QueuePayloads {
    * and terminal run history, in bounded batches (src/modules/retention).
    */
   'platform-retention': { meta: JobMeta }
+  /** docs/ANALYTICS.md R4 §7.7 — deletes session replay folders past RUM_REPLAY_RETENTION_DAYS */
+  'rum-replay-sweep': { meta: JobMeta }
   /**
    * P1 analytics beacon: one drain of the Redis pageview buffer into a
    * multi-row INSERT. The beacon route only LPUSHes, so a pageview never
@@ -238,6 +246,8 @@ export const QUEUE_NAMES: QueueName[] = [
   'app-previews',
   'telemetry-ingest',
   'telemetry-discovery',
+  'rum-ingest',
+  'rum-replay-sweep',
   'assistant-jobs',
   'support-sla-sweep',
   'support-jobs',

@@ -81,6 +81,7 @@ export const QUEUE_POLICIES: Partial<Record<QueueName, QueuePolicy>> = {
   // enqueuer sets attempts 6 + backoff on every job; this is only the fallback
   'telemetry-ingest': { attempts: config.TELEMETRY_JOB_ATTEMPTS, backoffMs: config.TELEMETRY_JOB_BACKOFF_MS, timeoutMs: 5 * MIN },
   'telemetry-discovery': TICK,
+  'rum-ingest': { attempts: config.TELEMETRY_JOB_ATTEMPTS, backoffMs: config.TELEMETRY_JOB_BACKOFF_MS, timeoutMs: 5 * MIN },
   // index = one workspace's full embedding pass (can be long); retention / reindex ticks
   'assistant-jobs': { attempts: 1, timeoutMs: 60 * MIN },
   'support-sla-sweep': TICK,
@@ -89,6 +90,7 @@ export const QUEUE_POLICIES: Partial<Record<QueueName, QueuePolicy>> = {
   'tracker-sync': { attempts: 4, backoffMs: 15_000, timeoutMs: 5 * MIN },
   'tracker-reconcile': TICK,
   'platform-retention': TICK,
+  'rum-replay-sweep': TICK,
   'system-test': { attempts: 3, backoffMs: 1_000, timeoutMs: 1 * MIN },
 }
 

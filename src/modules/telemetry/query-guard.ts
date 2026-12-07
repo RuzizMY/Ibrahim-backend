@@ -28,7 +28,7 @@ import { telemetryWriter } from '../../telemetry-store/index.js'
 
 const log = pino({ name: 'telemetry-query-guard', level: config.LOG_LEVEL })
 
-export type QuerySignal = 'logs' | 'traces' | 'events'
+export type QuerySignal = 'logs' | 'traces' | 'events' | 'rum'
 
 // ---- time range ---------------------------------------------------------------------------------
 
@@ -72,13 +72,7 @@ export function resolveAnchor(anchor: string, now: number): number {
 }
 
 export function maxRangeMs(signal: QuerySignal): number {
-  const spec =
-    signal === 'logs'
-      ? config.TELEMETRY_QUERY_MAX_RANGE_LOGS
-      : signal === 'traces'
-        ? config.TELEMETRY_QUERY_MAX_RANGE_TRACES
-        : config.TELEMETRY_QUERY_MAX_RANGE_EVENTS
-  return durationMs(spec)
+  return durationMs(rangeLabel(signal))
 }
 
 export type RangeRule = 'required' | 'optional' | 'none'
@@ -117,12 +111,18 @@ export function checkTimeRange(
   return { fromMs, toMs }
 }
 
-const rangeLabel = (signal: QuerySignal): string =>
-  signal === 'logs'
-    ? config.TELEMETRY_QUERY_MAX_RANGE_LOGS
-    : signal === 'traces'
-      ? config.TELEMETRY_QUERY_MAX_RANGE_TRACES
-      : config.TELEMETRY_QUERY_MAX_RANGE_EVENTS
+function rangeLabel(signal: QuerySignal): string {
+  switch (signal) {
+    case 'logs':
+      return config.TELEMETRY_QUERY_MAX_RANGE_LOGS
+    case 'traces':
+      return config.TELEMETRY_QUERY_MAX_RANGE_TRACES
+    case 'rum':
+      return config.TELEMETRY_QUERY_MAX_RANGE_RUM
+    default:
+      return config.TELEMETRY_QUERY_MAX_RANGE_EVENTS
+  }
+}
 
 // ---- Elasticsearch timeouts ---------------------------------------------------------------------
 

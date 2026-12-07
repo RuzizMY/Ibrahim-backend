@@ -23,6 +23,7 @@ import { isModuleEnabled } from './lib/enabled-modules.js'
 import { installAccessGate } from './modules/teams/gate.js'
 import { runtimeModules } from './modules/runtime-modules.js'
 import { telemetryIngestRoutes } from './modules/telemetry/ingest-routes.js'
+import { rumIngestRoutes } from './modules/rum/ingest-routes.js'
 
 declare module 'fastify' {
   interface FastifyInstance {
@@ -82,7 +83,9 @@ export async function buildApp(opts: BuildAppOptions = {}): Promise<FastifyInsta
       // PLAN_10 Phase 2 — the browser-SDK ingest door is called from customer
       // sites on arbitrary origins. It authenticates with a Bearer token, never
       // a cookie, so a wildcard origin without credentials grants nothing.
-      if (typeof req.url === 'string' && req.url.startsWith('/api/v1/support/diagnostics/')) {
+      // docs/ANALYTICS.md §7.5 — RUM ingest is the same shape: a public key plus an
+      // Origin allow-list the route checks itself, no cookie.
+      if (typeof req.url === 'string' && (req.url.startsWith('/api/v1/support/diagnostics/') || req.url.startsWith('/api/v1/rum/v1/'))) {
         cb(null, { origin: true, credentials: false })
         return
       }
@@ -141,6 +144,7 @@ export async function buildApp(opts: BuildAppOptions = {}): Promise<FastifyInsta
   // Inline registration keeps dev and test to one server; production leaves it off so
   // a telemetry flood cannot cost the CRUD API its event loop (D5).
   if (config.INGEST_INLINE) await app.register(telemetryIngestRoutes, { prefix: '/api/v1' })
+  if (config.INGEST_INLINE) await app.register(rumIngestRoutes, { prefix: '/api/v1' })
   await app.register(
     async (scoped) => {
       // docs/TEAMS.md §6.2 — each plugin gets its own scope carrying the module gate

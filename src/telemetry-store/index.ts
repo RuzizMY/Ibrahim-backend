@@ -33,3 +33,34 @@ export {
   TRACE_READ_INDEX,
 } from './es/indices.js'
 export { recordIqlUnsupported } from './es/self-metrics.js'
+// docs/ANALYTICS.md R0 — RUM events, Elasticsearch-only for now
+export { RUM_INDEX, RUM_READ_INDEX, rumStore, rumStoreAvailable } from './es/rum.js'
+// docs/ANALYTICS.md R2 — the read side
+export {
+  RUM_POOR_LCP_MS,
+  RUM_VITALS,
+  rumErrors,
+  rumInterval,
+  rumLocateSession,
+  rumOverview,
+  rumPages,
+  rumReplaySegments,
+  rumSession,
+  rumSessionIdsForUser,
+  rumSessions,
+  rumSlowLoads,
+  type RumReadScope,
+  type RumReplaySegment,
+  type RumSessionCriteria,
+} from './es/rum-read.js'
+// docs/ANALYTICS.md R5 — alert scalar, canary split, traffic breakdowns
+export {
+  RUM_BOUNCE_SESSION_CAP,
+  rumHealth,
+  rumTraffic,
+  rumVersionSplit,
+  rumVersionsIn,
+  type RumHealth,
+  type RumTraffic,
+  type RumVitalName,
+} from './es/rum-signals.js'

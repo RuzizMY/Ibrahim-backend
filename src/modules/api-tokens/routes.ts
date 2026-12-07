@@ -41,6 +41,9 @@ export const TOKEN_SCOPES = [
   // docs/TEAMS.md TM4 — an identity provider provisioning users and syncing groups into teams
   // over SCIM 2.0. Only valid on a token whose owner is a workspace admin, re-checked per call.
   'write:scim',
+  // docs/ANALYTICS.md R4 — watch session replays. Deliberately NOT a read scope, so `read:*`
+  // does not grant it: watching a person use a page is more sensitive than any chart (§7.6).
+  'view:replay',
 ] as const
 
 const createSchema = z.object({

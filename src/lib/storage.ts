@@ -202,6 +202,24 @@ export async function deleteObject(key: string): Promise<void> {
   await s3().send(new DeleteObjectCommand({ Bucket: config.S3_BUCKET, Key: key }))
 }
 
+/** Every object key under `prefix` (no delimiter), at most `max`. Pages through the listing. */
+export async function listObjectKeys(prefix: string, max = 10_000): Promise<Array<{ key: string; size: number; lastModified: string | null }>> {
+  const out: Array<{ key: string; size: number; lastModified: string | null }> = []
+  let token: string | undefined
+  do {
+    const res = await s3().send(
+      new ListObjectsV2Command({ Bucket: config.S3_BUCKET, Prefix: prefix, ContinuationToken: token, MaxKeys: 1000 }),
+    )
+    for (const o of res.Contents ?? []) {
+      if (!o.Key) continue
+      out.push({ key: o.Key, size: o.Size ?? 0, lastModified: o.LastModified ? o.LastModified.toISOString() : null })
+      if (out.length >= max) return out
+    }
+    token = res.IsTruncated ? res.NextContinuationToken : undefined
+  } while (token)
+  return out
+}
+
 /**
  * Read an object as a stream, optionally a byte range. Range reads are what make
  * a dataset preview cheap: the first 100 rows of a 20 GB NDJSON file cost one

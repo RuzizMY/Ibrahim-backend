@@ -10,7 +10,7 @@ import { closeDb, db } from '../src/db/index.js'
 import { pipelineRuns } from '../src/db/schema/pipelines.js'
 import { bootstrapEventStore } from '../src/events/index.js'
 import { closeArtifactStore } from '../src/modules/pipelines/artifacts.js'
-import { drainPageviews } from '../src/modules/pipelines/beacon-buffer.js'
+import { bufferPageview, drainPageviews, newPageview } from '../src/modules/pipelines/beacon-buffer.js'
 import { closePipelineRunner, docker, makeMasker, processPipelineRun, triggerMismatch } from '../src/modules/pipelines/runner.js'
 import { normalizePipelineDef, matchesPattern, parsePipelineYaml } from '../src/modules/pipelines/schemas.js'
 import { ensurePipelineRunPartitions } from '../src/modules/pipelines/service.js'
@@ -594,18 +594,38 @@ describe('domains, firewall, analytics', () => {
     expect(del.statusCode).toBe(204)
   })
 
-  it('beacon ingest → summary/timeseries/pages/devices/geo aggregates', async () => {
+  it('legacy analytics reads over buffered history; the beacon itself is retired into RUM', async () => {
     const token = tokenFromWebhookUrl(project.webhookUrl)
-    const beacon = (payload: Record<string, unknown>) =>
-      app.inject({
-        method: 'POST',
-        url: `/api/v1/beacon/${token}`,
-        payload,
-        headers: { 'user-agent': 'Mozilla/5.0 Chrome/120.0' },
-      })
-    expect((await beacon({ path: '/', visitorId: 'v1', country: 'MY' })).statusCode).toBe(204)
-    expect((await beacon({ path: '/pricing', visitorId: 'v1', country: 'MY' })).statusCode).toBe(204)
-    expect((await beacon({ path: '/', visitorId: 'v2', referrer: 'https://google.com' })).statusCode).toBe(204)
+    // docs/ANALYTICS.md R5 — the beacon no longer writes analytics_events. A project that no
+    // application wraps has nowhere in RUM to land, so the route says so instead of dropping.
+    const retired = await app.inject({
+      method: 'POST',
+      url: `/api/v1/beacon/${token}`,
+      payload: { path: '/' },
+      headers: { 'user-agent': 'Mozilla/5.0 Chrome/120.0' },
+    })
+    expect(retired.statusCode).toBe(410)
+    expect(retired.json().error.code).toBe('beacon_retired')
+    expect(retired.headers.deprecation).toBe('true')
+
+    // rows written before the retirement still read back until their partitions age out
+    const row = (path: string, visitorId: string, extra: { referrer?: string; country?: string } = {}) =>
+      bufferPageview(
+        app.redis,
+        newPageview({
+          workspaceId: owner.workspaceId,
+          projectId: project.id,
+          visitorId,
+          path,
+          referrer: extra.referrer ?? null,
+          device: 'desktop',
+          browser: 'chrome',
+          country: extra.country ?? null,
+        }),
+      )
+    await row('/', 'v1', { country: 'MY' })
+    await row('/pricing', 'v1', { country: 'MY' })
+    await row('/', 'v2', { referrer: 'https://google.com' })
     // P1: the beacon only buffers; the worker's drain tick is what lands the rows
     expect((await drainPageviews(app.redis)).inserted).toBeGreaterThanOrEqual(3)
 

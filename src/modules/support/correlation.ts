@@ -682,7 +682,7 @@ export async function correlateCase(workspaceId: string, row: CaseRow): Promise<
 
 export interface TechnicalTimelineEntry {
   at: string
-  kind: 'case' | 'evidence' | 'log' | 'trace' | 'deployment' | 'alert' | 'commit' | 'link' | 'message'
+  kind: 'case' | 'evidence' | 'log' | 'trace' | 'deployment' | 'alert' | 'commit' | 'rum_session' | 'link' | 'message'
   title: string
   detail: string
   href: string | null
@@ -749,7 +749,7 @@ export async function technicalTimeline(workspaceId: string, row: CaseRow): Prom
       and(
         eq(supportCaseLinks.caseId, row.id),
         eq(supportCaseLinks.workspaceId, workspaceId),
-        inArray(supportCaseLinks.targetType, ['log', 'trace', 'deployment', 'alert', 'commit']),
+        inArray(supportCaseLinks.targetType, ['log', 'trace', 'deployment', 'alert', 'commit', 'rum_session']),
       ),
     )
     .orderBy(desc(supportCaseLinks.createdAt))
@@ -801,6 +801,7 @@ export async function linkedResources(workspaceId: string, caseId: string): Prom
             'pod',
             'dashboard',
             'commit',
+            'rum_session',
           ]),
         )!,
       ),

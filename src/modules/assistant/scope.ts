@@ -90,6 +90,11 @@ export const SCOPE_RECIPES: Record<AssistantScopeKind, ScopeRecipe> = {
       'listReleases',
       'getRelease',
       'searchTraces',
+      // docs/ANALYTICS.md R5 — what real users of this app saw (no replay)
+      'getRumVitals',
+      'searchRumSessions',
+      'getRumSession',
+      'getTrace',
       // §7 — what a deployment actually did, where it ran, and the two approved actions
       'getDeployment',
       'listDeployTargets',
@@ -116,7 +121,11 @@ retryBuild re-runs a finished build for the same commit, worth proposing for a f
 for one the code caused; rollbackDeployment ships the previous healthy version and needs an admin. Read getDeployment
 first and give the evidence that the deployment is the cause — a rollback proposed on a hunch is worse than none.
 For "make the pipeline faster / less flaky", getPipelineSuggestions lists what the builds themselves say to change, each with its
-evidence; proposePipelineChange proposes one of them by id. Never invent a pipeline change outside that list.`,
+evidence; proposePipelineChange proposes one of them by id. Never invent a pipeline change outside that list.
+For "users say it is slow / broken", read what real users saw: getRumVitals (error share, Web Vitals p75, which version
+they ran and when it appeared), searchRumSessions (sessions with errors, slow loads, a named user) and getRumSession (one
+session's ordered timeline; a request's traceId opens with getTrace). An errorRate of null means no sessions, not 0%.
+There is no session replay access here — say so if asked.`,
     retrievalTopic: 'application deployment build pipeline environment',
     brief: { tool: 'getApplication', input: idInput('app') },
   },

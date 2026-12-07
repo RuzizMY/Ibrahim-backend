@@ -913,6 +913,8 @@ const envSchema = z.object({
   TELEMETRY_QUERY_MAX_RANGE_LOGS: z.string().regex(/^\d+(s|m|h|d|w)$/).default('7d'),
   TELEMETRY_QUERY_MAX_RANGE_TRACES: z.string().regex(/^\d+(s|m|h|d|w)$/).default('7d'),
   TELEMETRY_QUERY_MAX_RANGE_EVENTS: z.string().regex(/^\d+(s|m|h|d|w)$/).default('90d'),
+  /** docs/ANALYTICS.md R2 — the widest window a real-user (RUM) read may span; matches the default retention */
+  TELEMETRY_QUERY_MAX_RANGE_RUM: z.string().regex(/^\d+(s|m|h|d|w)$/).default('30d'),
   TELEMETRY_QUERY_TIMEOUT_MS: z.coerce.number().int().min(1000).default(30_000),
   TELEMETRY_QUERY_CONCURRENCY: z.coerce.number().int().min(1).default(8),
   /**
@@ -931,6 +933,35 @@ const envSchema = z.object({
   TELEMETRY_RETENTION_TRACES: esRetention.default('14d'),
   TELEMETRY_RETENTION_METRICS: esRetention.default('90d'),
   EVENTS_RETENTION: esRetention.default('90d'),
+  /** docs/ANALYTICS.md §7.7 — real-user monitoring events (`ibrahim-rum`) */
+  TELEMETRY_RETENTION_RUM: esRetention.default('30d'),
+  /**
+   * docs/ANALYTICS.md §7.9 — RUM limits per APPLICATION (not per workspace: one busy app
+   * must not starve its siblings). `rum_app_settings` columns override them; 0 = unlimited.
+   * Enforcement follows TELEMETRY_ENFORCE_LIMITS: off counts `would_refuse` and admits.
+   */
+  RUM_DEFAULT_EVENTS_PER_DAY: z.coerce.number().int().min(0).default(2_000_000),
+  RUM_DEFAULT_EVENTS_PER_SECOND: z.coerce.number().int().min(0).default(200),
+  RUM_RATE_BURST: z.coerce.number().int().min(1).default(1_000),
+  /** per client IP (truncated, hashed, never stored) per minute — a single browser never needs this many */
+  RUM_IP_EVENTS_PER_MINUTE: z.coerce.number().int().min(0).default(1_200),
+  /** how far a client clock may disagree with ours before its timestamp is replaced and flagged */
+  RUM_MAX_CLOCK_SKEW_MS: z.coerce.number().int().min(0).default(5 * 60_000),
+  /**
+   * docs/ANALYTICS.md R4 §7.9 — session replay limits per application. Replay quotas are
+   * ENFORCED regardless of TELEMETRY_ENFORCE_LIMITS: replay is opt-in per app with no traffic
+   * to protect on rollout, and its cost is bytes in object storage. 0 = unlimited.
+   */
+  RUM_DEFAULT_REPLAY_SESSIONS_PER_DAY: z.coerce.number().int().min(0).default(2_000),
+  RUM_DEFAULT_REPLAY_BYTES_PER_DAY: z.coerce.number().int().min(0).default(5 * 1024 ** 3),
+  /** one uploaded segment, compressed */
+  RUM_REPLAY_SEGMENT_MAX_BYTES: z.coerce.number().int().min(1024).default(1024 * 1024),
+  /** one session's recording in total — the SDK stops at the same line and says so */
+  RUM_REPLAY_SESSION_MAX_BYTES: z.coerce.number().int().min(1024).default(20 * 1024 * 1024),
+  RUM_REPLAY_SESSION_MAX_MS: z.coerce.number().int().min(60_000).default(30 * 60_000),
+  /** recordings older than this are deleted by the sweep (and should be by a bucket lifecycle rule) */
+  RUM_REPLAY_RETENTION_DAYS: z.coerce.number().int().min(1).default(30),
+  RUM_REPLAY_SWEEP_INTERVAL_MS: z.coerce.number().int().min(60_000).default(6 * 3_600_000),
   /**
    * O3b: the log retention tiers a workspace can be placed on (`workspace_limits.log_retention_tier`).
    * Each is one `ibrahim-logs-<tier>` stream with that retention — bounded, never a stream per tenant.

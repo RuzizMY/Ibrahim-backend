@@ -19,6 +19,7 @@ import type { Role } from '../../plugins/auth.js'
 import { ASSISTANT_ACTION_TOOLS, ASSISTANT_DRAFT_TOOLS } from './actions.js'
 import { ASSISTANT_ANALYTICS_TOOLS } from './tools.analytics.js'
 import { ASSISTANT_APP_TOOLS } from './tools.apps.js'
+import { ASSISTANT_RUM_TOOLS } from './tools.rum.js'
 import { ASSISTANT_CLOUD_TOOLS } from './tools.cloud.js'
 import { ASSISTANT_CLOUDFLARE_TOOLS } from './tools.cloudflare.js'
 import { ASSISTANT_EVENT_TOOLS } from './tools.events.js'
@@ -1328,6 +1329,7 @@ export const ASSISTANT_TOOLS: AssistantTool<never>[] = [
   listAutoFixExecutions,
   listWorkflows,
   ...ASSISTANT_APP_TOOLS,
+  ...ASSISTANT_RUM_TOOLS,
   ...ASSISTANT_K8S_TOOLS,
   ...ASSISTANT_SUPPORT_TOOLS,
   ...ASSISTANT_TRACKER_TOOLS,

@@ -141,6 +141,24 @@ export function validateTargetInput(
  * judge anything, and the step reports **inconclusive** rather than reading
  * "healthy" out of an absence of data.
  */
+/** docs/ANALYTICS.md R5 — the real-user ceilings a canary step is also judged by. */
+export const canaryRumSchema = z.object({
+  /** % of canary sessions that saw an error; null = do not judge it */
+  maxErrorRatePct: z.number().min(0).max(100).nullable().default(5),
+  /** canary error rate minus stable's, in points; null = no comparison */
+  maxErrorRateIncreasePct: z.number().min(0).max(100).nullable().default(null),
+  /** absolute p75 ceilings, ms; null = not judged */
+  maxInpP75Ms: z.number().min(1).max(60_000).nullable().default(null),
+  maxLcpP75Ms: z.number().min(1).max(120_000).nullable().default(null),
+  /** canary p75 against stable's, in %; null = no comparison */
+  maxInpIncreasePct: z.number().min(0).max(1000).nullable().default(null),
+  /** canary sessions needed before anything is judged */
+  minSessions: z.number().int().min(1).max(1_000_000).default(20),
+  /** RUM's own environment text (`data-env`); omit to read every environment */
+  env: z.string().min(1).max(64).optional(),
+})
+export type CanaryRumConfig = z.infer<typeof canaryRumSchema>
+
 export const canaryAnalysisSchema = z.object({
   /** absolute ceiling on the error rate during the hold */
   maxErrorRatePct: z.number().min(0).max(100).default(5),
@@ -171,6 +189,15 @@ export const canaryAnalysisSchema = z.object({
   onInconclusive: z.enum(['fail', 'promote']).default('fail'),
   /** telemetry service name; defaults to the deployable service's slug */
   service: z.string().max(200).optional(),
+  /**
+   * docs/ANALYTICS.md R5 — real users as an extra signal. The sessions that ran THIS
+   * release (`app.version` matching the deployment's version or commit, the R3 join) are
+   * compared with every other version live in the same hold window. It can only FAIL a
+   * step: too few canary sessions is logged and never holds the canary, because a 5%
+   * weight on a quiet site may see no browser at all inside a hold. Needs the service to
+   * belong to an Application with RUM installed and `data-version` stamped.
+   */
+  rum: canaryRumSchema.nullable().optional(),
 })
 export type CanaryAnalysisConfig = z.infer<typeof canaryAnalysisSchema>
 

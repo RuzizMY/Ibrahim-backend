@@ -95,6 +95,64 @@ const TRACE_PROPS = {
   events: { type: 'object', enabled: false },
 } as const satisfies Record<string, estypes.MappingProperty>
 
+/**
+ * docs/ANALYTICS.md §7.1 — real-user monitoring events. Tenant and application come from
+ * the RUM key, never the payload. `props` is `flattened` (§5.3: arbitrary customer JSON,
+ * no mapping explosion, no type conflicts). Every string a browser sent is scrubbed
+ * before it reaches here (`modules/rum/scrub.ts`).
+ */
+const RUM_PROPS = {
+  '@timestamp': { type: 'date' },
+  received_at: { type: 'date' },
+  ts_client: { type: 'date' },
+  clock_skewed: { type: 'boolean' },
+  workspaceId: { type: 'keyword' },
+  'app.id': { type: 'keyword' },
+  'app.env': { type: 'keyword' },
+  'app.version': { type: 'keyword' },
+  'event.id': { type: 'keyword' },
+  'event.type': { type: 'keyword' },
+  'event.name': { type: 'keyword' },
+  'session.id': { type: 'keyword' },
+  'session.replay': { type: 'boolean' },
+  'user.id': { type: 'keyword' },
+  'page.path': { type: 'keyword' },
+  'page.route': { type: 'keyword' },
+  'page.query': { type: 'keyword' },
+  'page.referrer': { type: 'keyword' },
+  'view.duration_ms': { type: 'double' },
+  'action.target': { type: 'keyword' },
+  'error.message': { type: 'match_only_text' },
+  'error.type': { type: 'keyword' },
+  /** R2: the aggregation key of the Errors view (`errorGroup` in modules/rum/scrub.ts) */
+  'error.group': { type: 'keyword' },
+  'error.stack': { type: 'text', index: false },
+  'error.source': { type: 'keyword' },
+  'vital.name': { type: 'keyword' },
+  'vital.value': { type: 'double' },
+  'vital.rating': { type: 'keyword' },
+  'resource.url': { type: 'keyword' },
+  'resource.method': { type: 'keyword' },
+  'resource.status': { type: 'integer' },
+  'resource.duration_ms': { type: 'double' },
+  'resource.kind': { type: 'keyword' },
+  'trace.id': { type: 'keyword' },
+  'span.id': { type: 'keyword' },
+  /** R4 — `replay_segment` events: what was uploaded, so listing a recording needs no object-store scan */
+  'replay.seq': { type: 'integer' },
+  'replay.bytes': { type: 'long' },
+  'replay.enc': { type: 'keyword' },
+  'replay.day': { type: 'keyword' },
+  'replay.final': { type: 'boolean' },
+  'replay.stopped': { type: 'keyword' },
+  'device.type': { type: 'keyword' },
+  'browser.name': { type: 'keyword' },
+  'browser.version': { type: 'keyword' },
+  'os.name': { type: 'keyword' },
+  'geo.country': { type: 'keyword' },
+  props: { type: 'flattened' },
+} as const satisfies Record<string, estypes.MappingProperty>
+
 const DATASTREAMS: Array<{ name: string; props: Record<string, estypes.MappingProperty> }> = [
   { name: 'ibrahim-events', props: BASE_PROPS },
   { name: 'ibrahim-workflow-runs', props: BASE_PROPS },
@@ -103,6 +161,8 @@ const DATASTREAMS: Array<{ name: string; props: Record<string, estypes.MappingPr
   // PLAN_7 T0: two new datastreams BESIDE the shipped ones — one event store (§0)
   { name: 'ibrahim-logs', props: LOG_PROPS },
   { name: 'ibrahim-traces', props: TRACE_PROPS },
+  // docs/ANALYTICS.md R0 — RUM events (ES only; not a ClickHouse-routed signal yet)
+  { name: 'ibrahim-rum', props: RUM_PROPS },
 ]
 
 /**
@@ -193,6 +253,15 @@ export async function bootstrapEventStore(): Promise<boolean> {
           ...retentionTemplate(name, retentionForStream(name)),
         },
       })
+    }
+
+    // docs/ANALYTICS.md R2 — a template change never reaches a backing index that exists, so a
+    // field added to the RUM mapping (`error.group`, which the Errors view aggregates on) is
+    // also pushed onto the live stream. Additive only; a conflict is logged, never fatal.
+    try {
+      await esClient.indices.putMapping({ index: 'ibrahim-rum', properties: RUM_PROPS }, { ignore: [404] })
+    } catch (err) {
+      log.warn({ err: (err as Error).message }, 'could not update the ibrahim-rum mapping — new RUM fields apply from the next rollover')
     }
 
     for (const tier of tiers) {

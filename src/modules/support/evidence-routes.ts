@@ -24,6 +24,7 @@ import {
 import { redactDeep, redactString } from './redact.js'
 import { caseEventPayload, fireSupportWorkflows } from './workflow-triggers.js'
 import { loadWidget, widgetUserVerified } from './widgets.js'
+import { linkRumSession } from './rum-link.js'
 
 /**
  * PLAN_10 Phase 2 — evidence store + the browser-SDK ingest door.
@@ -324,6 +325,17 @@ export async function supportEvidenceRoutes(app: FastifyInstance): Promise<void>
       message: `Browser diagnostics captured (${clean.errors.length} errors, ${clean.network.length} requests)`,
       data: { evidenceId: evidence.id },
     })
+
+    // docs/ANALYTICS.md R3 — the real-user session the report came from; never costs the report
+    if (report.rumSessionId) {
+      await linkRumSession({
+        workspaceId,
+        caseId: caseRow.id,
+        caseApplicationId: caseRow.applicationId ?? null,
+        sessionId: report.rumSessionId,
+        actorName: report.user.name ?? report.user.email ?? 'end user',
+      }).catch((err) => req.log.warn({ err }, 'support: rum session link failed'))
+    }
 
     // Phase 5 — fan out to subscribed workflows; a fresh case fires case.created too
     if (created) {

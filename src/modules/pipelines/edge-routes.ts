@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from 'node:crypto'
+import { randomBytes } from 'node:crypto'
 import { resolveCname, resolveTxt } from 'node:dns/promises'
 import type { FastifyInstance, preHandlerHookHandler } from 'fastify'
 import { and, desc, eq, gte, lt, or, sql } from 'drizzle-orm'
@@ -17,7 +17,7 @@ import {
   patchFirewallRuleSchema,
 } from './schemas.js'
 import { loadProject } from './service.js'
-import { bufferPageview, newPageview } from './beacon-buffer.js'
+import { acceptLegacyBeacon } from '../rum/beacon-bridge.js'
 
 /**
  * Domains + firewall + traffic analytics (§12.2, plan 09 task 6). SSL issuance
@@ -81,21 +81,6 @@ async function projectForBeaconToken(token: string): Promise<{ id: string; works
   if (beaconProjects.size >= 10_000) beaconProjects.clear()
   beaconProjects.set(token, { project, at: Date.now() })
   return project
-}
-
-/** crude UA classification for the beacon — enough for the devices widget */
-export function classifyUa(ua: string): { device: string; browser: string } {
-  const device = /ipad|tablet/i.test(ua) ? 'tablet' : /mobile|android|iphone/i.test(ua) ? 'mobile' : 'desktop'
-  const browser = /edg\//i.test(ua)
-    ? 'edge'
-    : /firefox\//i.test(ua)
-      ? 'firefox'
-      : /chrome\//i.test(ua)
-        ? 'chrome'
-        : /safari\//i.test(ua)
-          ? 'safari'
-          : 'other'
-  return { device, browser }
 }
 
 export async function edgeRoutes(app: FastifyInstance): Promise<void> {
@@ -272,7 +257,8 @@ export async function edgeRoutes(app: FastifyInstance): Promise<void> {
   // ---- analytics (§12.2) ------------------------------------------------------------
 
   // beacon ingress: public (visitor browsers), keyed by the project webhook
-  // token, rate-limited per token (§22.8)
+  // token, rate-limited per token (§22.8). Since docs/ANALYTICS.md R5 it writes
+  // into real-user monitoring, not analytics_events.
   app.post(
     '/beacon/:projectToken',
     {
@@ -291,31 +277,21 @@ export async function edgeRoutes(app: FastifyInstance): Promise<void> {
       const project = await projectForBeaconToken(projectToken)
       if (!project) throw errors.notFound('project')
 
-      const ua = (req.headers['user-agent'] as string | undefined) ?? ''
-      const classified = classifyUa(ua)
-      // sessionless visitor identity: stable per ip+ua per UTC day
-      const visitorId =
-        body.visitorId ??
-        createHash('sha256').update(`${req.ip}|${ua}|${new Date().toISOString().slice(0, 10)}`).digest('hex').slice(0, 32)
-      const country =
-        body.country ??
-        ((req.headers['cf-ipcountry'] as string | undefined) ?? (req.headers['x-vercel-ip-country'] as string | undefined)) ??
-        null
-
-      // P1: buffered — the worker drains the list in multi-row INSERTs (beacon-buffer.ts)
-      await bufferPageview(
-        app.redis,
-        newPageview({
-          workspaceId: project.workspaceId,
-          projectId: project.id,
-          visitorId,
-          path: body.path,
-          referrer: body.referrer ?? null,
-          device: body.device ?? classified.device,
-          browser: body.browser ?? classified.browser,
-          country: country?.toUpperCase() ?? null,
-        }),
-      )
+      // docs/ANALYTICS.md R5 — retired: no row goes to analytics_events any more. The page
+      // view is handed to real-user monitoring (scrubbed, bot-filtered, quota'd) under the
+      // application that owns this project, where the Traffic tab now reads it.
+      const result = await acceptLegacyBeacon({
+        project,
+        beacon: { path: body.path, ...(body.referrer ? { referrer: body.referrer } : {}) },
+        headers: req.headers,
+        ip: req.ip,
+      })
+      reply.header('deprecation', 'true')
+      reply.header('link', '</rum/rum.js>; rel="successor-version"')
+      if (!result.ok) {
+        if (result.retryAfterSeconds) reply.header('retry-after', String(result.retryAfterSeconds))
+        return reply.status(result.status).send({ error: { code: result.code, message: result.message } })
+      }
       return reply.status(204).send()
     },
   )

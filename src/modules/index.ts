@@ -72,6 +72,8 @@ export const apiPlugins: PluginEntry[] = [
   lazy('storageRoutes', 'apps', () => import('./applications/storage-routes.js'), (m) => m.storageRoutes),
   // docs/APPS.md — overview, unified timeline and the identity contract
   lazy('appStoryRoutes', 'apps', () => import('./applications/story-routes.js'), (m) => m.appStoryRoutes),
+  // docs/ANALYTICS.md R0 — real-user monitoring keys, settings, usage, erasure
+  lazy('rumRoutes', 'apps', () => import('./rum/routes.js'), (m) => m.rumRoutes),
   lazy('telemetryRoutes', 'observe', () => import('./telemetry/routes.js'), (m) => m.telemetryRoutes),
   lazy('cloudflareRoutes', 'cloudflare', () => import('./cloudflare/routes.js'), (m) => m.cloudflareRoutes),
   lazy('assistantRoutes', 'assistant', () => import('./assistant/routes.js'), (m) => m.assistantRoutes),

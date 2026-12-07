@@ -15,6 +15,8 @@ import { registerErrorHandler } from './plugins/error-handler.js'
 import { closeQueues } from './queue/index.js'
 import { otlpRootRoutes, telemetryIngestRoutes } from './modules/telemetry/ingest-routes.js'
 import { closeTelemetryGuards } from './modules/telemetry/guards.js'
+import { closeRumGuards } from './modules/rum/guards.js'
+import { rumIngestRoutes } from './modules/rum/ingest-routes.js'
 import { startOtlpGrpcServer, type OtlpGrpcServer } from './modules/telemetry/otlp-grpc.js'
 import { telemetryQueueDepth } from './modules/telemetry/queue.js'
 
@@ -50,6 +52,8 @@ export async function buildIngestApp(): Promise<FastifyInstance> {
   // same /api/v1 prefix as the API process, so one telemetryIngestUrl() shape serves
   // both the inline (dev) and split (production) deployments
   await app.register(telemetryIngestRoutes, { prefix: '/api/v1' })
+  // docs/ANALYTICS.md R0 — real-user monitoring events from visitors' browsers
+  await app.register(rumIngestRoutes, { prefix: '/api/v1' })
   // DATADOG_IMPLT_2 O1: `/v1/<signal>` at the root too, so a dedicated ingest host is a
   // complete OTEL_EXPORTER_OTLP_ENDPOINT with no path. Ingest process only.
   await app.register(otlpRootRoutes)
@@ -94,6 +98,7 @@ async function main(): Promise<void> {
     close: async () => {
       await otlpGrpc?.close()
       closeTelemetryGuards()
+      closeRumGuards()
       await closeFastify(app)
       await closeQueues()
       await closeClickHouse()

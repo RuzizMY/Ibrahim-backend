@@ -238,6 +238,15 @@ export const browserReportSchema = z.object({
   /** data URL (png/jpeg), capped ~3MB — bytes go to object storage, not Postgres */
   screenshot: z.string().max(4_000_000).nullish(),
   metadata: z.record(z.unknown()).default({}),
+  /**
+   * docs/ANALYTICS.md R3 — `Rum.getSessionId()` when rum.js runs on the page. An unknown
+   * shape is dropped rather than refusing the report: the report matters more than the link.
+   */
+  rumSessionId: z
+    .string()
+    .max(64)
+    .nullish()
+    .transform((v) => (v && /^[A-Za-z0-9-]{8,64}$/.test(v) ? v : null)),
 })
 export type BrowserReport = z.infer<typeof browserReportSchema>
 
