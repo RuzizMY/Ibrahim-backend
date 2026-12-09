@@ -15,6 +15,9 @@ import {
 } from './relations.js'
 import { listEnvironments, loadApplication } from './service.js'
 import { appOverview, appStory, storyWindow, type EvidenceLink } from './story.js'
+import { assertAppWritable } from './environments.js'
+import { applyLoadTestGate, loadTestSetup } from './loadtest-setup.js'
+import { SCAN_LEVELS, applySafetySetup, planSafetySetup, type SafetyCheck } from './safety-setup.js'
 
 /**
  * docs/APPS.md — the application as a service home.
@@ -25,6 +28,10 @@ import { appOverview, appStory, storyWindow, type EvidenceLink } from './story.j
  *   POST   /applications/:id/relations     add a relationship by hand
  *   POST   /applications/:id/relations/reject   hide a derived relationship
  *   DELETE /applications/:id/relations/:key     remove a manual one / restore a rejected one
+ *   GET    /applications/:id/safety-setup/:check   preview adding tests / a security scan to the pipeline
+ *   POST   /applications/:id/safety-setup/:check   apply that preview (409 `pipeline_changed` when it moved)
+ *   GET    /applications/:id/load-test-setup       a proposed first load test (target, pages, gentle load)
+ *   POST   /applications/:id/load-test-setup/gate  run a load test after every deploy to a test environment
  *
  * Reads ride `read:deployments` like every other application read, and anything
  * owned by another module is shown only when the token also holds THAT module's
@@ -98,6 +105,50 @@ export async function appStoryRoutes(app: FastifyInstance): Promise<void> {
       recommendations,
       gaps: hidden ? [...out.gaps, `${hidden} item${hidden === 1 ? '' : 's'} hidden: your access does not include them`] : out.gaps,
     }
+  })
+
+  // ---- release readiness setup (safety-setup.ts) ------------------------------------------
+  // the same gates as the pipeline canvas save (`PUT /applications/:id/pipeline`)
+  const setupParams = z.object({ id: z.string().uuid(), check: z.enum(['tests', 'scan']) })
+  const setupQuery = z.object({ level: z.enum(SCAN_LEVELS as unknown as ['warn', 'high', 'critical']).optional() })
+  const setupBody = z.object({ hash: z.string().min(1).max(200), level: z.enum(SCAN_LEVELS as unknown as ['warn', 'high', 'critical']).optional() })
+
+  app.get('/applications/:id/safety-setup/:check', { preHandler: read }, async (req) => {
+    const { id, check } = setupParams.parse(req.params)
+    const q = setupQuery.parse(req.query ?? {})
+    const row = await loadApplication(req.workspaceId!, id)
+    return planSafetySetup(row, check as SafetyCheck, q.level ?? 'warn')
+  })
+
+  app.post('/applications/:id/safety-setup/:check', { preHandler: write }, async (req) => {
+    const { id, check } = setupParams.parse(req.params)
+    const body = setupBody.parse(req.body)
+    const row = await loadApplication(req.workspaceId!, id)
+    assertAppWritable(row)
+    const result = await applySafetySetup(row, check as SafetyCheck, body)
+    if (result.applied) {
+      await audit(req, 'application.safety_setup', row.id, { check, ...(check === 'scan' ? { level: body.level ?? 'warn' } : {}) })
+    }
+    return result
+  })
+
+  // creating and running the test stays on /performance/tests — this only proposes one
+  app.get('/applications/:id/load-test-setup', { preHandler: read }, async (req) => {
+    const { id } = req.params as { id: string }
+    const row = await loadApplication(req.workspaceId!, id)
+    return loadTestSetup(row, await listEnvironments(req.workspaceId!, row.id))
+  })
+
+  app.post('/applications/:id/load-test-setup/gate', { preHandler: write }, async (req) => {
+    const { id } = req.params as { id: string }
+    const body = z.object({ testId: z.string().uuid(), environmentId: z.string().uuid(), hash: z.string().min(1).max(200) }).parse(req.body)
+    const row = await loadApplication(req.workspaceId!, id)
+    assertAppWritable(row)
+    const env = (await listEnvironments(req.workspaceId!, row.id)).find((e) => e.id === body.environmentId)
+    if (!env) throw errors.notFound('Environment', body.environmentId)
+    const result = await applyLoadTestGate(row, env, body)
+    if (result.status === 'updated') await audit(req, 'application.load_test_gate', row.id, { testId: body.testId, environment: env.slot })
+    return result
   })
 
   app.get('/applications/:id/story', { preHandler: read }, async (req) => {

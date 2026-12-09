@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto'
 import { Readable } from 'node:stream'
 import * as tarStream from 'tar-stream'
 import { config } from '../../config.js'
@@ -20,6 +21,8 @@ import { docker, ensureImage } from './dockerhost.js'
 
 export const COSIGN_KEY = 'cosign_private_key'
 export const COSIGN_PASSWORD = 'cosign_password'
+/** not a secret — kept beside the key so people can verify what this workspace signs */
+export const COSIGN_PUBLIC_KEY = 'cosign_public_key'
 
 export interface ReleaseSignature {
   tool: 'cosign'
@@ -39,6 +42,8 @@ export async function signingConfigured(workspaceId: string): Promise<boolean> {
 }
 
 export async function storeSigningKey(workspaceId: string, privateKey: string, password: string | null): Promise<void> {
+  // a new private key makes any stored public half wrong; generateSigningKey writes its own after this
+  await vault.remove('workspace', workspaceId, COSIGN_PUBLIC_KEY).catch(() => {})
   await vault.put(workspaceId, 'workspace', workspaceId, COSIGN_KEY, privateKey)
   if (password === null) await vault.remove('workspace', workspaceId, COSIGN_PASSWORD).catch(() => {})
   else await vault.put(workspaceId, 'workspace', workspaceId, COSIGN_PASSWORD, password)
@@ -47,6 +52,80 @@ export async function storeSigningKey(workspaceId: string, privateKey: string, p
 export async function removeSigningKey(workspaceId: string): Promise<void> {
   await vault.remove('workspace', workspaceId, COSIGN_KEY).catch(() => {})
   await vault.remove('workspace', workspaceId, COSIGN_PASSWORD).catch(() => {})
+  await vault.remove('workspace', workspaceId, COSIGN_PUBLIC_KEY).catch(() => {})
+}
+
+/** The public half, when the key was generated here (an uploaded key brings none). */
+export async function signingPublicKey(workspaceId: string): Promise<string | null> {
+  return vault.get('workspace', workspaceId, COSIGN_PUBLIC_KEY).catch(() => null)
+}
+
+/**
+ * "Create a signing key" — one press instead of installing cosign locally.
+ *
+ * The pair is made by `cosign generate-key-pair` in the SAME pinned image that signs,
+ * so the private key is in exactly the encrypted format the signer reads (cosign does
+ * not accept a plain PEM). It runs as the container's own command — no shell, no exec —
+ * and the two files are read back out of the stopped container. The password is random,
+ * goes to the vault with the key, and is never shown: nobody needs to type it, because
+ * only the signer ever opens the key.
+ */
+export async function generateSigningKey(workspaceId: string): Promise<{ publicKey: string }> {
+  const image = config.PIPELINE_COSIGN_IMAGE
+  await ensureImage(image)
+  const password = randomBytes(32).toString('base64url')
+  const container = await docker().createContainer({
+    Image: image,
+    // the image's own entrypoint IS cosign; only the subcommand is ours
+    Cmd: ['generate-key-pair'],
+    WorkingDir: '/work',
+    Env: [`COSIGN_PASSWORD=${password}`, 'HOME=/work'],
+    NetworkDisabled: true,
+    HostConfig: { AutoRemove: false, NetworkMode: 'none' },
+    Labels: { 'ibrahim.io/purpose': 'cosign-keygen', 'ibrahim.io/workspace': workspaceId },
+  })
+  try {
+    await container.start()
+    const { StatusCode } = (await container.wait()) as { StatusCode: number }
+    if (StatusCode !== 0) throw new Error(`cosign generate-key-pair exited ${StatusCode}`)
+    const files = await readFiles(await container.getArchive({ path: '/work' }), ['cosign.key', 'cosign.pub'])
+    const privateKey = files['cosign.key']
+    const publicKey = files['cosign.pub']
+    if (!privateKey?.includes('PRIVATE KEY') || !publicKey?.includes('PUBLIC KEY')) {
+      throw new Error('cosign did not write a key pair')
+    }
+    await storeSigningKey(workspaceId, privateKey, password)
+    await vault.put(workspaceId, 'workspace', workspaceId, COSIGN_PUBLIC_KEY, publicKey)
+    return { publicKey }
+  } finally {
+    await container.remove({ force: true }).catch(() => {})
+  }
+}
+
+/** Named files out of a `getArchive` tar (paths arrive as `work/cosign.key`). */
+async function readFiles(archive: NodeJS.ReadableStream, names: string[]): Promise<Record<string, string>> {
+  const out: Record<string, string> = {}
+  const extract = tarStream.extract()
+  await new Promise<void>((resolve, reject) => {
+    extract.on('entry', (header, stream, next) => {
+      const base = header.name.split('/').pop() ?? ''
+      if (!names.includes(base) || header.size == null || header.size > 64 * 1024) {
+        stream.on('end', next)
+        stream.resume()
+        return
+      }
+      const chunks: Buffer[] = []
+      stream.on('data', (c: Buffer) => chunks.push(c))
+      stream.on('end', () => {
+        out[base] = Buffer.concat(chunks).toString('utf8')
+        next()
+      })
+    })
+    extract.on('finish', resolve)
+    extract.on('error', reject)
+    archive.pipe(extract)
+  })
+  return out
 }
 
 export interface SignImageInput {

@@ -717,7 +717,22 @@ export function rewriteImageStep(run: string, was: string | null, want: string):
 }
 
 /** checkout → (install → build) → write a Dockerfile when the repo has none. */
-function buildSteps(input: TemplateInput, opts: { withTests: boolean; scanImage?: boolean }): PipelineStepDef[] {
+/**
+ * Release readiness phase 3 — every template scans. Enterprise GATES (a critical
+ * finding stops the release, as its notes promise); the other three only REPORT:
+ * a new app's first build must not stop on findings in code nobody has looked at
+ * yet, and "the live release was not scanned" is the worse default. An advisory
+ * scan is also `continueOnError`, so a scanner that cannot run (no image pull, no
+ * vuln DB) costs the report and never the deploy — the gate is the one place a
+ * scanner outage must fail closed. The overview suggests blocking once the recent
+ * builds come back clean (`scanReadiness` in safety-setup.ts).
+ */
+const scanStep = (kind: 'container' | 'filesystem', name: string, mode: 'gate' | 'advisory'): PipelineStepDef =>
+  mode === 'gate'
+    ? { uses: 'scan', name, with: { kind, severity: 'medium', failOn: 'critical' } }
+    : { uses: 'scan', name, continueOnError: true, with: { kind, severity: 'medium', failOn: 'none' } }
+
+function buildSteps(input: TemplateInput, opts: { withTests: boolean; scan: 'gate' | 'advisory' }): PipelineStepDef[] {
   const { config: cfg, detected } = input
   const cd = cdPrefix(input.rootDir)
   const usesImage = (input.runtime ?? 'container') === 'container' || (input.runtime ?? 'container') === 'managed'
@@ -765,13 +780,7 @@ function buildSteps(input: TemplateInput, opts: { withTests: boolean; scanImage?
   // script downloads from `$IBRAHIM_ARTIFACT_URL` — an env the deploy runner has
   // exported since PLAN_11 R2 §21 and nothing generated a pipeline to fill.
   if (!usesImage) {
-    if (opts.scanImage) {
-      steps.push({
-        uses: 'scan',
-        name: 'Scan the code',
-        with: { kind: 'filesystem', severity: 'medium', failOn: 'critical' },
-      })
-    }
+    steps.push(scanStep('filesystem', 'Scan the code', opts.scan))
     steps.push({
       uses: 'upload-artifact',
       name: 'Publish the release',
@@ -791,18 +800,12 @@ function buildSteps(input: TemplateInput, opts: { withTests: boolean; scanImage?
   // PLAN_11 R2 §12 — scan the image BEFORE it is published. A scan after the
   // push would find the same vulnerabilities on something the world can already
   // pull, which is a report and not a gate.
-  if (opts.scanImage) {
-    steps.push({
-      uses: 'scan',
-      name: 'Scan the image',
-      with: { kind: 'container', severity: 'medium', failOn: 'critical' },
-    })
-  }
+  steps.push(scanStep('container', 'Scan the image', opts.scan))
   steps.push({ uses: 'docker-push', name: 'Publish', with: { tags: input.imageRef } })
   return steps
 }
 
-function testJobSteps(input: TemplateInput): PipelineStepDef[] {
+export function testJobSteps(input: Pick<TemplateInput, 'rootDir' | 'config' | 'detected'>): PipelineStepDef[] {
   const cd = cdPrefix(input.rootDir)
   const steps: PipelineStepDef[] = [{ uses: 'checkout', name: 'Get the code' }]
   if (input.config.installCommand) steps.push({ name: 'Install dependencies', run: `${cd}${input.config.installCommand}` })
@@ -831,7 +834,7 @@ function testJobSteps(input: TemplateInput): PipelineStepDef[] {
  * path per language is how you end up with "no reports found" on a monorepo,
  * and reading four directories that do not exist costs nothing.
  */
-function reportPathFor(input: TemplateInput): string {
+export function reportPathFor(input: Pick<TemplateInput, 'rootDir' | 'detected'>): string {
   const root = input.rootDir ? `${input.rootDir.replace(/\/+$/, '')}/` : ''
   const language = (input.detected.language ?? '').toLowerCase()
   const candidates =
@@ -880,7 +883,7 @@ const deployStep = (environment: string): PipelineStepDef => ({
 
 /** checkout → install → test → build → package → publish → deploy, one job. */
 export function buildSimplePipeline(input: TemplateInput): GeneratedPipeline {
-  const steps = [...buildSteps(input, { withTests: true }), deployStep(input.environment)]
+  const steps = [...buildSteps(input, { withTests: true, scan: 'advisory' }), deployStep(input.environment)]
   return {
     triggers: { push: { branches: input.branches }, manual: true },
     jobs: [
@@ -907,7 +910,7 @@ function buildAutomaticPipeline(input: TemplateInput): GeneratedPipeline {
         name: 'Build and deploy',
         runsOn,
         needs: ['test'],
-        steps: [...buildSteps(input, { withTests: false }), deployStep(input.environment)],
+        steps: [...buildSteps(input, { withTests: false, scan: 'advisory' }), deployStep(input.environment)],
       },
     ],
   }
@@ -971,7 +974,7 @@ function buildEnterprisePipeline(input: TemplateInput): GeneratedPipeline {
       name: 'Build image',
       runsOn,
       needs: ['test', 'lint', 'audit'],
-      steps: buildSteps(input, { withTests: false, scanImage: true }),
+      steps: buildSteps(input, { withTests: false, scan: 'gate' }),
     },
   ]
 
@@ -1009,15 +1012,21 @@ const ENVIRONMENT_INTENT: Record<PipelineTemplate, EnvironmentIntent> = {
 }
 
 const NOTES: Record<PipelineTemplate, string[]> = {
-  simple: ['One job builds, packages and deploys.', 'Tests run inline when the repository has a test script.'],
+  simple: [
+    'One job builds, packages and deploys.',
+    'Tests run inline when the repository has a test script.',
+    'The release is scanned for known security problems; findings are reported, never block.',
+  ],
   automatic: [
     'Tests move into their own job and must pass before anything is built.',
     'A failed test now reads as a failed test, not a failed build.',
     'Test results are collected and counted, whether the suite passed or failed.',
+    'The release is scanned for known security problems; findings are reported, never block.',
   ],
   safe: [
     'Tests run in their own job, as in Automatic.',
     'The image is built and published before the wait, so approving is one click.',
+    'The release is scanned for known security problems; findings are reported, never block.',
     'Deploys to this environment wait for a human approval.',
   ],
   enterprise: [

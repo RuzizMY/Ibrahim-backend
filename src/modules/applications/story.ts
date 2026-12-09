@@ -8,7 +8,9 @@ import { auditLogs } from '../../db/schema/auth.js'
 import { k8sClusterHealth, k8sOperations } from '../../db/schema/k8s.js'
 import { loadTestRuns, loadTests } from '../../db/schema/loadtests.js'
 import { pentestFindings } from '../../db/schema/pentest.js'
-import { pipelineRuns, releases, scanRuns, testRuns } from '../../db/schema/pipelines.js'
+import { pipelineRuns, projects, releases, scanRuns, testRuns } from '../../db/schema/pipelines.js'
+import { pipelineCarries, scanReadiness, type ScanGate } from './safety-setup.js'
+import { signingConfigured } from '../pipelines/signing.js'
 import type { RangeKey } from '../observe/schemas.js'
 import { RANGES } from '../observe/schemas.js'
 import { listResources } from '../k8s/reader.js'
@@ -887,6 +889,19 @@ export interface ConfidenceItem {
   state: 'pass' | 'fail' | 'warn' | 'running' | 'unknown'
   detail: string
   link: EvidenceLink | null
+  /**
+   * Release readiness setup (`safety-setup.ts`) — present on the Tests and Security gate
+   * rows while the live release lacks the evidence. `configured`: the stored pipeline
+   * already produces it, so what is missing is a new release, not a change.
+   */
+  setup?: {
+    check: 'tests' | 'scan' | 'signature' | 'load_test'
+    configured: boolean | null
+    /** scan only — the stored pipeline's strictest scan (`none` = reports only) */
+    gate?: ScanGate | null
+    /** scan only — recent builds would all have passed this stricter level (phase 3) */
+    suggest?: { level: 'high' | 'critical'; reason: string } | null
+  } | null
 }
 
 export interface RuntimeFacet {
@@ -1324,6 +1339,20 @@ export async function appOverview(
     confidence.push({ id: 'ci', label: 'CI', state: 'unknown', detail: app.projectId ? 'No build yet' : 'No pipeline connected', link: null })
   }
   const tests = (liveRelease?.testSummary ?? null) as { total?: number; failed?: number; passed?: number } | null
+  // what the stored pipeline already does, so "not on the live release" can tell
+  // "needs setting up" apart from "set up, waiting for the next release"
+  const carries = app.projectId
+    ? await db
+        .select({ source: projects.pipelineSource })
+        .from(projects)
+        .where(and(eq(projects.id, app.projectId), eq(projects.workspaceId, app.workspaceId)))
+        .limit(1)
+        .then(([r]) => {
+          const src = (r?.source ?? null) as { type?: string; definition?: unknown } | null
+          return src?.type === 'visual' ? pipelineCarries(src.definition) : null
+        })
+        .catch(() => null)
+    : null
   confidence.push(
     tests
       ? {
@@ -1333,27 +1362,62 @@ export async function appOverview(
           detail: (tests.failed ?? 0) > 0 ? `${tests.failed} of ${tests.total} failed in the live release` : `${tests.passed ?? tests.total} passed in the live release`,
           link: liveRelease ? { to: 'release', releaseId: liveRelease.id } : null,
         }
-      : { id: 'tests', label: 'Tests', state: 'unknown', detail: 'The live release carries no test report', link: null },
+      : {
+          id: 'tests',
+          label: 'Tests',
+          state: 'unknown',
+          detail: carries?.tests ? 'Set up — test results appear on the next release' : 'The live release carries no test report',
+          link: null,
+          setup: { check: 'tests', configured: carries ? carries.tests : null },
+        },
   )
+  // phase 3 — a pipeline that only reports is asked, once recent builds are clean, to block
+  const readiness = carries?.scan ? await scanReadiness(app).catch(() => null) : null
+  const suggest = readiness?.suggest && readiness.sentence ? { level: readiness.suggest, reason: readiness.sentence } : null
+  const reportingOnly = carries?.scanGate === 'none'
   confidence.push(
     scan
       ? {
           id: 'scan',
           label: 'Security gate',
           state: (scan.critical ?? 0) > 0 ? 'fail' : (scan.high ?? 0) > 0 ? 'warn' : 'pass',
-          detail: `${scan.critical ?? 0} critical · ${scan.high ?? 0} high in the live release`,
+          detail: `${scan.critical ?? 0} critical · ${scan.high ?? 0} high in the live release${
+            reportingOnly ? ' · reporting only, nothing stops a release' : ''
+          }`,
           link: liveRelease ? { to: 'release', releaseId: liveRelease.id } : null,
+          // offered only while the scan is weaker than it could be
+          ...(reportingOnly || suggest
+            ? { setup: { check: 'scan' as const, configured: true, gate: carries?.scanGate ?? null, suggest } }
+            : {}),
         }
-      : { id: 'scan', label: 'Security gate', state: 'unknown', detail: 'The live release was not scanned', link: null },
+      : {
+          id: 'scan',
+          label: 'Security gate',
+          state: 'unknown',
+          detail: carries?.scan
+            ? reportingOnly
+              ? 'Set up to report only — scan results appear on the next release'
+              : 'Set up — scan results appear on the next release'
+            : 'The live release was not scanned',
+          link: null,
+          setup: { check: 'scan', configured: carries ? carries.scan : null, gate: carries?.scanGate ?? null, suggest },
+        },
   )
+  // a workspace setting, not a pipeline step — asked only when the live release is unsigned
+  const signingOn = liveRelease && !liveRelease.signature ? await signingConfigured(app.workspaceId).catch(() => null) : null
   confidence.push(
     liveRelease
       ? {
           id: 'signature',
           label: 'Signed',
           state: liveRelease.signature ? 'pass' : 'unknown',
-          detail: liveRelease.signature ? `${liveRelease.version} is signed by digest` : `${liveRelease.version} is not signed`,
+          detail: liveRelease.signature
+            ? `${liveRelease.version} is signed by digest`
+            : signingOn
+              ? `${liveRelease.version} is not signed — signing is set up, the next release will be`
+              : `${liveRelease.version} is not signed`,
           link: { to: 'release', releaseId: liveRelease.id },
+          ...(liveRelease.signature ? {} : { setup: { check: 'signature' as const, configured: signingOn } }),
         }
       : { id: 'signature', label: 'Signed', state: 'unknown', detail: 'No release behind what is live', link: null },
   )
@@ -1392,7 +1456,25 @@ export async function appOverview(
       })
     }
   } else {
-    confidence.push({ id: 'load_test', label: 'Load test', state: 'unknown', detail: 'No load test watches this application', link: null })
+    confidence.push(
+      loadTestIds.length
+        ? {
+            id: 'load_test',
+            label: 'Load test',
+            state: 'unknown',
+            detail: `${loadTestIds.length === 1 ? 'A load test watches' : `${loadTestIds.length} load tests watch`} this application, but none has finished a run`,
+            link: { to: 'load_test', testId: loadTestIds[0]! },
+            setup: { check: 'load_test', configured: true },
+          }
+        : {
+            id: 'load_test',
+            label: 'Load test',
+            state: 'unknown',
+            detail: 'No load test watches this application',
+            link: null,
+            setup: { check: 'load_test', configured: false },
+          },
+    )
   }
 
   // canary: a deployment still in progress that has shifted traffic
