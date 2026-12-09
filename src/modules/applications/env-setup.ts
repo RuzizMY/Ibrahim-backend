@@ -18,9 +18,10 @@
  * the OTHER environment's variables, which is the one thing a beginner flow
  * must never do quietly.
  */
+import { and, eq, isNotNull } from 'drizzle-orm'
 import { errors } from '../../lib/errors.js'
 import { db } from '../../db/index.js'
-import { appEnvironments } from '../../db/schema/applications.js'
+import { appEnvironments, applications } from '../../db/schema/applications.js'
 import { resolveDefaultTargetId } from '../deployments/service.js'
 import { syncEnvironmentBranches } from './branch-sync.js'
 import { checkApproval } from './approvals.js'
@@ -28,6 +29,7 @@ import { addDomain, detectDnsProvider, listDomains, splitDomainInput } from './d
 import { copyVars, listVarsView, putVars, type VarInput } from './environments.js'
 import { assertRuntimeCompatible, deployApplication } from './provision.js'
 import { runtimeOf } from './recipes.js'
+import { PRIMARY_SLOT } from './env-workload.js'
 import { enqueueDomainCheck } from './scheduling.js'
 import type { AppEnvSlot, TrafficRouterConfig } from './schemas.js'
 import {
@@ -48,6 +50,7 @@ export interface CreateEnvironmentInput {
   branchPattern: string
   autoDeploy: boolean
   targetId?: string | null
+  namespace?: string | null
   trafficRouter?: TrafficRouterConfig | null
   requiresApproval: boolean
   order: number
@@ -68,6 +71,7 @@ export async function createEnvironment(
   }
   const targetId = body.targetId ?? (await resolveDefaultTargetId(appRow.workspaceId))
   await assertRuntimeCompatible(appRow.workspaceId, runtimeOf(appRow.config), targetId)
+  assertNamespaceAllowed(body.slot, body.namespace ?? null)
   const [row] = await db
     .insert(appEnvironments)
     .values({
@@ -78,6 +82,7 @@ export async function createEnvironment(
       branchPattern: body.branchPattern,
       autoDeploy: body.autoDeploy,
       targetId,
+      namespace: body.namespace || null,
       trafficRouter: body.trafficRouter ?? null,
       requiresApproval: body.requiresApproval,
       order: body.order,
@@ -86,6 +91,20 @@ export async function createEnvironment(
   if (!row) throw errors.internal('app environment insert failed')
   await syncEnvironmentBranches(appRow)
   return row
+}
+
+/**
+ * Production keeps the service's namespace: moving it would start a second copy
+ * of the live app somewhere else and leave the first running, which is a
+ * migration, not a setting.
+ */
+export function assertNamespaceAllowed(slot: string, namespace: string | null): void {
+  if (namespace && slot === PRIMARY_SLOT) {
+    throw errors.badRequest(
+      'namespace_production',
+      'Production deploys into the deploy target\'s namespace. Give another environment its own namespace instead.',
+    )
+  }
 }
 
 // ---- which settings probably differ (pure) ------------------------------------------------
@@ -234,6 +253,11 @@ export interface SetupPreview {
     basedOn: string | null
     suggestion: string | null
   }
+  /**
+   * Namespaces other applications' environments already deploy into, so this one
+   * can join them: apps that share a namespace reach each other by short name.
+   */
+  namespaces: Array<{ targetId: string | null; slot: string; namespace: string; apps: string[] }>
 }
 
 /**
@@ -272,7 +296,31 @@ export async function setupPreview(
     from: opts.from ? { environmentId: opts.from.id, name: opts.from.name } : null,
     vars,
     domain: { basedOn: pick?.domain ?? null, suggestion },
+    namespaces: await namespacesInUse(appRow),
   }
+}
+
+/** Every environment namespace set in the workspace, grouped by target + slot + name. */
+async function namespacesInUse(appRow: ApplicationRow): Promise<SetupPreview['namespaces']> {
+  const rows = await db
+    .select({
+      targetId: appEnvironments.targetId,
+      slot: appEnvironments.slot,
+      namespace: appEnvironments.namespace,
+      app: applications.name,
+    })
+    .from(appEnvironments)
+    .innerJoin(applications, eq(applications.id, appEnvironments.appId))
+    .where(and(eq(appEnvironments.workspaceId, appRow.workspaceId), isNotNull(appEnvironments.namespace)))
+  const groups = new Map<string, SetupPreview['namespaces'][number]>()
+  for (const r of rows) {
+    if (!r.namespace) continue
+    const key = `${r.targetId ?? ''}\u0000${r.slot}\u0000${r.namespace}`
+    const g = groups.get(key) ?? { targetId: r.targetId, slot: r.slot, namespace: r.namespace, apps: [] }
+    if (!g.apps.includes(r.app)) g.apps.push(r.app)
+    groups.set(key, g)
+  }
+  return [...groups.values()].sort((a, b) => b.apps.length - a.apps.length)
 }
 
 // ---- the setup itself -----------------------------------------------------------------------
@@ -294,6 +342,7 @@ export interface SetupInput {
   branchPattern: string
   autoDeploy: boolean
   targetId?: string | null
+  namespace?: string | null
   requiresApproval: boolean
   settings?: {
     fromEnvironmentId: string
@@ -338,6 +387,7 @@ export async function setupEnvironment(
     branchPattern: input.branchPattern,
     autoDeploy: input.autoDeploy,
     targetId: input.targetId,
+    namespace: input.namespace ?? null,
     requiresApproval: input.requiresApproval,
     order: SLOT_ORDER[input.slot],
   })

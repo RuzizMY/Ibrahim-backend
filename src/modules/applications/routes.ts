@@ -86,7 +86,7 @@ import {
   templateInputFor,
 } from './pipeline.js'
 import { enqueueDomainCheck } from './scheduling.js'
-import { createEnvironment, setupEnvironment, setupPreview } from './env-setup.js'
+import { assertNamespaceAllowed, createEnvironment, setupEnvironment, setupPreview } from './env-setup.js'
 import { findFailureByRef, listFailures, loadFailure, seedBuiltinFailureRules, serializeFailure } from './explain.js'
 import { latestAttempt, loadLogs, simplify } from './logs.js'
 import {
@@ -1022,6 +1022,10 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
     if (body.targetId !== undefined) {
       await assertRuntimeCompatible(req.workspaceId!, runtimeOf(appRow.config), body.targetId)
     }
+    assertNamespaceAllowed(
+      body.slot ?? existing.slot,
+      body.namespace !== undefined ? body.namespace || null : existing.namespace,
+    )
     await assertTrafficRouterCompatible(
       req.workspaceId!,
       body.targetId !== undefined ? body.targetId : existing.targetId,
@@ -1041,6 +1045,7 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
     ] as const) {
       if (body[key] !== undefined) (patch as Record<string, unknown>)[key] = body[key]
     }
+    if (body.namespace !== undefined) patch.namespace = body.namespace || null
 
     let row = existing
     if (Object.keys(patch).length > 0) {

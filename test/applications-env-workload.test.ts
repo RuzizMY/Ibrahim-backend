@@ -4,6 +4,7 @@ import {
   HOST_PORT_STEP,
   hostShareIndex,
   scopeDeployConfig,
+  suggestedNamespace,
   workloadNameFor,
   type ScopeInput,
 } from '../src/modules/applications/env-workload.js'
@@ -80,6 +81,46 @@ describe('scopeDeployConfig — kubernetes', () => {
     const out = scopeDeployConfig(input({ targetType: 'kubernetes', deployConfig: { ...cfg, deployment: 'legacy' } }))
     expect(out.deployConfig.deployment).toBe('legacy')
     expect(out.notes[0]).toMatch(/by hand/)
+  })
+})
+
+describe('scopeDeployConfig — an environment with its own namespace', () => {
+  const cfg = deployConfigFor('kubernetes', app({ port: 3000 }), 'reg/shop', { port: 3000 }, 'apps')
+  it('deploys into that namespace under the bare slug, so short names match production', () => {
+    const out = scopeDeployConfig(input({ targetType: 'kubernetes', deployConfig: cfg, namespace: 'staging' }))
+    expect(out.deployConfig.namespace).toBe('staging')
+    expect(out.deployConfig.deployment).toBe('shop')
+    expect(out.name).toBe('shop')
+    expect(out.ownNamespace).toBe('staging')
+  })
+  it('the service namespace again is the shipped case: suffixed name, nothing to create', () => {
+    const out = scopeDeployConfig(input({ targetType: 'kubernetes', deployConfig: cfg, namespace: 'apps' }))
+    expect(out.deployConfig.deployment).toBe('shop-staging')
+    expect(out.ownNamespace).toBeUndefined()
+  })
+  it('is ignored off Kubernetes', () => {
+    const out = scopeDeployConfig(input({ targetType: 'ssh', deployConfig: {}, namespace: 'staging' }))
+    expect(out.ownNamespace).toBeUndefined()
+  })
+  it('keeps a hand-named Deployment as written', () => {
+    const out = scopeDeployConfig(
+      input({ targetType: 'kubernetes', deployConfig: { ...cfg, deployment: 'legacy' }, namespace: 'staging' }),
+    )
+    expect(out.deployConfig.deployment).toBe('legacy')
+    expect(out.deployConfig.namespace).toBe('staging')
+  })
+})
+
+describe('suggestedNamespace', () => {
+  it('is the slot under a default target namespace', () => {
+    expect(suggestedNamespace('default', 'staging')).toBe('staging')
+    expect(suggestedNamespace(null, 'dev')).toBe('dev')
+  })
+  it('groups under a named target namespace', () => {
+    expect(suggestedNamespace('shop', 'staging')).toBe('shop-staging')
+  })
+  it('production keeps the target namespace', () => {
+    expect(suggestedNamespace('shop', 'production')).toBe('shop')
   })
 })
 

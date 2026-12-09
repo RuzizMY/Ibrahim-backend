@@ -576,6 +576,7 @@ export const serializeEnvironment = (row: AppEnvironmentRow) => ({
   branchPattern: row.branchPattern,
   autoDeploy: row.autoDeploy,
   targetId: row.targetId,
+  namespace: row.namespace ?? null,
   trafficRouter: row.trafficRouter ?? null,
   requiresApproval: row.requiresApproval,
   order: row.order,

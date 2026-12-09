@@ -28,6 +28,7 @@ import { runSecretsFor } from '../applications/registry.js'
 // registers with observe the moment it is live. Both are additive and best-effort.
 import { onAppDeploymentHealthy } from '../applications/metrics.js'
 import { workloadForEnvironment } from '../applications/env-workload.js'
+import { ensureEnvironmentNamespace } from '../applications/env-namespace.js'
 import { retestOnDeploy } from '../pentest/auto-assess.js'
 import { containerResources, resourcesForService } from '../applications/scaling.js'
 import { appIdentityForService } from '../applications/telemetry.js'
@@ -446,6 +447,18 @@ async function artifactsForDeploy(
       )
     }
     for (const note of workload.notes) logger.write('system', note)
+    if (workload.ownNamespace && target.type === 'kubernetes') {
+      const cfg = (service.deployConfig ?? {}) as Record<string, unknown>
+      await ensureEnvironmentNamespace(
+        target,
+        targetSecrets,
+        deployment.workspaceId,
+        workload.ownNamespace,
+        deployment.environment,
+        typeof cfg.imagePullSecret === 'string' && cfg.imagePullSecret.length > 0,
+        (line) => logger.write('system', line),
+      )
+    }
     // what CI built, fetchable by a host that does not run containers
     ctx.artifacts = await artifactsForDeploy(deployment, target.type, ctx.log)
     // and the digest it pushed, so a container target can pin the tag to it

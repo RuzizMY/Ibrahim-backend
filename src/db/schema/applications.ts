@@ -107,6 +107,12 @@ export const appEnvironments = dbSchema.table(
     autoDeploy: boolean('auto_deploy').notNull().default(false),
     /** → `deploy_targets`. Null means "inherit the app's service target". */
     targetId: uuid('target_id'),
+    /**
+     * Kubernetes only: the namespace this environment deploys into. Null = the
+     * service's namespace, as `<slug>-<slot>` (the shipped shape). Set = its own
+     * namespace under the bare slug (env-workload.ts → `scopeDeployConfig`).
+     */
+    namespace: text('namespace'),
     /** how user traffic moves between releases; targetId still says where it runs */
     trafficRouter: jsonb('traffic_router'),
     /** the A4 gate the A7 "Safe" template consumes */

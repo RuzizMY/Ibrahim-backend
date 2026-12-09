@@ -200,12 +200,24 @@ export const trafficRouterSchema = z
   })
 export type TrafficRouterConfig = z.infer<typeof trafficRouterSchema>
 
+/**
+ * Kubernetes namespace an environment deploys into (env-workload.ts). Null keeps
+ * the service's namespace; an RFC 1123 label, as the API server requires.
+ */
+export const envNamespaceSchema = z
+  .string()
+  .trim()
+  .max(63)
+  .regex(/^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/, 'a namespace is lowercase letters, digits and dashes, starting and ending with a letter or digit')
+  .nullable()
+
 const envBase = {
   name: z.string().min(1).max(80),
   slot: z.enum(APP_ENV_SLOTS),
   branchPattern: z.string().min(1).max(200).default('main'),
   autoDeploy: z.boolean().default(false),
   targetId: z.string().uuid().nullable().optional(),
+  namespace: envNamespaceSchema.optional(),
   trafficRouter: trafficRouterSchema.nullable().default(null),
   requiresApproval: z.boolean().default(false),
   order: z.number().int().min(0).max(999).default(0),
@@ -219,6 +231,7 @@ export const patchEnvironmentSchema = z.object({
   branchPattern: z.string().min(1).max(200).optional(),
   autoDeploy: z.boolean().optional(),
   targetId: z.string().uuid().nullable().optional(),
+  namespace: envNamespaceSchema.optional(),
   trafficRouter: trafficRouterSchema.nullable().optional(),
   requiresApproval: z.boolean().optional(),
   order: z.number().int().min(0).max(999).optional(),
@@ -444,6 +457,8 @@ export const envSetupSchema = z.object({
   branchPattern: z.string().min(1).max(200),
   autoDeploy: z.boolean().default(true),
   targetId: z.string().uuid().nullable().optional(),
+  /** Kubernetes: the environment's own namespace; null/absent = the service's */
+  namespace: envNamespaceSchema.optional(),
   requiresApproval: z.boolean().default(false),
   settings: z
     .object({

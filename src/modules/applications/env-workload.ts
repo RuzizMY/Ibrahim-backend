@@ -58,6 +58,21 @@ interface EnvLike {
   targetId: string | null
 }
 
+/** RFC 1123 label — what Kubernetes accepts as a namespace name. */
+export const NAMESPACE_RE = /^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$/
+
+/**
+ * The namespace a NEW environment is offered: its slot, under the target's own
+ * namespace when that is not `default` (`shop` → `shop-staging`), so the
+ * environments of one product sit together. Production keeps the target's.
+ */
+export function suggestedNamespace(targetNamespace: string | null | undefined, slot: string): string {
+  const base = (targetNamespace ?? '').trim()
+  if (slot === PRIMARY_SLOT) return base || 'default'
+  const name = !base || base === 'default' ? slot : `${base}-${slot}`
+  return name.slice(0, 63).replace(/-+$/, '')
+}
+
 /**
  * How many environments of this app deploy onto the same target ahead of this
  * one. Production ranks first (it owns the port it has always owned), then the
@@ -97,6 +112,8 @@ export interface ScopeInput {
   healthCheck: unknown
   /** 0 = this environment owns the port on its host */
   shareIndex: number
+  /** the environment's own namespace (Kubernetes); null = the service's */
+  namespace?: string | null
 }
 
 export interface ScopedConfig {
@@ -107,6 +124,8 @@ export interface ScopedConfig {
   /** the stored script, when the one that runs is a projection of it */
   approvalScript: string | null
   notes: string[]
+  /** set when this environment deploys into a namespace of its own, which the runner creates if missing */
+  ownNamespace?: string
 }
 
 /**
@@ -129,6 +148,32 @@ export function scopeDeployConfig(input: ScopeInput): ScopedConfig {
   // Vercel and Railway keep their own environments (a preview vs production
   // deployment, a Railway environment id) — there is no shared workload to split.
   if (targetType === 'vercel' || targetType === 'railway') return unchanged
+
+  // An environment with a namespace of its own: the namespace separates it, so
+  // it keeps the bare slug and every app in that environment reaches every other
+  // by the same short name it uses in production. Only when the namespace really
+  // differs from the service's — the same namespace twice is the shipped case.
+  const ownNamespace = targetType === 'kubernetes' ? (input.namespace ?? '').trim() : ''
+  const storedNamespace =
+    str(stored.namespace) || str(input.targetConfig.namespace) || 'default'
+  if (ownNamespace && ownNamespace !== storedNamespace) {
+    const cfg: Record<string, unknown> = { ...stored, namespace: ownNamespace }
+    const notes: string[] = [`${slot} deploys into its own namespace ${ownNamespace}`]
+    const current = str(cfg.deployment)
+    if (current && current !== app.slug) {
+      notes.push(`the deploy config names Deployment "${current}" by hand, so it is used as written in ${ownNamespace}`)
+    }
+    return {
+      name: current || app.slug,
+      deployConfig: { ...cfg, deployment: current || app.slug },
+      healthCheck: input.healthCheck,
+      hostPortShift: 0,
+      approvalScript: null,
+      notes,
+      ownNamespace,
+    }
+  }
+
   if (name === app.slug && shift === 0) return unchanged
 
   const notes: string[] = []
@@ -242,6 +287,7 @@ export interface EnvironmentWorkload {
   hostPortShift: number
   approvalScript: string | null
   notes: string[]
+  ownNamespace: string | null
 }
 
 /**
@@ -256,7 +302,7 @@ export async function workloadForEnvironment(service: ServiceDeployRow, slot: st
     .limit(1)
   if (!app) {
     const target = await loadTarget(service.workspaceId, service.targetId)
-    return { service, target, name: '', hostPortShift: 0, approvalScript: null, notes: [] }
+    return { service, target, name: '', hostPortShift: 0, approvalScript: null, notes: [], ownNamespace: null }
   }
   return workloadForApp(app, service, slot)
 }
@@ -266,7 +312,7 @@ export async function workloadForApp(
   service: ServiceDeployRow,
   slot: string,
   /** the environment row, when the caller has it (two rows may share a slot) */
-  environment?: { slot: string; targetId: string | null },
+  environment?: { slot: string; targetId: string | null; namespace?: string | null },
 ): Promise<EnvironmentWorkload> {
   const envs = await listEnvironments(app.workspaceId, app.id)
   const env = environment ?? [...envs].sort((a, b) => a.order - b.order).find((e) => e.slot === slot)
@@ -280,6 +326,7 @@ export async function workloadForApp(
     deployConfig: (service.deployConfig as Record<string, unknown> | null) ?? {},
     healthCheck: service.healthCheck,
     shareIndex: hostShareIndex(envs, service.targetId, slot),
+    namespace: env?.namespace ?? null,
   })
   return {
     service: {
@@ -293,5 +340,6 @@ export async function workloadForApp(
     hostPortShift: scoped.hostPortShift,
     approvalScript: scoped.approvalScript,
     notes: scoped.notes,
+    ownNamespace: scoped.ownNamespace ?? null,
   }
 }
