@@ -292,6 +292,21 @@ describe('RUM reads (R2)', () => {
 
     const loads = (await read('slow-loads?from=now-1h')).json()
     expect(Array.isArray(loads.items)).toBe(true)
+
+    // the workspace-wide page sees the same numbers, keyed by application
+    const all = (await app.inject(asActor(owner, { method: 'GET', url: '/api/v1/rum/apps?from=now-1h' }))).json()
+    const shop = all.items.find((x: { id: string }) => x.id === appId)
+    expect(shop).toMatchObject({ name: 'Shop', installed: true, sessions: 1, errorRate: 1 })
+    expect(shop.vitals.map((v: { name: string }) => v.name)).toEqual(['LCP', 'INP', 'CLS'])
+  })
+
+  it('workspace-wide: refuses a read without a time range, and never lists another workspace\'s apps', async () => {
+    const none = await app.inject(asActor(owner, { method: 'GET', url: '/api/v1/rum/apps' }))
+    expect(none.statusCode).toBe(400)
+    expect(none.json().error.code).toBe('time_range_required')
+    const theirs = await app.inject(asActor(outsider, { method: 'GET', url: '/api/v1/rum/apps?from=now-1h' }))
+    expect(theirs.statusCode).toBe(200)
+    expect(theirs.json().items.map((x: { id: string }) => x.id)).not.toContain(appId)
   })
 })
 

@@ -117,6 +117,15 @@ function classifyMetricsError(err: unknown): UsageGap {
   const code = Number((err as { code?: unknown })?.code)
   if (code === 404 || code === 503) return usageGap('metrics_server_missing')
   if (code === 401 || code === 403) return usageGap('metrics_forbidden')
+  // @kubernetes/client-node parses the body BEFORE it looks at the status, so the
+  // API server's plain-text "404 page not found" (no metrics.k8s.io registered) or
+  // "service unavailable" (APIService registered, metrics-server down) never
+  // arrives as a 404/503 — it arrives as a 500 "invalid json response body". The
+  // metrics API only ever answers JSON when it exists, so a non-JSON body means
+  // it is missing or not ready.
+  if (err instanceof Error && /invalid json response body/i.test(err.message)) {
+    return usageGap('metrics_server_missing')
+  }
   const message = err instanceof Error ? err.message.slice(0, 160) : undefined
   return usageGap('metrics_error', message)
 }

@@ -1,9 +1,11 @@
-import { and, desc, eq, gte, lte } from 'drizzle-orm'
+import { and, asc, desc, eq, gte, inArray, isNull, lte } from 'drizzle-orm'
 import type { FastifyInstance, FastifyReply, FastifyRequest, preValidationHookHandler } from 'fastify'
 import type { ZodTypeProvider } from 'fastify-type-provider-zod'
 import { z } from 'zod'
 import { db } from '../../db/index.js'
+import { applications } from '../../db/schema/applications.js'
 import { deployments } from '../../db/schema/deployments.js'
+import { rumKeys } from '../../db/schema/rum.js'
 import { supportCaseLinks, supportCases } from '../../db/schema/support.js'
 import { errors } from '../../lib/errors.js'
 import { hasScope } from '../../plugins/auth.js'
@@ -15,10 +17,13 @@ import {
   rumSessions,
   rumSlowLoads,
   rumStoreAvailable,
+  rumWorkspaceApps,
+  RUM_WORKSPACE_APPS_MAX,
   type RumReadScope,
 } from '../../telemetry-store/index.js'
 import { loadApplication, type ApplicationRow } from '../applications/service.js'
 import { hasModule } from '../teams/gate.js'
+import { listScope } from '../teams/list-scope.js'
 import { checkTimeRange, runGuardedQuery } from '../telemetry/query-guard.js'
 import { canViewReplay } from './replay-read-routes.js'
 import { correlateVersions, deployMarkers, rumEnvToSlot, type DeployRowLite } from './correlate.js'
@@ -179,6 +184,85 @@ export async function rumReadRoutes(base: FastifyInstance, read: preValidationHo
     from: new Date(scope.fromMs).toISOString(),
     to: new Date(scope.toMs).toISOString(),
   })
+
+  /**
+   * Every application at once — the workspace-wide Real users page. Lists the apps this caller
+   * may see (archived ones left out, TM3-hidden ones excluded in SQL like `GET /applications`),
+   * says which of them have a live RUM key, and adds one aggregation over exactly those ids.
+   * An app with a key and no events is `installed` with zero sessions; an app without a key
+   * is listed too, so the page can say "not set up" rather than leave it out.
+   */
+  app.get(
+    '/rum/apps',
+    { preValidation: read, schema: { tags, querystring: scopeQuery.omit({ version: true }) } },
+    async (req, reply) => {
+      if (!rumStoreAvailable()) {
+        throw errors.badRequest('rum_store_unavailable', 'Real-user monitoring needs the platform Elasticsearch')
+      }
+      const q = req.query
+      const range = { from: q.from, to: q.to }
+      const bounds = checkTimeRange('rum', range, 'required')!
+      const rows = await db
+        .select({ id: applications.id, name: applications.name, slug: applications.slug })
+        .from(applications)
+        .where(
+          and(
+            eq(applications.workspaceId, req.workspaceId!),
+            isNull(applications.archivedAt),
+            ...(await listScope(req, 'application', applications.id)),
+          ),
+        )
+        .orderBy(asc(applications.name))
+        .limit(RUM_WORKSPACE_APPS_MAX + 1)
+      const truncated = rows.length > RUM_WORKSPACE_APPS_MAX
+      const apps = rows.slice(0, RUM_WORKSPACE_APPS_MAX)
+      const ids = apps.map((a) => a.id)
+      const keyed = new Set(
+        ids.length === 0
+          ? []
+          : (
+              await db
+                .selectDistinct({ applicationId: rumKeys.applicationId })
+                .from(rumKeys)
+                .where(and(eq(rumKeys.workspaceId, req.workspaceId!), inArray(rumKeys.applicationId, ids), isNull(rumKeys.revokedAt)))
+            ).map((r) => r.applicationId),
+      )
+      const data = await runGuardedQuery(
+        { redis: app.redis, workspaceId: req.workspaceId!, signal: 'rum', op: 'rum.workspace_apps', range, rule: 'required', reply },
+        () =>
+          rumWorkspaceApps({
+            workspaceId: req.workspaceId!,
+            appIds: ids,
+            fromMs: bounds.fromMs,
+            toMs: bounds.toMs,
+            ...(q.env ? { env: q.env } : {}),
+          }),
+      )
+      const byApp = new Map(data.items.map((i) => [i.appId, i]))
+      return {
+        range: { from: new Date(bounds.fromMs).toISOString(), to: new Date(bounds.toMs).toISOString() },
+        timedOut: data.timedOut,
+        partial: data.partial,
+        truncated,
+        items: apps.map((a) => {
+          const m = byApp.get(a.id)
+          return {
+            id: a.id,
+            name: a.name,
+            slug: a.slug,
+            installed: keyed.has(a.id),
+            sessions: m?.sessions ?? 0,
+            pageViews: m?.pageViews ?? 0,
+            errors: m?.errors ?? 0,
+            sessionsWithError: m?.sessionsWithError ?? 0,
+            errorRate: m?.errorRate ?? null,
+            vitals: m?.vitals ?? (['LCP', 'INP', 'CLS'] as const).map((name) => ({ name, p75: null, samples: 0 })),
+            lastSeen: m?.lastSeen ?? null,
+          }
+        }),
+      }
+    },
+  )
 
   app.get(
     '/applications/:id/rum/overview',

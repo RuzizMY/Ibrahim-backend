@@ -230,6 +230,90 @@ export async function rumOverview(s: RumReadScope): Promise<RumOverview> {
   }
 }
 
+// ---- every application at once ----------------------------------------------------------------
+
+/**
+ * One row per application for the workspace-wide Real users page: how many sessions, how
+ * many of them saw an error, and the three Core Web Vitals at p75. The caller passes the
+ * application ids it may see (TM3 visibility is decided in SQL, never here), and the
+ * aggregation is filtered to exactly those ids, so a hidden app's numbers never leave ES.
+ */
+export interface RumAppSummary {
+  appId: string
+  sessions: number
+  pageViews: number
+  errors: number
+  sessionsWithError: number
+  /** sessionsWithError ÷ sessions; null with no sessions (never 0%) */
+  errorRate: number | null
+  vitals: Array<{ name: 'LCP' | 'INP' | 'CLS'; p75: number | null; samples: number }>
+  lastSeen: string | null
+}
+
+export const RUM_WORKSPACE_APPS_MAX = 500
+
+export async function rumWorkspaceApps(input: {
+  workspaceId: string
+  appIds: string[]
+  fromMs: number
+  toMs: number
+  env?: string
+}): Promise<RumReadStatus & { items: RumAppSummary[] }> {
+  const appIds = input.appIds.slice(0, RUM_WORKSPACE_APPS_MAX)
+  if (appIds.length === 0) return { timedOut: false, partial: false, items: [] }
+  const filter: Q[] = [
+    { term: { workspaceId: input.workspaceId } },
+    { terms: { 'app.id': appIds } },
+    { range: { '@timestamp': { gte: new Date(input.fromMs).toISOString(), lte: new Date(input.toMs).toISOString() } } },
+  ]
+  if (input.env) filter.push({ term: { 'app.env': input.env } })
+  const sessions = { cardinality: { field: 'session.id', precision_threshold: CARDINALITY_PRECISION } }
+  const res = await search({
+    size: 0,
+    track_total_hits: false,
+    query: { bool: { filter } },
+    aggregations: {
+      apps: {
+        terms: { field: 'app.id', size: appIds.length },
+        aggregations: {
+          sessions,
+          last: { max: { field: '@timestamp' } },
+          views: { filter: type('page_view') },
+          errs: { filter: type('error'), aggregations: { sessions } },
+          vitals: {
+            filter: { bool: { filter: [type('vital'), { terms: { 'vital.name': ['LCP', 'INP', 'CLS'] } }] } },
+            aggregations: {
+              names: {
+                terms: { field: 'vital.name', size: 3 },
+                aggregations: { p75: { percentiles: { field: 'vital.value', percents: [75] } } },
+              },
+            },
+          },
+        },
+      },
+    },
+  })
+  const items = buckets(res.aggregations, 'apps').map((b): RumAppSummary => {
+    const sessionCount = value(b, 'sessions') ?? 0
+    const withError = value(agg(b, 'errs'), 'sessions') ?? 0
+    const vb = buckets(agg(b, 'vitals'), 'names')
+    return {
+      appId: String(b.key),
+      sessions: sessionCount,
+      pageViews: count(b, 'views'),
+      errors: count(b, 'errs'),
+      sessionsWithError: withError,
+      errorRate: sessionCount > 0 ? Math.min(1, withError / sessionCount) : null,
+      vitals: (['LCP', 'INP', 'CLS'] as const).map((name) => {
+        const v = vb.find((x) => x.key === name)
+        return { name, p75: v ? pct(v, 'p75', '75.0') : null, samples: v?.doc_count ?? 0 }
+      }),
+      lastSeen: isoOf(value(b, 'last')),
+    }
+  })
+  return { ...status(res), items }
+}
+
 // ---- pages ------------------------------------------------------------------------------------
 
 export interface RumPageRow {
