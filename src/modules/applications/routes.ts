@@ -771,6 +771,10 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
     // docs/TEAMS.md TM3 — a protected environment (one with grants) needs "operate" on it to deploy,
     // whichever environment the body named or the default resolved to
     await assertObjectAccess(req, 'environment', environment.id, 'operate')
+    // A person deploying to production from the browser types its name back, the same
+    // guard as every other production write. An API token is automation that already
+    // holds write access on purpose, so it is not asked to type anything.
+    if (req.auth!.kind === 'session') assertEnvironmentConfirmed(environment, body.confirmEnvironment)
 
     // A7 §11 — a gated environment turns the Deploy button into a request. The
     // same gate covers pipeline deploys and branch rules, so there is no path

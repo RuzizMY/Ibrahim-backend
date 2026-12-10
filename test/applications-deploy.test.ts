@@ -300,7 +300,10 @@ describe('Magic Deploy', () => {
   })
 
   it('provisions and queues a build on first deploy', async () => {
-    const res = await app.inject(asOwner({ method: 'POST', url: `/api/v1/applications/${appId}/deploy` }))
+    const unconfirmed = await app.inject(asOwner({ method: 'POST', url: `/api/v1/applications/${appId}/deploy` }))
+    expect(unconfirmed.statusCode).toBe(400)
+    expect(unconfirmed.json().error.code).toBe('confirmation_required')
+    const res = await app.inject(asOwner({ method: 'POST', url: `/api/v1/applications/${appId}/deploy`, payload: { confirmEnvironment: 'production' } }))
     expect(res.statusCode, res.body).toBe(202)
     const body = res.json()
     expect(body.runId).toBeTruthy()
@@ -359,7 +362,7 @@ describe('Magic Deploy', () => {
 
   it('is idempotent — a second deploy reuses the same service', async () => {
     const before = (await app.inject(asOwner({ method: 'GET', url: `/api/v1/applications/${appId}` }))).json()
-    const res = await app.inject(asOwner({ method: 'POST', url: `/api/v1/applications/${appId}/deploy` }))
+    const res = await app.inject(asOwner({ method: 'POST', url: `/api/v1/applications/${appId}/deploy`, payload: { confirmEnvironment: 'production' } }))
     expect(res.statusCode, res.body).toBe(202)
     const after = (await app.inject(asOwner({ method: 'GET', url: `/api/v1/applications/${appId}` }))).json()
     expect(after.serviceId).toBe(before.serviceId)
@@ -381,7 +384,7 @@ describe('Magic Deploy', () => {
     await app.inject(
       asOwner({ method: 'PATCH', url: `/api/v1/applications/${appId}`, payload: { archived: true } }),
     )
-    const res = await app.inject(asOwner({ method: 'POST', url: `/api/v1/applications/${appId}/deploy` }))
+    const res = await app.inject(asOwner({ method: 'POST', url: `/api/v1/applications/${appId}/deploy`, payload: { confirmEnvironment: 'production' } }))
     expect(res.statusCode).toBe(409)
     await app.inject(
       asOwner({ method: 'PATCH', url: `/api/v1/applications/${appId}`, payload: { archived: false } }),

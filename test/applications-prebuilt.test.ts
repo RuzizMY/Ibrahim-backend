@@ -223,14 +223,14 @@ describe('an application made from an image', () => {
   })
 
   it('deploys the configured tag, and the tag asked for when one is named', async () => {
-    const plain = await server.inject(asOwner({ method: 'POST', url: `/api/v1/applications/${appId}/deploy` }))
+    const plain = await server.inject(asOwner({ method: 'POST', url: `/api/v1/applications/${appId}/deploy`, payload: { confirmEnvironment: 'production' } }))
     expect(plain.statusCode, plain.body).toBe(202)
     expect(plain.json().runId).toBeNull()
     const [first] = await db.select().from(deployments).where(eq(deployments.id, plain.json().deploymentId))
     expect(first!.version).toBe('3.0')
 
     const pinned = await server.inject(
-      asOwner({ method: 'POST', url: `/api/v1/applications/${appId}/deploy`, payload: { tag: '3.1' } }),
+      asOwner({ method: 'POST', url: `/api/v1/applications/${appId}/deploy`, payload: { tag: '3.1', confirmEnvironment: 'production' } }),
     )
     expect(pinned.statusCode, pinned.body).toBe(202)
     const [second] = await db.select().from(deployments).where(eq(deployments.id, pinned.json().deploymentId))

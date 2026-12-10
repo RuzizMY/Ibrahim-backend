@@ -329,6 +329,8 @@ export const deployRequestSchema = z
     sha: z.string().min(7).max(64).optional(),
     /** a prebuilt-image application only: run this tag instead of the configured one */
     tag: z.string().regex(IMAGE_TAG_RE, 'an image tag, e.g. "3.0" or "latest"').optional(),
+    /** production only: the environment's name typed back (required from a browser session) */
+    confirmEnvironment: z.string().max(200).optional(),
   })
   .default({})
 

@@ -128,7 +128,7 @@ describe('the approval gate', () => {
       asOwner({
         method: 'POST',
         url: `/api/v1/applications/${appId}/deploy`,
-        payload: { environmentId: productionId, sha: 'abc123def456' },
+        payload: { environmentId: productionId, sha: 'abc123def456', confirmEnvironment: 'production' },
       }),
     )
     expect(res.statusCode, res.body).toBe(202)
@@ -144,7 +144,7 @@ describe('the approval gate', () => {
       asOwner({
         method: 'POST',
         url: `/api/v1/applications/${appId}/deploy`,
-        payload: { environmentId: productionId, sha: 'abc123def456' },
+        payload: { environmentId: productionId, sha: 'abc123def456', confirmEnvironment: 'production' },
       }),
     )
     expect(res.statusCode).toBe(202)
@@ -191,7 +191,7 @@ describe('the approval gate', () => {
       asOwner({
         method: 'POST',
         url: `/api/v1/applications/${appId}/deploy`,
-        payload: { environmentId: productionId, sha: 'feed0000cafe' },
+        payload: { environmentId: productionId, sha: 'feed0000cafe', confirmEnvironment: 'production' },
       }),
     )
     expect(requested.statusCode).toBe(202)
@@ -226,7 +226,7 @@ describe('the approval gate', () => {
       asOwner({
         method: 'POST',
         url: `/api/v1/applications/${appId}/deploy`,
-        payload: { environmentId: productionId, sha: '0000feed1234' },
+        payload: { environmentId: productionId, sha: '0000feed1234', confirmEnvironment: 'production' },
       }),
     )
     expect(res.statusCode).toBe(202)

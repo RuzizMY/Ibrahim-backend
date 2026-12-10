@@ -527,8 +527,15 @@ describe('deployments', () => {
     await processDeployment(deployJob(v2.json().id))
     expect((await getDeployment(v2.json().id))?.status).toBe('healthy')
 
-    const rollback = await app.inject(
+    // a production rollback from a browser session must name the environment
+    const unconfirmed = await app.inject(
       asOwner({ method: 'POST', url: `/api/v1/deployments/${v2.json().id}/rollback` }),
+    )
+    expect(unconfirmed.statusCode).toBe(400)
+    expect(unconfirmed.json().error.code).toBe('confirmation_required')
+
+    const rollback = await app.inject(
+      asOwner({ method: 'POST', url: `/api/v1/deployments/${v2.json().id}/rollback`, payload: { confirmEnvironment: 'production' } }),
     )
     expect(rollback.statusCode, rollback.body).toBe(202)
     expect(rollback.json().version).toBe('1.0.0')
@@ -552,7 +559,7 @@ describe('deployments', () => {
 
   it('rollback with no previous healthy deployment → 409', async () => {
     const res = await app.inject(
-      asOwner({ method: 'POST', url: `/api/v1/deployments/${firstDeploymentId}/rollback` }),
+      asOwner({ method: 'POST', url: `/api/v1/deployments/${firstDeploymentId}/rollback`, payload: { confirmEnvironment: 'production' } }),
     )
     expect(res.statusCode).toBe(409)
     expect(res.json().error.code).toBe('no_rollback_target')

@@ -608,6 +608,12 @@ export async function deploymentRoutes(app: FastifyInstance): Promise<void> {
   // §13.3 rollback: NEW deployment redeploying the previous healthy version, Editor+
   app.post('/deployments/:id/rollback', { preHandler: write, config: { requireIdempotency: true } }, async (req, reply) => {
     const { id } = req.params as { id: string }
+    // production rollback from a browser session: the environment's name typed back
+    // (an API token is exempt, as on deploy — see applications/routes.ts)
+    if (req.auth!.kind === 'session') {
+      const body = z.object({ confirmEnvironment: z.string().max(200).optional() }).parse(req.body ?? {})
+      await assertRollbackConfirmed(req.workspaceId!, id, body.confirmEnvironment)
+    }
     const { rollback } = await rollbackDeployment(
       { workspaceId: req.workspaceId!, userId: req.auth!.userId, ip: req.ip },
       id,
@@ -845,5 +851,31 @@ export async function deploymentRoutes(app: FastifyInstance): Promise<void> {
     } catch {
       return { items: [], from, to } // event store unreachable degrades to empty (NFR 7.3)
     }
+  })
+}
+
+/**
+ * A rollback on production needs the environment typed back. The deployment row
+ * stores the SLOT; the name a person sees is on the application's environment, so
+ * either spelling is accepted.
+ */
+async function assertRollbackConfirmed(workspaceId: string, id: string, typed?: string): Promise<void> {
+  const [row] = await db
+    .select({ environment: deployments.environment, serviceId: deployments.serviceId })
+    .from(deployments)
+    .where(and(eq(deployments.id, id), eq(deployments.workspaceId, workspaceId)))
+    .limit(1)
+  if (!row || row.environment !== 'production') return
+  const [env] = await db
+    .select({ name: appEnvironments.name })
+    .from(appEnvironments)
+    .innerJoin(applications, eq(applications.id, appEnvironments.appId))
+    .where(and(eq(applications.serviceId, row.serviceId), eq(appEnvironments.slot, 'production')))
+    .limit(1)
+  const name = env?.name ?? 'production'
+  const t = typed?.trim().toLowerCase()
+  if (t && (t === name.trim().toLowerCase() || t === 'production')) return
+  throw errors.badRequest('confirmation_required', `This changes ${name}. Type "${name}" to confirm.`, {
+    environment: name,
   })
 }
