@@ -23,6 +23,11 @@ images:
     repository: ghcr.io/nurhaqimkamaruddin/ibrahim-backend-migrate
     tag: ""
     pullPolicy: IfNotPresent
+  # website/ibrahim/Dockerfile: the web UI (frontend.enabled below)
+  web:
+    repository: ghcr.io/nurhaqimkamaruddin/ibrahim-frontend
+    tag: ""
+    pullPolicy: IfNotPresent
 imagePullSecrets: []
 
 # Existing Secret with DATABASE_URL, REDIS_URL, ES_URL, S3_*, VAULT_MASTER_KEY, ... —
@@ -235,6 +240,80 @@ service:
   type: ClusterIP
   annotations: {}
 
+# The web UI. One prebuilt image serves any install: the container rewrites its baked
+# placeholder origins at start (website/ibrahim/docker/entrypoint.mjs), which is why its
+# root filesystem is writable where every other role's is read-only.
+frontend:
+  enabled: false
+  replicas: 2
+  port: 3003
+  # Backend origin the BROWSER calls. Blank = the ingress api host below.
+  apiUrl: ""
+  # Where the UI is served. Blank = the ingress app host below.
+  siteUrl: ""
+  terminationGracePeriodSeconds: 30
+  resources:
+    requests: { cpu: 100m, memory: 256Mi }
+    limits: { cpu: "1", memory: 512Mi }
+  env: {}
+  pdb:
+    enabled: true
+    minAvailable: 1
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  podAnnotations: {}
+
+# One Ingress for HTTP, plus a second one for OTLP/gRPC (it needs its own backend
+# protocol). Hosts left blank are not routed.
+#
+#   hosts.app      → frontend
+#   hosts.api      → api; /x and /m go to the runtime role while it is enabled
+#   hosts.ingest   → ingest (agents and OTLP/HTTP). Blank = nothing public takes
+#                    telemetry: production runs INGEST_INLINE off, so the api will not
+#   hosts.otlpGrpc → ingest :grpcPort
+#   hosts.storage  → bundled SeaweedFS (S3)
+#
+# Keep app and api under ONE registrable domain (app.example.com + api.example.com):
+# the session cookie is SameSite=Lax, and a browser drops it across sites.
+#
+# With hosts set, every role also gets PUBLIC_URL, WEB_URL, CORS_ORIGINS (and
+# TELEMETRY_INGEST_URL with an ingest host) derived from them — `env` above and the
+# role's own env still win. Remove those keys from the Secret or keep them equal: an
+# explicit env entry beats envFrom.
+ingress:
+  enabled: false
+  className: ""
+  annotations:
+    # ingress-nginx; other controllers ignore them. The agent command channel and the
+    # browser terminal are long-lived WebSockets, and SSE streams idle between events.
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+    # dataset uploads and 16 MB OTLP batches; chunked file transfer goes to S3 directly
+    nginx.ingress.kubernetes.io/proxy-body-size: 64m
+  hosts:
+    app: ""
+    api: ""
+    ingest: ""
+    otlpGrpc: ""
+    # → bundled SeaweedFS S3 port. Set S3_ENDPOINT to this host too: presigned URLs are
+    # followed from outside the cluster and carry S3_ENDPOINT's host
+    storage: ""
+  tls:
+    enabled: true
+    # blank = <fullname>-tls. One certificate for every host above.
+    secretName: ""
+    # cert-manager ClusterIssuer that should issue it; blank = you provide the Secret
+    clusterIssuer: ""
+  grpc:
+    annotations:
+      nginx.ingress.kubernetes.io/backend-protocol: GRPC
+  storage:
+    annotations:
+      # uploads are whole objects or multipart parts — no body cap, no buffering to disk
+      nginx.ingress.kubernetes.io/proxy-body-size: "0"
+      nginx.ingress.kubernetes.io/proxy-request-buffering: "off"
+
 # drizzle-kit migrate as a pre-install/pre-upgrade hook: the schema moves before any pod
 # runs the code that needs it. Off by default — a hook that fails blocks the release,
 # which is the point, but turn it on deliberately. Migrations must stay backwards
@@ -246,3 +325,73 @@ migrations:
   resources:
     requests: { cpu: 100m, memory: 256Mi }
     limits: { cpu: "1", memory: 512Mi }
+
+# Data stores run INSIDE this release — a quick start, not the production answer.
+# Each is ONE replica on one PersistentVolumeClaim: no failover, no backups, and
+# `helm uninstall` leaves the claims behind on purpose (delete them yourself). For data
+# you cannot lose, run the store elsewhere and put its URL in the env Secret instead.
+#
+# Nothing here writes the env Secret: whoever installs (ibrahimctl does) puts the
+# matching DATABASE_URL / REDIS_URL / ES_URL / CLICKHOUSE_* / S3_* in it, pointing at
+# <fullname>-postgres:5432, -redis:6379, -elasticsearch:9200, -clickhouse:8123 and
+# -seaweedfs:9000. Passwords are read from `existingSecret`, keys:
+#   POSTGRES_PASSWORD · REDIS_PASSWORD · CLICKHOUSE_ADMIN_PASSWORD ·
+#   CLICKHOUSE_COLD_S3_ACCESS_KEY_ID · CLICKHOUSE_COLD_S3_SECRET_ACCESS_KEY ·
+#   s3.json (SeaweedFS identities file, the shape of deploy/seaweedfs/s3.json)
+bundled:
+  existingSecret: ibrahim-bundled
+  # blank = the cluster's default StorageClass
+  storageClass: ""
+  postgres:
+    enabled: false
+    # pgvector: migrations run CREATE EXTENSION vector (and pg_trgm, which ships in contrib)
+    image: pgvector/pgvector:pg16
+    database: ibrahim
+    user: ibrahim
+    storage: 20Gi
+    resources:
+      requests: { cpu: 250m, memory: 512Mi }
+      limits: { memory: 2Gi }
+  redis:
+    enabled: false
+    image: redis:7-alpine
+    storage: 5Gi
+    # queues share this Redis, and an evicted BullMQ key is a lost job
+    maxmemoryPolicy: noeviction
+    resources:
+      requests: { cpu: 100m, memory: 256Mi }
+      limits: { memory: 1Gi }
+  elasticsearch:
+    enabled: false
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.15.0
+    storage: 50Gi
+    heap: 1g
+    resources:
+      requests: { cpu: 500m, memory: 2Gi }
+      limits: { memory: 2Gi }
+  clickhouse:
+    enabled: false
+    image: clickhouse/clickhouse-server:26.8.36.3
+    storage: 50Gi
+    # contents of deploy/clickhouse/config.d/ibrahim.xml and users.d/ibrahim.xml
+    # (helm --set-file); required when enabled
+    configXml: ""
+    usersXml: ""
+    cold:
+      # https://<host>/<bucket>/<prefix>/ — trailing slash; ClickHouse owns this prefix
+      endpoint: ""
+      region: us-east-1
+      cacheSize: 5Gi
+      # create this bucket in the bundled SeaweedFS before ClickHouse starts (blank = no)
+      seaweedBucket: ""
+    resources:
+      requests: { cpu: 500m, memory: 2Gi }
+      limits: { memory: 4Gi }
+  seaweedfs:
+    enabled: false
+    image: chrislusf/seaweedfs:4.51
+    storage: 50Gi
+    buckets: [ibrahim]
+    resources:
+      requests: { cpu: 100m, memory: 256Mi }
+      limits: { memory: 1Gi }

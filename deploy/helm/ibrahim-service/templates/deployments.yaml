@@ -36,7 +36,7 @@ spec:
       annotations:
         # a changed env/ExternalSecret spec rolls the pods; ESO's own refreshes do not —
         # envFrom is read at container start, so a rotated value needs a rollout restart
-        checksum/config: {{ printf "%s%s" (toJson $.Values.env) (include (print $.Template.BasePath "/externalsecret.yaml") $) | sha256sum }}
+        checksum/config: {{ printf "%s%s%s" (toJson $.Values.env) (include "ibrahim-service.derivedEnv" $) (include (print $.Template.BasePath "/externalsecret.yaml") $) | sha256sum }}
         {{- with $role.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -70,7 +70,7 @@ spec:
             - name: {{ .env }}
               value: {{ .port | quote }}
             {{- end }}
-            {{- range $k, $v := mergeOverwrite (deepCopy ($.Values.env | default dict)) ($role.env | default dict) }}
+            {{- range $k, $v := mergeOverwrite (include "ibrahim-service.derivedEnv" $ | fromYaml | default dict) (deepCopy ($.Values.env | default dict)) ($role.env | default dict) }}
             - name: {{ $k }}
               value: {{ $v | quote }}
             {{- end }}

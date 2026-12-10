@@ -3,13 +3,18 @@
 #   node    typecheck, lint, migration lint, migrations on a fresh Postgres, tests, build
 #   go      ibrahim-ingest-go: vet, test, build
 #   helm    lint both charts
-#   docker  build the images on every PR; on main, push them to ghcr.io
+#   docker  build the images on every PR; on main and on a v* tag, push them to ghcr.io
+#   release (v* tag only) ibrahimctl binaries + install.sh as a GitHub release
+#
+# Cutting a release: `git tag v1.2.0 && git push origin v1.2.0`. The images are tagged
+# 1.2.0 and the installer built from the same commit installs exactly those.
 name: ci
 
 on:
   pull_request:
   push:
     branches: [main]
+    tags: ["v*"]
 
 # a newer push to the same PR supersedes the run in flight. Not on main: every merged
 # commit gets its images published, in order.
@@ -141,6 +146,21 @@ jobs:
             --set externalSecrets.enabled=true --set externalSecrets.secretStoreRef.name=ci \
             --set 'externalSecrets.dataFrom[0].extract.key=ci' --set migrations.enabled=true \
             --set roles.ingestNode.enabled=true --set roles.ingest.enabled=false > /dev/null
+      # the installer embeds these charts: its own rules and a full render of what it
+      # would apply, so chart and installer cannot drift apart unnoticed
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: deploy/go.mod
+          cache-dependency-path: deploy/go.sum
+      - name: Installer tests + dry run
+        working-directory: deploy
+        run: |
+          go vet ./... && go test ./...
+          cat > /tmp/answers.yaml <<'YAML'
+          hosts: { app: app.ci.invalid, api: api.ci.invalid, ingest: ingest.ci.invalid, storage: storage.ci.invalid }
+          telemetry: { store: clickhouse, mode: bundled }
+          YAML
+          go run ./ibrahimctl plane install --answers /tmp/answers.yaml --yes --dry-run --out /tmp/plan
       - name: Render agent chart
         run: |
           helm template t deploy/helm/ibrahim-agent --set ibrahim.url=https://ci.invalid/api/v1 \
@@ -175,6 +195,9 @@ jobs:
             suffix: -ingest
     steps:
       - uses: actions/checkout@v4
+      # arm64 is emulated and slow (native addons), so only a release pays for it
+      - uses: docker/setup-qemu-action@v3
+        if: startsWith(github.ref, 'refs/tags/v')
       - uses: docker/setup-buildx-action@v3
       - name: Log in to ghcr.io
         if: github.event_name == 'push'
@@ -191,12 +214,39 @@ jobs:
           tags: |
             type=sha,format=long
             type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
+            type=semver,pattern={{version}}
       - uses: docker/build-push-action@v6
         with:
           context: ${{ matrix.context }}
           target: ${{ matrix.target }}
+          platforms: ${{ startsWith(github.ref, 'refs/tags/v') && 'linux/amd64,linux/arm64' || 'linux/amd64' }}
           push: ${{ github.event_name == 'push' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=${{ matrix.name }}
           cache-to: type=gha,mode=max,scope=${{ matrix.name }}
+
+  release:
+    # after the images: an installer must never be downloadable before what it installs
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [docker]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: deploy/go.mod
+          cache-dependency-path: deploy/go.sum
+      - name: Build ibrahimctl
+        env:
+          # install.sh is published with this baked in, so a given release's script
+          # always fetches that release's binary
+          IBRAHIMCTL_BASE_URL: https://github.com/${{ github.repository }}/releases/download/${{ github.ref_name }}
+        run: VERSION="${GITHUB_REF_NAME#v}" ./deploy/ibrahimctl/build.sh
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" deploy/ibrahimctl/dist/* --title "$GITHUB_REF_NAME" --generate-notes

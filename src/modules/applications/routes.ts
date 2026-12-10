@@ -157,6 +157,7 @@ import {
 } from './schemas.js'
 import type { TemplateInput } from './templates.js'
 import { NO_SOURCE, deploymentSources } from '../deployments/source.js'
+import { resolveAttempt } from './attempt.js'
 import {
   assertLinksInWorkspace,
   createDefaultEnvironments,
@@ -740,6 +741,17 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
     return {
       items: rows.map((d) => ({ ...d, ...(sources.get(d.id) ?? NO_SOURCE), phase: phaseOf(events.get(d.id) ?? []) })),
     }
+  })
+
+  /**
+   * One attempt, by a deployment id or a build's run id — at any age, and only
+   * if it belongs to this application. The attempt page reads this instead of
+   * searching the newest N deployments for its own subject.
+   */
+  app.get('/applications/:id/attempts/:ref', { preHandler: read }, async (req) => {
+    const { id, ref } = req.params as { id: string; ref: string }
+    const row = await loadApplication(req.workspaceId!, id)
+    return resolveAttempt(row, ref)
   })
 
   // ---- A2 Magic Deploy (§9) + timeline (§13, §33) ------------------------------------------

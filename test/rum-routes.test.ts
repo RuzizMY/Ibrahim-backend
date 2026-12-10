@@ -296,7 +296,7 @@ describe('RUM reads (R2)', () => {
     // the workspace-wide page sees the same numbers, keyed by application
     const all = (await app.inject(asActor(owner, { method: 'GET', url: '/api/v1/rum/apps?from=now-1h' }))).json()
     const shop = all.items.find((x: { id: string }) => x.id === appId)
-    expect(shop).toMatchObject({ name: 'Shop', installed: true, sessions: 1, errorRate: 1 })
+    expect(shop).toMatchObject({ name: 'Shop', kind: expect.any(String), installed: true, sessions: 1, errorRate: 1 })
     expect(shop.vitals.map((v: { name: string }) => v.name)).toEqual(['LCP', 'INP', 'CLS'])
   })
 

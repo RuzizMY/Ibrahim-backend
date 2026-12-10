@@ -1,0 +1,165 @@
+{{- /*
+HTTP Ingress (app · api · ingest) and a separate OTLP/gRPC Ingress. A host is routed
+only when it is set AND the thing behind it is enabled — a rule pointing at a Service
+this release did not render would answer 503 and look like an outage.
+*/ -}}
+{{- if .Values.ingress.enabled }}
+{{- $fullname := include "ibrahim-service.fullname" . -}}
+{{- $ing := .Values.ingress -}}
+{{- $h := $ing.hosts -}}
+{{- $r := .Values.roles -}}
+{{- $ingestOn := or $r.ingest.enabled $r.ingestNode.enabled -}}
+{{- $ingestPort := $r.ingest.enabled | ternary $r.ingest.port $r.ingestNode.port -}}
+{{- $grpcPort := $r.ingest.enabled | ternary $r.ingest.grpcPort $r.ingestNode.grpcPort -}}
+{{- if and $h.app (not .Values.frontend.enabled) }}
+{{- fail "ingress.hosts.app is set but frontend.enabled is false — nothing would answer on it" }}
+{{- end }}
+{{- if and $h.ingest (not $ingestOn) }}
+{{- fail "ingress.hosts.ingest is set but neither roles.ingest nor roles.ingestNode is enabled" }}
+{{- end }}
+{{- if and $h.otlpGrpc (or (not $ingestOn) (not $grpcPort)) }}
+{{- fail "ingress.hosts.otlpGrpc needs an enabled ingest role with a grpcPort" }}
+{{- end }}
+{{- $httpHosts := list -}}
+{{- range $host := list $h.app $h.api $h.ingest }}{{- if $host }}{{- $httpHosts = append $httpHosts $host }}{{- end }}{{- end }}
+{{- $httpHosts = $httpHosts | uniq -}}
+{{- $tlsSecret := default (printf "%s-tls" $fullname) $ing.tls.secretName -}}
+{{- $base := dict -}}
+{{- if and $ing.tls.enabled $ing.tls.clusterIssuer }}
+{{- $_ := set $base "cert-manager.io/cluster-issuer" $ing.tls.clusterIssuer }}
+{{- end }}
+{{- if $httpHosts }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ $fullname }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ibrahim-service.labels" . | nindent 4 }}
+  {{- with mergeOverwrite (deepCopy $base) (deepCopy ($ing.annotations | default dict)) }}
+  annotations: {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- with $ing.className }}
+  ingressClassName: {{ . }}
+  {{- end }}
+  {{- if $ing.tls.enabled }}
+  tls:
+    - secretName: {{ $tlsSecret }}
+      hosts: {{- toYaml $httpHosts | nindent 8 }}
+  {{- end }}
+  rules:
+    {{- if $h.app }}
+    - host: {{ $h.app | quote }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ $fullname }}-frontend
+                port: { name: http }
+    {{- end }}
+    {{- if and $h.api $r.api.enabled (ne $h.api $h.app) }}
+    - host: {{ $h.api | quote }}
+      http:
+        paths:
+          {{- if $r.runtime.enabled }}
+          {{- range $path := list "/x" "/m" }}
+          - path: {{ $path }}
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ $fullname }}-runtime
+                port: { name: http }
+          {{- end }}
+          {{- end }}
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ $fullname }}-api
+                port: { name: http }
+    {{- end }}
+    {{- if and $h.ingest (ne $h.ingest $h.api) (ne $h.ingest $h.app) }}
+    - host: {{ $h.ingest | quote }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ $fullname }}-ingest
+                port: { name: http }
+    {{- end }}
+{{- end }}
+{{- if $h.otlpGrpc }}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ $fullname }}-otlp-grpc
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ibrahim-service.labels" . | nindent 4 }}
+  {{- with mergeOverwrite (deepCopy $base) (deepCopy ($ing.grpc.annotations | default dict)) }}
+  annotations: {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- with $ing.className }}
+  ingressClassName: {{ . }}
+  {{- end }}
+  {{- if $ing.tls.enabled }}
+  tls:
+    - secretName: {{ $tlsSecret }}-otlp-grpc
+      hosts: [{{ $h.otlpGrpc | quote }}]
+  {{- end }}
+  rules:
+    - host: {{ $h.otlpGrpc | quote }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ $fullname }}-ingest
+                port: { name: grpc }
+{{- end }}
+{{- if $h.storage }}
+{{- if not .Values.bundled.seaweedfs.enabled }}
+{{- fail "ingress.hosts.storage routes to the bundled SeaweedFS — enable bundled.seaweedfs or leave the host blank" }}
+{{- end }}
+---
+# Presigned URLs carry S3_ENDPOINT's host, and browsers, agents and build hosts follow
+# them from OUTSIDE the cluster — so the bundled object store needs a public name.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ $fullname }}-storage
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ibrahim-service.labels" . | nindent 4 }}
+  {{- with mergeOverwrite (deepCopy $base) (deepCopy ($ing.storage.annotations | default dict)) }}
+  annotations: {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- with $ing.className }}
+  ingressClassName: {{ . }}
+  {{- end }}
+  {{- if $ing.tls.enabled }}
+  tls:
+    - secretName: {{ $tlsSecret }}-storage
+      hosts: [{{ $h.storage | quote }}]
+  {{- end }}
+  rules:
+    - host: {{ $h.storage | quote }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ $fullname }}-seaweedfs
+                port: { name: s3 }
+{{- end }}
+{{- end }}

@@ -203,7 +203,7 @@ export async function rumReadRoutes(base: FastifyInstance, read: preValidationHo
       const range = { from: q.from, to: q.to }
       const bounds = checkTimeRange('rum', range, 'required')!
       const rows = await db
-        .select({ id: applications.id, name: applications.name, slug: applications.slug })
+        .select({ id: applications.id, name: applications.name, slug: applications.slug, kind: applications.kind })
         .from(applications)
         .where(
           and(
@@ -250,6 +250,8 @@ export async function rumReadRoutes(base: FastifyInstance, read: preValidationHo
             id: a.id,
             name: a.name,
             slug: a.slug,
+            // what the app is — RUM is browser data, so the page leaves api/worker apps out
+            kind: a.kind,
             installed: keyed.has(a.id),
             sessions: m?.sessions ?? 0,
             pageViews: m?.pageViews ?? 0,

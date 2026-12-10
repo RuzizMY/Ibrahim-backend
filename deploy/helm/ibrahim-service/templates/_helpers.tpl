@@ -140,3 +140,49 @@ telemetryWorker:
 {{- end -}}
 {{- toJson $out -}}
 {{- end -}}
+
+
+{{/* http or https, from whether the ingress terminates TLS. */}}
+{{- define "ibrahim-service.scheme" -}}
+{{- if .Values.ingress.tls.enabled -}}https{{- else -}}http{{- end -}}
+{{- end -}}
+
+{{/*
+Env that follows from the ingress hosts — the same fact stated once. YAML map; empty
+when the ingress is off. .Values.env and a role's env are merged OVER this.
+*/}}
+{{- define "ibrahim-service.derivedEnv" -}}
+{{- $h := .Values.ingress.hosts -}}
+{{- $s := include "ibrahim-service.scheme" . -}}
+{{- if .Values.ingress.enabled }}
+{{- if $h.api }}
+PUBLIC_URL: {{ printf "%s://%s" $s $h.api | quote }}
+{{- end }}
+{{- if $h.app }}
+WEB_URL: {{ printf "%s://%s" $s $h.app | quote }}
+CORS_ORIGINS: {{ printf "%s://%s" $s $h.app | quote }}
+{{- end }}
+{{- if $h.ingest }}
+TELEMETRY_INGEST_URL: {{ printf "%s://%s" $s $h.ingest | quote }}
+{{- end }}
+{{- end }}
+{{- end -}}
+
+{{/* Backend origin the browser calls: frontend.apiUrl, else the ingress api host. */}}
+{{- define "ibrahim-service.frontendApiUrl" -}}
+{{- if .Values.frontend.apiUrl -}}
+{{- .Values.frontend.apiUrl -}}
+{{- else if and .Values.ingress.enabled .Values.ingress.hosts.api -}}
+{{- printf "%s://%s" (include "ibrahim-service.scheme" .) .Values.ingress.hosts.api -}}
+{{- else -}}
+{{- fail "frontend.enabled needs frontend.apiUrl or ingress.hosts.api: the UI has to be told where the API is" -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "ibrahim-service.frontendSiteUrl" -}}
+{{- if .Values.frontend.siteUrl -}}
+{{- .Values.frontend.siteUrl -}}
+{{- else if and .Values.ingress.enabled .Values.ingress.hosts.app -}}
+{{- printf "%s://%s" (include "ibrahim-service.scheme" .) .Values.ingress.hosts.app -}}
+{{- end -}}
+{{- end -}}

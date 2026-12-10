@@ -1,0 +1,394 @@
+{{- /*
+In-release data stores (values.yaml `bundled`). One StatefulSet + Service each, all
+ClusterIP: none of them is ever put on an Ingress.
+*/ -}}
+{{- $root := . -}}
+{{- $fullname := include "ibrahim-service.fullname" . -}}
+{{- $b := .Values.bundled -}}
+{{- define "ibrahim-service.bundledMeta" -}}
+name: {{ .fullname }}-{{ .name }}
+namespace: {{ .root.Release.Namespace }}
+labels:
+  {{- include "ibrahim-service.labels" .root | nindent 2 }}
+  app.kubernetes.io/component: {{ .name }}
+{{- end -}}
+{{- define "ibrahim-service.bundledSelector" -}}
+{{- include "ibrahim-service.selectorLabels" .root }}
+app.kubernetes.io/component: {{ .name }}
+{{- end -}}
+{{- define "ibrahim-service.bundledService" }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  {{- include "ibrahim-service.bundledMeta" . | nindent 2 }}
+spec:
+  type: ClusterIP
+  {{- if .publishNotReady }}
+  # the server reaches its own components through this Service while it starts
+  publishNotReadyAddresses: true
+  {{- end }}
+  selector:
+    {{- include "ibrahim-service.bundledSelector" . | nindent 4 }}
+  ports:
+    {{- range $name, $port := .ports }}
+    - { name: {{ $name }}, port: {{ $port }}, targetPort: {{ $port }}, protocol: TCP }
+    {{- end }}
+{{- end }}
+{{- define "ibrahim-service.bundledClaim" -}}
+volumeClaimTemplates:
+  - metadata:
+      name: data
+    spec:
+      accessModes: ["ReadWriteOnce"]
+      {{- with .root.Values.bundled.storageClass }}
+      storageClassName: {{ . }}
+      {{- end }}
+      resources:
+        requests:
+          storage: {{ .storage }}
+{{- end -}}
+{{- define "ibrahim-service.bundledPodSecurity" -}}
+securityContext:
+  runAsNonRoot: true
+  runAsUser: {{ .uid }}
+  runAsGroup: {{ .uid }}
+  fsGroup: {{ .uid }}
+  seccompProfile:
+    type: RuntimeDefault
+{{- end -}}
+{{- define "ibrahim-service.bundledContainerSecurity" -}}
+securityContext:
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop: ["ALL"]
+{{- end -}}
+
+{{- if $b.postgres.enabled }}
+{{- $c := dict "root" $root "fullname" $fullname "name" "postgres" "ports" (dict "postgres" 5432) "storage" $b.postgres.storage "uid" 999 }}
+{{- include "ibrahim-service.bundledService" $c }}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  {{- include "ibrahim-service.bundledMeta" $c | nindent 2 }}
+spec:
+  serviceName: {{ $fullname }}-postgres
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "ibrahim-service.bundledSelector" $c | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "ibrahim-service.bundledSelector" $c | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 60
+      {{- include "ibrahim-service.bundledPodSecurity" $c | nindent 6 }}
+      containers:
+        - name: postgres
+          image: {{ $b.postgres.image | quote }}
+          env:
+            - { name: POSTGRES_DB, value: {{ $b.postgres.database | quote }} }
+            - { name: POSTGRES_USER, value: {{ $b.postgres.user | quote }} }
+            - name: POSTGRES_PASSWORD
+              valueFrom: { secretKeyRef: { name: {{ $b.existingSecret }}, key: POSTGRES_PASSWORD } }
+            # a subdirectory: the volume root holds lost+found on most block storage
+            - { name: PGDATA, value: /var/lib/postgresql/data/pgdata }
+          ports:
+            - { name: postgres, containerPort: 5432 }
+          readinessProbe:
+            exec: { command: ["pg_isready", "-U", {{ $b.postgres.user | quote }}, "-d", {{ $b.postgres.database | quote }}] }
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket: { port: postgres }
+            initialDelaySeconds: 30
+            periodSeconds: 10
+          resources: {{- toYaml $b.postgres.resources | nindent 12 }}
+          {{- include "ibrahim-service.bundledContainerSecurity" $c | nindent 10 }}
+          volumeMounts:
+            - { name: data, mountPath: /var/lib/postgresql/data }
+            - { name: run, mountPath: /var/run/postgresql }
+      volumes:
+        - { name: run, emptyDir: {} }
+  {{- include "ibrahim-service.bundledClaim" $c | nindent 2 }}
+{{- end }}
+
+{{- if $b.redis.enabled }}
+{{- $c := dict "root" $root "fullname" $fullname "name" "redis" "ports" (dict "redis" 6379) "storage" $b.redis.storage "uid" 999 }}
+{{- include "ibrahim-service.bundledService" $c }}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  {{- include "ibrahim-service.bundledMeta" $c | nindent 2 }}
+spec:
+  serviceName: {{ $fullname }}-redis
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "ibrahim-service.bundledSelector" $c | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "ibrahim-service.bundledSelector" $c | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      {{- include "ibrahim-service.bundledPodSecurity" $c | nindent 6 }}
+      containers:
+        - name: redis
+          image: {{ $b.redis.image | quote }}
+          command: ["sh", "-c"]
+          # the password stays out of the pod spec's args: the shell reads it from env
+          args:
+            - exec redis-server --dir /data --appendonly yes --maxmemory-policy {{ $b.redis.maxmemoryPolicy }} --requirepass "$REDIS_PASSWORD"
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom: { secretKeyRef: { name: {{ $b.existingSecret }}, key: REDIS_PASSWORD } }
+          ports:
+            - { name: redis, containerPort: 6379 }
+          readinessProbe:
+            exec: { command: ["sh", "-c", "REDISCLI_AUTH=\"$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"] }
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket: { port: redis }
+            periodSeconds: 10
+          resources: {{- toYaml $b.redis.resources | nindent 12 }}
+          {{- include "ibrahim-service.bundledContainerSecurity" $c | nindent 10 }}
+          volumeMounts:
+            - { name: data, mountPath: /data }
+  {{- include "ibrahim-service.bundledClaim" $c | nindent 2 }}
+{{- end }}
+
+{{- if $b.elasticsearch.enabled }}
+{{- $c := dict "root" $root "fullname" $fullname "name" "elasticsearch" "ports" (dict "http" 9200) "storage" $b.elasticsearch.storage "uid" 1000 }}
+{{- include "ibrahim-service.bundledService" $c }}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  {{- include "ibrahim-service.bundledMeta" $c | nindent 2 }}
+spec:
+  serviceName: {{ $fullname }}-elasticsearch
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "ibrahim-service.bundledSelector" $c | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "ibrahim-service.bundledSelector" $c | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 120
+      {{- include "ibrahim-service.bundledPodSecurity" $c | nindent 6 }}
+      containers:
+        - name: elasticsearch
+          image: {{ $b.elasticsearch.image | quote }}
+          env:
+            - { name: discovery.type, value: single-node }
+            # no auth, as in docker-compose: the Service is ClusterIP and never routed.
+            # Add a NetworkPolicy if other tenants share this cluster.
+            - { name: xpack.security.enabled, value: "false" }
+            # mmap needs vm.max_map_count raised on the NODE, which a pod cannot do
+            - { name: node.store.allow_mmap, value: "false" }
+            - { name: ES_JAVA_OPTS, value: "-Xms{{ $b.elasticsearch.heap }} -Xmx{{ $b.elasticsearch.heap }}" }
+          ports:
+            - { name: http, containerPort: 9200 }
+          startupProbe:
+            httpGet: { path: /_cluster/health, port: http }
+            periodSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            httpGet: { path: "/_cluster/health?wait_for_status=yellow&timeout=1s", port: http }
+            periodSeconds: 10
+            timeoutSeconds: 5
+          resources: {{- toYaml $b.elasticsearch.resources | nindent 12 }}
+          {{- include "ibrahim-service.bundledContainerSecurity" $c | nindent 10 }}
+          volumeMounts:
+            - { name: data, mountPath: /usr/share/elasticsearch/data }
+  {{- include "ibrahim-service.bundledClaim" $c | nindent 2 }}
+{{- end }}
+
+{{- if $b.seaweedfs.enabled }}
+{{- $c := dict "root" $root "fullname" $fullname "name" "seaweedfs" "ports" (dict "s3" 9000 "master" 9333 "master-grpc" 19333 "filer" 8888 "filer-grpc" 18888 "volume" 8080 "volume-grpc" 18080) "storage" $b.seaweedfs.storage "uid" 1000 "publishNotReady" true }}
+{{- include "ibrahim-service.bundledService" $c }}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  {{- include "ibrahim-service.bundledMeta" $c | nindent 2 }}
+spec:
+  serviceName: {{ $fullname }}-seaweedfs
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "ibrahim-service.bundledSelector" $c | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "ibrahim-service.bundledSelector" $c | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      {{- include "ibrahim-service.bundledPodSecurity" $c | nindent 6 }}
+      containers:
+        - name: seaweedfs
+          image: {{ $b.seaweedfs.image | quote }}
+          # -ip is the address the master hands to every client, and it is stored with the
+          # data. The default is the pod's own name, which nothing else in the cluster can
+          # resolve (weed shell hangs) and which would not survive being rescheduled; the
+          # Service name is both resolvable and stable. gRPC is each port + 10000.
+          args:
+            - server
+            - -dir=/data
+            - -ip={{ $fullname }}-seaweedfs
+            - -ip.bind=0.0.0.0
+            - -s3
+            - -s3.port=9000
+            - -s3.config=/etc/seaweedfs/s3.json
+          ports:
+            - { name: s3, containerPort: 9000 }
+            - { name: master, containerPort: 9333 }
+            - { name: master-grpc, containerPort: 19333 }
+            - { name: filer, containerPort: 8888 }
+            - { name: filer-grpc, containerPort: 18888 }
+            - { name: volume, containerPort: 8080 }
+            - { name: volume-grpc, containerPort: 18080 }
+          readinessProbe:
+            tcpSocket: { port: s3 }
+            periodSeconds: 5
+          resources: {{- toYaml $b.seaweedfs.resources | nindent 12 }}
+          {{- include "ibrahim-service.bundledContainerSecurity" $c | nindent 10 }}
+          volumeMounts:
+            - { name: data, mountPath: /data }
+            - { name: s3-config, mountPath: /etc/seaweedfs, readOnly: true }
+      volumes:
+        - name: s3-config
+          secret:
+            secretName: {{ $b.existingSecret }}
+            items: [{ key: s3.json, path: s3.json }]
+  {{- include "ibrahim-service.bundledClaim" $c | nindent 2 }}
+{{- if $b.seaweedfs.buckets }}
+---
+# Creates the buckets the stack expects. A hook so an upgrade can re-run it (a Job's
+# spec is immutable); creating a bucket that exists is a no-op.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  {{- include "ibrahim-service.bundledMeta" (dict "root" $root "fullname" $fullname "name" "seaweedfs-buckets") | nindent 2 }}
+  annotations:
+    helm.sh/hook: post-install,post-upgrade
+    helm.sh/hook-weight: "-5"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 3
+  activeDeadlineSeconds: 300
+  template:
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      {{- include "ibrahim-service.bundledPodSecurity" $c | nindent 6 }}
+      containers:
+        - name: buckets
+          image: {{ $b.seaweedfs.image | quote }}
+          command: ["sh", "-c"]
+          args:
+            - |
+              M={{ $fullname }}-seaweedfs:9333
+              until echo 'cluster.check' | weed shell -master=$M >/dev/null 2>&1; do sleep 2; done
+              for b in {{ join " " $b.seaweedfs.buckets }}; do
+                echo "s3.bucket.create -name $b" | weed shell -master=$M >/dev/null 2>&1 || true
+              done
+              echo 's3.bucket.list' | weed shell -master=$M
+          {{- include "ibrahim-service.bundledContainerSecurity" $c | nindent 10 }}
+{{- end }}
+{{- end }}
+
+{{- if $b.clickhouse.enabled }}
+{{- if or (not $b.clickhouse.configXml) (not $b.clickhouse.usersXml) }}
+{{- fail "bundled.clickhouse needs configXml and usersXml: pass deploy/clickhouse/config.d/ibrahim.xml and users.d/ibrahim.xml with --set-file" }}
+{{- end }}
+{{- if not $b.clickhouse.cold.endpoint }}
+{{- fail "bundled.clickhouse.cold.endpoint is required: the server config declares an S3 cold volume and will not start without it" }}
+{{- end }}
+{{- $c := dict "root" $root "fullname" $fullname "name" "clickhouse" "ports" (dict "http" 8123 "native" 9000) "storage" $b.clickhouse.storage "uid" 101 }}
+{{- include "ibrahim-service.bundledService" $c }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  {{- include "ibrahim-service.bundledMeta" $c | nindent 2 }}
+data:
+  config.xml: {{ $b.clickhouse.configXml | quote }}
+  users.xml: {{ $b.clickhouse.usersXml | quote }}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  {{- include "ibrahim-service.bundledMeta" $c | nindent 2 }}
+spec:
+  serviceName: {{ $fullname }}-clickhouse
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "ibrahim-service.bundledSelector" $c | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "ibrahim-service.bundledSelector" $c | nindent 8 }}
+      annotations:
+        checksum/config: {{ printf "%s%s" $b.clickhouse.configXml $b.clickhouse.usersXml | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 120
+      {{- include "ibrahim-service.bundledPodSecurity" $c | nindent 6 }}
+      {{- if and $b.seaweedfs.enabled $b.clickhouse.cold.seaweedBucket }}
+      initContainers:
+        # the cold disk refuses to start without its bucket, and the bucket hook Job
+        # runs only after this pod is already wanted
+        - name: cold-bucket
+          image: {{ $b.seaweedfs.image | quote }}
+          command: ["sh", "-c"]
+          args:
+            - |
+              M={{ $fullname }}-seaweedfs:9333
+              until echo 'cluster.check' | weed shell -master=$M >/dev/null 2>&1; do sleep 2; done
+              echo "s3.bucket.create -name {{ $b.clickhouse.cold.seaweedBucket }}" | weed shell -master=$M >/dev/null 2>&1 || true
+          {{- include "ibrahim-service.bundledContainerSecurity" $c | nindent 10 }}
+      {{- end }}
+      containers:
+        - name: clickhouse
+          image: {{ $b.clickhouse.image | quote }}
+          env:
+            - name: CLICKHOUSE_ADMIN_PASSWORD
+              valueFrom: { secretKeyRef: { name: {{ $b.existingSecret }}, key: CLICKHOUSE_ADMIN_PASSWORD } }
+            - { name: CLICKHOUSE_COLD_S3_ENDPOINT, value: {{ $b.clickhouse.cold.endpoint | quote }} }
+            - name: CLICKHOUSE_COLD_S3_ACCESS_KEY_ID
+              valueFrom: { secretKeyRef: { name: {{ $b.existingSecret }}, key: CLICKHOUSE_COLD_S3_ACCESS_KEY_ID } }
+            - name: CLICKHOUSE_COLD_S3_SECRET_ACCESS_KEY
+              valueFrom: { secretKeyRef: { name: {{ $b.existingSecret }}, key: CLICKHOUSE_COLD_S3_SECRET_ACCESS_KEY } }
+            - { name: CLICKHOUSE_COLD_S3_REGION, value: {{ $b.clickhouse.cold.region | quote }} }
+            - { name: CLICKHOUSE_COLD_CACHE_SIZE, value: {{ $b.clickhouse.cold.cacheSize | quote }} }
+          ports:
+            - { name: http, containerPort: 8123 }
+            - { name: native, containerPort: 9000 }
+          startupProbe:
+            httpGet: { path: /ping, port: http }
+            periodSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            httpGet: { path: /ping, port: http }
+            periodSeconds: 10
+          resources: {{- toYaml $b.clickhouse.resources | nindent 12 }}
+          {{- include "ibrahim-service.bundledContainerSecurity" $c | nindent 10 }}
+          volumeMounts:
+            - { name: data, mountPath: /var/lib/clickhouse }
+            - { name: config, mountPath: /etc/clickhouse-server/config.d/ibrahim.xml, subPath: config.xml, readOnly: true }
+            - { name: config, mountPath: /etc/clickhouse-server/users.d/ibrahim.xml, subPath: users.xml, readOnly: true }
+      volumes:
+        - name: config
+          configMap:
+            name: {{ $fullname }}-clickhouse
+  {{- include "ibrahim-service.bundledClaim" $c | nindent 2 }}
+{{- end }}
