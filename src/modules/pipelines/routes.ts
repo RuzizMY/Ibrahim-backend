@@ -35,6 +35,7 @@ import {
   syncPipelineSchedules,
 } from './scheduling.js'
 import { retryPipelineRun } from './retry.js'
+import { deleteProject } from './delete.js'
 import {
   detectFramework,
   driverForProject,
@@ -306,19 +307,7 @@ export async function pipelineRoutes(app: FastifyInstance): Promise<void> {
   app.delete('/projects/:id', { preHandler: write }, async (req, reply) => {
     const { id } = req.params as { id: string }
     const project = await loadProject(req.workspaceId!, id)
-    // best-effort provider webhook removal
-    if (project.providerWebhookId) {
-      try {
-        const driver = await driverForProject(project)
-        await driver.deleteWebhook(project.repo, project.providerWebhookId)
-      } catch {
-        // provider unreachable — orphaned hook is harmless (token dies with the project)
-      }
-    }
-    await removePipelineSchedules(id).catch(() => {})
-    await vault.removeAll('pipeline', id)
-    await db.delete(pipelineRuns).where(eq(pipelineRuns.projectId, id))
-    await db.delete(projects).where(and(eq(projects.id, id), eq(projects.workspaceId, req.workspaceId!)))
+    await deleteProject(project)
     await audit(req, 'project.delete', id, { name: project.name })
     return reply.status(204).send()
   })

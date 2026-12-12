@@ -88,6 +88,8 @@ import {
 import { enqueueDomainCheck } from './scheduling.js'
 import { assertNamespaceAllowed, createEnvironment, setupEnvironment, setupPreview } from './env-setup.js'
 import { loadRelease } from '../pipelines/releases.js'
+import { deleteProject } from '../pipelines/delete.js'
+import { loadProject } from '../pipelines/service.js'
 import { findFailureByRef, listFailures, loadFailure, seedBuiltinFailureRules, serializeFailure } from './explain.js'
 import { latestAttempt, loadLogs, simplify } from './logs.js'
 import {
@@ -724,9 +726,11 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
   })
 
   /**
-   * Deletes the Application ONLY. The CI project, the deploy service, the
-   * deployments and the env vars it pointed at are untouched — un-adopting must
-   * never destroy the thing that is actually running.
+   * Deletes the Application AND its pipeline (CI project: build history, build
+   * secrets, webhook). One delete, not two — a pipeline left behind by a deleted
+   * app is a build nobody can see. The deploy service, the deployments and what is
+   * already running are untouched: deleting must never take a live app offline.
+   * A pipeline another application still wraps is kept.
    */
   app.delete('/applications/:id', { preHandler: write }, async (req, reply) => {
     const { id } = req.params as { id: string }
@@ -734,7 +738,25 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
     await db.delete(appEnvironments).where(eq(appEnvironments.appId, id))
     await db.delete(applications).where(and(eq(applications.id, id), eq(applications.workspaceId, req.workspaceId!)))
     await discardPendingVars(id)
-    await audit(req, 'application.delete', id, { name: row.name, projectId: row.projectId, serviceId: row.serviceId })
+    let pipelineDeleted = false
+    if (row.projectId) {
+      const [other] = await db
+        .select({ id: applications.id })
+        .from(applications)
+        .where(and(eq(applications.workspaceId, req.workspaceId!), eq(applications.projectId, row.projectId)))
+        .limit(1)
+      const project = other ? null : await loadProject(req.workspaceId!, row.projectId).catch(() => null)
+      if (project) {
+        await deleteProject(project)
+        pipelineDeleted = true
+      }
+    }
+    await audit(req, 'application.delete', id, {
+      name: row.name,
+      projectId: row.projectId,
+      serviceId: row.serviceId,
+      pipelineDeleted,
+    })
     return reply.status(204).send()
   })
 
