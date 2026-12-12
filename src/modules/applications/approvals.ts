@@ -6,6 +6,7 @@ import { errors } from '../../lib/errors.js'
 import { registerDeployGate } from '../deployments/runner.js'
 import { triggerDeployment } from '../deployments/service.js'
 import { deployApplication } from './provision.js'
+import { releaseForRun } from '../pipelines/releases.js'
 import type { ApplicationRow, AppEnvironmentRow } from './service.js'
 import { emitAppEvent } from './timeline.js'
 
@@ -230,10 +231,15 @@ async function releaseApproved(
       .where(and(eq(servicesDeploy.id, app.serviceId), eq(servicesDeploy.workspaceId, app.workspaceId)))
       .limit(1)
     if (service) {
+      // the build's release when it minted one: deploy THAT (its version is the
+      // image tag), so an approved promotion ships the image staging ran
+      const found = await releaseForRun(app.workspaceId, approval.runId).catch(() => null)
+      const release = found && found.status !== 'revoked' ? found : null
       const deployment = await triggerDeployment(service, {
         environment: environment.slot,
-        version: approval.commitSha ? approval.commitSha.slice(0, 12) : 'latest',
+        version: release?.version ?? (approval.commitSha ? approval.commitSha.slice(0, 12) : 'latest'),
         commitSha: approval.commitSha,
+        releaseId: release?.id ?? null,
         triggeredBy: { kind: 'pipeline', runId: approval.runId },
         createdBy: approval.decidedBy,
       })

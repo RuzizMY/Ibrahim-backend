@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { eq } from 'drizzle-orm'
+import { and, eq, notInArray } from 'drizzle-orm'
 import type { Redis } from 'ioredis'
 import { config } from '../../config.js'
 import { db } from '../../db/index.js'
@@ -560,13 +560,25 @@ function collectTagKeys(resources: CloudResource[]): CloudOverview['tagKeys'] {
     .slice(0, 100)
 }
 
+/**
+ * Edge providers (Cloudflare) share the `cloud_accounts` credential store but run
+ * no infrastructure: no servers, no bill we read, no catalogue. The cloud
+ * workspace leaves them out — their own module (`/cloudflare`) manages them —
+ * instead of drawing them as an account with "missing" spend and inventory.
+ */
+export const EDGE_PROVIDERS = ['cloudflare'] as const
+
+/** This workspace's accounts that run infrastructure. */
+export const infraAccountsOf = (workspaceId: string) =>
+  and(eq(cloudAccounts.workspaceId, workspaceId), notInArray(cloudAccounts.provider, [...EDGE_PROVIDERS]))
+
 export async function cloudOverview(
   redis: Redis,
   workspaceId: string,
   opts: { refresh?: boolean; filter?: OverviewFilter; reviews?: Map<string, ReviewState> } = {},
 ): Promise<CloudOverview> {
   const filter = opts.filter ?? {}
-  let rows = await db.select().from(cloudAccounts).where(eq(cloudAccounts.workspaceId, workspaceId)).limit(50)
+  let rows = await db.select().from(cloudAccounts).where(infraAccountsOf(workspaceId)).limit(50)
   if (filter.accountIds?.length) rows = rows.filter((r) => filter.accountIds!.includes(r.id))
   const reads = await Promise.all(rows.map((row) => accountOverview(redis, row, opts.refresh ?? false, filter)))
   const accounts = reads.map((r) => r.account)

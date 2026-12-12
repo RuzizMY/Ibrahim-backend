@@ -16,6 +16,7 @@ import { driverForProject, loadConnection, loadProject } from '../pipelines/serv
 import { enqueuePipelineRun } from '../pipelines/scheduling.js'
 import { staticAssetBaseUrl } from '../pipelines/staticassets.js'
 import type { CommitRef } from '../pipelines/service.js'
+import type { ReleaseRow } from '../pipelines/releases.js'
 import { credentialsFor, ensurePullSecret, imageBaseForWorkspace, registryConfiguredFor } from './registry.js'
 import { NEXT_CONFIG_FILES, nextStandaloneOf, readsStandalone } from './nextjs.js'
 import {
@@ -851,9 +852,10 @@ export interface DeployResult {
 export async function deployApplication(
   app: ApplicationRow,
   environment: AppEnvironmentRow,
-  opts: { actorId: string | null; branch?: string; sha?: string; tag?: string },
+  opts: { actorId: string | null; branch?: string; sha?: string; tag?: string; release?: ReleaseRow },
 ): Promise<DeployResult> {
   const provisioned = await provisionApplication(app, environment, opts.actorId)
+  if (opts.release) return promoteRelease(app, environment, provisioned.serviceId, opts.release, opts.actorId)
   const target = app
   // No branch asked for: the environment's own branch when it names one
   // (staging → `staging`), the repository default when it is a glob.
@@ -937,6 +939,56 @@ export async function deployApplication(
     createdBy: opts.actorId,
   })
   return { runId: null, deploymentId: deployment.id, environmentId: environment.id, phase: 'deploying' }
+}
+
+/**
+ * The release another environment already runs, deployed here as built — the
+ * same image, nothing compiled again (PLAN_11 §22). Refused for a revoked
+ * release or one this application's pipeline did not produce.
+ */
+export function assertPromotable(app: ApplicationRow, release: ReleaseRow): void {
+  if (release.status === 'revoked') {
+    throw errors.conflict('release_revoked', `Release #${release.number} was revoked and cannot be deployed`)
+  }
+  if (!app.projectId || release.projectId !== app.projectId) {
+    throw errors.badRequest('release_project_mismatch', `Release #${release.number} was not built by this application`)
+  }
+}
+
+async function promoteRelease(
+  app: ApplicationRow,
+  environment: AppEnvironmentRow,
+  serviceId: string,
+  release: ReleaseRow,
+  actorId: string | null,
+): Promise<DeployResult> {
+  assertPromotable(app, release)
+  const [service] = await db
+    .select()
+    .from(servicesDeploy)
+    .where(and(eq(servicesDeploy.id, serviceId), eq(servicesDeploy.workspaceId, app.workspaceId)))
+    .limit(1)
+  if (!service) throw errors.internal('deploy service missing after provisioning')
+
+  await emitAppEvent({
+    workspaceId: app.workspaceId,
+    appId: app.id,
+    environmentId: environment.id,
+    type: 'DeploymentRequested',
+    phase: 'queued',
+    status: 'running',
+    message: `Promote release #${release.number} (${release.version}) to ${environment.name}`,
+    data: { environment: environment.slot, releaseId: release.id, version: release.version },
+  })
+  const deployment = await triggerDeployment(service, {
+    environment: environment.slot,
+    version: release.version,
+    commitSha: release.commitSha,
+    releaseId: release.id,
+    triggeredBy: { kind: 'manual', userId: actorId ?? '' },
+    createdBy: actorId,
+  })
+  return { runId: release.runId, deploymentId: deployment.id, environmentId: environment.id, phase: 'deploying' }
 }
 
 /** Environment to deploy to: the named one, else production, else the first. */

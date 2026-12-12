@@ -32,7 +32,7 @@ import {
   saveWorkspaceRegistry,
   testRegistry,
 } from './registry.js'
-import { detectRepo } from './detect.js'
+import { detectRepo, listRepoFolders } from './detect.js'
 import { nextStandaloneOf } from './nextjs.js'
 import { proposePipeline, recommendTemplate } from './generate.js'
 import {
@@ -87,10 +87,12 @@ import {
 } from './pipeline.js'
 import { enqueueDomainCheck } from './scheduling.js'
 import { assertNamespaceAllowed, createEnvironment, setupEnvironment, setupPreview } from './env-setup.js'
+import { loadRelease } from '../pipelines/releases.js'
 import { findFailureByRef, listFailures, loadFailure, seedBuiltinFailureRules, serializeFailure } from './explain.js'
 import { latestAttempt, loadLogs, simplify } from './logs.js'
 import {
   assertPrebuiltConfig,
+  assertPromotable,
   assertRuntimeCompatible,
   deployApplication,
   provisionApplication,
@@ -138,6 +140,7 @@ import {
   createEnvironmentSchema,
   deployRequestSchema,
   detectRequestSchema,
+  repoFoldersSchema,
   failuresQuerySchema,
   generatePipelineSchema,
   listApplicationsQuerySchema,
@@ -580,6 +583,17 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
   })
 
   /**
+   * The wizard's folder browser — sub-folders of one path, so an application
+   * detection did not list (deeper, past its bound, unrecognized) is one click
+   * away rather than a path to type from memory.
+   */
+  app.post('/applications/detect/folders', { preHandler: readRepo }, async (req) => {
+    const body = repoFoldersSchema.parse(req.body)
+    const driver = await driverForWorkspaceConnection(req.workspaceId!, body.connectionId)
+    return { path: body.path.replace(/^\/+|\/+$/g, ''), ...(await listRepoFolders(driver, body.repo, body.ref, body.path)) }
+  })
+
+  /**
    * PLAN_11 R5 §38 — propose a pipeline for what was detected.
    *
    * Preview by default and before the application exists; `apply` needs an
@@ -779,11 +793,18 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
     // A7 §11 — a gated environment turns the Deploy button into a request. The
     // same gate covers pipeline deploys and branch rules, so there is no path
     // that reaches production around it.
+    // a promotion names a release: refuse a bad one BEFORE it can become an
+    // approval request, and gate it on the release's own commit and build, so an
+    // approved request deploys that image rather than building the commit again
+    const release = body.releaseId ? await loadRelease(req.workspaceId!, body.releaseId) : undefined
+    if (release) assertPromotable(row, release)
+
     const verdict = await checkApproval({
       app: row,
       environment,
-      sha: body.sha,
+      sha: release?.commitSha ?? body.sha,
       branch: body.branch,
+      runId: release?.runId,
       actorId: req.auth!.userId,
     })
     if (!verdict.allow) {
@@ -806,10 +827,12 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
       branch: body.branch,
       sha: body.sha,
       tag: body.tag,
+      release,
     })
     if (verdict.approval) await consumeApproval(verdict.approval.id, result.deploymentId)
-    await audit(req, 'application.deploy', row.id, {
+    await audit(req, release ? 'application.promote' : 'application.deploy', row.id, {
       environment: environment.slot,
+      releaseId: release?.id,
       runId: result.runId,
       deploymentId: result.deploymentId,
     })

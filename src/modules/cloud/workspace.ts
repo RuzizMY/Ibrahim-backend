@@ -8,7 +8,7 @@ import { cloudRecommendationStates, cloudSavedViews } from '../../db/schema/clou
 import { errors } from '../../lib/errors.js'
 import type { Provider } from '../cloud-accounts/registry.js'
 import type { CloudResource } from '../cloud-accounts/drivers.js'
-import { REVIEW_STATES, matchesFilter, readInventory, resourceTags, type OverviewFilter, type ReviewState } from './overview.js'
+import { REVIEW_STATES, infraAccountsOf, matchesFilter, readInventory, resourceTags, type OverviewFilter, type ReviewState } from './overview.js'
 
 /**
  * docs/CLOUD.md — what the Cloud workspace REMEMBERS: saved views (a tab plus
@@ -269,7 +269,7 @@ export function matchResource(r: CloudResource, q: string): SearchHit['matched']
  * cannot be read is named in `unreadable`, never silently missing.
  */
 export async function searchResources(redis: Redis, workspaceId: string, q: string, filter: OverviewFilter, limit: number) {
-  let rows = await db.select().from(cloudAccounts).where(eq(cloudAccounts.workspaceId, workspaceId)).limit(50)
+  let rows = await db.select().from(cloudAccounts).where(infraAccountsOf(workspaceId)).limit(50)
   if (filter.accountIds?.length) rows = rows.filter((r) => filter.accountIds!.includes(r.id))
   const reads = await Promise.allSettled(rows.map((row) => readInventory(redis, row)))
   const hits: SearchHit[] = []

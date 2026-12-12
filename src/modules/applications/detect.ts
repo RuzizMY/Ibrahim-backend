@@ -103,6 +103,13 @@ export interface Detection {
    */
   packages: RepoPackage[]
   /**
+   * Folders discovery looked inside where no rule matched. Listed so the reader
+   * can still pick one — "nothing recognized" is not "nothing there".
+   */
+  otherFolders: string[]
+  /** discovery stopped at its bound; there are folders it did not look inside */
+  packagesTruncated: boolean
+  /**
    * Set when `rootDir` is a package INSIDE a workspace: the lockfile and the
    * task runner live at the repository root, not beside the package.
    */
@@ -353,8 +360,21 @@ function workspaceGlobs(pkg: PackageJson | null, pnpmWorkspace: string | null | 
   return [...new Set(globs)]
 }
 
-/** How many folders one detect will look inside — a bound on provider calls. */
-const MAX_PACKAGES = 30
+/**
+ * How many folders one detect will look inside — a bound on provider calls. Past
+ * it the answer says so (`packagesTruncated`) and the wizard offers the folder
+ * browser, rather than reading as though the repository had nothing else.
+ */
+const MAX_PACKAGES = 60
+
+/**
+ * How far below a candidate folder discovery descends when the folder itself is
+ * not an application: `services/` → `services/api`, `apps/` → `apps/web`. A
+ * grouping folder is the common monorepo shape without a workspace file, and one
+ * level is what it takes; deeper than two is a tree crawl through somebody
+ * else's API, and the folder browser is there for it.
+ */
+const MAX_DESCENT = 1
 
 /** Top-level folders that are never an application. */
 const IGNORED_DIRS = new Set(['node_modules', 'docs', 'doc', 'dist', 'build', 'scripts', 'test', 'tests', 'vendor'])
@@ -410,17 +430,27 @@ async function candidateDirs(
   return [...new Set(out)]
 }
 
+export interface PackageDiscovery {
+  packages: RepoPackage[]
+  /** folders looked inside where nothing was recognized — still pickable */
+  otherFolders: string[]
+  /** the MAX_PACKAGES bound was reached: there are folders nobody looked at */
+  truncated: boolean
+}
+
 async function discoverPackages(
   driver: GitProviderDriver,
   repo: string,
   ref: string,
   globs: string[],
-): Promise<RepoPackage[]> {
-  if (!driver.listDir) return []
-  const dirs = (await candidateDirs(driver, repo, ref, globs)).slice(0, MAX_PACKAGES)
+): Promise<PackageDiscovery> {
+  if (!driver.listDir) return { packages: [], otherFolders: [], truncated: false }
   const found: RepoPackage[] = []
+  const other: string[] = []
+  let truncated = false
+  let inspected = 0
 
-  await pool(dirs, async (dir) => {
+  const inspect = async (dir: string, depth: number, next: { dir: string; depth: number }[]): Promise<void> => {
     const entries = await driver.listDir!(repo, ref, dir).catch(() => null)
     if (!entries) return
     const files: FileMap = new Map()
@@ -433,7 +463,15 @@ async function discoverPackages(
     const deps = new Set([...Object.keys(pkg?.dependencies ?? {}), ...Object.keys(pkg?.devDependencies ?? {})])
     const rule = STACK_RULES.filter((r) => matchRule(r, files, deps) !== null).sort((a, b) => b.weight - a.weight)[0]
     const dockerfile = DOCKERFILE_CANDIDATES.some((f) => !f.includes('/') && has(files, f))
-    if (!rule && !dockerfile) return
+    if (!rule && !dockerfile) {
+      // not an application itself — a grouping folder (`services/`) holds them
+      const children = entries
+        .filter((e) => e.type === 'dir' && !e.name.startsWith('.') && !IGNORED_DIRS.has(e.name))
+        .map((e) => `${dir}/${e.name}`)
+      if (depth < MAX_DESCENT && children.length > 0) next.push(...children.map((d) => ({ dir: d, depth: depth + 1 })))
+      else other.push(dir)
+      return
+    }
     found.push({
       path: dir,
       name: pkg?.name ?? null,
@@ -443,9 +481,48 @@ async function discoverPackages(
       // a fallback match with nothing to start is a library other packages import
       deployable: dockerfile || (rule ? rule.weight > 20 || Boolean(pkg?.scripts?.start ?? pkg?.scripts?.serve) : false),
     })
-  })
+  }
 
-  return found.sort((a, b) => Number(b.deployable) - Number(a.deployable) || a.path.localeCompare(b.path))
+  // breadth-first, one level at a time, so the bound cuts the deepest folders first
+  let level = (await candidateDirs(driver, repo, ref, globs)).map((dir) => ({ dir, depth: 0 }))
+  while (level.length > 0) {
+    const room = MAX_PACKAGES - inspected
+    if (level.length > room) truncated = true
+    const batch = level.slice(0, Math.max(0, room))
+    inspected += batch.length
+    const next: { dir: string; depth: number }[] = []
+    await pool(batch, (item) => inspect(item.dir, item.depth, next))
+    level = next
+  }
+
+  return {
+    packages: found.sort((a, b) => Number(b.deployable) - Number(a.deployable) || a.path.localeCompare(b.path)),
+    otherFolders: other.sort((a, b) => a.localeCompare(b)),
+    truncated,
+  }
+}
+
+/**
+ * The sub-folders of one folder in a repository, for the wizard's folder browser
+ * — the way to reach an application detection did not list (deeper than it
+ * looks, past its bound, or in a folder whose files no rule recognizes).
+ */
+export async function listRepoFolders(
+  driver: GitProviderDriver,
+  repo: string,
+  ref: string,
+  path: string,
+): Promise<{ supported: boolean; folders: string[] }> {
+  if (!driver.listDir) return { supported: false, folders: [] }
+  const dir = path.replace(/^\/+|\/+$/g, '')
+  const entries = (await driver.listDir(repo, ref, dir)) ?? []
+  return {
+    supported: true,
+    folders: entries
+      .filter((e) => e.type === 'dir' && !e.name.startsWith('.') && e.name !== 'node_modules')
+      .map((e) => (dir ? `${dir}/${e.name}` : e.name))
+      .sort((a, b) => a.localeCompare(b)),
+  }
 }
 
 /**
@@ -588,7 +665,11 @@ export async function detectRepo(
 
   // rootDir empty: say WHICH folders could be the application, instead of
   // leaving a glob for the reader to expand in their head
-  const packages = !rootDir && (monorepo || !primary) ? await discoverPackages(driver, repo, ref, globs) : []
+  const discovery: PackageDiscovery =
+    !rootDir && (monorepo || !primary)
+      ? await discoverPackages(driver, repo, ref, globs)
+      : { packages: [], otherFolders: [], truncated: false }
+  const packages = discovery.packages
   // a Dockerfile at the root is already an answer; folders beside it are not a question
   const manyApps = monorepo || (!DOCKERFILE_CANDIDATES.some((f) => has(files, f)) && packages.some((p) => p.deployable))
 
@@ -786,6 +867,8 @@ export async function detectRepo(
         : 'This repository holds several packages. Set the root directory to the one you want to deploy, then detect again.'
       : null,
     packages,
+    otherFolders: discovery.otherFolders,
+    packagesTruncated: discovery.truncated,
     workspace: inWorkspace ? { tool: workspaceTool, packageManager } : null,
     confidence: Number(confidence.toFixed(2)),
     needsReview: confidence < REVIEW_THRESHOLD,

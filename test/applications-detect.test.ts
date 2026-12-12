@@ -89,6 +89,14 @@ const REPOS: Record<string, Record<string, string>> = {
     'frontend/package.json': NEXT_PKG,
     'docs/index.md': 'docs',
   },
+  'acme/grouped': {
+    // no workspace file: the apps sit one level under grouping folders
+    'README.md': '# grouped',
+    'services/api/requirements.txt': 'fastapi==0.115.0\n',
+    'services/worker/Dockerfile': 'FROM python:3.12-slim\n',
+    'apps/web/package.json': NEXT_PKG,
+    'infra/main.tf': 'terraform {}',
+  },
   'acme/boot': {
     'pom.xml':
       '<project><parent><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-parent</artifactId></parent><artifactId>orders</artifactId><properties><java.version>17</java.version></properties></project>',
@@ -354,6 +362,36 @@ describe('detection', () => {
     expect(d.packages.map((p: { path: string }) => p.path)).toEqual(['backend', 'frontend'])
     expect(d.packages[0]).toMatchObject({ framework: 'fastapi', language: 'python' })
     expect(d.needsReview).toBe(true)
+  })
+
+  it('looks one level inside grouping folders and lists the folders it did not recognize', async () => {
+    const res = await detect({ repo: 'acme/grouped' })
+    expect(res.statusCode, res.body).toBe(200)
+    const d = res.json()
+    expect(d.monorepo).toBe(true)
+    expect(d.packages.map((p: { path: string }) => p.path).sort()).toEqual(['apps/web', 'services/api', 'services/worker'])
+    expect(d.otherFolders).toEqual(['infra'])
+    expect(d.packagesTruncated).toBe(false)
+  })
+
+  it('lists the sub-folders of a path for the folder browser', async () => {
+    const res = await app.inject(
+      asOwner({
+        method: 'POST',
+        url: '/api/v1/applications/detect/folders',
+        payload: { connectionId, repo: 'acme/grouped', ref: 'main', path: 'services' },
+      }),
+    )
+    expect(res.statusCode, res.body).toBe(200)
+    expect(res.json()).toEqual({ path: 'services', supported: true, folders: ['services/api', 'services/worker'] })
+    const escape = await app.inject(
+      asOwner({
+        method: 'POST',
+        url: '/api/v1/applications/detect/folders',
+        payload: { connectionId, repo: 'acme/grouped', ref: 'main', path: 'services/../..' },
+      }),
+    )
+    expect(escape.statusCode).toBe(400)
   })
 
   it('finds a Dockerfile under another name and builds it from its own folder', async () => {

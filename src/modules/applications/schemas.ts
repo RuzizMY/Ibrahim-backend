@@ -331,6 +331,17 @@ export const deployRequestSchema = z
     tag: z.string().regex(IMAGE_TAG_RE, 'an image tag, e.g. "3.0" or "latest"').optional(),
     /** production only: the environment's name typed back (required from a browser session) */
     confirmEnvironment: z.string().max(200).optional(),
+    /**
+     * PLAN_11 §22 promotion through the application: deploy this exact release
+     * (the image another environment already runs) instead of building a commit.
+     * Every guard the Deploy button has still applies — access, the production
+     * name typed back, the environment's approval gate.
+     */
+    releaseId: z.string().uuid().optional(),
+  })
+  .refine((b) => !b.releaseId || (!b.sha && !b.branch && !b.tag), {
+    message: 'releaseId names what to deploy; it cannot be combined with sha, branch or tag',
+    path: ['releaseId'],
   })
   .default({})
 
@@ -658,6 +669,19 @@ export type AppVarsPutInput = z.infer<typeof appVarsPutSchema>
 export type AppVarsCopyInput = z.infer<typeof appVarsCopySchema>
 export type CreateDomainInput = z.infer<typeof createDomainSchema>
 export type ScalingPutInput = z.infer<typeof scalingPutSchema>
+
+/** The wizard's folder browser: the sub-folders of one path in a repository. */
+export const repoFoldersSchema = z.object({
+  connectionId: z.string().uuid(),
+  repo: z.string().regex(/^[^/\s]+\/[^/\s]+$/, 'repo must be "org/name"'),
+  ref: z.string().min(1).max(200),
+  // a path the provider resolves inside the repo — never a host, never `..`
+  path: z
+    .string()
+    .max(512)
+    .refine((p) => !p.split('/').includes('..'), 'path must stay inside the repository')
+    .default(''),
+})
 
 export type DetectRequest = z.infer<typeof detectRequestSchema>
 export type ApplicationSource = z.infer<typeof applicationSourceSchema>
