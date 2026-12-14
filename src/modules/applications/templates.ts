@@ -258,7 +258,8 @@ function standaloneDockerfileFor(run: string): string | null {
   if (!nextStandaloneOf({ framework: 'nextjs', nextStandalone: true }, { startCommand: cmd })) return null
   const port = Number(/^EXPOSE (\d+)$/m.exec(body)?.[1]) || 3000
   const next = generateDockerfile('node', { port }, from[1], '', { nextStandalone: true })
-  return run.replace(body, () => next)
+  const replaced = run.replace(body, () => next)
+  return syncDockerignore(replaced) ?? replaced
 }
 
 /**
@@ -655,6 +656,39 @@ export function reachableViteStart(start: string, port: number): string {
   return `${cmd}${separator} ${flags.join(' ')}`
 }
 
+/**
+ * The `.dockerignore` that goes beside a generated Dockerfile, read off the
+ * Dockerfile itself so the image step and the provisioning repair cannot
+ * disagree about which one a stored step needs.
+ *
+ * The context is the checkout as the build job LEFT it, so only what the image
+ * provably never reads is left out: `.git`, and caches a build writes beside
+ * its output (`.next/cache` alone is often hundreds of MB). `node_modules`
+ * stays for a non-standalone Node image — `COPY . .` is how it gets its
+ * dependencies. A standalone Next image copies one folder, so the context is
+ * that folder and nothing else.
+ *
+ * Written over any `.dockerignore` the repository carries: that one was written
+ * for a build that is not happening (the repository has no Dockerfile here),
+ * and the common `node_modules` line in it would empty this image.
+ */
+export const DOCKERIGNORE_MARK = 'IBRAHIM_IGNORE'
+export function generatedDockerignore(dockerfile: string): string {
+  if (new RegExp(`^COPY ${STANDALONE_DIR} `, 'm').test(dockerfile)) return ['*', `!${STANDALONE_DIR}`].join('\n')
+  const lines = ['.git']
+  const from = /^FROM (\S+)/m.exec(dockerfile)?.[1] ?? ''
+  if (from.startsWith('node:')) lines.push('**/.next/cache', '**/node_modules/.cache', '**/.turbo')
+  else if (from.startsWith('python:')) lines.push('**/__pycache__', '**/.pytest_cache', '**/.mypy_cache')
+  else if (from.startsWith('nginx:')) lines.push('**/node_modules')
+  else if (!from.startsWith('debian:')) lines.push('**/.gradle')
+  return lines.join('\n')
+}
+
+/** The shell that writes `generatedDockerignore` — appended to the image step. */
+export function dockerignoreStepRun(dockerfile: string): string {
+  return `cat > .dockerignore <<'${DOCKERIGNORE_MARK}'\n${generatedDockerignore(dockerfile)}\n${DOCKERIGNORE_MARK}`
+}
+
 // written at the checkout root whatever the root directory: that is where
 // `docker-build` reads it, and the context it builds from
 function imageStepRun(input: TemplateInput, standalone: boolean, opts: { viteReachable?: boolean } = {}): string {
@@ -663,7 +697,7 @@ function imageStepRun(input: TemplateInput, standalone: boolean, opts: { viteRea
     detected.framework === 'vite' && raw.startCommand && opts.viteReachable !== false
       ? { ...raw, startCommand: reachableViteStart(raw.startCommand, raw.port ?? 3000) }
       : raw
-  return `cat > Dockerfile <<'IBRAHIM_EOF'\n${generateDockerfile(
+  const dockerfile = generateDockerfile(
     detected.language ?? null,
     cfg,
     detected.language === 'java'
@@ -673,7 +707,23 @@ function imageStepRun(input: TemplateInput, standalone: boolean, opts: { viteRea
         : (cfg.nodeVersion ?? detected.nodeVersion),
     input.rootDir,
     { nextStandalone: standalone },
-  )}\nIBRAHIM_EOF`
+  )
+  return `cat > Dockerfile <<'IBRAHIM_EOF'\n${dockerfile}\nIBRAHIM_EOF\n${dockerignoreStepRun(dockerfile)}`
+}
+
+/**
+ * A generated image step with its `.dockerignore` matching the Dockerfile it
+ * writes: appended to a step stored before the generator wrote one, rewritten
+ * when the Dockerfile changed shape (standalone). Null when nothing changes or
+ * the step is not a generated one.
+ */
+export function syncDockerignore(run: string): string | null {
+  const body = /<<'IBRAHIM_EOF'\n([\s\S]*?)\nIBRAHIM_EOF/.exec(run)?.[1]
+  if (!body) return null
+  const want = dockerignoreStepRun(body)
+  const existing = new RegExp(`cat > \\.dockerignore <<'${DOCKERIGNORE_MARK}'\\n[\\s\\S]*?\\n${DOCKERIGNORE_MARK}`).exec(run)
+  if (existing) return existing[0] === want ? null : run.replace(existing[0], () => want)
+  return `${run.replace(/\n+$/, '')}\n${want}`
 }
 
 /** What the image step reads off an application — nothing environment-specific. */

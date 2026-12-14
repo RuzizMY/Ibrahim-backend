@@ -298,17 +298,33 @@ export function followDockerStream(
  * Re-root a tar one level down. Provider tarballs wrap everything in `repo-sha/`,
  * and `container.getArchive({path: '/workspace'})` roots its entries at
  * `workspace/`; both need the first segment removed before the contents can be
- * put somewhere else.
+ * put somewhere else. `keep` filters entries on the way through — the
+ * `docker-build` context applies `.dockerignore` with it (pipelines/dockerignore.ts).
  */
-export function stripTarPrefix(source: Readable): Readable {
+export interface StripTarOptions {
+  /** keep an entry? Given the re-rooted path. Absent = keep everything. */
+  keep?: (path: string) => boolean
+  /** called for every entry `keep` left out, with its size in bytes */
+  onSkip?: (path: string, size: number) => void
+  /** a hard link whose target was left out — it has no data to point at and is dropped too */
+  onBrokenLink?: (path: string, target: string) => void
+}
+
+export function stripTarPrefix(source: Readable, opts: StripTarOptions = {}): Readable {
   const extract = tarStream.extract()
   const pack = tarStream.pack()
+  const skipped = new Set<string>()
   extract.on('entry', (header, stream, next) => {
     const stripped = header.name.split('/').slice(1).join('/')
-    if (!stripped) {
+    const drop = () => {
       stream.resume()
       stream.on('end', next)
-      return
+    }
+    if (!stripped) return drop()
+    if (opts.keep && !opts.keep(stripped)) {
+      skipped.add(stripped.replace(/\/+$/, ''))
+      opts.onSkip?.(stripped, header.size ?? 0)
+      return drop()
     }
     // A HARD link names its target by archive path, so the target carries the
     // same prefix and has to lose it too — otherwise the reader is told to link
@@ -320,6 +336,10 @@ export function stripTarPrefix(source: Readable): Readable {
       header.type === 'link' && header.linkname?.startsWith(prefix)
         ? header.linkname.slice(prefix.length)
         : header.linkname
+    if (header.type === 'link' && linkname && skipped.has(linkname.replace(/\/+$/, ''))) {
+      opts.onBrokenLink?.(stripped, linkname)
+      return drop()
+    }
     const entry = pack.entry({ ...header, name: stripped, linkname }, next)
     stream.pipe(entry)
   })

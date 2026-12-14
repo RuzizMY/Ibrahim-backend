@@ -46,9 +46,12 @@ import {
   execSetup,
   followDockerStream,
   imageUser,
+  readFileFromContainer,
   resolveImage,
   stripTarPrefix,
 } from './dockerhost.js'
+import { contextFilter } from './dockerignore.js'
+import { JobDeadline } from './deadline.js'
 import { changedFiles, compareBaseFor, pathFilterFor, pathFilterVerdict } from './path-filters.js'
 import { describeReason, IMPACTED_FILES_PATH, loadImpactHistory, planImpact, productionFiles, recordChangedFiles } from './test-impact.js'
 import {
@@ -733,6 +736,7 @@ async function executeRun(data: QueuePayloads['pipeline-jobs']): Promise<void> {
       secrets,
       logger,
       containers,
+      deadlines: new Map(),
       artifactRefs,
       images,
       signature,
@@ -913,6 +917,8 @@ interface JobContext {
   secrets: Record<string, string>
   logger: RunLog
   containers: Map<string, Docker.Container>
+  /** each running job's timeout clock — a step pauses it while it queues for something shared (pipelines/deadline.ts) */
+  deadlines: Map<string, JobDeadline>
   artifactRefs: string[]
   /** PLAN_11 §21 — registry references produced by this run; the last push wins */
   images: { ref: string | null; digest: string | null }
@@ -1161,10 +1167,18 @@ async function runJob(ctx: JobContext, jobDef: RunJob, state: JobState): Promise
   ctx.containers.set(jobDef.id, container)
   await container.start()
 
-  const deadline = setTimeout(() => {
-    logger.write(jobDef.id, '', 'system', `job timeout after ${config.PIPELINE_JOB_TIMEOUT_MS}ms — killing container`)
+  // paused while a step queues for the Docker host, so the limit bounds the
+  // job's own work and a busy host cannot time out a build that never started
+  const deadline = new JobDeadline(config.PIPELINE_JOB_TIMEOUT_MS, () => {
+    logger.write(
+      jobDef.id,
+      '',
+      'system',
+      `job timeout after ${config.PIPELINE_JOB_TIMEOUT_MS}ms of work (time queued for the Docker host not counted) — killing container`,
+    )
     void container.kill().catch(() => {})
-  }, config.PIPELINE_JOB_TIMEOUT_MS)
+  })
+  ctx.deadlines.set(jobDef.id, deadline)
 
   try {
     if (oidc) await container.putArchive(oidcTokenArchive(oidc.token), { path: '/workspace' })
@@ -1254,7 +1268,8 @@ async function runJob(ctx: JobContext, jobDef: RunJob, state: JobState): Promise
       state.status = (await persistJobWorkspace(ctx, jobDef, container)) ? 'success' : 'error'
     }
   } finally {
-    clearTimeout(deadline)
+    deadline.clear()
+    ctx.deadlines.delete(jobDef.id)
     ctx.containers.delete(jobDef.id)
     await container.remove({ force: true }).catch(() => {})
     // the job container has to go first: the network cannot be removed while
@@ -1832,12 +1847,38 @@ async function runStep(
       // the job timeout counts from when the build gets the Docker host, not
       // from when it started waiting for it
       let stepStartedAt = Date.now()
+      const jobClock = ctx.deadlines.get(jobDef.id)
+      // pipelines/dockerignore.ts — the docker CLI filters the context before it
+      // sends it and the daemon never does; we are the CLI here, so a
+      // `.dockerignore` at the context root is applied while the context streams.
+      const dockerfileName = typeof w.dockerfile === 'string' ? w.dockerfile : 'Dockerfile'
+      const keep = contextFilter(
+        await readFileFromContainer(container, ['/workspace', ...sub, '.dockerignore'].join('/'), 256 * 1024),
+        dockerfileName,
+      )
       const buildOnce = async (mode: 'cached' | 'no-cache'): Promise<'built' | 'stopped'> => {
         const workspace = (await container.getArchive({
           path: ['/workspace', ...sub].join('/'),
         })) as unknown as Readable
         // getArchive roots entries at the folder's own name ("workspace/", "backend/")
-        const context = stripTarPrefix(workspace)
+        let skippedEntries = 0
+        let skippedBytes = 0
+        const brokenLinks: string[] = []
+        const context = stripTarPrefix(
+          workspace,
+          keep
+            ? {
+                keep,
+                onSkip: (_path, size) => {
+                  skippedEntries++
+                  skippedBytes += size
+                },
+                onBrokenLink: (path) => {
+                  brokenLinks.push(path)
+                },
+              }
+            : {},
+        )
         // The daemon says nothing until it holds the WHOLE context, and the context
         // is the checkout as the build left it (node_modules included) crossing the
         // link to the Docker host. Unmetered, a slow transfer and a dead one are the
@@ -1856,6 +1897,22 @@ async function runStep(
           },
           flush(done) {
             contextSent = true
+            if (keep) {
+              logger.write(
+                jobDef.id,
+                stepId,
+                'system',
+                `.dockerignore left out ${skippedEntries} entr${skippedEntries === 1 ? 'y' : 'ies'} (${(skippedBytes / 1_048_576).toFixed(1)} MB)`,
+              )
+              if (brokenLinks.length > 0) {
+                logger.write(
+                  jobDef.id,
+                  stepId,
+                  'system',
+                  `.dockerignore: ${brokenLinks.length} hard link(s) dropped because the file they point at is ignored (${brokenLinks.slice(0, 3).join(', ')}${brokenLinks.length > 3 ? ', …' : ''})`,
+                )
+              }
+            }
             logger.write(jobDef.id, stepId, 'system', `build context sent (${sentMb()}) — waiting for the Docker host`)
             done()
           },
@@ -1890,7 +1947,9 @@ async function runStep(
               )
             }
           }
-          if (Date.now() - stepStartedAt > config.PIPELINE_JOB_TIMEOUT_MS) {
+          // the job's own clock when there is one (it already leaves the queue
+          // for the Docker host out); else a full timeout from getting the host
+          if (jobClock ? jobClock.remaining() <= 0 : Date.now() - stepStartedAt > config.PIPELINE_JOB_TIMEOUT_MS) {
             return stop(`docker build stopped — past the job timeout (${config.PIPELINE_JOB_TIMEOUT_MS}ms)`)
           }
           void ctx.isCanceled().then((canceled) => {
@@ -1901,7 +1960,7 @@ async function runStep(
           const stream = await Promise.race([
             docker().buildImage(meter as never, {
               t: tag,
-              dockerfile: typeof w.dockerfile === 'string' ? w.dockerfile : 'Dockerfile',
+              dockerfile: dockerfileName,
               abortSignal: abort.signal,
               ...(mode === 'cached' && cacheReady && cacheRef ? { cachefrom: [cacheRef] } : {}),
               ...(mode === 'no-cache' ? { nocache: true } : {}),
@@ -1930,6 +1989,8 @@ async function runStep(
 
       // Take the Docker host in turns (pipelines/buildlock.ts): parallel classic
       // builds restoring the same cached layer can corrupt its image store.
+      // The job's timeout clock stops while it queues — waiting is not work.
+      jobClock?.pause()
       const slot = await acquireBuildSlot({
         redis: redis(),
         slots: config.PIPELINE_DOCKER_BUILD_SLOTS,
@@ -1946,7 +2007,7 @@ async function runStep(
           ),
         onLockError: (err) =>
           logger.write(jobDef.id, stepId, 'system', `build lock unavailable (${err.message.split('\n')[0]}) — building without it`),
-      })
+      }).finally(() => jobClock?.resume())
       if (!slot.acquired) {
         logger.write(
           jobDef.id,

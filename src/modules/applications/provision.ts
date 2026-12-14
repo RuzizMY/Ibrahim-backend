@@ -27,6 +27,7 @@ import {
   PIPELINE_TEMPLATES,
   repairNextStandalone,
   repairNodeBaseImage,
+  syncDockerignore,
   rewriteImageStep,
   type PipelineStepDef,
   type PipelineTemplate,
@@ -634,6 +635,19 @@ async function repairGeneratedDockerfile(app: ApplicationRow, cfg: AppConfig): P
     jobs = standalone
     changed = true
   }
+  // last, so it reads the Dockerfile the repairs above left: a generated image
+  // step stored before the generator wrote a `.dockerignore` sent the whole
+  // built checkout (`.git`, `.next/cache`) to the Docker host on every build
+  jobs = jobs.map((job) => ({
+    ...job,
+    steps: (job.steps ?? []).map((step) => {
+      if (step.name !== IMAGE_STEP_NAME || typeof step.run !== 'string') return step
+      const run = syncDockerignore(step.run)
+      if (run === null) return step
+      changed = true
+      return { ...step, run }
+    }),
+  }))
   if (!changed) return
   await db
     .update(projects)
