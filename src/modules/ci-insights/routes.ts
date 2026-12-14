@@ -30,6 +30,7 @@ import { applySuggestion, pipelineSuggestions } from './suggestions.js'
 import { applications } from '../../db/schema/applications.js'
 import { canRead } from '../teams/gate.js'
 import { buildRunSummary, getSettings, loadRuns, loadTestRuns, MAX_WINDOW_DAYS, projectNames, type Scope } from './service.js'
+import { imageBuildReport } from './image-builds.js'
 
 /**
  * docs/CI.md — CI health under `/ci/*`.
@@ -204,6 +205,19 @@ export async function ciInsightsRoutes(app: FastifyInstance): Promise<void> {
       previousSeries: series(attributed(prev.executions), w.fromMs - w.len, w.fromMs, bucket),
       window: { from: w.scope.from, to: w.scope.to, bucketMs: bucket },
       currency: settings.currency,
+      truncated: cur.truncated,
+    }
+  })
+
+  // ---- image builds (docs/BUILDKIT.md B5) -------------------------------------------
+
+  app.get('/ci/image-builds', { preHandler: read }, async (req) => {
+    const w = parseWindow(req)
+    const [cur, prev] = await Promise.all([loadRuns(w.scope), loadRuns(w.previous)])
+    return {
+      ...imageBuildReport(cur.runs),
+      previous: imageBuildReport(prev.runs).byBuilder,
+      window: { from: w.scope.from, to: w.scope.to },
       truncated: cur.truncated,
     }
   })

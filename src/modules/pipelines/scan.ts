@@ -233,12 +233,51 @@ export function trivyArgs(cfg: ScanConfig, scanTarget: string): string[] {
   }
 }
 
+/**
+ * docs/BUILDKIT.md B4 — one summary for an image built for several platforms,
+ * each scanned on its own. The counts are the WORST platform's per severity,
+ * which is what the gate needs: a high finding on any platform is a high
+ * finding in what ships. Findings are the union, one per CVE + package +
+ * version, worst first. Pure.
+ */
+export function mergeScanSummaries(parts: ScanSummary[]): ScanSummary {
+  const out = emptyScanSummary()
+  const seen = new Set<string>()
+  for (const part of parts) {
+    out.critical = Math.max(out.critical, part.critical)
+    out.high = Math.max(out.high, part.high)
+    out.medium = Math.max(out.medium, part.medium)
+    out.low = Math.max(out.low, part.low)
+    out.unknown = Math.max(out.unknown, part.unknown)
+    for (const finding of part.findings) {
+      const key = `${finding.id}|${finding.package ?? ''}|${finding.version ?? ''}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      out.findings.push(finding)
+    }
+  }
+  out.findings.sort((a, b) => rank(a.severity) - rank(b.severity))
+  out.findings = out.findings.slice(0, MAX_FINDINGS)
+  return out
+}
+
 export interface RunScanInput {
   cfg: ScanConfig
   /** the job container the workspace is copied out of (filesystem / secrets / dependencies) */
   jobContainer: Docker.Container
   /** registry reference of the image this run built (container kind) */
   imageRef: string | null
+  /**
+   * docs/BUILDKIT.md B3 — the image as a tarball on the worker, when the
+   * build never loaded it into the daemon. Scanned as it is: the same bytes
+   * `docker-push` sends.
+   */
+  imageArchivePath?: string | null
+  /**
+   * B4 — the archive is an image index for these platforms (an OCI archive):
+   * it is unpacked to a layout and each platform scanned on its own.
+   */
+  imagePlatforms?: string[]
   labels: Record<string, string>
   onLog: (stream: 'stdout' | 'stderr' | 'system', line: string) => void
 }
@@ -308,10 +347,16 @@ export async function runScan(input: RunScanInput): Promise<ScanResult> {
     await container.start()
 
     if (cfg.kind === 'container') {
-      tempDir = await mkdtemp(join(tmpdir(), 'ibrahim-scan-'))
-      const imageTar = join(tempDir, 'image.tar')
-      onLog('system', `exporting ${imageTarget} for scanning`)
-      await pump((await docker().getImage(imageTarget!).get()) as unknown as Readable, createWriteStream(imageTar))
+      let imageTar: string
+      if (input.imageArchivePath) {
+        imageTar = input.imageArchivePath
+        onLog('system', `scanning ${imageTarget} as built — the archive docker-push will send`)
+      } else {
+        tempDir = await mkdtemp(join(tmpdir(), 'ibrahim-scan-'))
+        imageTar = join(tempDir, 'image.tar')
+        onLog('system', `exporting ${imageTarget} for scanning`)
+        await pump((await docker().getImage(imageTarget!).get()) as unknown as Readable, createWriteStream(imageTar))
+      }
       const { size } = await stat(imageTar)
       const maxBytes = config.PIPELINE_MAX_SCAN_IMAGE_MB * 1024 * 1024
       if (size > maxBytes) {
@@ -325,43 +370,82 @@ export async function runScan(input: RunScanInput): Promise<ScanResult> {
       await container.putArchive(stripTarPrefix(workspace), { path: '/scan' })
     }
 
-    const scanTarget = cfg.kind === 'container' ? '/scan/image.tar' : `/scan${cfg.path ? `/${cfg.path}` : ''}`
-    const exec = await container.exec({
-      Cmd: trivyArgs(cfg, scanTarget),
-      AttachStdout: true,
-      AttachStderr: true,
-    })
-    const stream = await exec.start({})
-    // trivy's own notes (db download, skipped files) belong in the build log
-    const sink = lineSink((line) => {
-      if (line.trim()) onLog('system', line.slice(0, 2000))
-    })
-    docker().modem.demuxStream(stream, sink, sink)
-    await new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(
-        () => reject(new Error(`scan: timed out after ${cfg.timeoutSeconds}s`)),
-        cfg.timeoutSeconds * 1000,
-      )
-      const done = (): void => {
-        clearTimeout(timer)
-        resolve()
+    const runTrivy = async (args: string[]): Promise<ScanSummary> => {
+      const exec = await container.exec({ Cmd: args, AttachStdout: true, AttachStderr: true })
+      const stream = await exec.start({})
+      // trivy's own notes (db download, skipped files) belong in the build log
+      const sink = lineSink((line) => {
+        if (line.trim()) onLog('system', line.slice(0, 2000))
+      })
+      docker().modem.demuxStream(stream, sink, sink)
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(
+          () => reject(new Error(`scan: timed out after ${cfg.timeoutSeconds}s`)),
+          cfg.timeoutSeconds * 1000,
+        )
+        const done = (): void => {
+          clearTimeout(timer)
+          resolve()
+        }
+        stream.on('end', done)
+        stream.on('close', done)
+        stream.on('error', done)
+      })
+      sink.end()
+      const { ExitCode } = await exec.inspect()
+      const report = await readFileFromContainer(container, REPORT_PATH, MAX_REPORT_BYTES)
+      if (report === null) {
+        // no report means the scanner never ran — a failed step, not a clean one
+        throw new Error(`scan: the scanner produced no report (exit ${ExitCode ?? -1})`)
       }
-      stream.on('end', done)
-      stream.on('close', done)
-      stream.on('error', done)
-    })
-    sink.end()
+      // a stale report must never stand in for the next platform's
+      await container.exec({ Cmd: ['rm', '-f', REPORT_PATH] }).then((e) => e.start({})).catch(() => {})
+      return parseTrivyReport(report)
+    }
 
-    const { ExitCode } = await exec.inspect()
-    const report = await readFileFromContainer(container, REPORT_PATH, MAX_REPORT_BYTES)
-    if (report === null) {
-      // no report means the scanner never ran — a failed step, not a clean one
-      throw new Error(`scan: the scanner produced no report (exit ${ExitCode ?? -1})`)
+    const platforms = cfg.kind === 'container' && input.imageArchivePath ? (input.imagePlatforms ?? []) : []
+    let summary: ScanSummary
+    if (platforms.length > 1) {
+      // trivy reads an OCI image only as an unpacked layout, never as a tar
+      const unpack = await container.exec({
+        Cmd: ['sh', '-c', 'mkdir -p /scan/layout && tar -xf /scan/image.tar -C /scan/layout && rm -f /scan/image.tar'],
+        AttachStdout: true,
+        AttachStderr: true,
+      })
+      const unpacked = await unpack.start({})
+      const said: string[] = []
+      docker().modem.demuxStream(unpacked, lineSink((l) => said.push(l)), lineSink((l) => said.push(l)))
+      await new Promise<void>((resolve) => {
+        unpacked.on('end', resolve)
+        unpacked.on('close', resolve)
+        unpacked.on('error', resolve)
+      })
+      let state = await unpack.inspect()
+      for (let i = 0; state.Running && i < 50; i++) {
+        await new Promise((r) => setTimeout(r, 100))
+        state = await unpack.inspect()
+      }
+      if (state.ExitCode !== 0) {
+        throw new Error(`scan: could not unpack the multi-platform image for scanning${said.length ? ` (${said.slice(-2).join(' ')})` : ''}`)
+      }
+      const parts: ScanSummary[] = []
+      for (const platform of platforms) {
+        onLog('system', `scanning ${platform}`)
+        const part = await runTrivy([...trivyArgs(cfg, '/scan/layout'), '--platform', platform])
+        onLog('system', `${platform}: ${describeScan(part)}`)
+        parts.push(part)
+      }
+      summary = mergeScanSummaries(parts)
+    } else {
+      summary = await runTrivy(trivyArgs(cfg, cfg.kind === 'container' ? '/scan/image.tar' : `/scan${cfg.path ? `/${cfg.path}` : ''}`))
     }
 
     return {
-      summary: parseTrivyReport(report),
-      target: cfg.kind === 'container' ? imageTarget! : `workspace${cfg.path ? `/${cfg.path}` : ''}`,
+      summary,
+      target:
+        cfg.kind === 'container'
+          ? `${imageTarget!}${platforms.length > 1 ? ` (${platforms.join(', ')} — worst platform's counts)` : ''}`
+          : `workspace${cfg.path ? `/${cfg.path}` : ''}`,
       scanner: cfg.image,
       durationMs: Date.now() - started,
     }

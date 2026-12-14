@@ -1,0 +1,14 @@
+# docs/BUILDKIT.md — buildkitd for pipeline image builds.
+# Mounted at /etc/buildkit/buildkitd.toml.
+
+[worker.oci]
+  enabled = true
+  # build steps run at once across all builds on this buildkitd; keep it near the host's core count
+  max-parallelism = 4
+  # garbage-collect the build cache past ~20 GB (MB); the registry cache keeps
+  # what matters across hosts, this is only the local copy
+  gc = true
+  gckeepstorage = 20000
+
+[worker.containerd]
+  enabled = false

@@ -354,6 +354,69 @@ const envSchema = z.object({
    */
   PIPELINE_DOCKER_SLOT_WAIT_MS: z.coerce.number().int().min(1000).default(10 * 60_000),
   /**
+   * docs/BUILDKIT.md B1 — which engine builds `docker-build` images.
+   * `classic`: the Engine API classic builder (one build per Docker host at a
+   * time). `buildkit`: the buildkitd at PIPELINE_BUILDKIT_ADDR, driven by
+   * `buildctl` in a helper container; falls back to `classic` when buildkitd
+   * is not configured or cannot be reached. A step's `with.builder` overrides
+   * this for one pipeline.
+   */
+  PIPELINE_IMAGE_BUILDER: z.enum(['classic', 'buildkit']).default('classic'),
+  /** buildkitd address as the helper container sees it, e.g. `tcp://buildkitd:1234`. Empty = BuildKit off. */
+  PIPELINE_BUILDKIT_ADDR: z.string().default(''),
+  /** image that carries `buildctl` (the helper); pin it to the buildkitd version */
+  PIPELINE_BUILDKIT_IMAGE: z.string().default('moby/buildkit:v0.18.2'),
+  /** Docker network the helper joins to reach buildkitd. Empty = the default bridge. */
+  PIPELINE_BUILDKIT_NETWORK: z.string().default(''),
+  /** how many builds may run on one buildkitd at once (0 = no limit) */
+  PIPELINE_BUILDKIT_CONCURRENCY: z.coerce.number().int().min(0).default(4),
+  /**
+   * Folder on the worker holding `ca.pem`, `cert.pem`, `key.pem` for mutual
+   * TLS to buildkitd. Empty = plain TCP, which lets anything that reaches the
+   * port run builds as root on that host — only acceptable on a private network.
+   */
+  PIPELINE_BUILDKIT_TLS_DIR: z.string().default(''),
+  /**
+   * docs/BUILDKIT.md B2 — on BuildKit, give a generated Python Dockerfile's
+   * install package-cache mounts (per project, never for pull requests).
+   * Off = build the generated Dockerfile exactly as written.
+   */
+  PIPELINE_BUILDKIT_CACHE_MOUNTS: envFlag(true),
+  /**
+   * docs/BUILDKIT.md B5 — a pool of buildkitd. A comma list of tcp:// addresses,
+   * `srv+tcp://<record>` (a Kubernetes headless Service's SRV name, re-read every
+   * PIPELINE_BUILDKIT_DISCOVERY_MS), or a JSON array of
+   * `{ addr, name?, concurrency?, workspaces? }`. Empty = PIPELINE_BUILDKIT_ADDR alone.
+   */
+  PIPELINE_BUILDKIT_POOL: z.string().default(''),
+  PIPELINE_BUILDKIT_DISCOVERY_MS: z.coerce.number().int().min(1000).default(30_000),
+  /** how long a builder that did not answer is tried last */
+  PIPELINE_BUILDKIT_DOWN_MS: z.coerce.number().int().min(0).default(60_000),
+  /** how long a build waits for its usual builder before taking a free slot on another */
+  PIPELINE_BUILDKIT_SPILL_AFTER_MS: z.coerce.number().int().min(0).default(30_000),
+  /**
+   * docs/BUILDKIT.md B6 — the Railpack image. One pin for both halves: its
+   * `/railpack prepare` writes the plan and the same image is the BuildKit
+   * gateway frontend that reads it, so the two can never disagree on format.
+   */
+  PIPELINE_RAILPACK_FRONTEND: z.string().default('ghcr.io/railwayapp/railpack-frontend:v0.46.1'),
+  /** how long `railpack prepare` may take (it downloads tool version lists) */
+  PIPELINE_RAILPACK_PREPARE_TIMEOUT_MS: z.coerce.number().int().min(5_000).default(180_000),
+  /**
+   * docs/BUILDKIT.md B3 — on BuildKit, an image whose tag names a registry is
+   * kept as a tarball on the worker, scanned from it and pushed from it by
+   * PIPELINE_PUSH_IMAGE; it is never loaded into the Docker daemon. Off = load
+   * it and push through the daemon, as B1 did.
+   */
+  PIPELINE_BUILDKIT_PUSH_DIRECT: envFlag(true),
+  /** carries `crane` and a shell (the `debug` variant); pushes B3 archives */
+  PIPELINE_PUSH_IMAGE: z.string().default('gcr.io/go-containerregistry/crane/debug:v0.22.1'),
+  /**
+   * Docker network the pusher joins. `host` (default) reaches the registry the
+   * way the daemon's own push did; empty = the default bridge.
+   */
+  PIPELINE_PUSH_NETWORK: z.string().default('host'),
+  /**
    * docs/CI_GAPS.md G7 — "Debug this job": a re-run of a failed job's container,
    * stopped before the failing step, with a browser terminal into it. Off = the
    * route answers `debug_disabled`. The limits are the container's whole life

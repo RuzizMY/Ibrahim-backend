@@ -66,7 +66,30 @@ services:
              done;
              echo 's3.bucket.list' | weed shell -master=minio:9333"
 
+  # docs/BUILDKIT.md — the build engine for PIPELINE_IMAGE_BUILDER=buildkit. Opt-in:
+  # `docker compose --profile buildkit up -d buildkitd`, then set
+  #   PIPELINE_BUILDKIT_ADDR=tcp://buildkitd:1234
+  #   PIPELINE_BUILDKIT_NETWORK=ibrahim-build
+  # The pipeline's helper containers join `ibrahim-build` to reach it; the port is not
+  # published, because plain TCP to buildkitd means running builds as root on this host.
+  # Privileged is what the rootful image needs (the rootless one needs relaxed seccomp
+  # and apparmor instead). Keep the tag in step with PIPELINE_BUILDKIT_IMAGE.
+  buildkitd:
+    profiles: [buildkit]
+    image: moby/buildkit:v0.18.2
+    privileged: true
+    command: --addr tcp://0.0.0.0:1234 --config /etc/buildkit/buildkitd.toml
+    networks: [build]
+    volumes:
+      - buildkitdata:/var/lib/buildkit
+      - ./deploy/buildkit/buildkitd.toml:/etc/buildkit/buildkitd.toml:ro
+
+networks:
+  build:
+    name: ibrahim-build
+
 volumes:
+  buildkitdata:
   esdata:
   miniodata:
   chdata:

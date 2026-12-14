@@ -1,5 +1,5 @@
 import { hostname } from 'node:os'
-import { Transform, Writable, type Readable } from 'node:stream'
+import { Writable, type Readable } from 'node:stream'
 import { createGunzip } from 'node:zlib'
 import { pipeline as pump } from 'node:stream/promises'
 import type Docker from 'dockerode'
@@ -46,11 +46,9 @@ import {
   execSetup,
   followDockerStream,
   imageUser,
-  readFileFromContainer,
   resolveImage,
   stripTarPrefix,
 } from './dockerhost.js'
-import { contextFilter } from './dockerignore.js'
 import { JobDeadline } from './deadline.js'
 import { changedFiles, compareBaseFor, pathFilterFor, pathFilterVerdict } from './path-filters.js'
 import { describeReason, IMPACTED_FILES_PATH, loadImpactHistory, planImpact, productionFiles, recordChangedFiles } from './test-impact.js'
@@ -83,8 +81,14 @@ import {
 } from './schemas.js'
 import { conditionHasStatus, conditionHolds, type ConditionContext } from './conditions.js'
 import { expandJobs, groupEnv, type JobGroup, type RunDef, type RunJob } from './fanout.js'
-import { acquireBuildSlot, isCorruptLayerCacheError } from './buildlock.js'
-import { cacheRefFor, layerCacheEnabled, splitRef } from './layercache.js'
+import { selectImageBuilder } from './imagebuild/index.js'
+import { RunImageArchives } from './imagebuild/archive.js'
+import { parseBuildFeatures, railpackConflict, resolveBuildFeatures } from './imagebuild/features.js'
+import { parseRailpack } from './imagebuild/railpack.js'
+import { CacheCounter, imageBuildStats, type ImageBuildStats } from './imagebuild/stats.js'
+import type { ImageBuildNote } from './imagebuild/types.js'
+import { loadArchive, PusherUnavailableError, pushArchive } from './imagebuild/push.js'
+import { cacheRefFor, layerCacheEnabled } from './layercache.js'
 import {
   describeMs,
   LIST_FILES_SCRIPT,
@@ -336,6 +340,8 @@ type StepState = {
   impact?: { changedFiles: number | null; impacted: number; files: number; top: Array<{ path: string; reasons: string[] }> }
   /** PLAN_11 R2 §12 — set by `scan` */
   scan?: { kind: string; critical: number; high: number; medium: number; low: number; unknown: number }
+  /** docs/BUILDKIT.md B5 — set by `docker-build`: builder, queue, build time, cache hits */
+  imageBuild?: ImageBuildStats
 }
 type JobState = {
   id: string
@@ -537,6 +543,8 @@ async function executeRun(data: QueuePayloads['pipeline-jobs']): Promise<void> {
   // PLAN_11 §21 — what this build produced. `docker-push` wins over
   // `docker-build`: a pushed reference is the one another machine can pull.
   const images: { ref: string | null; digest: string | null } = { ref: null, digest: null }
+  // docs/BUILDKIT.md B3 — images BuildKit built as tarballs on this worker, never in the daemon
+  const imageArchives = new RunImageArchives()
   // PLAN_11 R2 §42 — filled in by `docker-push` when the workspace stores a key
   const signature: { value: ReleaseSignature | null } = { value: null }
 
@@ -748,6 +756,7 @@ async function executeRun(data: QueuePayloads['pipeline-jobs']): Promise<void> {
       workspace,
       ensureRelease: () => ensureRelease(),
       layerCache: { ref: null },
+      imageArchives,
       target: deployTargetFor(def, run.environment, (project.branchRules as BranchRule[] | null) ?? [], commit.branch),
       deployedEnvironments: new Set(),
       changedList,
@@ -876,6 +885,7 @@ async function executeRun(data: QueuePayloads['pipeline-jobs']): Promise<void> {
     await r.decr(semaphore).catch(() => {})
     await r.del(pipelineCancelKey(run.id)).catch(() => {})
     await removeRunWorkspace(workspace)
+    await imageArchives.removeAll()
   }
 }
 
@@ -933,6 +943,8 @@ interface JobContext {
   stored: PipelineDef
   /** G2 — the `:buildcache` tag `docker-build` left for `docker-push` to publish, when this build may write the cache */
   layerCache: { ref: string | null }
+  /** B3 — images built as tarballs on the worker (by tag); `scan` and `docker-push` read them */
+  imageArchives: RunImageArchives
   /** G9 — files this push / PR changed, for `changed('…')`; null when unknown */
   changedList: () => Promise<string[] | null>
   /** B1 — the same read with the reason it is unknown, for `test-split`'s impact order */
@@ -1718,11 +1730,6 @@ async function runStepAttempt(
   }
 }
 
-/**
- * How long a docker build may move no context bytes, or hold a delivered
- * context without a word, before it is called dead rather than slow.
- */
-const BUILD_CONTEXT_STALL_MS = 5 * 60_000
 
 /** Returns false on nonzero exit. */
 async function runStep(
@@ -1808,251 +1815,77 @@ async function runStep(
       // request reads it and never writes it: a PR must not be able to plant
       // layers a release build will then start from.
       const cacheRef = layerCacheEnabled(w) ? cacheRefFor(tag, w.cacheRef) : null
-      const writesCache = cacheRef !== null && ctx.run.trigger !== 'pr'
       if (!cacheRef && layerCacheEnabled(w)) {
         logger.write(jobDef.id, stepId, 'system', `layer cache: ${tag} names no registry — only this Docker host's own cache applies`)
       }
-      const registryAuth = ctx.secrets.REGISTRY_PASSWORD
-        ? {
-            username: ctx.secrets.REGISTRY_USERNAME ?? (w.username as string | undefined) ?? '',
-            password: ctx.secrets.REGISTRY_PASSWORD,
-            serveraddress: ctx.secrets.REGISTRY_SERVER ?? (w.registry as string | undefined) ?? '',
-          }
-        : undefined
-      // The classic builder, never BuildKit (`version: '2'`): over the Engine API
-      // BuildKit resolves base images through a client gRPC session (`/session`)
-      // that dockerode never opens, so every FROM failed with "no active session
-      // … context deadline exceeded". The classic builder reuses layers from a
-      // `cachefrom` image only when it is present locally, so the cache is
-      // pulled first — a missing or unreadable one is a slower build, never a
-      // failed one.
-      let cacheReady = false
-      if (cacheRef) {
-        try {
-          const { repo, tag: cacheTag } = splitRef(cacheRef)
-          await followDockerStream(
-            await docker().pull(`${repo}:${cacheTag}`, registryAuth ? { authconfig: registryAuth } : {}),
-          )
-          cacheReady = true
-          logger.write(jobDef.id, stepId, 'system', `layer cache: from ${cacheRef}${writesCache ? '' : ' (read only — pull request)'}`)
-        } catch (err) {
-          logger.write(jobDef.id, stepId, 'system', `layer cache: ${cacheRef} not available yet (${(err as Error).message.split('\n')[0]}) — building without it`)
-        }
-      }
-      // One build attempt. Re-entrant: the context is re-read from the job
-      // container each time, because the daemon consumes the stream it is sent.
-      //   cached   — the normal build: `cachefrom` the `:buildcache` when it was pulled
-      //   no-cache — `nocache`, after the daemon's own image store refused a
-      //              cached layer; the local cache would hit the same record
-      // the job timeout counts from when the build gets the Docker host, not
-      // from when it started waiting for it
-      let stepStartedAt = Date.now()
-      const jobClock = ctx.deadlines.get(jobDef.id)
-      // pipelines/dockerignore.ts — the docker CLI filters the context before it
-      // sends it and the daemon never does; we are the CLI here, so a
-      // `.dockerignore` at the context root is applied while the context streams.
-      const dockerfileName = typeof w.dockerfile === 'string' ? w.dockerfile : 'Dockerfile'
-      const keep = contextFilter(
-        await readFileFromContainer(container, ['/workspace', ...sub, '.dockerignore'].join('/'), 256 * 1024),
-        dockerfileName,
-      )
-      const buildOnce = async (mode: 'cached' | 'no-cache'): Promise<'built' | 'stopped'> => {
-        const workspace = (await container.getArchive({
-          path: ['/workspace', ...sub].join('/'),
-        })) as unknown as Readable
-        // getArchive roots entries at the folder's own name ("workspace/", "backend/")
-        let skippedEntries = 0
-        let skippedBytes = 0
-        const brokenLinks: string[] = []
-        const context = stripTarPrefix(
-          workspace,
-          keep
-            ? {
-                keep,
-                onSkip: (_path, size) => {
-                  skippedEntries++
-                  skippedBytes += size
-                },
-                onBrokenLink: (path) => {
-                  brokenLinks.push(path)
-                },
-              }
-            : {},
-        )
-        // The daemon says nothing until it holds the WHOLE context, and the context
-        // is the checkout as the build left it (node_modules included) crossing the
-        // link to the Docker host. Unmetered, a slow transfer and a dead one are the
-        // same silent log line — and since this step runs on the host, killing the
-        // job container (what cancel and the job timeout do) never ended it.
-        let sentBytes = 0
-        let lastByteAt = Date.now()
-        let contextSent = false
-        let daemonAnswered = false
-        const sentMb = () => `${(sentBytes / 1_048_576).toFixed(1)} MB`
-        const meter = new Transform({
-          transform(chunk: Buffer, _encoding, done) {
-            sentBytes += chunk.length
-            lastByteAt = Date.now()
-            done(null, chunk)
-          },
-          flush(done) {
-            contextSent = true
-            if (keep) {
-              logger.write(
-                jobDef.id,
-                stepId,
-                'system',
-                `.dockerignore left out ${skippedEntries} entr${skippedEntries === 1 ? 'y' : 'ies'} (${(skippedBytes / 1_048_576).toFixed(1)} MB)`,
-              )
-              if (brokenLinks.length > 0) {
-                logger.write(
-                  jobDef.id,
-                  stepId,
-                  'system',
-                  `.dockerignore: ${brokenLinks.length} hard link(s) dropped because the file they point at is ignored (${brokenLinks.slice(0, 3).join(', ')}${brokenLinks.length > 3 ? ', …' : ''})`,
-                )
-              }
-            }
-            logger.write(jobDef.id, stepId, 'system', `build context sent (${sentMb()}) — waiting for the Docker host`)
-            done()
-          },
-        })
-        workspace.on('error', (err) => meter.destroy(err))
-        context.on('error', (err) => meter.destroy(err))
-        context.pipe(meter)
-
-        const abort = new AbortController()
-              let stopReason: string | null = null
-        let rejectStopped: (err: Error) => void = () => {}
-        const stopped = new Promise<never>((_, reject) => {
-          rejectStopped = reject
-        })
-        stopped.catch(() => {})
-        const stop = (reason: string) => {
-          if (stopReason) return
-          stopReason = reason
-          abort.abort()
-          meter.destroy()
-          rejectStopped(new Error(reason))
-        }
-        const watch = setInterval(() => {
-          if (!daemonAnswered) {
-            if (!contextSent) logger.write(jobDef.id, stepId, 'system', `sending build context… ${sentMb()}`)
-            const quietMs = Date.now() - lastByteAt
-            if (quietMs > BUILD_CONTEXT_STALL_MS) {
-              return stop(
-                contextSent
-                  ? `the Docker host accepted the build context (${sentMb()}) and then said nothing for ${Math.round(quietMs / 1000)}s`
-                  : `build context stalled at ${sentMb()} — no data reached the Docker host for ${Math.round(quietMs / 1000)}s`,
-              )
-            }
-          }
-          // the job's own clock when there is one (it already leaves the queue
-          // for the Docker host out); else a full timeout from getting the host
-          if (jobClock ? jobClock.remaining() <= 0 : Date.now() - stepStartedAt > config.PIPELINE_JOB_TIMEOUT_MS) {
-            return stop(`docker build stopped — past the job timeout (${config.PIPELINE_JOB_TIMEOUT_MS}ms)`)
-          }
-          void ctx.isCanceled().then((canceled) => {
-            if (canceled) stop('docker build stopped — the run was canceled')
-          })
-        }, 10_000)
-        try {
-          const stream = await Promise.race([
-            docker().buildImage(meter as never, {
-              t: tag,
-              dockerfile: dockerfileName,
-              abortSignal: abort.signal,
-              ...(mode === 'cached' && cacheReady && cacheRef ? { cachefrom: [cacheRef] } : {}),
-              ...(mode === 'no-cache' ? { nocache: true } : {}),
-            } as Docker.ImageBuildOptions),
-            stopped,
-          ])
-          await Promise.race([
-            followDockerStream(
-              stream,
-              (event) => {
-                daemonAnswered = true
-                if (event.stream?.trim()) logger.write(jobDef.id, stepId, 'stdout', event.stream.trim())
-              },
-            ),
-            stopped,
-          ])
-        } catch (err) {
-          if (!stopReason) throw err
-          logger.write(jobDef.id, stepId, 'stderr', stopReason)
-          return 'stopped'
-        } finally {
-          clearInterval(watch)
-        }
-        return 'built'
-      }
-
-      // Take the Docker host in turns (pipelines/buildlock.ts): parallel classic
-      // builds restoring the same cached layer can corrupt its image store.
-      // The job's timeout clock stops while it queues — waiting is not work.
-      jobClock?.pause()
-      const slot = await acquireBuildSlot({
-        redis: redis(),
-        slots: config.PIPELINE_DOCKER_BUILD_SLOTS,
-        maxWaitMs: config.PIPELINE_DOCKER_SLOT_WAIT_MS,
-        isCanceled: () => ctx.isCanceled(),
-        onWait: (waitedMs, first) =>
-          logger.write(
-            jobDef.id,
-            stepId,
-            'system',
-            first
-              ? 'waiting for the Docker host — another build is using it'
-              : `still waiting for the Docker host (${Math.round(waitedMs / 1000)}s)`,
-          ),
-        onLockError: (err) =>
-          logger.write(jobDef.id, stepId, 'system', `build lock unavailable (${err.message.split('\n')[0]}) — building without it`),
-      }).finally(() => jobClock?.resume())
-      if (!slot.acquired) {
-        logger.write(
-          jobDef.id,
-          stepId,
-          'stderr',
-          slot.reason === 'canceled'
-            ? 'docker build stopped — the run was canceled while waiting for the Docker host'
-            : `docker build stopped — waited ${Math.round(slot.waitedMs / 1000)}s for the Docker host and it never freed up (limit: PIPELINE_DOCKER_SLOT_WAIT_MS)`,
-        )
+      // docs/BUILDKIT.md B4 — secrets, ssh and platforms, resolved before any builder is asked
+      const parsedFeatures = parseBuildFeatures(w)
+      const features = parsedFeatures.ok
+        ? resolveBuildFeatures(parsedFeatures.features, ctx.secrets, { mayBeFork: ctx.run.trigger === 'pr' && ctx.commit?.fork !== false })
+        : parsedFeatures
+      if (!features.ok) {
+        logger.write(jobDef.id, stepId, 'stderr', features.error)
         return false
       }
-      if (slot.waitedMs >= 1_000) logger.write(jobDef.id, stepId, 'system', `got the Docker host after ${Math.round(slot.waitedMs / 1000)}s`)
-      stepStartedAt = Date.now()
-      try {
-        let outcome: 'built' | 'stopped'
-        try {
-          outcome = await buildOnce('cached')
-        } catch (err) {
-          if (!isCorruptLayerCacheError(err)) throw err
-          logger.write(
-            jobDef.id,
-            stepId,
-            'system',
-            `layer cache: the Docker host's image store refused a cached layer (${(err as Error).message.split('\n')[0]}) — building again without any cache. ` +
-              'The host still holds the broken record: prune its dangling images and build cache to make cached builds fast again.',
-          )
-          outcome = await buildOnce('no-cache')
-        }
-        if (outcome === 'stopped') return false
-        // a built-but-unpushed tag is still the best reference we have; a push
-        // below will overwrite it with one another machine can actually pull
-        ctx.images.ref = tag
-        if (cacheRef && writesCache) {
-          // a cache that could not be named is a slower next build, never a failed one
-          await docker()
-            .getImage(tag)
-            .tag(splitRef(cacheRef))
-            .then(() => {
-              ctx.layerCache.ref = cacheRef
-            })
-            .catch((err) => logger.write(jobDef.id, stepId, 'system', `layer cache: could not tag ${cacheRef} (${(err as Error).message})`))
-        }
-      } finally {
-        await slot.held.release()
+      // docs/BUILDKIT.md B6 — no Dockerfile: Railpack plans the build
+      const railpack = parseRailpack(w)
+      const railpackProblem = !railpack.ok ? railpack.error : railpack.railpack && parsedFeatures.ok ? railpackConflict(parsedFeatures.features) : null
+      if (railpackProblem || !railpack.ok) {
+        logger.write(jobDef.id, stepId, 'stderr', railpackProblem ?? 'docker-build: `railpack` could not be read')
+        return false
       }
+      // docs/BUILDKIT.md — this step says WHAT to build; the driver decides how
+      const choice = selectImageBuilder(w)
+      logger.write(jobDef.id, stepId, 'system', `image builder: ${choice.builder.name} (from ${choice.source})`)
+      // B5 / §6 rule 5 — what this build cost, kept on the step for CI insights
+      const buildStartedAt = Date.now()
+      const buildNote: Partial<ImageBuildNote> = { builder: choice.builder.name }
+      const cacheCounter = new CacheCounter()
+      const result = await choice.builder.build(
+        {
+          projectId: ctx.project.id,
+          workspaceId: ctx.project.workspaceId,
+          container,
+          contextSegments: sub,
+          dockerfile: typeof w.dockerfile === 'string' ? w.dockerfile : 'Dockerfile',
+          tag,
+          cacheRef,
+          writesCache: cacheRef !== null && ctx.run.trigger !== 'pr',
+          cacheScope: ctx.run.trigger === 'pr' ? null : ctx.project.id,
+          secrets: features.secrets,
+          ssh: features.ssh,
+          platforms: features.platforms,
+          railpack: railpack.railpack,
+          registryAuth: ctx.secrets.REGISTRY_PASSWORD
+            ? {
+                username: ctx.secrets.REGISTRY_USERNAME ?? (w.username as string | undefined) ?? '',
+                password: ctx.secrets.REGISTRY_PASSWORD,
+                serveraddress: ctx.secrets.REGISTRY_SERVER ?? (w.registry as string | undefined) ?? '',
+              }
+            : undefined,
+        },
+        {
+          log: (stream, line) => {
+            if (stream === 'stdout') cacheCounter.push(line)
+            logger.write(jobDef.id, stepId, stream, line)
+          },
+          isCanceled: () => ctx.isCanceled(),
+          jobClock: ctx.deadlines.get(jobDef.id),
+          redis: redis(),
+          labels: { 'ibrahim.pipeline-run': ctx.run.id, 'ibrahim.job': jobDef.id },
+          note: (n) => Object.assign(buildNote, n),
+        },
+      )
+      state.imageBuild = imageBuildStats(buildNote, Date.now() - buildStartedAt, cacheCounter.result())
+      if (!result.ok) return false
+      // a built-but-unpushed tag is still the best reference we have; a push
+      // below will overwrite it with one another machine can actually pull
+      ctx.images.ref = result.imageRef
+      if (result.cacheToPublish) ctx.layerCache.ref = result.cacheToPublish
+      // B3 — a rebuild of the same tag replaces the archive; one that went into
+      // the daemon instead (classic, a fall back) makes the old archive stale
+      if (result.archive) await ctx.imageArchives.set(result.archive)
+      else await ctx.imageArchives.drop(tag)
       state.exitCode = 0
       return true
     }
@@ -2072,17 +1905,46 @@ async function runStep(
             serveraddress: ctx.secrets.REGISTRY_SERVER ?? (w.registry as string | undefined) ?? '',
           }
         : undefined
-      const stream = await docker().getImage(tag).push(authconfig ? { authconfig } : {})
-      await followDockerStream(stream)
-      // PLAN_11 §21: prefer a content address. After a push the local image
-      // carries a RepoDigest — that is the immutable identity of the artifact,
-      // and the tag is only the name someone happened to give it.
+      // docs/BUILDKIT.md B3 — an image BuildKit kept as a tarball is pushed
+      // from it, manifest as built, with no daemon in the path. A pusher that
+      // cannot run loads the tarball and pushes through the daemon instead —
+      // a slower push, never a failed one.
+      const archive = ctx.imageArchives.get(tag)
+      let digest: string | null = null
+      let pushedFromArchive = false
+      if (archive) {
+        try {
+          digest = await pushArchive({
+            archive,
+            ref: tag,
+            auth: authconfig,
+            labels: { 'ibrahim.pipeline-run': ctx.run.id, 'ibrahim.job': jobDef.id },
+            onLog: (stream, line) => logger.write(jobDef.id, stepId, stream, line),
+            stopReason: async () => ((await ctx.isCanceled()) ? 'docker push stopped — the run was canceled' : null),
+          })
+          pushedFromArchive = true
+          logger.write(jobDef.id, stepId, 'system', 'pushed from the build archive — the Docker host never held this image')
+        } catch (err) {
+          if (!(err instanceof PusherUnavailableError)) throw err
+          // B4 — an image index has no daemon to fall back to
+          if (archive.index) throw new Error(`docker-push: the image pusher is unavailable (${err.message}), and a multi-platform image cannot go through the Docker host`)
+          logger.write(jobDef.id, stepId, 'system', `image pusher unavailable (${err.message}) — loading the image into the Docker host and pushing from there`)
+          await loadArchive(archive)
+        }
+      }
       ctx.images.ref = tag
-      const digest = await docker()
-        .getImage(tag)
-        .inspect()
-        .then((info) => (info.RepoDigests ?? []).map((d) => d.split('@')[1]).find(Boolean) ?? null)
-        .catch(() => null)
+      if (!pushedFromArchive) {
+        const stream = await docker().getImage(tag).push(authconfig ? { authconfig } : {})
+        await followDockerStream(stream)
+        // PLAN_11 §21: prefer a content address. After a push the local image
+        // carries a RepoDigest — that is the immutable identity of the artifact,
+        // and the tag is only the name someone happened to give it.
+        digest = await docker()
+          .getImage(tag)
+          .inspect()
+          .then((info) => (info.RepoDigests ?? []).map((d) => d.split('@')[1]).find(Boolean) ?? null)
+          .catch(() => null)
+      }
       if (digest) {
         ctx.images.digest = digest
         logger.write(jobDef.id, stepId, 'system', `digest ${digest}`)
@@ -2287,12 +2149,15 @@ async function runStep(
         'system',
         `${cfg.kind} scan with ${cfg.image}${cfg.failOn === 'none' ? ' (advisory)' : ` — fails at ${cfg.failOn} or worse`}`,
       )
+      const scanArchive = cfg.kind === 'container' ? ctx.imageArchives.get(cfg.target ?? ctx.images.ref ?? '') : null
       let result
       try {
         result = await runScan({
           cfg,
           jobContainer: container,
           imageRef: ctx.images.ref,
+          imageArchivePath: scanArchive?.path ?? null,
+          imagePlatforms: scanArchive?.index ? scanArchive.platforms : undefined,
           labels: { 'ibrahim.pipeline-run': ctx.run.id, 'ibrahim.job': jobDef.id },
           onLog: (stream, line) => logger.write(jobDef.id, stepId, stream, line),
         })
