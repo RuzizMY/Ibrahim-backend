@@ -5,8 +5,9 @@ import { canRead } from '../teams/gate.js'
 import { CALENDAR_KINDS, loadCalendar, type CalendarKind } from './service.js'
 
 /**
- * `GET /calendar?from&to[&kinds=deployment,case,case_due,alert]` — deployments,
- * support cases (opened + SLA due) and alerts on one time axis.
+ * `GET /calendar?from&to[&kinds=deployment,case,case_due,alert,workflow_run]` —
+ * deployments, support cases (opened + SLA due), alerts and workflow runs on one
+ * time axis.
  *
  * It rides each module's OWN read scope rather than minting `read:calendar`:
  * the calendar shows nothing a token could not already list, and a new scope
@@ -20,6 +21,7 @@ const KIND_SCOPE: Record<CalendarKind, string> = {
   case: 'read:support',
   case_due: 'read:support',
   alert: 'read:alerts',
+  workflow_run: 'read:workflows',
 }
 
 /** Six weeks covers a month grid with its leading and trailing days; wider is a report, not a calendar. */

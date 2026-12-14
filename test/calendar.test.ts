@@ -3,6 +3,7 @@ import type { FastifyInstance, InjectOptions } from 'fastify'
 import { buildApp } from '../src/app.js'
 import { closeDb, db } from '../src/db/index.js'
 import { alertRules, alerts } from '../src/db/schema/alerts.js'
+import { workflowRuns, workflows } from '../src/db/schema/workflows.js'
 import { closeAllPools } from '../src/modules/data-sources/pools.js'
 import { closeQueues } from '../src/queue/index.js'
 
@@ -83,6 +84,38 @@ beforeAll(async () => {
     threshold: 5,
     triggeredAt: new Date(Date.now() - 7 * day).toISOString(),
   })
+  // a workflow run inside the window, and the subworkflow run it started (left out)
+  const [wf] = await db
+    .insert(workflows)
+    .values({
+      workspaceId: owner.workspaceId,
+      slug: `cal-wf-${run}`,
+      name: `Nightly export ${run}`,
+      trigger: { type: 'manual' },
+      source: { type: 'none' },
+      action: { type: 'none' },
+    } as typeof workflows.$inferInsert)
+    .returning()
+  const [parentRun] = await db
+    .insert(workflowRuns)
+    .values({
+      workflowId: wf!.id,
+      workspaceId: owner.workspaceId,
+      trigger: 'manual',
+      status: 'success',
+      startedAt: new Date(Date.now() - day).toISOString(),
+      finishedAt: new Date(Date.now() - day + 60_000).toISOString(),
+      createdAt: new Date(Date.now() - day).toISOString(),
+    })
+    .returning()
+  await db.insert(workflowRuns).values({
+    workflowId: wf!.id,
+    workspaceId: owner.workspaceId,
+    trigger: 'manual',
+    status: 'success',
+    parentRunId: parentRun!.id,
+    createdAt: new Date(Date.now() - day).toISOString(),
+  })
   // fired and resolved before the window — not part of it
   await db.insert(alerts).values({
     ruleId: rule!.id,
@@ -120,6 +153,16 @@ describe('GET /calendar', () => {
     expect([...starts].sort()).toEqual(starts)
   })
 
+  it('places workflow runs, without their subworkflow runs', async () => {
+    const res = await app.inject(asActor(owner, { method: 'GET', url: `/api/v1/calendar?${window}&kinds=workflow_run` }))
+    expect(res.statusCode).toBe(200)
+    const runs = res.json().entries
+    expect(runs).toHaveLength(1)
+    expect(runs[0].title).toBe(`Nightly export ${run}`)
+    expect(runs[0].end).not.toBeNull()
+    expect(runs[0].meta.trigger).toBe('manual')
+  })
+
   it('narrows to the requested kinds', async () => {
     const res = await app.inject(asActor(owner, { method: 'GET', url: `/api/v1/calendar?${window}&kinds=alert` }))
     expect(res.statusCode).toBe(200)
@@ -141,6 +184,7 @@ describe('GET /calendar', () => {
     const body = res.json()
     expect(body.kinds.case.allowed).toBe(false)
     expect(body.kinds.deployment.allowed).toBe(false)
+    expect(body.kinds.workflow_run.allowed).toBe(false)
     expect(body.kinds.alert.allowed).toBe(true)
     expect(body.entries.every((e: { kind: string }) => e.kind === 'alert')).toBe(true)
   })

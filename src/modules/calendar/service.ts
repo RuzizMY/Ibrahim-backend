@@ -4,11 +4,13 @@ import { alertRules, alerts } from '../../db/schema/alerts.js'
 import { applications } from '../../db/schema/applications.js'
 import { deployments, servicesDeploy } from '../../db/schema/deployments.js'
 import { supportCases } from '../../db/schema/support.js'
+import { workflowRuns, workflows } from '../../db/schema/workflows.js'
 import { OPEN_STATUSES } from '../support/schemas.js'
 
 /**
- * The calendar is a READ over three modules that already own their rows —
- * deployments, support cases and alert instances — placed on one time axis.
+ * The calendar is a READ over four modules that already own their rows —
+ * deployments, support cases, alert instances and workflow runs — placed on one
+ * time axis.
  * There is no calendar table: an entry IS the row it points at, so it can
  * never drift from it, and nothing here writes.
  *
@@ -19,12 +21,15 @@ import { OPEN_STATUSES } from '../support/schemas.js'
  *                   entries that sit in the FUTURE, which is what makes a calendar
  *                   worth opening rather than a feed
  *   - `alert`       triggeredAt → resolvedAt; still firing ⇒ end null
+ *   - `workflow_run` startedAt (else createdAt) → finishedAt; still queued or running ⇒
+ *                   end null. A subworkflow's own run is left out: it is a step of
+ *                   its parent, which is already on the axis.
  *
  * Each kind is capped and says so (`truncated`), because a week drawn from the
  * first N rows with nothing saying "there are more" reads as a quiet week.
  */
 
-export const CALENDAR_KINDS = ['deployment', 'case', 'case_due', 'alert'] as const
+export const CALENDAR_KINDS = ['deployment', 'case', 'case_due', 'alert', 'workflow_run'] as const
 export type CalendarKind = (typeof CALENDAR_KINDS)[number]
 
 /** Rows read per kind per window. A month of a busy workspace fits; past it we say so. */
@@ -239,11 +244,53 @@ async function alertEntries(w: Window): Promise<{ entries: CalendarEntry[]; trun
   }
 }
 
+async function workflowRunEntries(w: Window): Promise<{ entries: CalendarEntry[]; truncated: boolean }> {
+  // created_at is the indexed column, the same choice as deployments: a run starts when a worker takes it
+  const found = await db
+    .select({ r: workflowRuns, workflowName: workflows.name })
+    .from(workflowRuns)
+    .leftJoin(workflows, eq(workflows.id, workflowRuns.workflowId))
+    .where(
+      and(
+        eq(workflowRuns.workspaceId, w.workspaceId),
+        isNull(workflowRuns.parentRunId),
+        gte(workflowRuns.createdAt, w.from),
+        lt(workflowRuns.createdAt, w.to),
+      ),
+    )
+    .orderBy(desc(workflowRuns.createdAt))
+    .limit(CALENDAR_KIND_LIMIT + 1)
+  const { rows, truncated } = capped(found)
+  return {
+    truncated,
+    entries: rows.map(({ r, workflowName }) => ({
+      id: `workflow_run:${r.id}`,
+      kind: 'workflow_run',
+      refId: r.id,
+      title: workflowName ?? 'Workflow run',
+      start: r.startedAt ?? r.createdAt,
+      end: r.finishedAt,
+      status: r.status,
+      // a run has no person on it: schedules and webhooks start most of them
+      ownerId: null,
+      meta: {
+        workflowId: r.workflowId,
+        trigger: r.trigger,
+        durationMs: r.durationMs,
+        backfill: r.backfillId != null,
+        slaBreached: r.slaBreached,
+        error: r.error,
+      },
+    })),
+  }
+}
+
 const LOADERS: Record<CalendarKind, (w: Window) => Promise<{ entries: CalendarEntry[]; truncated: boolean }>> = {
   deployment: deploymentEntries,
   case: caseEntries,
   case_due: caseDueEntries,
   alert: alertEntries,
+  workflow_run: workflowRunEntries,
 }
 
 export async function loadCalendar(
