@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto'
-import { and, desc, eq } from 'drizzle-orm'
+import { and, desc, eq, inArray } from 'drizzle-orm'
 import { syncEnvironmentBranches } from './branch-sync.js'
 import { db } from '../../db/index.js'
 import { appEnvironments } from '../../db/schema/applications.js'
+import { deployments } from '../../db/schema/deployments.js'
 import { pipelineRuns, projects } from '../../db/schema/pipelines.js'
 import { errors } from '../../lib/errors.js'
 import { expandLibraryRefs } from '../pipelines/library.js'
@@ -749,8 +750,13 @@ export interface AppChange {
     status: string
     stages: { name: string; status: string }[]
   } | null
-  /** the deployment this commit produced, if it reached one */
+  /** the commit's newest build finished (`ready`) — NOT that it deployed anywhere */
   deployed: boolean
+  /**
+   * THIS environment has served the commit: a healthy deployment of it, at any
+   * age. "Was live" reads this; `deployed` above cannot say it.
+   */
+  servedHere: boolean
 }
 
 /**
@@ -786,6 +792,25 @@ export async function latestChanges(
       .limit(50),
   ])
 
+  // which listed commits this environment ever ran healthy — one query, any age
+  const shas = commits.map((c) => c.sha).filter(Boolean)
+  const served = new Set<string>()
+  if (app.serviceId && shas.length > 0) {
+    const rows = await db
+      .selectDistinct({ sha: deployments.commitSha })
+      .from(deployments)
+      .where(
+        and(
+          eq(deployments.workspaceId, app.workspaceId),
+          eq(deployments.serviceId, app.serviceId),
+          eq(deployments.environment, environment.slot),
+          eq(deployments.status, 'healthy'),
+          inArray(deployments.commitSha, shas),
+        ),
+      )
+    for (const row of rows) if (row.sha) served.add(row.sha)
+  }
+
   const runBySha = new Map<string, (typeof runs)[number]>()
   for (const run of runs) {
     const sha = (run.commit as { sha?: string } | null)?.sha
@@ -814,6 +839,7 @@ export async function latestChanges(
           }
         : null,
       deployed: run?.status === 'ready',
+      servedHere: served.has(commit.sha),
     }
   })
   return { branch, items }

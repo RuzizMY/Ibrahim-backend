@@ -138,6 +138,8 @@ export interface AppRollup {
 export interface LiveEnvironment {
   environment: string
   deploymentId: string
+  /** the release it runs — null for a manual version (no build behind it) */
+  releaseId: string | null
   version: string
   commitSha: string
   deployedAt: string
@@ -146,6 +148,7 @@ export interface LiveEnvironment {
 interface LatestDeploymentRow {
   service_id: string
   id: string
+  release_id?: string | null
   status: string
   version: string
   commit_sha: string
@@ -215,7 +218,7 @@ export async function rollupApplications(
     const rows = rowsOf<LatestDeploymentRow>(
       await db.execute(sql`
         SELECT DISTINCT ON (d.service_id, d.environment)
-          d.service_id, d.id, d.status::text AS status, d.version, d.commit_sha,
+          d.service_id, d.id, d.release_id, d.status::text AS status, d.version, d.commit_sha,
           d.environment::text AS environment, d.created_at, d.finished_at
         FROM ibrahim.deployments d
         WHERE d.workspace_id = ${workspaceId}
@@ -232,6 +235,7 @@ export async function rollupApplications(
       list.push({
         environment: row.environment,
         deploymentId: row.id,
+        releaseId: row.release_id ?? null,
         version: row.version,
         commitSha: row.commit_sha,
         deployedAt: new Date(row.finished_at ?? row.created_at).toISOString(),

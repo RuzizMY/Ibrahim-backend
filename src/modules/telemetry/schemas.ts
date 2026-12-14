@@ -306,6 +306,12 @@ const timeAnchor = z.string().min(1).max(64)
 export const logSearchSchema = z.object({
   q: z.string().max(4000).optional(),
   filters: z.array(telemetryFilterSchema).max(30).default([]),
+  /**
+   * At least one group matches, each group ANDed — ANDed with `filters`. The OR a
+   * flat filter list cannot say: "this app's id, OR a service linked to it".
+   * Grants nothing `filters` could not already ask for (workspace is still first).
+   */
+  anyOf: z.array(z.array(telemetryFilterSchema).min(1).max(10)).max(10).optional(),
   sorts: z.array(telemetrySortSchema).max(5).default([]),
   from: timeAnchor.optional(),
   to: timeAnchor.optional(),

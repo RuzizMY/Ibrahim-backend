@@ -84,11 +84,16 @@ export interface ReadTarget {
   signal: Signal
 }
 
-const scopeOf = (target: ReadTarget, workspaceId: string, input: Pick<LogSearchInput, 'q' | 'filters' | 'from' | 'to'>): Scope => ({
+const scopeOf = (
+  target: ReadTarget,
+  workspaceId: string,
+  input: Pick<LogSearchInput, 'q' | 'filters' | 'from' | 'to'> & { anyOf?: TelemetryFilter[][] },
+): Scope => ({
   signal: target.signal,
   workspaceId,
   q: input.q,
   filters: input.filters,
+  ...(input.anyOf?.length ? { anyOf: input.anyOf } : {}),
   from: input.from,
   to: input.to,
 })
