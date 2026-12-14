@@ -348,6 +348,12 @@ const envSchema = z.object({
    */
   PIPELINE_DOCKER_BUILD_SLOTS: z.coerce.number().int().min(0).default(1),
   /**
+   * How long a `docker-build` step may queue for a build slot before it fails.
+   * Separate from PIPELINE_JOB_TIMEOUT_MS: the job's work clock is paused while
+   * it queues, so a job's worst-case wall clock is this plus the job timeout.
+   */
+  PIPELINE_DOCKER_SLOT_WAIT_MS: z.coerce.number().int().min(1000).default(10 * 60_000),
+  /**
    * docs/CI_GAPS.md G7 — "Debug this job": a re-run of a failed job's container,
    * stopped before the failing step, with a browser terminal into it. Off = the
    * route answers `debug_disabled`. The limits are the container's whole life

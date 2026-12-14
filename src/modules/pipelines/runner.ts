@@ -1994,7 +1994,7 @@ async function runStep(
       const slot = await acquireBuildSlot({
         redis: redis(),
         slots: config.PIPELINE_DOCKER_BUILD_SLOTS,
-        maxWaitMs: config.PIPELINE_JOB_TIMEOUT_MS,
+        maxWaitMs: config.PIPELINE_DOCKER_SLOT_WAIT_MS,
         isCanceled: () => ctx.isCanceled(),
         onWait: (waitedMs, first) =>
           logger.write(
@@ -2015,7 +2015,7 @@ async function runStep(
           'stderr',
           slot.reason === 'canceled'
             ? 'docker build stopped — the run was canceled while waiting for the Docker host'
-            : `docker build stopped — waited ${Math.round(slot.waitedMs / 1000)}s for the Docker host and it never freed up`,
+            : `docker build stopped — waited ${Math.round(slot.waitedMs / 1000)}s for the Docker host and it never freed up (limit: PIPELINE_DOCKER_SLOT_WAIT_MS)`,
         )
         return false
       }
