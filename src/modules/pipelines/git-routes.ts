@@ -31,7 +31,10 @@ const serialize = (row: GitConnectionRow) => ({
   accountLogin: row.accountLogin,
   scopes: row.scopes,
   baseUrl: row.baseUrl,
-  token: { set: true }, // §3.3 mask — plaintext never leaves the vault
+  installationId: row.installationId,
+  // §3.3 mask — plaintext never leaves the vault; an App connection stores none at all
+  token: { set: row.authType !== 'app' },
+  manageUrl: row.installationId ? `https://github.com/settings/installations/${row.installationId}` : null,
   createdBy: row.createdBy,
   createdAt: row.createdAt,
   updatedAt: row.updatedAt,

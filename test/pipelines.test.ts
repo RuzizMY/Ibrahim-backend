@@ -1,4 +1,4 @@
-import { createHmac } from 'node:crypto'
+import { createHmac, generateKeyPairSync } from 'node:crypto'
 import { createServer, type Server } from 'node:http'
 import { gzipSync } from 'node:zlib'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
@@ -7,9 +7,10 @@ import { and, eq } from 'drizzle-orm'
 import * as tarStream from 'tar-stream'
 import { buildApp } from '../src/app.js'
 import { closeDb, db } from '../src/db/index.js'
-import { pipelineRuns } from '../src/db/schema/pipelines.js'
+import { gitConnections, pipelineRuns } from '../src/db/schema/pipelines.js'
 import { bootstrapEventStore } from '../src/events/index.js'
 import { closeArtifactStore } from '../src/modules/pipelines/artifacts.js'
+import { removeGithubApp, resetGithubAppCaches, saveGithubApp } from '../src/modules/pipelines/github-app.js'
 import { bufferPageview, drainPageviews, newPageview } from '../src/modules/pipelines/beacon-buffer.js'
 import { closePipelineRunner, docker, makeMasker, processPipelineRun, triggerMismatch } from '../src/modules/pipelines/runner.js'
 import { normalizePipelineDef, matchesPattern, parsePipelineYaml } from '../src/modules/pipelines/schemas.js'
@@ -80,6 +81,9 @@ function repoTarGz(files: Record<string, string>): Promise<Buffer> {
   })
 }
 
+// GitHub App: the installation the mock says the returning user can see
+const APP_INSTALLATION = 100_000 + (run % 900_000_000)
+
 const gitCommit = {
   sha: SHA,
   commit: { message: 'feat: fixture commit', author: { name: 'Dev One', date: new Date().toISOString() } },
@@ -93,6 +97,18 @@ async function startGitMock(): Promise<void> {
     const send = (code: number, body: unknown, headers: Record<string, string> = {}) => {
       res.writeHead(code, { 'content-type': 'application/json', ...headers })
       res.end(typeof body === 'string' || Buffer.isBuffer(body) ? body : JSON.stringify(body))
+    }
+    if (url.pathname === '/login/oauth/access_token' && req.method === 'POST') return send(200, { access_token: 'ghu_installer' })
+    if (url.pathname === '/user/installations') return send(200, { installations: [{ id: APP_INSTALLATION }] })
+    const inst = /^\/app\/installations\/(\d+)(\/access_tokens)?$/.exec(url.pathname)
+    if (inst) {
+      if (inst[2]) return send(201, { token: 'ghs_installation', expires_at: new Date(Date.now() + 3600_000).toISOString() })
+      return send(200, {
+        id: Number(inst[1]),
+        account: { login: 'acme', type: 'Organization' },
+        permissions: { contents: 'read', metadata: 'read' },
+        repository_selection: 'selected',
+      })
     }
     if (url.pathname === '/user') return send(200, { login: 'acme-bot' }, { 'x-oauth-scopes': 'repo, admin:repo_hook' })
     if (url.pathname === '/user/repos') {
@@ -403,6 +419,141 @@ describe('git webhook ingress', () => {
     const [firstRow] = await db.select().from(pipelineRuns).where(eq(pipelineRuns.id, first.json().runId)).limit(1)
     expect(firstRow?.status).toBe('canceled')
     expect(firstRow?.error).toMatch(/superseded/)
+  })
+})
+
+// ---- GitHub App (docs/CONNECT_APPS.md §3) ----------------------------------------------
+
+describe('github app connect + webhook', () => {
+  const WEBHOOK_SECRET = `ghapp-secret-${run}`
+  let connectionId: string
+
+  const sign = (body: string, secret = WEBHOOK_SECRET) => 'sha256=' + createHmac('sha256', secret).update(body).digest('hex')
+
+  async function startInstall(): Promise<string> {
+    const res = await app.inject(asOwner({ method: 'POST', url: '/api/v1/git/github-app/install', payload: { returnTo: '/apps/new' } }))
+    expect(res.statusCode, res.body).toBe(200)
+    return new URL(res.json().url).searchParams.get('state')!
+  }
+
+  const setup = (q: Record<string, string>, cookie = owner.cookie) =>
+    app.inject({ method: 'GET', url: `/api/v1/git/github-app/setup?${new URLSearchParams(q)}`, headers: { cookie } })
+
+  beforeAll(async () => {
+    const { privateKey } = generateKeyPairSync('rsa', {
+      modulusLength: 2048,
+      privateKeyEncoding: { type: 'pkcs1', format: 'pem' },
+      publicKeyEncoding: { type: 'spki', format: 'pem' },
+    })
+    await saveGithubApp({
+      appId: '4242',
+      slug: 'ibrahim-test',
+      privateKey,
+      webhookSecret: WEBHOOK_SECRET,
+      clientId: 'Iv1.test',
+      clientSecret: 'client-secret',
+      name: 'Ibrahim test',
+      htmlUrl: null,
+      owner: 'acme',
+      createdAt: null,
+    })
+  })
+
+  afterAll(async () => {
+    await db.delete(gitConnections).where(eq(gitConnections.installationId, APP_INSTALLATION)).catch(() => {})
+    await removeGithubApp()
+    resetGithubAppCaches()
+  })
+
+  it('reports the registered App', async () => {
+    const res = await app.inject(asOwner({ method: 'GET', url: '/api/v1/git/github-app' }))
+    expect(res.statusCode).toBe(200)
+    expect(res.json()).toMatchObject({ configured: true, source: 'vault', slug: 'ibrahim-test', canVerifyInstaller: true })
+  })
+
+  it('refuses an installation the returning user cannot see', async () => {
+    const state = await startInstall()
+    const res = await setup({ installation_id: String(APP_INSTALLATION + 1), setup_action: 'install', code: 'c', state })
+    expect(res.statusCode).toBe(302)
+    expect(res.headers.location).toMatch(/\/apps\/new\?github_app_error=github_app_not_installer/)
+  })
+
+  it('refuses a callback from a different signed-in user', async () => {
+    const state = await startInstall()
+    const other = await register('ghapp-other')
+    const res = await setup({ installation_id: String(APP_INSTALLATION), setup_action: 'install', code: 'c', state }, other.cookie)
+    expect(res.headers.location).toMatch(/github_app_error=github_app_wrong_user/)
+  })
+
+  it('connects a verified installation, once per state', async () => {
+    const state = await startInstall()
+    const q = { installation_id: String(APP_INSTALLATION), setup_action: 'install', code: 'c', state }
+    const res = await setup(q)
+    expect(res.statusCode).toBe(302)
+    const loc = new URL(res.headers.location as string)
+    expect(loc.pathname).toBe('/apps/new')
+    expect(loc.searchParams.get('github_app')).toBe('connected')
+    connectionId = loc.searchParams.get('connection')!
+    const [row] = await db.select().from(gitConnections).where(eq(gitConnections.id, connectionId))
+    expect(row).toMatchObject({ authType: 'app', installationId: APP_INSTALLATION, accountLogin: 'acme', workspaceId: owner.workspaceId })
+
+    const replay = await setup(q)
+    expect(replay.headers.location).toMatch(/github_app_error=github_app_state_expired/)
+
+    const list = await app.inject(asOwner({ method: 'GET', url: '/api/v1/git-connections' }))
+    const item = list.json().items.find((c: { id: string }) => c.id === connectionId)
+    expect(item.token).toEqual({ set: false })
+    expect(item.manageUrl).toContain(String(APP_INSTALLATION))
+  })
+
+  it('refuses the same installation in another workspace', async () => {
+    const other = await register('ghapp-thief')
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/git/github-app/install',
+      payload: {},
+      headers: { cookie: other.cookie, 'x-workspace-id': other.workspaceId },
+    })
+    const state = new URL(res.json().url).searchParams.get('state')!
+    const cb = await setup({ installation_id: String(APP_INSTALLATION), setup_action: 'install', code: 'c', state }, other.cookie)
+    expect(cb.headers.location).toMatch(/github_app_error=github_app_installation_taken/)
+  })
+
+  it('routes an App push to the project on that repository, once per delivery', async () => {
+    const project = await createProject(connectionId)
+    const body = JSON.stringify({
+      ref: 'refs/heads/main',
+      head_commit: { id: SHA, message: 'app push', author: { name: 'Dev One' } },
+      installation: { id: APP_INSTALLATION },
+      repository: { full_name: 'ACME/web' },
+    })
+    const headers = {
+      'content-type': 'application/json',
+      'x-github-event': 'push',
+      'x-github-delivery': `delivery-${run}`,
+      'x-hub-signature-256': sign(body),
+    }
+    const res = await app.inject({ method: 'POST', url: '/api/v1/hooks/github-app', payload: body, headers })
+    expect(res.statusCode, res.body).toBe(202)
+    const hit = res.json().results.find((r: { projectId: string }) => r.projectId === project.id)
+    expect(hit.runId).toBeDefined()
+
+    const again = await app.inject({ method: 'POST', url: '/api/v1/hooks/github-app', payload: body, headers })
+    expect(again.json()).toMatchObject({ ignored: true, reason: 'duplicate delivery' })
+
+    const forged = await app.inject({
+      method: 'POST',
+      url: '/api/v1/hooks/github-app',
+      payload: body,
+      headers: { ...headers, 'x-github-delivery': `forged-${run}`, 'x-hub-signature-256': sign(body, 'nope') },
+    })
+    expect(forged.statusCode).toBe(401)
+  })
+
+  it('refuses to forget an App that connections still use', async () => {
+    const res = await app.inject(asOwner({ method: 'DELETE', url: '/api/v1/git/github-app' }))
+    expect(res.statusCode).toBe(409)
+    expect(res.json().error.code).toBe('github_app_in_use')
   })
 })
 

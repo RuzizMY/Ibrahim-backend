@@ -81,6 +81,7 @@ import {
   saveDefinition,
   savePipelineSource,
   takeOverRepositoryPipeline,
+  syncBuildStep,
   syncImageStep,
   switchTemplate,
   templateInputFor,
@@ -717,12 +718,20 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
     // the start command and port are baked into the stored image step; saving
     // them without following there would build the old image on the next push
     const imageStep = body.config !== undefined ? await syncImageStep(existing, row) : undefined
+    // the build command is in the stored "Build" step the same way — after the
+    // image step, which re-reads the project, so the two writes never race
+    const buildStep = body.config !== undefined ? await syncBuildStep(existing, row) : undefined
     await audit(req, 'application.update', id, {
       fields: Object.keys(body),
       ...(imageStep ? { imageStep: imageStep.status } : {}),
+      ...(buildStep ? { buildStep: buildStep.status } : {}),
     })
     const envs = await listEnvironments(req.workspaceId!, id)
-    return { ...serializeApplication(row, { environments: envs }), ...(imageStep ? { imageStep } : {}) }
+    return {
+      ...serializeApplication(row, { environments: envs }),
+      ...(imageStep ? { imageStep } : {}),
+      ...(buildStep ? { buildStep } : {}),
+    }
   })
 
   /**

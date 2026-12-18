@@ -18,6 +18,8 @@ import { runtimeOf } from './recipes.js'
 import type { AppConfig, AppDetected } from './schemas.js'
 import type { ApplicationRow, AppEnvironmentRow } from './service.js'
 import {
+  BUILD_STEP_NAME,
+  buildStepRunFor,
   diffPipelines,
   generatePipeline,
   IMAGE_STEP_NAME,
@@ -724,6 +726,90 @@ export async function syncImageStep(before: ApplicationRow, after: ApplicationRo
     jobs.push({ ...job, steps })
   }
   if (!found) return { status: 'skipped', reason: 'no_image_step' }
+  if (!changed) return { status: 'unchanged' }
+  await db
+    .update(projects)
+    .set({ pipelineSource: { ...source, definition: { ...source.definition, jobs } } })
+    .where(and(eq(projects.id, project.id), eq(projects.workspaceId, after.workspaceId)))
+  return { status: 'updated' }
+}
+
+export type BuildStepSync =
+  /** the stored "Build" step now runs the new command */
+  | { status: 'updated' }
+  /** the build command did not change */
+  | { status: 'unchanged' }
+  /** no pipeline is stored yet; the first deploy generates one from these settings */
+  | { status: 'deferred' }
+  | {
+      status: 'skipped'
+      /**
+       * no_repository — nothing is built from a repo
+       * no_build_step — the app's own Dockerfile builds it, or the stored pipeline has no "Build" step
+       * hand_edited — the stored "Build" step is not the one we wrote
+       * shape_change — adding or removing a build command adds or removes steps (and, for
+       *   Next.js, the standalone + image steps follow it); that is a regeneration, not an edit
+       */
+      reason: 'no_repository' | 'no_build_step' | 'hand_edited' | 'shape_change'
+    }
+
+/**
+ * Carry a changed build command into the stored "Build" step — `syncImageStep`'s
+ * rule applied to the build: the pipeline is written once, so without this the
+ * setting saves and the next build still runs the old command.
+ *
+ * Only a step we wrote is rewritten: its `run` must equal what the generator wrote
+ * for the previous settings (or already equal the new one). Anything else is
+ * somebody's edit on the canvas and is left alone, all or nothing across jobs.
+ * Changing from or to NO build command is refused as `shape_change`, because it
+ * adds or removes steps around the image rather than editing one.
+ */
+export async function syncBuildStep(before: ApplicationRow, after: ApplicationRow): Promise<BuildStepSync> {
+  const inputOf = (app: ApplicationRow): TemplateInput => {
+    const cfg = (app.config ?? {}) as AppConfig
+    return imageStepInput(cfg, (app.detected ?? {}) as AppDetected, runtimeOf(cfg))
+  }
+  const was = buildStepRunFor(inputOf(before))
+  const want = buildStepRunFor(inputOf(after))
+  if (was === want) return { status: 'unchanged' }
+  if (!after.projectId) return { status: 'skipped', reason: 'no_repository' }
+  const hadCmd = Boolean(((before.config ?? {}) as AppConfig).buildCommand?.trim())
+  const hasCmd = Boolean(((after.config ?? {}) as AppConfig).buildCommand?.trim())
+  if (was === null && want === null) return { status: 'skipped', reason: 'no_build_step' }
+  if (hadCmd !== hasCmd) {
+    // a Dockerfile-built image never had the step either way
+    if ((hadCmd ? was : want) === null) return { status: 'skipped', reason: 'no_build_step' }
+    return { status: 'skipped', reason: 'shape_change' }
+  }
+
+  const project = await loadProject(after.workspaceId, after.projectId)
+  const source = (project.pipelineSource ?? {}) as { type?: string; definition?: GeneratedPipeline }
+  // provisioning generates a non-visual source afresh, from the config just saved
+  if (source.type !== 'visual' || !Array.isArray(source.definition?.jobs)) return { status: 'deferred' }
+
+  let found = false
+  let changed = false
+  const jobs = []
+  for (const job of source.definition.jobs) {
+    const steps = []
+    for (const step of job.steps ?? []) {
+      if (step.name !== BUILD_STEP_NAME || typeof step.run !== 'string') {
+        steps.push(step)
+        continue
+      }
+      found = true
+      if (step.run === want) {
+        steps.push(step)
+        continue
+      }
+      // all or nothing: half a pipeline following the new command is worse than none
+      if (step.run !== was) return { status: 'skipped', reason: 'hand_edited' }
+      changed = true
+      steps.push({ ...step, run: want! })
+    }
+    jobs.push({ ...job, steps })
+  }
+  if (!found) return { status: 'skipped', reason: 'no_build_step' }
   if (!changed) return { status: 'unchanged' }
   await db
     .update(projects)

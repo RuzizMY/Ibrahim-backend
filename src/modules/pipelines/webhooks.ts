@@ -8,6 +8,7 @@ import { errors } from '../../lib/errors.js'
 import { matchesPattern, type BranchRule } from './schemas.js'
 import { enqueuePipelineRun, PIPELINE_CANCEL_SUPERSEDED, pipelineCancelKey } from './scheduling.js'
 import type { CommitRef, ProjectRow } from './service.js'
+import { loadGithubApp, verifyGithubAppSignature } from './github-app.js'
 
 /**
  * Git webhook ingress (§12.2, §22.8): `POST /hooks/git/:provider/:projectToken`.
@@ -348,41 +349,129 @@ export async function gitWebhookRoutes(app: FastifyInstance): Promise<void> {
         throw errors.badRequest('invalid_payload', 'Webhook body is not valid JSON')
       }
 
-      const closed = parsePrClosed(provider, req, body)
-      if (closed) {
-        const removing = prClosedHandler ? await prClosedHandler(project.id, closed.number, closed.reason).catch(() => 0) : 0
-        return reply.status(202).send({ ignored: true, reason: `pull request ${closed.reason}`, previewsRemoving: removing })
-      }
-
-      const event = parseGitEvent(provider, req, body)
-      if (!event) return reply.status(202).send({ ignored: true, reason: 'event kind not run-worthy' })
-
-      // §12.2: push events must match a branch rule (when any are configured)
-      const rules = (project.branchRules as BranchRule[] | null) ?? []
-      const matched = event.trigger === 'push' ? rules.find((r) => matchesPattern(r.pattern, event.ref)) : undefined
-      if (event.trigger === 'push' && rules.length > 0 && !matched) {
-        return reply.status(202).send({ ignored: true, reason: `no branch rule matches ${event.ref}` })
-      }
-      // An application's rules are its environments, and "Deploy automatically
-      // on push" off means a push does nothing there — deploying it is a button.
-      // A bare project keeps the shipped meaning (autoDeploy only gates the
-      // post-run deploy; schema default false), so its pushes are unchanged.
-      if (matched && !matched.autoDeploy && (await backsAnApplication(project))) {
-        return reply
-          .status(202)
-          .send({ ignored: true, reason: `automatic deploys are off for ${matched.environment} (${event.ref})` })
-      }
-
-      if (supersedes(event.trigger, event.ref, project, matched)) {
-        await cancelSuperseded(app, project, event.trigger, event.ref)
-      }
-
-      // the matched rule says where this branch deploys — a push to `staging`
-      // must not ride a generated deploy step that names production
-      const run = await enqueuePipelineRun(project, event.trigger, event.commit, matched?.environment ?? null)
-      return reply.status(202).send({ runId: run.id, number: run.number, status: run.status })
+      return reply.status(202).send(await processGitEvent(app, provider, req, project, body))
     },
   )
+
+  // docs/CONNECT_APPS.md §3.6 — the deployment GitHub App's single webhook
+  await githubAppWebhookRoute(app)
+}
+
+export type GitEventOutcome =
+  | { ignored: true; reason: string; previewsRemoving?: number }
+  | { runId: string; number: number; status: string }
+
+/**
+ * One verified event for one project → what happened. Shared by the per-project
+ * hook and the GitHub App hook, so a push builds the same way whichever delivered it.
+ */
+export async function processGitEvent(
+  app: FastifyInstance,
+  provider: string,
+  req: FastifyRequest,
+  project: ProjectRow,
+  body: Record<string, unknown>,
+): Promise<GitEventOutcome> {
+  const closed = parsePrClosed(provider, req, body)
+  if (closed) {
+    const removing = prClosedHandler ? await prClosedHandler(project.id, closed.number, closed.reason).catch(() => 0) : 0
+    return { ignored: true, reason: `pull request ${closed.reason}`, previewsRemoving: removing }
+  }
+
+  const event = parseGitEvent(provider, req, body)
+  if (!event) return { ignored: true, reason: 'event kind not run-worthy' }
+
+  // §12.2: push events must match a branch rule (when any are configured)
+  const rules = (project.branchRules as BranchRule[] | null) ?? []
+  const matched = event.trigger === 'push' ? rules.find((r) => matchesPattern(r.pattern, event.ref)) : undefined
+  if (event.trigger === 'push' && rules.length > 0 && !matched) {
+    return { ignored: true, reason: `no branch rule matches ${event.ref}` }
+  }
+  // An application's rules are its environments, and "Deploy automatically
+  // on push" off means a push does nothing there — deploying it is a button.
+  // A bare project keeps the shipped meaning (autoDeploy only gates the
+  // post-run deploy; schema default false), so its pushes are unchanged.
+  if (matched && !matched.autoDeploy && (await backsAnApplication(project))) {
+    return { ignored: true, reason: `automatic deploys are off for ${matched.environment} (${event.ref})` }
+  }
+
+  if (supersedes(event.trigger, event.ref, project, matched)) {
+    await cancelSuperseded(app, project, event.trigger, event.ref)
+  }
+
+  // the matched rule says where this branch deploys — a push to `staging`
+  // must not ride a generated deploy step that names production
+  const run = await enqueuePipelineRun(project, event.trigger, event.commit, matched?.environment ?? null)
+  return { runId: run.id, number: run.number, status: run.status }
+}
+
+/**
+ * docs/CONNECT_APPS.md §3.6 — `POST /hooks/github-app`. One URL for every
+ * repository every installation covers: verified with the App's webhook secret,
+ * deduplicated on the delivery id, then routed installation → connection →
+ * projects on that repository, each handled by `processGitEvent`.
+ */
+async function githubAppWebhookRoute(app: FastifyInstance): Promise<void> {
+  app.post('/hooks/github-app', { config: { rateLimit: { max: 600, timeWindow: '1 minute' } } }, async (req, reply) => {
+    const reg = await loadGithubApp()
+    if (!reg) throw errors.notFound('webhook')
+    const rawBody = req.body as Buffer
+    const signature = req.headers['x-hub-signature-256'] as string | undefined
+    if (!Buffer.isBuffer(rawBody) || !verifyGithubAppSignature(rawBody, reg.webhookSecret, signature)) {
+      throw errors.unauthorized('Webhook signature verification failed')
+    }
+    let body: Record<string, any>
+    try {
+      body = JSON.parse(rawBody.toString('utf8')) as Record<string, any>
+    } catch {
+      throw errors.badRequest('invalid_payload', 'Webhook body is not valid JSON')
+    }
+
+    const event = String(req.headers['x-github-event'] ?? '')
+    if (event === 'ping') return reply.status(202).send({ ignored: true, reason: 'ping' })
+    if (event === 'installation' || event === 'installation_repositories') {
+      // nothing to store: an installation token covers whatever is selected right now,
+      // and an uninstalled App surfaces as `github_app_installation_gone` on the next call
+      req.log.info({ event, action: body.action, installation: body.installation?.id }, 'github app installation event')
+      return reply.status(202).send({ ignored: true, reason: `${event} ${body.action ?? ''}`.trim() })
+    }
+
+    const installationId = Number(body.installation?.id)
+    const repo = typeof body.repository?.full_name === 'string' ? body.repository.full_name : null
+    if (!Number.isSafeInteger(installationId) || installationId <= 0 || !repo) {
+      return reply.status(202).send({ ignored: true, reason: 'event names no installation or repository' })
+    }
+
+    // a redelivery of something already handled must not build twice
+    const delivery = req.headers['x-github-delivery']
+    const dedupKey = typeof delivery === 'string' && delivery ? `ghapp:delivery:${delivery.slice(0, 100)}` : null
+    if (dedupKey && !(await app.redis.set(dedupKey, '1', 'EX', 86_400, 'NX'))) {
+      return reply.status(202).send({ ignored: true, reason: 'duplicate delivery' })
+    }
+
+    try {
+      const [conn] = await db
+        .select({ id: gitConnections.id })
+        .from(gitConnections)
+        .where(and(eq(gitConnections.installationId, installationId), eq(gitConnections.authType, 'app')))
+        .limit(1)
+      if (!conn) return reply.status(202).send({ ignored: true, reason: 'installation is not connected to a workspace' })
+      const rows = await db
+        .select()
+        .from(projects)
+        .where(and(eq(projects.gitConnectionId, conn.id), sql`lower(${projects.repo}) = lower(${repo})`))
+      if (rows.length === 0) return reply.status(202).send({ ignored: true, reason: `no project builds ${repo}` })
+      const results = []
+      for (const project of rows) {
+        results.push({ projectId: project.id, ...(await processGitEvent(app, 'github', req, project, body)) })
+      }
+      return reply.status(202).send({ results })
+    } catch (err) {
+      // let GitHub's retry through: the delivery was not handled
+      if (dedupKey) await app.redis.del(dedupKey).catch(() => {})
+      throw err
+    }
+  })
 }
 
 async function backsAnApplication(project: ProjectRow): Promise<boolean> {

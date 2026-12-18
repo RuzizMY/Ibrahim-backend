@@ -7,6 +7,7 @@ import { errors } from '../../lib/errors.js'
 import { slugify } from '../../lib/ids.js'
 import { vault } from '../../lib/vault.js'
 import { getGitDriver, type GitProviderDriver } from './providers.js'
+import { githubAppDriver } from './github-app.js'
 import { normalizePipelineDef, parsePipelineYaml, type PipelineDef, type PipelineSource } from './schemas.js'
 
 export type GitConnectionRow = typeof gitConnections.$inferSelect
@@ -45,6 +46,11 @@ export async function loadRun(workspaceId: string, runId: string): Promise<Pipel
 
 /** Driver for a stored connection — token comes out of the vault (§12.1). */
 export async function driverForConnection(conn: GitConnectionRow): Promise<GitProviderDriver> {
+  // docs/CONNECT_APPS.md §3 — no stored token: every call mints an installation token
+  if (conn.authType === 'app') {
+    if (!conn.installationId) throw errors.internal('GitHub App connection has no installation id')
+    return githubAppDriver(conn.installationId)
+  }
   const token = await vault.get('pipeline', conn.id, 'token')
   if (!token) throw errors.internal('git connection token missing from vault')
   const username = conn.provider === 'bitbucket' ? await vault.get('pipeline', conn.id, 'username') : null

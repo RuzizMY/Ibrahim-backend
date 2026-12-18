@@ -24,6 +24,7 @@ import { listReleases, loadRelease, releaseForRun, revokeRelease, serializeRelea
 import { listTestRunsForRun, rollUp, serializeTestRun } from './testreport.js'
 import { loadStaticIndex, staticAssetBaseUrl } from './staticassets.js'
 import { gitConnectionRoutes } from './git-routes.js'
+import { githubAppRoutes } from './github-app-routes.js'
 import { edgeRoutes } from './edge-routes.js'
 import { normalizePipelineDef, createProjectSchema, patchProjectSchema, type PipelineSource } from './schemas.js'
 import {
@@ -146,6 +147,7 @@ export async function pipelineRoutes(app: FastifyInstance): Promise<void> {
   const write: preHandlerHookHandler[] = [app.requireRole('editor'), app.requireScope('write:pipelines')]
 
   await app.register(gitConnectionRoutes)
+  await app.register(githubAppRoutes) // docs/CONNECT_APPS.md §3
   await app.register(gitWebhookRoutes) // own scope: raw-body parser for HMAC (§22.8)
   await app.register(edgeRoutes)
   // docs/CI_GAPS.md G8 — private, versioned steps and job templates

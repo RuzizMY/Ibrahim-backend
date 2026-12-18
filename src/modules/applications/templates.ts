@@ -766,6 +766,21 @@ export function rewriteImageStep(run: string, was: string | null, want: string):
   return lines.join('\n')
 }
 
+export const BUILD_STEP_NAME = 'Build'
+
+/**
+ * The `run` of the generated "Build" step, or null when `buildSteps` writes none —
+ * no build command, or a committed Dockerfile owns the build of an image. Read by
+ * `syncBuildStep` to tell whether a stored step is still the one we wrote.
+ */
+export function buildStepRunFor(input: TemplateInput): string | null {
+  const runtime = input.runtime ?? 'container'
+  const usesImage = runtime === 'container' || runtime === 'managed'
+  if (hasDockerfile(input) && usesImage) return null
+  const cmd = input.config.buildCommand?.trim()
+  return cmd ? `${cdPrefix(input.rootDir)}${cmd}` : null
+}
+
 /** checkout → (install → build) → write a Dockerfile when the repo has none. */
 /**
  * Release readiness phase 3 — every template scans. Enterprise GATES (a critical
@@ -799,7 +814,7 @@ function buildSteps(input: TemplateInput, opts: { withTests: boolean; scan: 'gat
     if (opts.withTests && detected.testCommand) steps.push({ name: 'Run tests', run: `${cd}${detected.testCommand}` })
     if (cfg.buildCommand) {
       steps.push({
-        name: 'Build',
+        name: BUILD_STEP_NAME,
         run: `${cd}${cfg.buildCommand}`,
         // PLAN_11 R6 §30 — where the assets this build produces will be served
         // from. It has to be here, at BUILD time, because that is when the

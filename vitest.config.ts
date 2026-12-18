@@ -11,6 +11,8 @@ export default defineConfig({
       PANEL_TIMEOUT_MS: '1500',
       // plan 09: git provider mock + docker-compose minio for artifacts
       GITHUB_API_BASE: 'http://127.0.0.1:59982',
+      // GitHub App flow: OAuth code exchange lives on the web host, same mock
+      GITHUB_WEB_BASE: 'http://127.0.0.1:59982',
       // localhost, not 127.0.0.1: Docker Desktop publishes minio on the IPv6
       // wildcard, so a hard IPv4 literal can silently reach something else entirely
       S3_ENDPOINT: 'http://localhost:9000',

@@ -299,6 +299,31 @@ const envSchema = z.object({
   GITHUB_API_BASE: z.string().default('https://api.github.com'),
   GITLAB_API_BASE: z.string().default('https://gitlab.com/api/v4'),
   BITBUCKET_API_BASE: z.string().default('https://api.bitbucket.org/2.0'),
+  /**
+   * docs/CONNECT_APPS.md §3 — the deployment's GitHub App. github.com's web host
+   * (manifest, install and OAuth pages; overridable for tests and GHES).
+   */
+  GITHUB_WEB_BASE: z.string().default('https://github.com'),
+  /**
+   * The App configured by the operator (the hosted edition). All four set = this
+   * App, and the in-product setup is off. Unset = an owner may create one from
+   * /settings with GitHub's manifest flow (GITHUB_APP_SELF_SETUP), stored in the vault.
+   * The private key is PEM; `\n` escapes are accepted for single-line env files.
+   */
+  GITHUB_APP_ID: z.string().optional(),
+  GITHUB_APP_SLUG: z.string().optional(),
+  GITHUB_APP_PRIVATE_KEY: z.string().optional(),
+  GITHUB_APP_WEBHOOK_SECRET: z.string().optional(),
+  /** needed to verify who installed it (request-OAuth-on-install) */
+  GITHUB_APP_CLIENT_ID: z.string().optional(),
+  GITHUB_APP_CLIENT_SECRET: z.string().optional(),
+  /**
+   * Whether a workspace OWNER may register the deployment's GitHub App from the
+   * UI. Right for a self-hosted deployment (one company); turn it OFF on a shared,
+   * multi-tenant one — whoever owns the App on GitHub can mint keys for every
+   * installation, including other customers'.
+   */
+  GITHUB_APP_SELF_SETUP: envFlag(true),
   /** §12.3 runner: wall-clock cap per pipeline job (container killed past it) */
   PIPELINE_JOB_TIMEOUT_MS: z.coerce.number().int().min(1000).default(15 * 60_000),
   PIPELINE_LOG_MAX_LINES: z.coerce.number().int().default(5000),

@@ -1,4 +1,5 @@
 import { bigint, boolean, index, integer, jsonb, pgEnum, pgSchema, pgTable, primaryKey, text, timestamp, uniqueIndex, uuid } from 'drizzle-orm/pg-core'
+import { sql } from 'drizzle-orm'
 // bare-package import only: drizzle-kit loads schema files via CJS require and
 // cannot resolve relative ".js" ESM specifiers — do not import app code here
 import { v7 as newId } from 'uuid'
@@ -10,7 +11,7 @@ const dbSchema = pgSchema('ibrahim')
 // jobs are jsonb — shapes validated by zod at the route layer (§12.1).
 
 export const gitProviderEnum = dbSchema.enum('git_provider', ['github', 'gitlab', 'bitbucket'])
-export const gitAuthTypeEnum = dbSchema.enum('git_auth_type', ['oauth', 'pat'])
+export const gitAuthTypeEnum = dbSchema.enum('git_auth_type', ['oauth', 'pat', 'app'])
 
 export const pipelineRunStatusEnum = dbSchema.enum('pipeline_run_status', [
   'queued',
@@ -47,6 +48,12 @@ export const gitConnections = dbSchema.table(
     scopes: text('scopes').array().notNull().default([]),
     /** self-hosted gitlab/github-enterprise API base — null uses the provider default */
     baseUrl: text('base_url'),
+    /**
+     * docs/CONNECT_APPS.md §3 — set only for `authType: 'app'`: the GitHub App
+     * installation this connection mints its tokens for. Unique across the
+     * deployment (partial index), so one installation is one workspace's.
+     */
+    installationId: bigint('installation_id', { mode: 'number' }),
     createdBy: uuid('created_by'),
     createdAt: timestamp('created_at', { withTimezone: true, mode: 'string' }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true, mode: 'string' })
@@ -54,7 +61,10 @@ export const gitConnections = dbSchema.table(
       .defaultNow()
       .$onUpdateFn(() => new Date().toISOString()),
   },
-  (t) => [index('git_connections_ws_idx').on(t.workspaceId, t.createdAt)],
+  (t) => [
+    index('git_connections_ws_idx').on(t.workspaceId, t.createdAt),
+    uniqueIndex('git_connections_installation_idx').on(t.installationId).where(sql`${t.installationId} IS NOT NULL`),
+  ],
 )
 
 export const projects = dbSchema.table(

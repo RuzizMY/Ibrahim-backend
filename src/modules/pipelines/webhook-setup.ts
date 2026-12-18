@@ -5,6 +5,7 @@ import { db } from '../../db/index.js'
 import { projects } from '../../db/schema/pipelines.js'
 import { AppError } from '../../lib/errors.js'
 import type { ExistingWebhook, GitProviderDriver } from './providers.js'
+import { githubAppWebhookUrl } from './github-app.js'
 import { driverForConnection, loadConnection, type GitConnectionRow, type ProjectRow } from './service.js'
 
 /**
@@ -117,8 +118,12 @@ export async function readWebhookStatus(
   conn: GitConnectionRow,
   driver: GitProviderDriver,
 ): Promise<WebhookStatus> {
-  const url = projectWebhookUrl(conn.provider, project.webhookToken)
   const publicUrl = publicUrlCheck(config.PUBLIC_URL, Boolean(conn.baseUrl))
+  // the GitHub App's own webhook covers every repository it is installed on
+  if (conn.authType === 'app') {
+    return { url: githubAppWebhookUrl(), installed: true, hookId: null, active: true, lastDelivery: null, publicUrl, reason: publicUrl.reason }
+  }
+  const url = projectWebhookUrl(conn.provider, project.webhookToken)
   const base = { url, publicUrl, hookId: null, active: null, lastDelivery: null }
   try {
     const hook = await driver.findWebhook(project.repo, url)
