@@ -3,8 +3,8 @@ import { config } from '../../config.js'
 import { db } from '../../db/index.js'
 import { cloudAccounts } from '../../db/schema/cloud-accounts.js'
 import { errors } from '../../lib/errors.js'
-import { loadAccountSecrets, type CloudAccountRow } from '../cloud-accounts/service.js'
-import { cfFetch, cfGet, isScopeDenied, type CfContext } from './client.js'
+import { isConnectedAccount, loadAccountSecrets, type CloudAccountRow } from '../cloud-accounts/service.js'
+import { cfGet, isScopeDenied, type CfContext } from './client.js'
 import { cfGraphql, gqlLiteral } from './graphql.js'
 
 /**
@@ -56,7 +56,7 @@ export async function resolveCloudflareAccount(workspaceId: string, accountId: s
   const token = secrets.apiToken
   if (!token) throw errors.badRequest('missing_credentials', `"${row.name}" has no API token stored`)
 
-  return { row, ctx: { accountId: row.id, cfAccountId, token } }
+  return { row, ctx: { accountId: row.id, cfAccountId, token, oauth: isConnectedAccount(row) } }
 }
 
 // ---- capabilities -----------------------------------------------------------------------------
@@ -153,6 +153,21 @@ interface ZoneStub {
 }
 
 /**
+ * Is the credential live? `/user/tokens/verify` answers only for API tokens, so an
+ * OAuth access token is checked by reading its account: an answer, or a refusal over
+ * one missing permission, both mean Cloudflare accepted the token itself.
+ */
+async function readTokenStatus(ctx: CfContext, opts: { ttlMs?: number; refresh?: boolean }): Promise<string | null> {
+  if (!ctx.oauth) return (await cfGet<TokenVerifyResult>(ctx, '/user/tokens/verify', opts)).result?.status ?? null
+  try {
+    await cfGet(ctx, `/accounts/${encodeURIComponent(ctx.cfAccountId)}`, opts)
+  } catch (err) {
+    if (!isScopeDenied(err)) throw err
+  }
+  return 'active'
+}
+
+/**
  * Probe what the stored token can actually do. Account-level probes always run;
  * zone-level probes need a zone, so pass one (the UI passes the selected zone).
  * Results are cached for CLOUDFLARE_CAPABILITY_TTL_MS through the client's read
@@ -171,8 +186,7 @@ export async function probeCapabilities(
   let tokenStatus: string | null = null
   let tokenError: string | null = null
   try {
-    const verify = await cfGet<TokenVerifyResult>(ctx, '/user/tokens/verify', { ttlMs, refresh })
-    tokenStatus = verify.result?.status ?? null
+    tokenStatus = await readTokenStatus(ctx, { ttlMs, refresh })
     tokenValid = tokenStatus === 'active'
   } catch (err) {
     tokenError = err instanceof Error ? err.message : String(err)
@@ -391,9 +405,10 @@ export async function persistAccountHealth(accountId: string, ok: boolean, messa
 /** Cheap liveness check used by the verify route. */
 export async function pingToken(ref: CloudflareAccountRef): Promise<{ ok: boolean; message: string }> {
   try {
-    const res = await cfFetch<TokenVerifyResult>(ref.ctx, '/user/tokens/verify')
-    const ok = res.result?.status === 'active'
-    return { ok, message: ok ? 'token active' : `token status: ${res.result?.status ?? 'unknown'}` }
+    // never cached: this is what "Re-check" reports
+    const status = await readTokenStatus(ref.ctx, { ttlMs: 0, refresh: true })
+    const ok = status === 'active'
+    return { ok, message: ok ? 'token active' : `token status: ${status ?? 'unknown'}` }
   } catch (err) {
     return { ok: false, message: err instanceof Error ? err.message : String(err) }
   }

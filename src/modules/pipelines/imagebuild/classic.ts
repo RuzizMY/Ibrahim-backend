@@ -2,6 +2,7 @@ import { Transform } from 'node:stream'
 import type Docker from 'dockerode'
 import { config } from '../../../config.js'
 import { acquireBuildSlot, isCorruptLayerCacheError } from '../buildlock.js'
+import { currentBuildHost } from '../build-host-context.js'
 import { docker, followDockerStream } from '../dockerhost.js'
 import { splitRef } from '../layercache.js'
 import { buildContextSource, describeContextStats, type BuildContextSource } from './context.js'
@@ -58,7 +59,8 @@ export const classicBuilder: ImageBuilder = {
     io.jobClock?.pause()
     const slot = await acquireBuildSlot({
       redis: io.redis,
-      slots: config.PIPELINE_DOCKER_BUILD_SLOTS,
+      // the build host's own slots (docs/PLATFORM_SETTINGS.md P1), else PIPELINE_DOCKER_BUILD_SLOTS
+      slots: currentBuildHost().buildSlots,
       maxWaitMs: config.PIPELINE_DOCKER_SLOT_WAIT_MS,
       isCanceled: () => io.isCanceled(),
       onWait: (waitedMs, first) =>

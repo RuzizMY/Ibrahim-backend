@@ -3,6 +3,7 @@ import { db } from '../../db/index.js'
 import { cloudAccounts } from '../../db/schema/cloud-accounts.js'
 import { errors } from '../../lib/errors.js'
 import { vault } from '../../lib/vault.js'
+import { oauthAccessToken } from '../connect/oauth.js'
 
 export type CloudAccountRow = typeof cloudAccounts.$inferSelect
 
@@ -17,9 +18,31 @@ export async function loadAccount(workspaceId: string, id: string): Promise<Clou
   return row
 }
 
-/** Decrypted secret map — for provider driver calls only, never serialization. */
+/** Made by "Connect with X" (docs/CONNECT_APPS.md §4.6): the credential is a grant we refresh, not a pasted key. */
+export const isConnectedAccount = (row: Pick<CloudAccountRow, 'config'>): boolean =>
+  (row.config as Record<string, unknown>).connectedVia === 'oauth'
+
+/** Made by Connect AWS (§4.7): a read-only role from a CloudFormation stack, assumed with our external id. */
+export const isStackConnectedAccount = (row: Pick<CloudAccountRow, 'config'>): boolean =>
+  (row.config as Record<string, unknown>).connectedVia === 'cloudformation'
+
+/**
+ * Decrypted secret map — for provider driver calls only, never serialization.
+ * A connected account answers with its current access token (refreshed when it is
+ * about to expire) under the key its provider's form writes — `apiToken` for
+ * Cloudflare, `token` for DigitalOcean — so no caller has to know how it was added. The refresh token never leaves connect/oauth.ts.
+ */
 export async function loadAccountSecrets(id: string): Promise<Record<string, string>> {
-  return vault.getAll('cloud', id)
+  const stored = await vault.getAll('cloud', id)
+  if (!stored.oauth) return stored
+  const [row] = await db
+    .select({ workspaceId: cloudAccounts.workspaceId, provider: cloudAccounts.provider })
+    .from(cloudAccounts)
+    .where(eq(cloudAccounts.id, id))
+    .limit(1)
+  if (!row) throw errors.notFound('cloud_account', id)
+  const key = row.provider === 'cloudflare' ? 'apiToken' : 'token'
+  return { [key]: await oauthAccessToken({ workspaceId: row.workspaceId, ownerType: 'cloud', ownerId: id }) }
 }
 
 /**

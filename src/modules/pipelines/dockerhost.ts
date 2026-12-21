@@ -3,6 +3,7 @@ import type { Readable } from 'node:stream'
 import Docker from 'dockerode'
 import * as tarStream from 'tar-stream'
 import { config } from '../../config.js'
+import { currentBuildHost, type RuntimeBuildHost } from './build-host-context.js'
 
 /**
  * The one Docker connection the CI data plane uses, plus the two image helpers
@@ -11,10 +12,52 @@ import { config } from '../../config.js'
  */
 
 let dockerClient: Docker | null = null
+/** docs/PLATFORM_SETTINGS.md P1 — one client per registry host, rebuilt when the row changes */
+const hostClients = new Map<string, { version: string; client: Docker }>()
 
+/**
+ * The Docker daemon the current code belongs to: the build host its pipeline run
+ * was placed on, else DOCKER_HOST (build-host-context.ts).
+ */
 export function docker(): Docker {
-  if (!dockerClient) dockerClient = new Docker(sshKeyOptions()) // socket autodetect (DOCKER_HOST honored)
-  return dockerClient
+  const host = currentBuildHost()
+  if (host.source === 'env' || !host.id) {
+    if (!dockerClient) dockerClient = new Docker(sshKeyOptions()) // socket autodetect (DOCKER_HOST honored)
+    return dockerClient
+  }
+  return dockerClientFor(host)
+}
+
+/** A client for one registry host, cached by row version so an edit reconnects. */
+export function dockerClientFor(host: RuntimeBuildHost): Docker {
+  if (host.source === 'env' || !host.id) return new Docker(sshKeyOptions())
+  const cached = hostClients.get(host.id)
+  if (cached && cached.version === host.version) return cached.client
+  const client = new Docker(dockerOptionsFor(host))
+  hostClients.set(host.id, { version: host.version, client })
+  return client
+}
+
+/**
+ * dockerode options for an explicit address. Everything is set explicitly: docker-modem
+ * merges its DOCKER_HOST-derived defaults under these, and an env TLS bundle or socket
+ * path must not leak onto a different machine.
+ */
+export function dockerOptionsFor(host: Pick<RuntimeBuildHost, 'dockerHost' | 'sshKey' | 'sshPassphrase'>): Docker.DockerOptions {
+  const addr = host.dockerHost?.trim() ?? ''
+  if (!addr || addr.startsWith('unix://')) return { socketPath: addr.slice('unix://'.length) || '/var/run/docker.sock' }
+  const url = new URL(addr)
+  const base = { host: url.hostname, pathPrefix: '/', ca: undefined, cert: undefined, key: undefined } as Docker.DockerOptions
+  if (url.protocol === 'ssh:') {
+    return {
+      ...base,
+      protocol: 'ssh',
+      port: url.port ? Number(url.port) : 22,
+      username: decodeURIComponent(url.username) || undefined,
+      sshOptions: host.sshKey ? { privateKey: host.sshKey, ...(host.sshPassphrase ? { passphrase: host.sshPassphrase } : {}) } : {},
+    }
+  }
+  return { ...base, protocol: 'http', port: url.port ? Number(url.port) : 2375 }
 }
 
 /**

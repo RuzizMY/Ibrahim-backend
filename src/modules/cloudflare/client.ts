@@ -73,6 +73,8 @@ export interface CfContext {
   cfAccountId: string
   /** vault-held API token — never logged, never used in a cache key */
   token: string
+  /** true = an OAuth access token ("Connect with Cloudflare"), which `/user/tokens/verify` is not about */
+  oauth?: boolean
 }
 
 export interface CfPageInfo {

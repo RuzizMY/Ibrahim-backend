@@ -251,7 +251,7 @@ export async function cloudServerRoutes(app: FastifyInstance): Promise<void> {
     const { roleArn } = roleSchema.parse(req.body)
     const row = await loadAccount(req.workspaceId!, id)
     const c = accountConfig(row)
-    if (row.provider !== 'aws' || !c.externalId) {
+    if (row.provider !== 'aws' || !c.externalId || c.connectedVia === 'cloudformation') {
       throw errors.conflict('not_a_provisioning_account', 'Only an account started from Connect AWS takes a provisioning role')
     }
     if (!isRoleArn(roleArn.trim())) throw errors.badRequest('invalid_role_arn', 'That is not an IAM role ARN (arn:aws:iam::<account>:role/<name>)')
@@ -278,7 +278,7 @@ export async function cloudServerRoutes(app: FastifyInstance): Promise<void> {
       if (!(clouds as string[]).includes(r.provider)) return false
       const c = accountConfig(r)
       // an AWS row is ours once it has an external id; a DO row once it was connected here
-      return r.provider === 'aws' ? Boolean(c.externalId) : c.provisioning === 'true'
+      return r.provider === 'aws' ? Boolean(c.externalId) && c.connectedVia !== 'cloudformation' : c.provisioning === 'true'
     })
     return {
       clouds: clouds.map((cloud) => ({

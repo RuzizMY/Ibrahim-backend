@@ -29,6 +29,11 @@ export type StatusCategory = 'todo' | 'in_progress' | 'done'
 /** Everything a provider call needs. `workspaceId` scopes the egress guard. */
 export interface TrackerConn {
   workspaceId: string
+  /**
+   * The stored connector this is, when there is one. A credential that refreshes
+   * (Jira via OAuth) is read through it at call time; a form test has none.
+   */
+  connectorId?: string
   config: Record<string, string>
   secrets: Record<string, string>
 }

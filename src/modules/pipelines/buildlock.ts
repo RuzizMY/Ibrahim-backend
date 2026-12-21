@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { hostname } from 'node:os'
 import type { Redis } from 'ioredis'
 import { acquireLock, releaseLock, renewLock } from '../../queue/lock.js'
+import { currentBuildHost } from './build-host-context.js'
 
 /**
  * Builds that share one Docker daemon, taken in turns.
@@ -27,11 +28,12 @@ const POLL_MS = 2_000
 const WAIT_LOG_EVERY_MS = 30_000
 
 /**
- * One key per Docker daemon: the `DOCKER_HOST` it is reached at, or this
+ * One key per Docker daemon: the address it is reached at — the current run's
+ * build host (docs/PLATFORM_SETTINGS.md P1), else `DOCKER_HOST` — or this
  * machine's own socket when none is set. Hashed — an ssh:// host carries a
  * username and address that have no business in a Redis key listing.
  */
-export function buildHostId(dockerHost = process.env.DOCKER_HOST, machine = hostname()): string {
+export function buildHostId(dockerHost: string | null | undefined = currentBuildHost().dockerHost, machine = hostname()): string {
   const where = dockerHost?.trim() ? dockerHost.trim() : `local:${machine}`
   return createHash('sha256').update(where).digest('hex').slice(0, 16)
 }

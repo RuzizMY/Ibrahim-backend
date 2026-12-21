@@ -29,7 +29,7 @@ export async function processHealthCheck(job: Pick<Job<QueuePayloads['health-che
     if (!connectorSpec(source.type)?.hasDriver) return // extensible types: no driver yet
 
     const secrets = await loadSourceSecrets(source.id)
-    const result = await pingConnector(source.type, source.config as DriverConfig, secrets, { workspaceId: source.workspaceId })
+    const result = await pingConnector(source.type, source.config as DriverConfig, secrets, { workspaceId: source.workspaceId, sourceId: source.id })
     const status = result.ok ? 'connected' : 'error'
 
     await db

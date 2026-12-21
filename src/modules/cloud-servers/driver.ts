@@ -136,7 +136,10 @@ export const GP3_GB_MONTH_USD = 0.08
 const awsDriver: ServerDriver = {
   cloud: 'aws',
   label: 'AWS',
-  ready: (row) => row.provider === 'aws' && Boolean(config(row).roleArn && config(row).externalId),
+  // a Connect AWS row (connectedVia: cloudformation) has a role + external id too, but its
+  // role is read-only: it must never be offered for creating servers
+  ready: (row) =>
+    row.provider === 'aws' && config(row).connectedVia !== 'cloudformation' && Boolean(config(row).roleArn && config(row).externalId),
   sizeAllowed: instanceTypeAllowed,
   sizeRule: 't3, c6i or m6i — what the provisioning role may create',
   instanceIdPattern: /^i-[0-9a-f]{8,17}$/,

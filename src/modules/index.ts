@@ -94,7 +94,12 @@ export const apiPlugins: PluginEntry[] = [
   // docs/CI.md — CI health: job health, flakiness, queue, runners, cost, approved auto-retry
   lazy('ciInsightsRoutes', 'apps', () => import('./ci-insights/routes.js'), (m) => m.ciInsightsRoutes),
   // docs/TEAMS.md — teams, module access, ownership, per-object grants (TM1-TM3)
+  // docs/CONNECT_APPS.md §4 — "Connect with X" over OAuth; core, because each provider's
+  // target belongs to a different module (git connection · connector)
+  lazy('connectRoutes', null, () => import('./connect/routes.js'), (m) => m.connectRoutes),
   lazy('teamRoutes', null, () => import('./teams/routes.js'), (m) => m.teamRoutes),
+  // docs/PLATFORM_SETTINGS.md — deployment-wide settings + build-host registry (platform admin only)
+  lazy('platformSettingsRoutes', null, () => import('./platform-settings/routes.js'), (m) => m.platformSettingsRoutes),
   // docs/TEAMS.md TM4 — on-call rotations; SCIM 2.0 group/user sync for identity providers
   lazy('oncallRoutes', null, () => import('./teams/oncall.js'), (m) => m.oncallRoutes),
   lazy('scimRoutes', null, () => import('./teams/scim.js'), (m) => m.scimRoutes),

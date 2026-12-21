@@ -22,6 +22,8 @@ import {
 import { PROVIDERS, providerSpec, type Provider } from './registry.js'
 import {
   findAccountDependents,
+  isConnectedAccount,
+  isStackConnectedAccount,
   loadAccount,
   loadAccountSecrets,
   serializeAccount,
@@ -123,6 +125,11 @@ const observedCpuQuerySchema = z.object({
   range: z.enum(['24h', '7d']).default('7d'),
 })
 
+/** Only the connect flow may say an account was connected: that is what its credential handling reads. */
+function refuseConnectedVia(raw: Record<string, unknown> | undefined): void {
+  if (raw && 'connectedVia' in raw) throw errors.badRequest('invalid_config', 'connectedVia is set by Connect, not by hand')
+}
+
 function parseConfig(provider: Provider, raw: unknown): Record<string, string> {
   const spec = providerSpec(provider)!
   const parsed = spec.config.safeParse(raw ?? {})
@@ -167,8 +174,14 @@ async function applySecretWrites(
 
 /** Run a provider PingResult and persist fresh health onto the row. */
 async function pingAndPersist(row: CloudAccountRow): Promise<Awaited<ReturnType<ReturnType<typeof driverFor>['ping']>>> {
-  const secrets = await loadAccountSecrets(row.id)
-  const result = await driverFor(row.provider as Provider).ping(row.config as DriverConfig, secrets)
+  const result = await loadAccountSecrets(row.id).then(
+    (secrets) => driverFor(row.provider as Provider).ping(row.config as DriverConfig, secrets),
+    // a grant that can no longer be refreshed is this account's health, not a failed request
+    (err: unknown) => {
+      if (err instanceof AppError && err.code === 'oauth_reconnect_required') return { ok: false, latencyMs: 0, message: err.message }
+      throw err
+    },
+  )
   await db
     .update(cloudAccounts)
     .set({
@@ -232,6 +245,7 @@ export async function cloudAccountRoutes(app: FastifyInstance): Promise<void> {
 
   app.post('/cloud-accounts', { preHandler: write, config: { requireIdempotency: true } }, async (req, reply) => {
     const body = createSchema.parse(req.body)
+    refuseConnectedVia(body.config)
     const config = parseConfig(body.provider, body.config)
     validateSecretKeys(body.provider, body.secrets)
 
@@ -279,6 +293,17 @@ export async function cloudAccountRoutes(app: FastifyInstance): Promise<void> {
     const body = patchSchema.parse(req.body)
     const existing = await loadAccount(req.workspaceId!, id)
     const provider = existing.provider as Provider
+    refuseConnectedVia(body.config)
+    if (isConnectedAccount(existing) && (body.config !== undefined || (body.secrets && Object.keys(body.secrets).length > 0))) {
+      throw errors.badRequest('account_connected', 'This account was connected by signing in. Connect it again to change its access.')
+    }
+    if (isStackConnectedAccount(existing)) {
+      // the role and its external id are what the stack trusts; only the default region is the person's to move
+      const keys = Object.keys(body.config ?? {})
+      if (keys.some((k) => k !== 'region') || (body.secrets && Object.keys(body.secrets).length > 0)) {
+        throw errors.badRequest('account_connected', 'This account was connected with a CloudFormation stack. Connect it again to change its access.')
+      }
+    }
 
     const set: Partial<typeof cloudAccounts.$inferInsert> = {}
     if (body.name !== undefined) set.name = body.name
@@ -353,7 +378,13 @@ export async function cloudAccountRoutes(app: FastifyInstance): Promise<void> {
 
   app.post('/cloud-accounts/:id/reveal', { preHandler: revealGuard }, async (req) => {
     const { id } = req.params as { id: string }
-    await loadAccount(req.workspaceId!, id) // 404 outside workspace before touching the vault
+    const row = await loadAccount(req.workspaceId!, id) // 404 outside workspace before touching the vault
+    if (isConnectedAccount(row)) {
+      throw errors.badRequest('account_connected', 'This account was connected by signing in; there is no key to reveal.')
+    }
+    if (isStackConnectedAccount(row)) {
+      throw errors.badRequest('account_connected', 'This account was connected with a CloudFormation stack; there is no key to reveal.')
+    }
     const secrets = await loadAccountSecrets(id)
     if (Object.keys(secrets).length === 0) throw errors.notFound('cloud_account', id)
 

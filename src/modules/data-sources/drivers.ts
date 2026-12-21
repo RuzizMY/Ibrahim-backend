@@ -309,6 +309,8 @@ export function buildMongoClient(config: Config, secrets: Secrets, max = 3): Mon
  */
 export interface PingContext {
   workspaceId?: string
+  /** the stored connector being checked, absent for a form test before save */
+  sourceId?: string
 }
 
 async function pingByType(type: string, config: Config, secrets: Secrets, ctx: PingContext): Promise<string> {
@@ -454,19 +456,19 @@ async function pingByType(type: string, config: Config, secrets: Secrets, ctx: P
       // lazy: the tracker module reaches the vault and the support tables
       if (!ctx.workspaceId) throw new Error('a Jira test needs a workspace (egress is checked per workspace)')
       const { jiraProvider } = await import('../trackers/jira/provider.js')
-      const result = await jiraProvider.test({ workspaceId: ctx.workspaceId, config, secrets })
+      const result = await jiraProvider.test({ workspaceId: ctx.workspaceId, connectorId: ctx.sourceId, config, secrets })
       return result.summary
     }
     case 'notion': {
       if (!ctx.workspaceId) throw new Error('a Notion test needs a workspace (egress is checked per workspace)')
       const { notionProvider } = await import('../trackers/notion/provider.js')
-      const result = await notionProvider.test({ workspaceId: ctx.workspaceId, config, secrets })
+      const result = await notionProvider.test({ workspaceId: ctx.workspaceId, connectorId: ctx.sourceId, config, secrets })
       return result.summary
     }
     case 'clickup': {
       if (!ctx.workspaceId) throw new Error('a ClickUp test needs a workspace (egress is checked per workspace)')
       const { clickupProvider } = await import('../trackers/clickup/provider.js')
-      const result = await clickupProvider.test({ workspaceId: ctx.workspaceId, config, secrets })
+      const result = await clickupProvider.test({ workspaceId: ctx.workspaceId, connectorId: ctx.sourceId, config, secrets })
       return result.summary
     }
     default:

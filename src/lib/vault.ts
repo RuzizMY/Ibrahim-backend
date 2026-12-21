@@ -118,6 +118,8 @@ export type SecretOwnerType =
    * (DATADOG_IMPLT_2 O5). Stored under the nil workspace/owner id.
    */
   | 'platform'
+  /** docs/PLATFORM_SETTINGS.md P1 — a build host's SSH key + passphrase, under the nil workspace */
+  | 'build_host'
   /** variables an application was given before its deploy service existed — see applications/environments.ts */
   | 'application'
   /** docs/BARE_HOST.md BK — the customer's S3 key for a backup destination; never sent to a host */

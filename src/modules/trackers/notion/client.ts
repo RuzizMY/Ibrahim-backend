@@ -1,5 +1,6 @@
 import { AppError } from '../../../lib/errors.js'
 import { guardedFetch } from '../../../lib/ssrf.js'
+import { oauthAccessToken } from '../../connect/oauth.js'
 import { TrackerError, type TrackerConn } from '../provider.js'
 
 /**
@@ -32,9 +33,23 @@ export interface NotionRequest {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
-export async function notionRequest<T>(c: TrackerConn, req: NotionRequest): Promise<T> {
+/**
+ * docs/CONNECT_APPS.md §4.4 — a connector made by "Connect with Notion" holds its
+ * token as `token` + `oauth` (refreshed there if Notion gave it an expiry); one made
+ * by the form holds `integrationToken`. Resolved before any fetch, so a refused
+ * refresh surfaces as itself rather than as "could not reach".
+ */
+async function notionToken(c: TrackerConn): Promise<string> {
+  if (c.secrets.oauth && c.connectorId) {
+    return oauthAccessToken({ workspaceId: c.workspaceId, ownerType: 'data_source', ownerId: c.connectorId })
+  }
   const token = c.secrets.integrationToken
   if (!token) throw new TrackerError('notion_credentials', 'This Notion connector has no integration token')
+  return token
+}
+
+export async function notionRequest<T>(c: TrackerConn, req: NotionRequest): Promise<T> {
+  const token = await notionToken(c)
   const url = new URL(`${NOTION_API}${req.path}`)
   for (const [k, v] of Object.entries(req.query ?? {})) if (v !== undefined && v !== '') url.searchParams.set(k, String(v))
 

@@ -49,6 +49,8 @@ import {
   resolveImage,
   stripTarPrefix,
 } from './dockerhost.js'
+import { currentBuildHost, describeDockerHost, setCurrentBuildHost, withBuildHostSlot } from './build-host-context.js'
+import { placeRun } from './build-hosts.js'
 import { JobDeadline } from './deadline.js'
 import { changedFiles, compareBaseFor, pathFilterFor, pathFilterVerdict } from './path-filters.js'
 import { describeReason, IMPACTED_FILES_PATH, loadImpactHistory, planImpact, productionFiles, recordChangedFiles } from './test-impact.js'
@@ -362,15 +364,10 @@ type JobState = {
  * drove it — two workers sharing one daemon are one runner.
  */
 function runnerIdentity(runsOn: string): NonNullable<JobState['runner']> {
-  const dockerHost = process.env.DOCKER_HOST
-  let host = 'local docker'
-  if (dockerHost && !dockerHost.startsWith('unix://') && !dockerHost.startsWith('npipe://')) {
-    try {
-      host = new URL(dockerHost).hostname || dockerHost
-    } catch {
-      host = dockerHost
-    }
-  }
+  // the run's build host (docs/PLATFORM_SETTINGS.md P1): a registry host by its name,
+  // DOCKER_HOST by its machine name
+  const current = currentBuildHost()
+  const host = current.source === 'registry' ? current.name : describeDockerHost(current.dockerHost)
   return { host, label: runsOn, image: resolveImage(runsOn), worker: hostname() }
 }
 
@@ -433,7 +430,8 @@ export function builtinScript(step: PipelineStep): string {
 export async function processPipelineRun(job: Pick<Job<QueuePayloads['pipeline-jobs']>, 'data'>): Promise<void> {
   const data = job.data
   try {
-    await executeRun(data)
+    // docs/PLATFORM_SETTINGS.md P1 — the run fills this slot in once it is placed on a build host
+    await withBuildHostSlot(() => executeRun(data))
   } catch (err) {
     log.error({ err: (err as Error).message, runId: data.runId }, 'pipeline run escaped')
     if (data.runId) {
@@ -477,6 +475,19 @@ async function executeRun(data: QueuePayloads['pipeline-jobs']): Promise<void> {
     await requeuePipelineRun(run)
     return
   }
+
+  // docs/PLATFORM_SETTINGS.md P1 — the machine this run builds on, for its whole life.
+  // No build hosts in the registry = DOCKER_HOST, exactly as before. All full =
+  // back to the queue, still `queued`, like the per-project limit above.
+  const placement = await placeRun({ redis: r, projectId: project.id })
+  if (placement.kind === 'full') {
+    await r.decr(semaphore)
+    log.info({ runId: run.id, reason: placement.reason }, 'no build host free — run requeued')
+    await requeuePipelineRun(run)
+    return
+  }
+  const hostLease = placement.lease
+  setCurrentBuildHost(hostLease.host)
 
   const started = Date.now()
   const startedAt = nowIso()
@@ -639,6 +650,10 @@ async function executeRun(data: QueuePayloads['pipeline-jobs']): Promise<void> {
   }
 
   try {
+    if (hostLease.host.source === 'registry' || hostLease.skipped.length > 0) {
+      const where = hostLease.host.source === 'registry' ? hostLease.host.name : `${hostLease.host.name} (DOCKER_HOST)`
+      logger.write('', '', 'system', `build host: ${where}${hostLease.skipped.length > 0 ? ` — skipped ${hostLease.skipped.join('; ')}` : ''}`)
+    }
     await patchRun(run.id, { status: 'building', startedAt })
     logger.status({ runId: run.id, status: 'building' })
     await emitForProject(project.id, {
@@ -886,6 +901,7 @@ async function executeRun(data: QueuePayloads['pipeline-jobs']): Promise<void> {
     await r.del(pipelineCancelKey(run.id)).catch(() => {})
     await removeRunWorkspace(workspace)
     await imageArchives.removeAll()
+    await hostLease.release()
   }
 }
 

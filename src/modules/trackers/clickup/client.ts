@@ -1,5 +1,7 @@
+import { config } from '../../../config.js'
 import { AppError } from '../../../lib/errors.js'
 import { guardedFetch } from '../../../lib/ssrf.js'
+import { oauthAccessToken } from '../../connect/oauth.js'
 import { TrackerError, type TrackerConn } from '../provider.js'
 
 /**
@@ -7,10 +9,11 @@ import { TrackerError, type TrackerConn } from '../provider.js'
  *
  * ClickUp is cloud only, so a caller names a list or a task and never a URL. The
  * request still goes through `guardedFetch`: there is no tracker-shaped way around
- * the egress guard. A personal token is sent bare in `Authorization` — no scheme.
+ * the egress guard. A personal token is sent bare in `Authorization` — no scheme —
+ * while a "Connect with ClickUp" token is a Bearer one.
  */
 
-export const CLICKUP_API = 'https://api.clickup.com/api/v2'
+export const CLICKUP_API = config.CLICKUP_API_BASE.replace(/\/+$/, '')
 
 const TIMEOUT_MS = 15_000
 /** a 429 is retried only when the reset is close enough for a request to wait for */
@@ -28,9 +31,23 @@ export interface ClickUpRequest {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
-export async function clickupRequest<T>(c: TrackerConn, req: ClickUpRequest): Promise<T> {
+/**
+ * docs/CONNECT_APPS.md §4.5 — a connector made by "Connect with ClickUp" holds
+ * `token` + `oauth`; one made by the form holds `apiToken`. Resolved before any
+ * fetch, so a credential problem is not reported as "could not reach".
+ */
+async function authorization(c: TrackerConn): Promise<{ header: string; connected: boolean }> {
+  if (c.secrets.oauth && c.connectorId) {
+    const token = await oauthAccessToken({ workspaceId: c.workspaceId, ownerType: 'data_source', ownerId: c.connectorId })
+    return { header: `Bearer ${token}`, connected: true }
+  }
   const token = c.secrets.apiToken
   if (!token) throw new TrackerError('clickup_credentials', 'This ClickUp connector has no API token')
+  return { header: token, connected: false }
+}
+
+export async function clickupRequest<T>(c: TrackerConn, req: ClickUpRequest): Promise<T> {
+  const auth = await authorization(c)
   const url = new URL(`${CLICKUP_API}${req.path}`)
   for (const [k, v] of Object.entries(req.query ?? {})) {
     if (v === undefined || v === '') continue
@@ -44,7 +61,7 @@ export async function clickupRequest<T>(c: TrackerConn, req: ClickUpRequest): Pr
       res = await guardedFetch(c.workspaceId, url, {
         method: req.method ?? 'GET',
         headers: {
-          authorization: token,
+          authorization: auth.header,
           accept: 'application/json',
           ...(req.body !== undefined ? { 'content-type': 'application/json' } : {}),
         },
@@ -88,7 +105,10 @@ export async function clickupRequest<T>(c: TrackerConn, req: ClickUpRequest): Pr
       if (req.allowMissing) return null as T
       throw new TrackerError('clickup_not_found', detail ?? 'ClickUp has nothing there that this token can see', 404)
     }
-    if (res.status === 401) throw new TrackerError('clickup_unauthorized', `ClickUp rejected the API token${detail ? ` (${detail})` : ''}`)
+    if (res.status === 401) {
+      const what = auth.connected ? 'ClickUp no longer accepts this sign-in. Connect with ClickUp again' : 'ClickUp rejected the API token'
+      throw new TrackerError('clickup_unauthorized', `${what}${detail ? ` (${detail})` : ''}`)
+    }
     if (res.status === 403) throw new TrackerError('clickup_forbidden', detail ?? 'The ClickUp account is not allowed to do this', 403)
     if (res.status >= 500) throw new TrackerError('clickup_error', `ClickUp answered HTTP ${res.status}${detail ? `: ${detail}` : ''}`, 502)
     throw new TrackerError('clickup_rejected', detail ?? `ClickUp answered HTTP ${res.status}`)

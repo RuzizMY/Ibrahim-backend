@@ -5,6 +5,7 @@ import { PassThrough, Transform, type Readable } from 'node:stream'
 import * as tarStream from 'tar-stream'
 import { config } from '../../../config.js'
 import { acquireBuildSlot, buildHostId } from '../buildlock.js'
+import { currentBuildHost } from '../build-host-context.js'
 import { docker, ensureImage, followDockerStream, readFileFromContainer } from '../dockerhost.js'
 import { registryRepository, splitRef } from '../layercache.js'
 import { archiveSize, newArchivePath, removeArchive, type ImageArchive } from './archive.js'
@@ -267,7 +268,16 @@ export const buildkitBuilder: ImageBuilder = {
 
     const pool = await resolvePool()
     for (const problem of pool.problems) io.log('system', `image builder: ${problem}`)
-    if (pool.builders.length === 0) return fallBack(pool.problems.length > 0 ? 'no BuildKit builder could be found' : 'PIPELINE_BUILDKIT_ADDR is not set')
+    if (pool.builders.length === 0) {
+      const host = currentBuildHost()
+      return fallBack(
+        pool.problems.length > 0
+          ? 'no BuildKit builder could be found'
+          : host.source === 'registry'
+            ? `build host ${host.name} has no BuildKit address`
+            : 'PIPELINE_BUILDKIT_ADDR is not set',
+      )
+    }
     const eligible = eligibleBuilders(pool.builders, req.workspaceId)
     if (eligible.length === 0) return fallBack('no BuildKit builder serves this workspace')
 
@@ -422,7 +432,9 @@ export async function takeBuilder(order: Builder[], io: Pick<ImageBuildIO, 'redi
     for (const builder of candidates) {
       const slot = await acquireBuildSlot({
         redis: io.redis,
-        host: buildHostId(`buildkit+${builder.addr}`),
+        // a registry build host's buildkitd is scoped by the host: two hosts may both
+        // name their own container `tcp://buildkitd:1234` (docs/PLATFORM_SETTINGS.md P1)
+        host: buildHostId(`buildkit+${currentBuildHost().id ? `${currentBuildHost().id}|` : ''}${builder.addr}`),
         slots: builder.concurrency,
         maxWaitMs: 0,
         isCanceled: () => io.isCanceled(),
@@ -487,7 +499,7 @@ async function runHelper(
     Tty: false,
     HostConfig: {
       AutoRemove: false,
-      ...(config.PIPELINE_BUILDKIT_NETWORK.trim() ? { NetworkMode: config.PIPELINE_BUILDKIT_NETWORK.trim() } : {}),
+      ...(currentBuildHost().buildkitNetwork ? { NetworkMode: currentBuildHost().buildkitNetwork } : {}),
     },
     Labels: { ...io.labels, 'ibrahim.role': 'buildctl' },
   })

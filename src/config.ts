@@ -29,7 +29,7 @@ const esRetention = z
   .transform((v) => v.trim())
   .refine((v) => v === '' || RETENTION_RE.test(v), 'an ES duration like 30d or 12h, or blank to keep forever')
 
-const envSchema = z.object({
+export const envSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   PORT: z.coerce.number().default(3000),
   /**
@@ -66,6 +66,18 @@ const envSchema = z.object({
    * start, and `/me/access` reports it under `disabledModules`. Core routes (auth,
    * workspaces, tokens, secrets, teams, realtime) are always on. An unknown key fails startup.
    */
+  /**
+   * docs/PLATFORM_SETTINGS.md — who may edit deployment-wide settings in /settings →
+   * Platform: comma-separated emails. Empty = any signed-in OWNER of a workspace,
+   * which is right for a self-hosted single-organisation install and wrong for a
+   * deployment shared by unrelated teams — set it there.
+   */
+  PLATFORM_ADMIN_EMAILS: z.string().default(''),
+  /**
+   * Break-glass: boot on env + defaults only. Database platform settings are not
+   * applied and the build-host registry is ignored (builds use DOCKER_HOST).
+   */
+  IBRAHIM_IGNORE_DB_SETTINGS: envFlag(false),
   ENABLED_MODULES: z
     .string()
     .optional()
@@ -324,6 +336,56 @@ const envSchema = z.object({
    * installation, including other customers'.
    */
   GITHUB_APP_SELF_SETUP: envFlag(true),
+  /**
+   * docs/CONNECT_APPS.md §4 — "Connect with X" over a plain OAuth authorization-code
+   * flow. Web hosts (authorize + token pages), overridable for tests. A self-managed
+   * GitLab's host is part of its registration instead.
+   */
+  GITLAB_WEB_BASE: z.string().default('https://gitlab.com'),
+  BITBUCKET_WEB_BASE: z.string().default('https://bitbucket.org'),
+  SLACK_WEB_BASE: z.string().default('https://slack.com'),
+  /** Jira Cloud OAuth (3LO): consent + token host, and the API gateway every connected site is called through */
+  ATLASSIAN_AUTH_BASE: z.string().default('https://auth.atlassian.com'),
+  ATLASSIAN_API_BASE: z.string().default('https://api.atlassian.com'),
+  /** Notion public-integration OAuth host (authorize + token) */
+  NOTION_OAUTH_BASE: z.string().default('https://api.notion.com'),
+  /** ClickUp: consent page host, and the REST API (token endpoint included) */
+  CLICKUP_WEB_BASE: z.string().default('https://app.clickup.com'),
+  CLICKUP_API_BASE: z.string().default('https://api.clickup.com/api/v2'),
+  /** Cloudflare OAuth host (consent + token). API calls go to CLOUDFLARE_API_BASE. */
+  CLOUDFLARE_WEB_BASE: z.string().default('https://dash.cloudflare.com'),
+  /** DigitalOcean OAuth host (consent + token). API calls go to DO_API_BASE. */
+  DIGITALOCEAN_WEB_BASE: z.string().default('https://cloud.digitalocean.com'),
+  /**
+   * The OAuth application the operator registered (hosted edition). Both set = that
+   * application, and the in-product "Register app" for the provider is off.
+   */
+  GITLAB_OAUTH_CLIENT_ID: z.string().optional(),
+  GITLAB_OAUTH_CLIENT_SECRET: z.string().optional(),
+  BITBUCKET_OAUTH_CLIENT_ID: z.string().optional(),
+  BITBUCKET_OAUTH_CLIENT_SECRET: z.string().optional(),
+  SLACK_OAUTH_CLIENT_ID: z.string().optional(),
+  SLACK_OAUTH_CLIENT_SECRET: z.string().optional(),
+  JIRA_OAUTH_CLIENT_ID: z.string().optional(),
+  JIRA_OAUTH_CLIENT_SECRET: z.string().optional(),
+  NOTION_OAUTH_CLIENT_ID: z.string().optional(),
+  NOTION_OAUTH_CLIENT_SECRET: z.string().optional(),
+  CLICKUP_OAUTH_CLIENT_ID: z.string().optional(),
+  CLICKUP_OAUTH_CLIENT_SECRET: z.string().optional(),
+  CLOUDFLARE_OAUTH_CLIENT_ID: z.string().optional(),
+  CLOUDFLARE_OAUTH_CLIENT_SECRET: z.string().optional(),
+  /** Space-separated scope ids selected on the OAuth client; blank = the default set (connect/providers.ts) */
+  CLOUDFLARE_OAUTH_SCOPES: z.string().optional(),
+  DIGITALOCEAN_OAUTH_CLIENT_ID: z.string().optional(),
+  DIGITALOCEAN_OAUTH_CLIENT_SECRET: z.string().optional(),
+  /** Space-separated scopes; blank = `read` (connect/providers.ts) */
+  DIGITALOCEAN_OAUTH_SCOPES: z.string().optional(),
+  /**
+   * Whether a workspace OWNER may register a provider's OAuth application from
+   * /settings (stored in the vault, deployment-wide). Right for self-hosted; turn it
+   * OFF on a shared deployment, for the same reason as GITHUB_APP_SELF_SETUP.
+   */
+  CONNECT_APPS_SELF_SETUP: envFlag(true),
   /** §12.3 runner: wall-clock cap per pipeline job (container killed past it) */
   PIPELINE_JOB_TIMEOUT_MS: z.coerce.number().int().min(1000).default(15 * 60_000),
   PIPELINE_LOG_MAX_LINES: z.coerce.number().int().default(5000),
@@ -372,6 +434,13 @@ const envSchema = z.object({
    * the daemon's image store. 1 = one build at a time; 0 = no lock.
    */
   PIPELINE_DOCKER_BUILD_SLOTS: z.coerce.number().int().min(0).default(1),
+  /**
+   * docs/PLATFORM_SETTINGS.md P0 — pipeline runs one worker process drives at once
+   * (the `pipeline-jobs` BullMQ concurrency; was hard-coded 5). With build hosts in
+   * the registry (P1) one worker drives every host, so keep this >= the sum of
+   * their run slots. Applied live from the database.
+   */
+  PIPELINE_WORKER_CONCURRENCY: z.coerce.number().int().min(1).max(200).default(5),
   /**
    * How long a `docker-build` step may queue for a build slot before it fails.
    * Separate from PIPELINE_JOB_TIMEOUT_MS: the job's work clock is paused while
@@ -627,6 +696,19 @@ const envSchema = z.object({
    * S3 URL; blank = the connect screen offers the template as a download instead.
    */
   AWS_PROVISIONING_TEMPLATE_URL: z.string().default(''),
+  /**
+   * docs/CONNECT_APPS.md §4.7 — "Connect AWS" for reading an account (inventory, cost,
+   * metrics): the identity the read-only CloudFormation role trusts. Blank = falls back to
+   * AWS_PROVISIONING_PRINCIPAL_ARN; both blank = the button is off and the form's keys or
+   * role ARN remain. Self-hosted: the IAM role or user this API itself runs as, which
+   * needs `sts:AssumeRole` on `arn:aws:iam::*:role/*`.
+   */
+  AWS_CONNECT_PRINCIPAL_ARN: z.string().default(''),
+  /**
+   * S3 https URL of the published read-only template (`GET /connect/aws/template`).
+   * CloudFormation's quick-create link only takes an S3 URL; blank = download + upload.
+   */
+  AWS_CONNECT_TEMPLATE_URL: z.string().default(''),
   GCP_API_BASE: z.string().default('https://www.googleapis.com'),
   GCP_OAUTH_BASE: z.string().default('https://oauth2.googleapis.com'),
   /** GKE's API is not served from www.googleapis.com; tests point both at one mock */

@@ -5,6 +5,7 @@ import { parseArgs } from 'node:util'
 import { pino } from 'pino'
 import type { Job, Worker } from 'bullmq'
 import { config } from './config.js'
+import { loadPlatformSettings, onPlatformChange, startPlatformSettingsSync } from './lib/platform-settings/index.js'
 import { closeDb, pingDb } from './db/index.js'
 import { bootstrapTelemetryStore } from './clickhouse/bootstrap.js'
 import { closeClickHouse } from './lib/clickhouse.js'
@@ -119,6 +120,11 @@ for (const r of excluded) {
   }
 }
 const has = (r: string) => (role === 'all' || role === r) && !excluded.has(r)
+
+// docs/PLATFORM_SETTINGS.md P0 — database settings overlaid onto config before any
+// worker starts (worker concurrency reads them), then kept in step
+await loadPlatformSettings(log)
+const platformSync = startPlatformSettingsSync(log)
 
 await bootstrapEventStore()
 
@@ -265,7 +271,17 @@ if (has('alert')) {
 }
 if (has('pipeline')) {
   // plan 09: Docker job runner — one queue job per run, DAG inside (§12.3)
-  if (on('apps')) workers.push(createWorker('pipeline-jobs', processPipelineRun, { concurrency: 5 }))
+  if (on('apps')) {
+    // PIPELINE_WORKER_CONCURRENCY (was a fixed 5) — follows a change from /settings → Platform live
+    const pipelineWorker = createWorker('pipeline-jobs', processPipelineRun, { concurrency: config.PIPELINE_WORKER_CONCURRENCY })
+    onPlatformChange('settings', () => {
+      if (pipelineWorker.concurrency !== config.PIPELINE_WORKER_CONCURRENCY) {
+        log.info({ from: pipelineWorker.concurrency, to: config.PIPELINE_WORKER_CONCURRENCY }, 'pipeline worker concurrency changed')
+        pipelineWorker.concurrency = config.PIPELINE_WORKER_CONCURRENCY
+      }
+    })
+    workers.push(pipelineWorker)
+  }
   // K6_TESTING L0: load generators are Docker containers too, so they ride the
   // role that already has a Docker host. A job holds its slot for the whole test.
   if (on('testing')) workers.push(createWorker('loadtest-runs', processLoadTestRun, { concurrency: 4 }))
@@ -443,6 +459,7 @@ installGracefulShutdown({
     monitorRedis.disconnect()
     healthServer.close()
     await Promise.all(workers.map((w) => w.close()))
+    await platformSync.close()
     closeWorkflowRunner()
     closeNodeExecutor()
     closeSubworkflowTask()

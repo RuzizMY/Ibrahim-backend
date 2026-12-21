@@ -42,6 +42,9 @@ export const REGISTRY: Record<Provider, ProviderSpec> = {
         region: z.string().min(1),
         roleArn: z.string().min(1).optional(),
         externalId: z.string().min(1).optional(),
+        // set by Connect AWS (connect/aws.ts) only — refused from the form
+        awsAccountId: z.string().regex(/^\d{12}$/).optional(),
+        connectedVia: z.literal('cloudformation').optional(),
       })
       .strict() as unknown as ProviderSpec['config'],
     secretKeys: ['accessKeyId', 'secretAccessKey', 'sessionToken'],
@@ -65,7 +68,14 @@ export const REGISTRY: Record<Provider, ProviderSpec> = {
     requiredSecrets: ['tenantId', 'clientId', 'clientSecret'],
   },
   digitalocean: {
-    config: emptyConfig,
+    config: z
+      .object({
+        // set by Connect with DigitalOcean only — the routes refuse connectedVia from a caller
+        teamUuid: z.string().optional(),
+        teamName: z.string().optional(),
+        connectedVia: z.literal('oauth').optional(),
+      })
+      .strict() as unknown as ProviderSpec['config'],
     secretKeys: ['token'],
     requiredSecrets: ['token'],
   },
@@ -88,7 +98,12 @@ export const REGISTRY: Record<Provider, ProviderSpec> = {
   },
   cloudflare: {
     config: z
-      .object({ accountId: z.string().min(1) })
+      .object({
+        accountId: z.string().min(1),
+        // set by the connect flow only — the routes refuse them from a caller
+        accountName: z.string().optional(),
+        connectedVia: z.literal('oauth').optional(),
+      })
       .strict() as unknown as ProviderSpec['config'],
     secretKeys: ['apiToken'],
     requiredSecrets: ['apiToken'],

@@ -193,7 +193,7 @@ export async function dataSourceRoutes(app: FastifyInstance): Promise<void> {
     const { id } = req.params as { id: string }
     const row = await loadSource(req.workspaceId!, id)
     const secrets = await loadSourceSecrets(id)
-    const result = await pingConnector(row.type, row.config as DriverConfig, secrets, { workspaceId: req.workspaceId! })
+    const result = await pingConnector(row.type, row.config as DriverConfig, secrets, { workspaceId: req.workspaceId!, sourceId: row.id })
     // a manual test is fresh health info — reflect it (§5.2 live indicator)
     await db
       .update(dataSources)

@@ -1,5 +1,7 @@
+import { config as appConfig } from '../../../config.js'
 import { AppError } from '../../../lib/errors.js'
 import { guardedFetch } from '../../../lib/ssrf.js'
+import { oauthAccessToken } from '../../connect/oauth.js'
 import { TrackerError, type TrackerConn } from '../provider.js'
 
 /**
@@ -28,10 +30,21 @@ export function dialectOf(c: TrackerConn): JiraDialect {
   const cloud = (c.config.deployment ?? 'cloud') === 'cloud'
   const siteUrl = (c.config.siteUrl ?? '').replace(/\/+$/, '')
   if (!siteUrl) throw new TrackerError('jira_config', 'This Jira connector has no site URL')
+  // docs/CONNECT_APPS.md §4.3 — an OAuth connector is called through Atlassian's gateway by cloud id
+  if (cloud && c.config.cloudId) {
+    const gateway = appConfig.ATLASSIAN_API_BASE.replace(/\/+$/, '')
+    return { cloud, siteUrl, api: `${gateway}/ex/jira/${encodeURIComponent(c.config.cloudId)}/rest/api/3` }
+  }
   return { cloud, siteUrl, api: `${siteUrl}/rest/api/${cloud ? 3 : 2}` }
 }
 
-function authHeader(c: TrackerConn, d: JiraDialect): string {
+async function authHeader(c: TrackerConn, d: JiraDialect): Promise<string> {
+  if (d.cloud && c.config.cloudId) {
+    if (!c.connectorId) throw new TrackerError('jira_credentials', 'Save the Jira connector before testing a connected site')
+    // refreshed here when it has minutes left; a refused refresh is `oauth_reconnect_required`
+    const token = await oauthAccessToken({ workspaceId: c.workspaceId, ownerType: 'data_source', ownerId: c.connectorId })
+    return `Bearer ${token}`
+  }
   if (d.cloud) {
     const email = c.config.email
     const token = c.secrets.apiToken
@@ -73,12 +86,14 @@ export async function jiraRequest<T>(c: TrackerConn, req: JiraRequest): Promise<
   const url = new URL(`${d.api}${req.path}`)
   for (const [k, v] of Object.entries(req.query ?? {})) if (v !== undefined && v !== '') url.searchParams.set(k, String(v))
 
+  // outside the try: a refused refresh must surface as itself, not as "could not reach"
+  const authorization = await authHeader(c, d)
   let res: Response
   try {
     res = await guardedFetch(c.workspaceId, url, {
       method: req.method ?? 'GET',
       headers: {
-        authorization: authHeader(c, d),
+        authorization,
         accept: 'application/json',
         ...(req.body !== undefined ? { 'content-type': 'application/json' } : {}),
         // Data Center's XSRF check refuses API writes that do not opt out of it

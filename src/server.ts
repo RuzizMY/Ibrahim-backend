@@ -13,11 +13,17 @@ import { closeTelemetryGuards } from './modules/telemetry/guards.js'
 import { closeRumGuards } from './modules/rum/guards.js'
 import { startOtlpGrpcServer, type OtlpGrpcServer } from './modules/telemetry/otlp-grpc.js'
 import { closeQueues } from './queue/index.js'
+import { loadPlatformSettings, startPlatformSettingsSync } from './lib/platform-settings/index.js'
 import { closeFastify, installGracefulShutdown, installProcessErrorHandlers } from './lib/shutdown.js'
 import { ssoConfigProblems, ssoSettings } from './modules/auth/sso.js'
 
 const app = await buildApp()
 installProcessErrorHandlers(app.log)
+
+// docs/PLATFORM_SETTINGS.md P0 — database settings overlaid onto config before
+// anything serves, then kept in step with every other process
+await loadPlatformSettings(app.log)
+const platformSync = startPlatformSettingsSync(app.log)
 
 await bootstrapEventStore()
 
@@ -51,6 +57,7 @@ installGracefulShutdown({
   name: 'api',
   close: async () => {
     await otlpGrpc?.close()
+    await platformSync.close()
     closeTelemetryGuards()
     closeRumGuards()
     await closeFastify(app)

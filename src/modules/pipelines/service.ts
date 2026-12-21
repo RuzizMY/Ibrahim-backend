@@ -8,6 +8,7 @@ import { slugify } from '../../lib/ids.js'
 import { vault } from '../../lib/vault.js'
 import { getGitDriver, type GitProviderDriver } from './providers.js'
 import { githubAppDriver } from './github-app.js'
+import { oauthAccessToken } from '../connect/oauth.js'
 import { normalizePipelineDef, parsePipelineYaml, type PipelineDef, type PipelineSource } from './schemas.js'
 
 export type GitConnectionRow = typeof gitConnections.$inferSelect
@@ -51,8 +52,9 @@ export async function driverForConnection(conn: GitConnectionRow): Promise<GitPr
     if (!conn.installationId) throw errors.internal('GitHub App connection has no installation id')
     return githubAppDriver(conn.installationId)
   }
-  const token = await vault.get('pipeline', conn.id, 'token')
-  if (!token) throw errors.internal('git connection token missing from vault')
+  // docs/CONNECT_APPS.md §4 — a "Connect with GitLab/Bitbucket" token is refreshed
+  // here when it is about to expire; a pasted token comes back exactly as stored
+  const token = await oauthAccessToken({ workspaceId: conn.workspaceId, ownerType: 'pipeline', ownerId: conn.id })
   const username = conn.provider === 'bitbucket' ? await vault.get('pipeline', conn.id, 'username') : null
   return getGitDriver(conn.provider, token, conn.baseUrl, username)
 }

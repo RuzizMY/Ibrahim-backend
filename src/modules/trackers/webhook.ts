@@ -74,7 +74,7 @@ export async function trackerWebhookRoutes(app: FastifyInstance): Promise<void> 
     if (!Buffer.isBuffer(raw)) throw errors.badRequest('invalid_payload', 'Webhook body could not be read')
 
     const provider = providerFor(row.type)
-    const conn: TrackerConn = { workspaceId: row.workspaceId, config: row.config as Record<string, string>, secrets }
+    const conn: TrackerConn = { workspaceId: row.workspaceId, connectorId: row.id, config: row.config as Record<string, string>, secrets }
     const reject = async (reason: string, enforced = false) => {
       // an audit row, not a log line: a failing signature is a misconfiguration
       // somebody has to find, or somebody probing the door

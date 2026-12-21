@@ -37,6 +37,6 @@ export async function loadTracker(workspaceId: string, connectorId: string): Pro
     row,
     kind: row.type,
     provider: providerFor(row.type),
-    conn: { workspaceId, config: row.config as Record<string, string>, secrets },
+    conn: { workspaceId, connectorId: row.id, config: row.config as Record<string, string>, secrets },
   }
 }

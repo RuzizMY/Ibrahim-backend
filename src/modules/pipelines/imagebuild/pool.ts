@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { promises as dns } from 'node:dns'
 import { config } from '../../../config.js'
+import { currentBuildHost } from '../build-host-context.js'
 
 /**
  * docs/BUILDKIT.md B5 — more than one buildkitd.
@@ -139,6 +140,17 @@ export interface ResolvedPool {
 
 /** Every builder the deployment names, discovery included. */
 export async function resolvePool(): Promise<ResolvedPool> {
+  // docs/PLATFORM_SETTINGS.md P1 — a run placed on a registry build host builds on
+  // THAT host's buildkitd: the helper container runs on the host and dials it over
+  // the host's own network, so the deployment-wide pool means nothing there.
+  const host = currentBuildHost()
+  if (host.source === 'registry') {
+    if (!host.buildkitAddr) return { builders: [], problems: [] }
+    return {
+      builders: [{ name: host.name, addr: host.buildkitAddr, concurrency: host.buildkitConcurrency, workspaces: null }],
+      problems: [],
+    }
+  }
   const text = config.PIPELINE_BUILDKIT_POOL.trim() || config.PIPELINE_BUILDKIT_ADDR.trim()
   let sources: PoolSource[]
   try {

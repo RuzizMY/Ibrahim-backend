@@ -378,6 +378,14 @@ export const CONNECTOR_REGISTRY: Record<string, ConnectorSpec> = {
           .transform((u) => u.replace(/\/+$/, '')),
         /** Cloud only: the account the API token belongs to (basic auth user) */
         email: str(),
+        /**
+         * docs/CONNECT_APPS.md §4.3 — set by "Connect with Jira" (OAuth 3LO): the site's
+         * Atlassian cloud id. Calls then go through api.atlassian.com with a refreshed
+         * bearer token instead of email + API token; `siteUrl` stays for links.
+         */
+        cloudId: str(),
+        siteName: str(),
+        connectedVia: str(),
         defaultProjectKey: str(),
         defaultIssueTypeId: str(),
         priorityP1: str(),
@@ -391,7 +399,7 @@ export const CONNECTOR_REGISTRY: Record<string, ConnectorSpec> = {
         if (c.deployment === 'cloud' && !c.siteUrl.startsWith('https://')) {
           ctx.addIssue({ code: 'custom', path: ['siteUrl'], message: 'a Jira Cloud site URL must be https' })
         }
-        if (c.deployment === 'cloud' && !c.email) {
+        if (c.deployment === 'cloud' && !c.email && !c.cloudId) {
           ctx.addIssue({ code: 'custom', path: ['email'], message: 'Jira Cloud authenticates as email + API token' })
         }
       }),
@@ -418,6 +426,11 @@ export const CONNECTOR_REGISTRY: Record<string, ConnectorSpec> = {
         postmortemParentKind: z.enum(['page', 'data_source']).default('page'),
         postmortemIncludeNotes: boolStr('false'),
         postmortemIncludeCustomer: boolStr('false'),
+        /** docs/CONNECT_APPS.md §4.4 — set by "Connect with Notion": the Notion workspace the bot lives in */
+        notionWorkspaceId: str(),
+        workspaceName: str(),
+        botId: str(),
+        connectedVia: str(),
         priorityP1: str(),
         priorityP2: str(),
         priorityP3: str(),
@@ -442,6 +455,9 @@ export const CONNECTOR_REGISTRY: Record<string, ConnectorSpec> = {
         sync: jsonObjectStr('sync'),
         /** the webhook we registered through ClickUp's API — what Re-register deletes first */
         webhookId: str(),
+        /** docs/CONNECT_APPS.md §4.5 — set by "Connect with ClickUp" */
+        workspaceName: str(),
+        connectedVia: str(),
         priorityP1: str(),
         priorityP2: str(),
         priorityP3: str(),
