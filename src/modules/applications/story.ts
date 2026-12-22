@@ -19,6 +19,7 @@ import { appMetrics, type AppMetrics } from './metrics.js'
 import { appRelationSet, appServiceName, type AppRelation, type RelationSet } from './relations.js'
 import type { ApplicationRow, AppEnvironmentRow } from './service.js'
 import { storageView, volumeLikesFor } from './storage.js'
+import { assessResilience } from './resilience.js'
 
 /**
  * docs/APPS.md — the application as one story: an overview that answers "what is
@@ -62,6 +63,8 @@ export type EvidenceLink =
   | { to: 'ci' }
   /** docs/APP_STORAGE.md — the environment's disks (Scaling & storage) */
   | { to: 'storage' }
+  /** R2 — the resilience card on Scaling & storage */
+  | { to: 'scaling' }
 
 // ---- the unified timeline ---------------------------------------------------------------------
 
@@ -1148,6 +1151,23 @@ export async function appOverview(
     })
   }
   if (current && current.instances != null) freshness.push({ source: 'Kubernetes', observedAt: generatedAt })
+
+  // ---- R2 — would production survive losing a server? Production only, and
+  // without the capacity read (that lists every pod in the cluster).
+  if (env.slot === 'production' && app.kind !== 'worker') {
+    const resilience = await withTimeout(assessResilience(app, env, { capacity: false }), METRICS_TIMEOUT_MS).catch(() => null)
+    for (const f of resilience?.findings ?? []) {
+      if (f.id !== 'single_copy' && f.id !== 'same_node') continue
+      attention.push({
+        id: `resilience-${f.id}`,
+        area: 'runtime',
+        severity: 'warn',
+        title: f.id === 'single_copy' ? 'Production runs one copy — a server failure takes it down' : f.title,
+        evidence: f.detail,
+        link: { to: 'scaling' },
+      })
+    }
+  }
 
   // ---- docs/APP_STORAGE.md S3 — a disk that is stuck, lost or nearly full.
   // Read only when the environment HAS disks, and bounded like the metrics read.

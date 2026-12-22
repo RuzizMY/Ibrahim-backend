@@ -190,6 +190,14 @@ export interface CommitRef {
    * known", never "nothing changed".
    */
   changedFiles?: string[]
+  /**
+   * "Deploy without cache" / "Build again without cache": a person asked for a
+   * build from nothing. The run READS no cache (layer cache, BuildKit's own,
+   * the dependency cache, `.next/cache`) and still WRITES the ones it may, so
+   * the fresh results replace whatever was suspected. Set only by those two
+   * buttons, never copied onto a retry. Rides in the `commit` jsonb: no column.
+   */
+  noCache?: true
 }
 
 /**

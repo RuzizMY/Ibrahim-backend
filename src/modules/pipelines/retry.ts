@@ -14,6 +14,7 @@ import { loadProject, loadRun, type CommitRef, type PipelineRunRow } from './ser
 export async function retryPipelineRun(
   ctx: { workspaceId: string; userId: string; ip?: string },
   runId: string,
+  opts: { noCache?: boolean } = {},
 ): Promise<PipelineRunRow> {
   await requireMemberRole(ctx.workspaceId, ctx.userId, 'editor')
   const run = await loadRun(ctx.workspaceId, runId)
@@ -21,14 +22,21 @@ export async function retryPipelineRun(
     throw errors.conflict('run_active', 'Run is still in progress')
   }
   const project = await loadProject(ctx.workspaceId, run.projectId)
-  const retried = await enqueuePipelineRun(project, run.trigger, run.commit as CommitRef | null, run.environment)
+  // "without cache" is asked per build: a retry of one never inherits it
+  const { noCache: _previous, ...commit } = (run.commit ?? {}) as CommitRef
+  const retried = await enqueuePipelineRun(
+    project,
+    run.trigger,
+    run.commit ? { ...commit, ...(opts.noCache ? { noCache: true as const } : {}) } : null,
+    run.environment,
+  )
   await writeAudit({
     workspaceId: ctx.workspaceId,
     actorId: ctx.userId,
     action: 'project.run_retry',
     resourceType: 'project',
     resourceId: run.projectId,
-    metadata: { fromRunId: runId, runId: retried.id },
+    metadata: { fromRunId: runId, runId: retried.id, ...(opts.noCache ? { noCache: true } : {}) },
     ip: ctx.ip,
   })
   return retried

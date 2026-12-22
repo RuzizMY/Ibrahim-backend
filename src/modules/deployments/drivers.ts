@@ -38,6 +38,13 @@ import {
   volumePatchFor,
   type WorkloadVolume,
 } from './volumes.js'
+import {
+  floorReplicas,
+  isManagedDeployment,
+  RESILIENCE_TOLERATION_SECONDS,
+  resilienceTemplateFields,
+  syncDisruptionBudget,
+} from './resilience.js'
 
 export type DeployLogSink = (stream: 'stdout' | 'stderr' | 'system', line: string) => void
 
@@ -70,6 +77,14 @@ export interface DeployContext {
    * that was detached is unmounted.
    */
   volumes?: WorkloadVolume[]
+  /**
+   * Resilience defaults (deployments/resilience.ts): spread copies across nodes,
+   * evict from a dead node after 60s, and a disruption budget while two or more
+   * copies run. Absent = on. `false` = the environment opted out, and what we
+   * wrote earlier is taken back out. Only ever applied to Deployments Ibrahim
+   * created.
+   */
+  resilience?: boolean
   log: DeployLogSink
   isCanceled?: () => boolean
   /**
@@ -721,6 +736,19 @@ async function setDeploymentImage(
       ctx.log('system', 'no single-node disk left — deploys roll one copy at a time again')
     }
   }
+  const resilient = ctx.resilience !== false
+  if (isManagedDeployment(dep)) {
+    const fields = resilienceTemplateFields(dep, resilient)
+    if (fields) {
+      Object.assign(body.spec!.template.spec as object, fields)
+      ctx.log(
+        'system',
+        resilient
+          ? `resilience: copies prefer different nodes, and a copy on a node that stops answering is replaced after ${RESILIENCE_TOLERATION_SECONDS}s (default 300s)`
+          : 'resilience defaults are off for this environment — spread and fast eviction removed',
+      )
+    }
+  }
   await apps.patchNamespacedDeployment(
     {
       name,
@@ -730,6 +758,20 @@ async function setDeploymentImage(
     setHeaderOptions('Content-Type', PatchStrategy.StrategicMergePatch),
   )
   await watchRollout(apps, namespace, name, ctx)
+  if (isManagedDeployment(dep)) {
+    // best-effort: a cluster role without poddisruptionbudgets must not fail a
+    // deploy that already rolled out
+    try {
+      const fresh = await apps.readNamespacedDeployment({ name, namespace })
+      const sync = await syncDisruptionBudget(kc, namespace, fresh, {
+        enabled: resilient,
+        floor: await floorReplicas(kc, namespace, fresh),
+      })
+      if (sync.state !== 'none') ctx.log('system', sync.message)
+    } catch (err) {
+      ctx.log('system', `disruption budget not updated: ${(err as Error).message}`)
+    }
+  }
 }
 
 /** server-side apply of a manifest with {version} interpolated (kubectl-apply style). */

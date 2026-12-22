@@ -866,7 +866,7 @@ export interface DeployResult {
 export async function deployApplication(
   app: ApplicationRow,
   environment: AppEnvironmentRow,
-  opts: { actorId: string | null; branch?: string; sha?: string; tag?: string; release?: ReleaseRow },
+  opts: { actorId: string | null; branch?: string; sha?: string; tag?: string; release?: ReleaseRow; noCache?: boolean },
 ): Promise<DeployResult> {
   const provisioned = await provisionApplication(app, environment, opts.actorId)
   if (opts.release) return promoteRelease(app, environment, provisioned.serviceId, opts.release, opts.actorId)
@@ -915,6 +915,7 @@ export async function deployApplication(
         branch,
       }
     }
+    if (opts.noCache) commit.noCache = true
     // the run carries the environment the caller deployed to — the pipeline's
     // own deploy step names the one it was provisioned for (pipelines/runner.ts → deployTargetFor)
     const run = await enqueuePipelineRun(project, 'manual', commit, environment.slot)

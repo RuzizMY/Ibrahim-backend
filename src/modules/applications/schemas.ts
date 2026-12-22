@@ -345,10 +345,17 @@ export const deployRequestSchema = z
      * name typed back, the environment's approval gate.
      */
     releaseId: z.string().uuid().optional(),
+    /** "Deploy without cache": build the commit reading no cache (pipelines CommitRef.noCache) */
+    noCache: z.boolean().optional(),
   })
   .refine((b) => !b.releaseId || (!b.sha && !b.branch && !b.tag), {
     message: 'releaseId names what to deploy; it cannot be combined with sha, branch or tag',
     path: ['releaseId'],
+  })
+  // a release is already built: there is no build to run without cache
+  .refine((b) => !(b.releaseId && b.noCache), {
+    message: 'a release is already built; noCache applies only to a deploy that builds',
+    path: ['noCache'],
   })
   .default({})
 

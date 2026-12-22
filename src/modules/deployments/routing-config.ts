@@ -75,15 +75,19 @@ const HOSTNAME_RE = /^(?=.{1,253}$)([a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?\.)+[a-z]{
 /** An IPv4 address or a hostname — never a URL, a port or a path, which no DNS record can hold. */
 export const isEntryAddress = (value: string): boolean => IPV4_RE.test(value) || HOSTNAME_RE.test(value.toLowerCase())
 
-export function validateRoutingConfig(cfg: Record<string, unknown>): void {
-  if (cfg.entryAddress !== undefined && cfg.entryAddress !== '') {
-    if (typeof cfg.entryAddress !== 'string' || !isEntryAddress(cfg.entryAddress.trim().replace(/\.$/, ''))) {
-      throw errors.badRequest(
-        'entry_address_invalid',
-        'The public address must be an IP address or a hostname, without http:// or a port',
-      )
-    }
+/** Any target type may state where its public traffic arrives (an ALB, a host IP). */
+export function validateEntryAddress(cfg: Record<string, unknown>): void {
+  if (cfg.entryAddress === undefined || cfg.entryAddress === '') return
+  if (typeof cfg.entryAddress !== 'string' || !isEntryAddress(cfg.entryAddress.trim().replace(/\.$/, ''))) {
+    throw errors.badRequest(
+      'entry_address_invalid',
+      'The public address must be an IP address or a hostname, without http:// or a port',
+    )
   }
+}
+
+export function validateRoutingConfig(cfg: Record<string, unknown>): void {
+  validateEntryAddress(cfg)
   if (cfg.ingressClass !== undefined && cfg.ingressClass !== '') {
     if (typeof cfg.ingressClass !== 'string' || !DNS_LABEL_RE.test(cfg.ingressClass)) {
       throw errors.badRequest('ingress_class_invalid', 'config.ingressClass must be an IngressClass name')

@@ -7,7 +7,7 @@ import { z } from 'zod'
 import { db } from '../../db/index.js'
 import { appEnvironments, applications } from '../../db/schema/applications.js'
 import { writeAudit } from '../../lib/audit.js'
-import { errors } from '../../lib/errors.js'
+import { AppError, errors } from '../../lib/errors.js'
 import { appInstanceLogs } from './podlogs.js'
 import { vault } from '../../lib/vault.js'
 import { decodeCursor, toPage } from '../../lib/pagination.js'
@@ -68,6 +68,12 @@ import {
   saveDrain,
   saveScaling,
 } from './scaling.js'
+import {
+  applyResilienceNow,
+  assessResilience,
+  resilienceEnabled,
+  saveResilienceSettings,
+} from './resilience.js'
 import { readPower, startApplication, stopApplication } from './power.js'
 import { appMetrics, infrastructureSummary } from './metrics.js'
 import {
@@ -829,6 +835,10 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
     // approved request deploys that image rather than building the commit again
     const release = body.releaseId ? await loadRelease(req.workspaceId!, body.releaseId) : undefined
     if (release) assertPromotable(row, release)
+    // an image-only application deploys a tag somebody else built: nothing here to build from nothing
+    if (body.noCache && !row.projectId) {
+      throw errors.badRequest('nothing_to_build', 'This application deploys a prebuilt image; there is no build to run without cache')
+    }
 
     const verdict = await checkApproval({
       app: row,
@@ -859,11 +869,13 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
       sha: body.sha,
       tag: body.tag,
       release,
+      noCache: body.noCache,
     })
     if (verdict.approval) await consumeApproval(verdict.approval.id, result.deploymentId)
     await audit(req, release ? 'application.promote' : 'application.deploy', row.id, {
       environment: environment.slot,
       releaseId: release?.id,
+      ...(body.noCache ? { noCache: true } : {}),
       runId: result.runId,
       deploymentId: result.deploymentId,
     })
@@ -1614,6 +1626,56 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
       mode: result.mode,
       message: result.message,
       live: await readLiveScaling(row, environment),
+    }
+  })
+
+  // ---- R2 resilience: would this environment survive losing a server? ----------------------
+
+  app.get('/applications/:id/resilience', { preHandler: read }, async (req) => {
+    const { id } = req.params as { id: string }
+    const query = scalingQuerySchema.parse(req.query ?? {})
+    const row = await loadApplication(req.workspaceId!, id)
+    const environment = await resolveEnvironment(req.workspaceId!, row.id, query.environmentId)
+    let view: Awaited<ReturnType<typeof assessResilience>>
+    try {
+      view = await assessResilience(row, environment)
+    } catch (err) {
+      throw new AppError('cluster_unreachable', `The cluster could not be read: ${(err as Error).message}`, 502)
+    }
+    return { environment: serializeEnvironment(environment), ...view }
+  })
+
+  const resiliencePutSchema = z.object({
+    environmentId: z.string().uuid().optional(),
+    /** the R1 defaults for this environment */
+    enabled: z.boolean().optional(),
+    /** the app must run as exactly one copy (a scheduler, a migrator) */
+    singleInstance: z.boolean().optional(),
+    confirmEnvironment: z.string().max(80).optional(),
+  })
+
+  app.put('/applications/:id/resilience', { preHandler: write }, async (req) => {
+    const { id } = req.params as { id: string }
+    const body = resiliencePutSchema.parse(req.body ?? {})
+    const row = await loadApplication(req.workspaceId!, id)
+    assertAppWritable(row)
+    const environment = await resolveEnvironment(req.workspaceId!, row.id, body.environmentId)
+    const before = resilienceEnabled(row, environment.id)
+    const switching = body.enabled !== undefined && body.enabled !== before
+    // switching rewrites the pod template, which replaces every instance
+    if (switching) assertEnvironmentConfirmed(environment, body.confirmEnvironment)
+    const settings = await saveResilienceSettings(row, environment.id, body)
+    const applied = switching ? await applyResilienceNow(row, environment) : null
+    await audit(req, 'application.resilience_set', id, {
+      environment: environment.slot,
+      ...(body.enabled !== undefined ? { enabled: body.enabled } : {}),
+      ...(body.singleInstance !== undefined ? { singleInstance: body.singleInstance } : {}),
+    })
+    return {
+      environment: serializeEnvironment(environment),
+      enabled: !settings.off.includes(environment.id),
+      singleInstance: settings.singleInstance,
+      message: applied?.message || (switching ? 'Saved — the next deploy applies it.' : 'Saved.'),
     }
   })
 

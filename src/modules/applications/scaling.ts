@@ -13,6 +13,8 @@ import { servicesDeploy } from '../../db/schema/deployments.js'
 import { errors } from '../../lib/errors.js'
 import { vault } from '../../lib/vault.js'
 import { kubeClientFor } from '../deployments/drivers.js'
+import { applyResilience } from '../deployments/resilience.js'
+import { resilienceEnabled } from './resilience.js'
 import type { DeployEnvironment, DrainConfig, TargetSecrets } from '../deployments/schemas.js'
 import { instanceResourcesSchema, type InstanceResources } from './schemas.js'
 import { assertSingleInstance } from './storage-rules.js'
@@ -323,7 +325,7 @@ export async function applyScaling(
     return {
       applied: true,
       mode: 'hpa',
-      message: `Autoscaling between ${intent.minInstances} and ${intent.maxInstances} instances at ${intent.cpuTargetPct}% CPU.${restarted}`,
+      message: `Autoscaling between ${intent.minInstances} and ${intent.maxInstances} instances at ${intent.cpuTargetPct}% CPU.${restarted}${await resilienceAfterScaling(kc, ctx, app, environment)}`,
     }
   }
 
@@ -338,9 +340,32 @@ export async function applyScaling(
   return {
     applied: true,
     mode: 'replicas',
-    message: `Running ${intent.instances} instance${intent.instances === 1 ? '' : 's'}.${restarted}`,
+    message: `Running ${intent.instances} instance${intent.instances === 1 ? '' : 's'}.${restarted}${await resilienceAfterScaling(kc, ctx, app, environment)}`,
   }
 }
+
+/**
+ * R1 — a change in copy count changes whether a disruption budget is safe, and a
+ * second copy is only worth it on another server. Best-effort: the scale itself
+ * already happened, and a cluster role without poddisruptionbudgets must not
+ * turn that into an error.
+ */
+async function resilienceAfterScaling(
+  kc: ReturnType<typeof kubeClientFor>,
+  ctx: AppDeployContext,
+  app: ApplicationRow,
+  environment: AppEnvironmentRow,
+): Promise<string> {
+  try {
+    const r = await applyResilience(kc, ctx.namespace, ctx.deploymentName, resilienceEnabled(app, environment.id))
+    const budget = r.budget && (r.budget.state === 'created' || r.budget.state === 'removed') ? ` ${capital(r.budget.message)}.` : ''
+    return `${r.message ? ` ${r.message}` : ''}${budget}`
+  } catch {
+    return ''
+  }
+}
+
+const capital = (s: string): string => s.charAt(0).toUpperCase() + s.slice(1)
 
 const sortKeys = (m: Record<string, string> | undefined): Array<[string, string]> =>
   Object.entries(m ?? {}).sort(([a], [b]) => a.localeCompare(b))

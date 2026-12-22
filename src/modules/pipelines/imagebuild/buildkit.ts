@@ -84,6 +84,8 @@ export interface BuildctlArgsInput {
   platforms?: string[]
   /** B6 — build /ibrahim/df/railpack-plan.json with this Railpack frontend image instead of a Dockerfile */
   railpackFrontend?: string | null
+  /** a build without cache: no import, BuildKit's own cache off, the export still refreshes it */
+  noCache?: boolean
 }
 
 /** `buildctl build` arguments, after the global flags. Pure, so the shape is tested. */
@@ -115,7 +117,7 @@ export function buildctlArgs(input: BuildctlArgsInput): string[] {
   args.push('--progress', 'plain')
   if (input.cacheRef) {
     const ref = buildkitCacheRef(input.cacheRef)
-    args.push('--import-cache', `type=registry,ref=${ref}`)
+    if (!input.noCache) args.push('--import-cache', `type=registry,ref=${ref}`)
     // a pull request reads the cache and never writes it (docs/CI_GAPS.md G2).
     // Written as an ordinary OCI image manifest (`image-manifest=true`): the
     // default is an index whose config is a cache blob, which several registries
@@ -124,6 +126,7 @@ export function buildctlArgs(input: BuildctlArgsInput): string[] {
     // it is being written must not fail a build whose image is already done.
     if (input.writesCache) args.push('--export-cache', `${CACHE_EXPORT_PREFIX}${ref},${CACHE_EXPORT_OPTS}`)
   }
+  if (input.noCache) args.push('--no-cache')
   // B4 — files, never values: a secret on the command line would be in `ps`
   for (const id of input.secretIds ?? []) args.push('--secret', `id=${id},src=${ROOT}/secrets/${id}`)
   if (input.sshId) args.push('--ssh', `${input.sshId}=${ROOT}/ssh/${input.sshId}`)
@@ -490,12 +493,18 @@ async function runHelper(
     secretIds: req.secrets.map((s) => s.id),
     sshId: req.ssh?.id ?? null,
     platforms: req.platforms,
+    noCache: req.noCache,
   })
   if (req.secrets.length > 0) io.log('system', `build secrets: ${req.secrets.map((s) => s.id).join(', ')} (mounted per RUN, never stored in the image)`)
   if (req.ssh) io.log('system', `ssh: key mounted as "${req.ssh.id}" for RUN --mount=type=ssh`)
   if (req.platforms.length > 0) io.log('system', `platforms: ${req.platforms.join(', ')}`)
   if (req.cacheRef) {
-    io.log('system', `layer cache: ${buildkitCacheRef(req.cacheRef)}${req.writesCache ? '' : ' (read only — pull request)'}`)
+    io.log(
+      'system',
+      req.noCache
+        ? `layer cache: not read — a build without cache${req.writesCache ? `; this build refreshes ${buildkitCacheRef(req.cacheRef)}` : ''}`
+        : `layer cache: ${buildkitCacheRef(req.cacheRef)}${req.writesCache ? '' : ' (read only — pull request)'}`,
+    )
   }
   const helper = await docker().createContainer({
     Image: config.PIPELINE_BUILDKIT_IMAGE,

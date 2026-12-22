@@ -97,12 +97,20 @@ describe('ingressManifest — each tls.mode', () => {
 describe('Cloudflare proxy on a record we create', () => {
   it('is on, except where an ACME challenge has to get past it', () => {
     setEnv('', '')
-    for (const mode of ['external', 'certificate', 'none']) expect(proxyByDefault({ tls: { mode } }), mode).toBe(true)
-    expect(proxyByDefault({})).toBe(true)
-    expect(proxyByDefault({ tls: { mode: 'acme', clusterIssuer: 'le' } })).toBe(false)
+    const k8s = (config: Record<string, unknown>) => ({ type: 'kubernetes', config })
+    for (const mode of ['external', 'certificate', 'none']) expect(proxyByDefault(k8s({ tls: { mode } })), mode).toBe(true)
+    expect(proxyByDefault(k8s({}))).toBe(true)
+    expect(proxyByDefault(k8s({ tls: { mode: 'acme', clusterIssuer: 'le' } }))).toBe(false)
     // the env issuer makes every target without its own answer an ACME target
     setEnv('', 'env-issuer')
-    expect(proxyByDefault({})).toBe(false)
+    expect(proxyByDefault(k8s({}))).toBe(false)
+  })
+
+  it('is off for a target with no cluster: the host or its load balancer owns TLS', () => {
+    setEnv('', '')
+    for (const type of ['ssh', 'agent', 'docker_swarm']) {
+      expect(proxyByDefault({ type, config: { entryAddress: 'my-lb.elb.amazonaws.com' } }), type).toBe(false)
+    }
   })
 })
 
@@ -122,6 +130,13 @@ describe('validation', () => {
   it('runs for kubernetes targets on patch too, and not for other types', () => {
     expect(() => validateTargetInput('kubernetes', { tls: { mode: 'magic' } }, {}, false)).toThrow()
     expect(() => validateTargetInput('vercel', { tls: { mode: 'magic' } }, {}, false)).not.toThrow()
+  })
+
+  it('checks the entry address on every target type', () => {
+    const ssh = { host: 'h', user: 'u' }
+    expect(() => validateTargetInput('ssh', { ...ssh, entryAddress: 'my-lb.elb.amazonaws.com' }, {}, false)).not.toThrow()
+    expect(() => validateTargetInput('ssh', { ...ssh, entryAddress: 'https://my-lb' }, {}, false)).toThrow(/public address/)
+    expect(() => validateTargetInput('vercel', { entryAddress: 'lb:443' }, {}, false)).toThrow(/public address/)
   })
 })
 

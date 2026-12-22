@@ -40,7 +40,9 @@ export const classicBuilder: ImageBuilder = {
     const { cacheRef, writesCache, registryAuth, tag } = req
 
     let cacheReady = false
-    if (cacheRef) {
+    if (cacheRef && req.noCache) {
+      io.log('system', `layer cache: not read — a build without cache${writesCache ? `; this build refreshes ${cacheRef}` : ''}`)
+    } else if (cacheRef) {
       try {
         const { repo, tag: cacheTag } = splitRef(cacheRef)
         await followDockerStream(await docker().pull(`${repo}:${cacheTag}`, registryAuth ? { authconfig: registryAuth } : {}))
@@ -89,8 +91,10 @@ export const classicBuilder: ImageBuilder = {
         buildOnce({ req, io, context, mode, cacheFrom: mode === 'cached' && cacheReady ? cacheRef : null, stepStartedAt })
       let outcome: 'built' | 'stopped'
       try {
-        outcome = await attempt('cached')
+        // a build without cache: `nocache`, so the host's own layers are not reused either
+        outcome = await attempt(req.noCache ? 'no-cache' : 'cached')
       } catch (err) {
+        if (req.noCache) throw err
         if (!isCorruptLayerCacheError(err)) throw err
         io.log(
           'system',

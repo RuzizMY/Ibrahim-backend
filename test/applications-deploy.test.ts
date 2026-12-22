@@ -368,6 +368,34 @@ describe('Magic Deploy', () => {
     expect(after.serviceId).toBe(before.serviceId)
   })
 
+  it('deploys without cache when asked, and a retry asks again rather than inheriting it', async () => {
+    const res = await app.inject(
+      asOwner({ method: 'POST', url: `/api/v1/applications/${appId}/deploy`, payload: { confirmEnvironment: 'production', noCache: true } }),
+    )
+    expect(res.statusCode, res.body).toBe(202)
+    const [run] = await db.select().from(pipelineRuns).where(eq(pipelineRuns.id, res.json().runId))
+    expect((run!.commit as { noCache?: boolean }).noCache).toBe(true)
+    expect((run!.commit as { sha: string }).sha).toBe(SHA)
+
+    // a finished run can be built again; "without cache" is asked per build
+    await db.update(pipelineRuns).set({ status: 'error' }).where(eq(pipelineRuns.id, run!.id))
+    const plain = await app.inject(asOwner({ method: 'POST', url: `/api/v1/runs/${run!.id}/retry` }))
+    expect(plain.statusCode, plain.body).toBe(202)
+    const [again] = await db.select().from(pipelineRuns).where(eq(pipelineRuns.id, plain.json().id))
+    expect((again!.commit as { noCache?: boolean }).noCache).toBeUndefined()
+    expect((again!.commit as { sha: string }).sha).toBe(SHA)
+
+    await db.update(pipelineRuns).set({ status: 'error' }).where(eq(pipelineRuns.id, again!.id))
+    const fresh = await app.inject(asOwner({ method: 'POST', url: `/api/v1/runs/${again!.id}/retry`, payload: { noCache: true } }))
+    expect(fresh.statusCode, fresh.body).toBe(202)
+    const [clean] = await db.select().from(pipelineRuns).where(eq(pipelineRuns.id, fresh.json().id))
+    expect((clean!.commit as { noCache?: boolean }).noCache).toBe(true)
+    await db.update(pipelineRuns).set({ status: 'error' }).where(eq(pipelineRuns.id, clean!.id))
+
+    const bad = await app.inject(asOwner({ method: 'POST', url: `/api/v1/runs/${clean!.id}/retry`, payload: { noCache: 'yes' } }))
+    expect(bad.statusCode).toBe(400)
+  })
+
   it('records the request on the timeline', async () => {
     const res = await app.inject(asOwner({ method: 'GET', url: `/api/v1/applications/${appId}/timeline` }))
     expect(res.statusCode, res.body).toBe(200)

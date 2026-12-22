@@ -1,6 +1,7 @@
 import { setTimeout as sleep } from 'node:timers/promises'
 import {
   DeregisterTargetsCommand,
+  DescribeLoadBalancersCommand,
   DescribeTargetHealthCommand,
   ElasticLoadBalancingV2Client,
   ModifyRuleCommand,
@@ -104,9 +105,13 @@ function targetForAlb(ctx: DeployContext): TargetDescription {
 }
 
 async function albClient(ctx: DeployContext, router: TrafficRouterConfig): Promise<ElasticLoadBalancingV2Client> {
+  return albClientFor(ctx.deployment.workspaceId, router)
+}
+
+async function albClientFor(workspaceId: string, router: TrafficRouterConfig): Promise<ElasticLoadBalancingV2Client> {
   const aws = router.aws ?? {}
   if (!aws.cloudAccountId || !aws.region) throw new Error('aws_alb router requires aws.cloudAccountId and aws.region')
-  const account = await loadAccount(ctx.deployment.workspaceId, aws.cloudAccountId)
+  const account = await loadAccount(workspaceId, aws.cloudAccountId)
   if (account.provider !== 'aws') throw new Error('aws_alb router cloudAccountId must point at an AWS account')
   const secrets = await loadAccountSecrets(account.id)
   const credentials = await resolveAwsCreds(account.config as Record<string, string>, secrets, aws.region)
@@ -230,3 +235,66 @@ export async function promoteAwsAlb(ctx: DeployContext, router: TrafficRouterCon
   }
   await client.send(new DeregisterTargetsCommand({ TargetGroupArn: aws.canaryTargetGroupArn, Targets: [target] }))
 }
+
+// ---- the ALB's public name, for DNS ---------------------------------------------------------
+
+/**
+ * A listener's and a listener rule's ARN both carry their load balancer's:
+ *   …:listener/app/<name>/<lb-id>/<listener-id>
+ *   …:listener-rule/app/<name>/<lb-id>/<listener-id>/<rule-id>
+ *   …:loadbalancer/app/<name>/<lb-id>
+ * so the load balancer is named without a DescribeListeners call.
+ */
+export function loadBalancerArnOf(arn: string): string | null {
+  const m = /^(arn:[^:]+:elasticloadbalancing:[^:]+:\d+):listener(?:-rule)?\/(app|net)\/([^/]+)\/([^/]+)\//.exec(arn.trim())
+  return m ? `${m[1]}:loadbalancer/${m[2]}/${m[3]}/${m[4]}` : null
+}
+
+export interface AlbEntryAddress {
+  /** the load balancer's DNS name, lower-cased; '' when it could not be read */
+  address: string
+  error: string | null
+}
+
+const ALB_DNS_TTL_MS = 10 * 60_000
+const ALB_DNS_FAIL_TTL_MS = 60_000
+const ALB_DNS_TIMEOUT_MS = 4_000
+const albDnsCache = new Map<string, { value: AlbEntryAddress; until: number }>()
+
+/**
+ * Where DNS for an environment behind an `aws_alb` router should point: the
+ * ALB's own DNS name, read through the AWS account the router already names.
+ * Cached per load balancer (the domain check sweep would otherwise call AWS for
+ * every domain on every pass); a failure is cached briefly and returned as an
+ * error, never as an empty "nothing to point at" that reads like success.
+ */
+export async function albEntryAddress(workspaceId: string, routerRaw: unknown): Promise<AlbEntryAddress | null> {
+  const router = routerRaw as TrafficRouterConfig | null | undefined
+  if (router?.type !== 'aws_alb' || !router.aws?.cloudAccountId || !router.aws.region) return null
+  const lbArn = loadBalancerArnOf(router.aws.listenerArn ?? '') ?? loadBalancerArnOf(router.aws.ruleArn ?? '')
+  if (!lbArn) {
+    return { address: '', error: 'The aws_alb router names no listener or rule ARN to find its load balancer from' }
+  }
+  const key = `${workspaceId}\u0000${router.aws.cloudAccountId}\u0000${lbArn}`
+  const hit = albDnsCache.get(key)
+  if (hit && hit.until > Date.now()) return hit.value
+
+  let value: AlbEntryAddress
+  try {
+    const client = await albClientFor(workspaceId, router)
+    const res = await client.send(new DescribeLoadBalancersCommand({ LoadBalancerArns: [lbArn] }), {
+      abortSignal: AbortSignal.timeout(ALB_DNS_TIMEOUT_MS),
+    })
+    const dns = res.LoadBalancers?.[0]?.DNSName?.trim().toLowerCase().replace(/\.$/, '') ?? ''
+    value = dns
+      ? { address: dns, error: null }
+      : { address: '', error: `AWS returned no DNS name for ${lbArn}` }
+  } catch (err) {
+    value = { address: '', error: `Could not read the load balancer's DNS name: ${(err as Error).message}` }
+  }
+  albDnsCache.set(key, { value, until: Date.now() + (value.address ? ALB_DNS_TTL_MS : ALB_DNS_FAIL_TTL_MS) })
+  return value
+}
+
+/** tests only */
+export const _clearAlbDnsCache = (): void => albDnsCache.clear()

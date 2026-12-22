@@ -193,8 +193,16 @@ const NO_CACHE: DependencyCache = { binds: [], env: [], prepare: null, describe:
  * root's, and pointing npm at a folder it cannot write fails the install
  * outright rather than merely running slow.
  */
-export function dependencyCache(projectId: string, trigger: string, imageUser: string | null): DependencyCache {
+export function dependencyCache(
+  projectId: string,
+  trigger: string,
+  imageUser: string | null,
+  opts: { noCache?: boolean } = {},
+): DependencyCache {
   if (!config.PIPELINE_DEP_CACHE) return NO_CACHE
+  // a build without cache downloads everything again. The volume is not mounted
+  // at all rather than emptied: other builds of this project may be using it.
+  if (opts.noCache) return { ...NO_CACHE, describe: 'dependency cache: not used — a build without cache downloads everything again' }
   if (!runsAsRoot(imageUser)) {
     return { ...NO_CACHE, describe: `dependency cache: off — the image runs as ${imageUser}, and the cache belongs to root` }
   }

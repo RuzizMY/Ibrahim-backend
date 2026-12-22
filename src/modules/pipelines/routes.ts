@@ -486,9 +486,11 @@ export async function pipelineRoutes(app: FastifyInstance): Promise<void> {
   // retry (§12.2): a NEW numbered run for the same commit — history stays intact
   app.post('/runs/:runId/retry', { preHandler: write, config: { requireIdempotency: true } }, async (req, reply) => {
     const { runId } = req.params as { runId: string }
+    const body = z.object({ noCache: z.boolean().optional() }).strict().parse(req.body ?? {})
     const retried = await retryPipelineRun(
       { workspaceId: req.workspaceId!, userId: req.auth!.userId, ip: req.ip },
       runId,
+      { noCache: body.noCache },
     )
     return reply.status(202).send(serializeRun(retried))
   })

@@ -1,6 +1,6 @@
 import { z } from 'zod'
 import { errors } from '../../lib/errors.js'
-import { validateRoutingConfig } from './routing-config.js'
+import { validateEntryAddress, validateRoutingConfig } from './routing-config.js'
 
 /** §13.1 shapes — validated at the route layer, stored as jsonb. */
 
@@ -84,7 +84,9 @@ export function validateTargetInput(
     throw errors.badRequest('kubeconfig_required', 'kubernetes targets require secrets.kubeconfig')
   }
   // KUBERNETES.md §28 CS1: per-target ingress class + TLS mode
+  // the public address is for every target: off a cluster it is the only way DNS gets an answer
   if (type === 'kubernetes') validateRoutingConfig(config)
+  else validateEntryAddress(config)
   if (type === 'ssh') {
     if (typeof config.host !== 'string' || !config.host || typeof config.user !== 'string' || !config.user) {
       throw errors.badRequest('ssh_config_invalid', 'ssh targets require config.host and config.user')

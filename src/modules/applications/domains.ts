@@ -23,6 +23,7 @@ import {
   zoneForHostname,
   type CloudflareAccountRef,
 } from '../cloudflare/service.js'
+import { albEntryAddress } from '../deployments/traffic-router.js'
 import { kubeClientFor } from '../deployments/drivers.js'
 import { routingFor } from '../deployments/routing-config.js'
 import type { TargetSecrets } from '../deployments/schemas.js'
@@ -524,13 +525,49 @@ export function pathRouteManifests(
 }
 
 /**
- * Where DNS should point. A stated address on the target wins: a load balancer
- * made outside the cluster is invisible to it, so the Ingress would report
- * nothing, or a node's private address. Otherwise the Ingress's own status.
+ * Where DNS should point, in order of who knows best:
+ *   1. the address stated on the target — somebody typed it, so it wins;
+ *   2. the environment's `aws_alb` router — the ALB the deploy already shifts
+ *      traffic on, its DNS name read through the router's AWS account;
+ *   3. on a cluster, the Ingress's own load-balancer status.
+ * A load balancer made outside the cluster is invisible to it, so without 1 or
+ * 2 the Ingress would report nothing, or a node's private address.
  */
-function entryAddressOf(ctx: AppDeployContext, ingress: V1Ingress | null | undefined): string {
+async function statedOrAlbAddress(ctx: AppDeployContext): Promise<{ address: string; error: string | null }> {
   const stated = routingFor(ctx.target.config).entryAddress
-  if (stated) return stated
+  if (stated) return { address: stated, error: null }
+  if (!ctx.workspaceId) return { address: '', error: null }
+  const alb = await albEntryAddress(ctx.workspaceId, ctx.trafficRouter)
+  return alb ?? { address: '', error: null }
+}
+
+/**
+ * Off a cluster there is no Ingress to read, so the address is the one the
+ * target states or the ALB its router names. With it, DNS (and a Cloudflare
+ * record) is published exactly as on a cluster; routing the hostname on the
+ * host or the load balancer stays the operator's, because nothing here writes
+ * a listener rule or a server block.
+ */
+async function manualRouting(ctx: AppDeployContext): Promise<RoutingResult> {
+  const { address, error } = await statedOrAlbAddress(ctx)
+  if (address) return { kind: 'manual', address }
+  return {
+    kind: 'manual',
+    address: '',
+    error:
+      error ??
+      `Routing for a ${ctx.target.type} target is configured on the host. Set the target's public address (Settings → Deploy targets) or an AWS load balancer router on the environment to have DNS published, or point the domain at it yourself.`,
+  }
+}
+
+const albError = (ctx: AppDeployContext, error: string | undefined): string | null =>
+  (ctx.trafficRouter as { type?: string } | null | undefined)?.type === 'aws_alb' ? (error ?? null) : null
+
+async function entryAddressOf(ctx: AppDeployContext, ingress: V1Ingress | null | undefined): Promise<string> {
+  // an ALB that cannot be read falls back to what the cluster reports, which is
+  // the address this domain had before the router existed
+  const { address } = await statedOrAlbAddress(ctx)
+  if (address) return address
   const lb = ingress?.status?.loadBalancer?.ingress?.[0]
   return lb?.hostname ?? lb?.ip ?? ''
 }
@@ -575,13 +612,7 @@ async function ensureMiddleware(custom: CustomObjectsApi, body: TraefikMiddlewar
  * drop the others.
  */
 export async function ensureRouting(ctx: AppDeployContext, routes: AppRoute[]): Promise<RoutingResult> {
-  if (ctx.target.type !== 'kubernetes') {
-    return {
-      kind: 'manual',
-      address: '',
-      error: `Routing for a ${ctx.target.type} target is configured on the host — point the domain at it yourself.`,
-    }
-  }
+  if (ctx.target.type !== 'kubernetes') return manualRouting(ctx)
   const kc = await kubeFor(ctx)
   const networking = kc.makeApiClient(NetworkingV1Api)
   const custom = kc.makeApiClient(CustomObjectsApi)
@@ -629,7 +660,7 @@ export async function ensureRouting(ctx: AppDeployContext, routes: AppRoute[]): 
     service: serviceName,
     port: ctx.port,
     // an IP takes a moment to be assigned; the check job reads it again later
-    address: entryAddressOf(ctx, written.find((i) => i.status?.loadBalancer?.ingress?.length) ?? written[0]),
+    address: await entryAddressOf(ctx, written.find((i) => i.status?.loadBalancer?.ingress?.length) ?? written[0]),
     tlsSecret: tlsSecretFor(ctx.deploymentName),
   }
 }
@@ -660,7 +691,11 @@ const k8sMessage = (err: unknown): string => {
  * rewrites it when they differ, and a failure is returned instead of swallowed.
  */
 async function syncRouting(ctx: AppDeployContext, routes: AppRoute[]): Promise<{ address: string; error: string | null }> {
-  if (ctx.target.type !== 'kubernetes') return { address: '', error: null }
+  if (ctx.target.type !== 'kubernetes') {
+    const manual = await manualRouting(ctx)
+    // with no address the "set one" hint is advice, not a routing failure; an ALB that could not be read is
+    return { address: manual.address, error: manual.address ? null : albError(ctx, manual.error) }
+  }
   try {
     const kc = await kubeFor(ctx)
     const networking = kc.makeApiClient(NetworkingV1Api)
@@ -688,7 +723,7 @@ async function syncRouting(ctx: AppDeployContext, routes: AppRoute[]): Promise<{
       const result = await ensureRouting(ctx, routes)
       return { address: result.address, error: result.error ?? null }
     }
-    return { address: entryAddressOf(ctx, live.find((i) => i.status?.loadBalancer?.ingress?.length) ?? live[0]), error: null }
+    return { address: await entryAddressOf(ctx, live.find((i) => i.status?.loadBalancer?.ingress?.length) ?? live[0]), error: null }
   } catch (err) {
     return { address: '', error: k8sMessage(err) }
   }
@@ -940,7 +975,14 @@ async function asDnsProviderError<T>(call: () => Promise<T>): Promise<T> {
  * the HTTP-01 challenge cert-manager was just asked for may never arrive. The
  * DNS screen asks before flipping it on there for the same reason (dns.ts).
  */
-export const proxyByDefault = (targetConfig: unknown): boolean => routingFor(targetConfig).tlsMode !== 'acme'
+/**
+ * Orange cloud unless the certificate is issued over HTTP-01 behind it. Off a
+ * cluster the host or its load balancer owns TLS and we cannot see how, so the
+ * record starts DNS-only — a proxy in front changes what the host sees, and
+ * turning it on is one click in the Cloudflare strip.
+ */
+export const proxyByDefault = (target: { type: string; config: unknown }): boolean =>
+  target.type === 'kubernetes' && routingFor(target.config).tlsMode !== 'acme'
 
 /** Idempotent: an existing record for the same name is updated, never duplicated. */
 async function publishCloudflareRecord(
@@ -1189,7 +1231,7 @@ export async function addDomain(input: AddDomainInput): Promise<DomainView> {
         input.app.workspaceId,
         input.cloudAccountId!,
         record,
-        proxyByDefault(ctx.target.config),
+        proxyByDefault(ctx.target),
       )
     } catch (err) {
       // the domain row stays — the user can retry or publish it by hand
@@ -1268,7 +1310,7 @@ export async function verifyDomain(app: ApplicationRow, domainId: string): Promi
         ext.cloudAccountId,
         recordFor(row.domain, target),
         // no target to read means nothing says ACME is off: stay on the side that cannot break a certificate
-        ctx ? proxyByDefault(ctx.target.config) : false,
+        ctx ? proxyByDefault(ctx.target) : false,
       )
     } catch (err) {
       publishError = (err as Error).message

@@ -703,6 +703,7 @@ async function executeRun(data: QueuePayloads['pipeline-jobs']): Promise<void> {
         .then((rows) => (rows[0]?.config as { tryStandalone?: boolean } | undefined)?.tryStandalone === true)
       stored = keepNextBuildCache(slimGeneratedImages(await resolvePipelineDef(project, driver, ref), { tryStandalone }), {
         defaultBranch: project.defaultBranch,
+        fresh: commit?.noCache === true,
       })
       // docs/CI_GAPS.md G5/G6 — matrix cells and parallel nodes become ordinary
       // jobs here; everything below this line only ever sees jobs
@@ -1128,7 +1129,7 @@ async function runJob(ctx: JobContext, jobDef: RunJob, state: JobState): Promise
 
   // ahead of the secrets, so a project that sets its own MAVEN_OPTS keeps it
   const user = await imageUser(image).catch(() => '')
-  const cache = dependencyCache(ctx.project.id, ctx.run.trigger, user)
+  const cache = dependencyCache(ctx.project.id, ctx.run.trigger, user, { noCache: ctx.commit?.noCache === true })
   if (cache.describe) logger.write(jobDef.id, '', 'system', cache.describe)
   const env = [...cache.env, ...Object.entries(ctx.secrets).map(([k, v]) => `${k}=${v}`)]
   env.push(`CI=true`, `IBRAHIM_RUN_ID=${ctx.run.id}`, `IBRAHIM_SHA=${ctx.ref}`, `IBRAHIM_BRANCH=${ctx.branch ?? ''}`)
@@ -1880,7 +1881,9 @@ async function runStep(
           tag,
           cacheRef,
           writesCache: cacheRef !== null && ctx.run.trigger !== 'pr',
-          cacheScope: ctx.run.trigger === 'pr' ? null : ctx.project.id,
+          // a build without cache also leaves the generated Dockerfile's cache mounts out (B2)
+          cacheScope: ctx.run.trigger === 'pr' || ctx.commit?.noCache ? null : ctx.project.id,
+          noCache: ctx.commit?.noCache === true,
           secrets: features.secrets,
           ssh: features.ssh,
           platforms: features.platforms,

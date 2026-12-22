@@ -12,6 +12,7 @@ import { loadNode } from '../infra/service.js'
 import { TELEMETRY_APPLY_ACTION } from '../infra/protocol.js'
 import { registerTelemetryLimitRoutes } from './limits-routes.js'
 import { registerTelemetryRetentionRoutes } from './retention-routes.js'
+import { registerTelemetrySavedViewRoutes } from './saved-views.js'
 import {
   configOf,
   loadCollectorRow,
@@ -168,6 +169,7 @@ export async function telemetryRoutes(app: FastifyInstance): Promise<void> {
   // O3 — retention (read-only: env + the workspace_limits tier) and direct-OTLP sampling
   // (the workspace's own policy, admin-written)
   registerTelemetryRetentionRoutes(app, { read, admin })
+  await registerTelemetrySavedViewRoutes(app)
 
   /**
    * The rendered files, exactly as the agent will write them (§T6 "Advanced": hide the

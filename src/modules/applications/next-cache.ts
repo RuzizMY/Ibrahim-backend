@@ -72,6 +72,8 @@ export interface NextCacheOptions {
   root?: string
   /** a pull request's read-only copy of it */
   seed?: string
+  /** a build without cache: start from nothing, still keep what this build makes */
+  fresh?: boolean
 }
 
 /** The Build step's `run` with `.next/cache` kept per branch, or null when it already is. */
@@ -98,15 +100,19 @@ export function nextCacheRun(run: string, opts: NextCacheOptions = {}): string |
     // versions no pointer names, 6 hours old: a failed or killed build's leftovers, or a replaced one
     `  for ibr_v in "$ibr_nd"/v-*; do [ -d "$ibr_v" ] || continue; ibr_n=\${ibr_v##*/}; if ! cat "$ibr_nd"/b-* 2>/dev/null | grep -qx "$ibr_n" && [ -n "$(find "$ibr_v" -maxdepth 0 -mmin +360)" ]; then rm -rf "$ibr_v"; fi; done`,
     `  ibr_from=''`,
-    `  for ibr_c in "$ibr_nd b-$ibr_nb" "$ibr_nd b-${def}" "${seed}/next/${key} b-$ibr_nb" "${seed}/next/${key} b-${def}"; do`,
-    `    ibr_cd=\${ibr_c% *}; ibr_cp=\${ibr_c##* }; ibr_cv=$(cat "$ibr_cd/$ibr_cp" 2>/dev/null)`,
-    `    if [ -n "$ibr_cv" ] && [ -d "$ibr_cd/$ibr_cv" ]; then ibr_from="$ibr_cd/$ibr_cv"; ibr_fromb=\${ibr_cp#b-}; break; fi`,
-    `  done`,
+    ...(opts.fresh
+      ? [`  echo "next build cache: not read — a build without cache; this build's cache replaces it"`]
+      : [
+          `  for ibr_c in "$ibr_nd b-$ibr_nb" "$ibr_nd b-${def}" "${seed}/next/${key} b-$ibr_nb" "${seed}/next/${key} b-${def}"; do`,
+          `    ibr_cd=\${ibr_c% *}; ibr_cp=\${ibr_c##* }; ibr_cv=$(cat "$ibr_cd/$ibr_cp" 2>/dev/null)`,
+          `    if [ -n "$ibr_cv" ] && [ -d "$ibr_cd/$ibr_cv" ]; then ibr_from="$ibr_cd/$ibr_cv"; ibr_fromb=\${ibr_cp#b-}; break; fi`,
+          `  done`,
+        ]),
     `  rm -rf "$ibr_nd/$ibr_nv"`,
     `  if [ -n "$ibr_from" ] && [ "$(du -sm "$ibr_from" 2>/dev/null | cut -f1)" -gt ${NEXT_CACHE_MAX_MB} ]; then echo "next build cache: the last one is over ${NEXT_CACHE_MAX_MB} MB, starting it again"; ibr_from=''; fi`,
     `  if [ -n "$ibr_from" ] && cp -a "$ibr_from" "$ibr_nd/$ibr_nv" 2>/dev/null; then`,
     `    if [ "$ibr_fromb" = "$ibr_nb" ]; then echo "next build cache: reusing this branch's last .next/cache"; else echo "next build cache: no cache for this branch yet — starting from ${def}'s"; fi`,
-    `  else rm -rf "$ibr_nd/$ibr_nv"; mkdir -p "$ibr_nd/$ibr_nv"; echo "next build cache: empty — this build fills it for the next one"; fi`,
+    `  else rm -rf "$ibr_nd/$ibr_nv"; mkdir -p "$ibr_nd/$ibr_nv"; ${opts.fresh ? ':' : 'echo "next build cache: empty — this build fills it for the next one"'}; fi`,
     `  if mkdir -p '${dir}/.next' && rm -rf '${link}' && ln -s "$ibr_nd/$ibr_nv" '${link}'; then ibr_nc="$ibr_nd/$ibr_nv"; else rm -rf "$ibr_nd/$ibr_nv"; echo "next build cache: skipped — could not link .next/cache"; fi`,
     `fi`,
     // the build itself, unchanged, in a subshell so its \`cd\` and \`exit\` stay its own
@@ -123,7 +129,7 @@ export function nextCacheRun(run: string, opts: NextCacheOptions = {}): string |
 }
 
 /** Every unplaced job's generated Build step, given the `.next/cache` prelude. */
-export function keepNextBuildCache(def: PipelineDef, opts: { defaultBranch?: string | null } = {}): PipelineDef {
+export function keepNextBuildCache(def: PipelineDef, opts: { defaultBranch?: string | null; fresh?: boolean } = {}): PipelineDef {
   if (!config.PIPELINE_NEXT_BUILD_CACHE || !config.PIPELINE_DEP_CACHE) return def
   let changed = false
   const jobs = def.jobs.map((job) => {
@@ -132,7 +138,7 @@ export function keepNextBuildCache(def: PipelineDef, opts: { defaultBranch?: str
     if (job.placement) return job
     const steps = job.steps.map((step) => {
       if (step.name !== BUILD_STEP_NAME || typeof step.run !== 'string') return step
-      const run = nextCacheRun(step.run, { defaultBranch: opts.defaultBranch })
+      const run = nextCacheRun(step.run, { defaultBranch: opts.defaultBranch, fresh: opts.fresh })
       if (run === null) return step
       changed = true
       return { ...step, run }

@@ -31,6 +31,7 @@ import { workloadForEnvironment } from '../applications/env-workload.js'
 import { ensureEnvironmentNamespace } from '../applications/env-namespace.js'
 import { retestOnDeploy } from '../pentest/auto-assess.js'
 import { containerResources, resourcesForService } from '../applications/scaling.js'
+import { resilienceForService } from '../applications/resilience.js'
 import { appIdentityForService } from '../applications/telemetry.js'
 import { markVolumesApplied, volumesForService } from '../applications/storage.js'
 import { describeObservation, judge, observe, type CanaryVerdict } from './canary.js'
@@ -420,6 +421,8 @@ async function artifactsForDeploy(
     // docs/APP_STORAGE.md — NOT best-effort: deploying without a disk the app
     // expects would start it against an empty folder, which reads as data loss
     const volumes = await volumesForService(service.id, deployment.environment)
+    // R1 resilience defaults — on unless this environment opted out
+    const resilience = await resilienceForService(service.id, deployment.environment).catch(() => true)
     logger = new DeployLog(
       r,
       deployment.id,
@@ -436,6 +439,7 @@ async function artifactsForDeploy(
       identity: identity ? { labels: identity.labels, env: identity.env } : undefined,
       resources: instanceResources ? containerResources(instanceResources) : undefined,
       volumes: target.type === 'kubernetes' ? volumes : undefined,
+      resilience,
       log: ((stream, line) => logger.write(stream, line)) satisfies DeployLogSink,
       ...(workload.approvalScript !== null ? { approvalScript: workload.approvalScript } : {}),
     }

@@ -525,6 +525,9 @@ export interface AppDeployContext {
   deploymentName: string
   containerName: string
   port: number
+  /** the environment's traffic router — an `aws_alb` one names the load balancer DNS points at */
+  trafficRouter?: unknown
+  workspaceId?: string
 }
 
 /**
@@ -567,6 +570,8 @@ export async function resolveAppTarget(
     deploymentName: str(cfg.deployment) || str(cfg.service) || workload.name || app.slug,
     containerName: str(cfg.container) || app.slug,
     port: typeof cfg.port === 'number' ? cfg.port : 3000,
+    trafficRouter: environment.trafficRouter ?? null,
+    workspaceId: app.workspaceId,
   }
 }
 

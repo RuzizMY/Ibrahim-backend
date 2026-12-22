@@ -65,6 +65,12 @@ describe('buildctl arguments', () => {
     expect(args).toContain('--import-cache')
     expect(args).not.toContain('--export-cache')
   })
+  test('a build without cache reads nothing and still refreshes the registry cache', () => {
+    const args = buildctlArgs({ dockerfile: 'Dockerfile', tag: 'r.io/a/b:1', cacheRef: 'r.io/a/b:buildcache', writesCache: true, noCache: true })
+    expect(args).not.toContain('--import-cache')
+    expect(args).toContain('--no-cache')
+    expect(args).toContain('--export-cache')
+  })
   test('no registry: no cache flags at all', () => {
     const args = buildctlArgs({ dockerfile: 'docker/Dockerfile.prod', tag: 'web:abc', cacheRef: null, writesCache: false })
     expect(args.join(' ')).not.toMatch(/cache/)

@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { branchKey, keepNextBuildCache, NEXT_CACHE_MARK, nextCacheRun } from '../src/modules/applications/next-cache.js'
 import { DEP_CACHE_SEED_PATHS } from '../src/modules/pipelines/dockerhost.js'
 import type { PipelineDef } from '../src/modules/pipelines/schemas.js'
+import { deployRequestSchema } from '../src/modules/applications/schemas.js'
 
 /**
  * applications/next-cache.ts — `.next/cache` linked into the project's cache
@@ -120,6 +121,19 @@ describe('nextCacheRun', () => {
     expect(existsSync(join(seed, 'next', 'web', 'b-fix-typo'))).toBe(false)
   })
 
+  it('a build without cache starts empty and its cache replaces the old one', () => {
+    const { repo, cache } = fixture('web', { dependencies: { next: '15' } })
+    run(nextCacheRun(`cd web && ${fakeBuild}`, { root: cache, defaultBranch: 'main' })!, repo)
+    fresh(repo)
+    const out = run(nextCacheRun(`cd web && ${fakeBuild}`, { root: cache, defaultBranch: 'main', fresh: true })!, repo, { IBRAHIM_RUN_ID: 'r2' })
+    expect(out).toMatch(/not read — a build without cache/)
+    expect(builds(repo)).toBe('1')
+    expect(readFileSync(join(cache, 'next', 'web', 'b-main'), 'utf8').trim()).toBe('v-r2')
+    fresh(repo)
+    run(nextCacheRun(`cd web && ${fakeBuild}`, { root: cache, defaultBranch: 'main' })!, repo, { IBRAHIM_RUN_ID: 'r3' })
+    expect(builds(repo)).toBe('2')
+  })
+
   it('an app at the repository root uses its own key', () => {
     const { repo, cache } = fixture('', { devDependencies: { next: '15' } })
     run(nextCacheRun(fakeBuild, { root: cache })!, repo)
@@ -184,5 +198,13 @@ describe('keepNextBuildCache', () => {
 
   it('a pull request’s seed copy does not take every branch’s Next.js cache', () => {
     expect(DEP_CACHE_SEED_PATHS).not.toContain('next')
+  })
+})
+
+describe('deploy without cache, the request', () => {
+  it('refuses noCache with a release — a release is already built', () => {
+    const r = deployRequestSchema.safeParse({ releaseId: '00000000-0000-4000-8000-000000000000', noCache: true })
+    expect(r.success).toBe(false)
+    expect(deployRequestSchema.safeParse({ noCache: true }).success).toBe(true)
   })
 })

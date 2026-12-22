@@ -39,6 +39,14 @@ describe('dependency cache', () => {
     expect(DEP_CACHE_SEED_PATHS).not.toContain('m2')
   })
 
+  it('is not mounted at all for a build without cache — other builds may be using it', () => {
+    const cache = dependencyCache('p-1', 'push', '', { noCache: true })
+    expect(cache.binds).toEqual([])
+    expect(cache.env).toEqual([])
+    expect(cache.prepare).toBeNull()
+    expect(cache.describe).toMatch(/without cache/)
+  })
+
   it('turns itself off for an image that does not run as root', () => {
     const cache = dependencyCache('p-1', 'push', 'node')
     expect(cache.binds).toEqual([])

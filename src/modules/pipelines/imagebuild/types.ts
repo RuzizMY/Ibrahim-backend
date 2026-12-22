@@ -60,6 +60,8 @@ export interface ImageBuildRequest {
    * unused. BuildKit only: there is no Dockerfile for classic to build.
    */
   railpack: RailpackSpec | null
+  /** a build without cache was asked for: read no cache, still write it (CommitRef.noCache) */
+  noCache?: boolean
 }
 
 export interface ImageBuildIO {

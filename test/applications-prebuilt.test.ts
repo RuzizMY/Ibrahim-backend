@@ -222,6 +222,14 @@ describe('an application made from an image', () => {
     expect(service!.healthCheck).toEqual({ type: 'tcp', port: 8083 })
   })
 
+  it('refuses a deploy without cache: a prebuilt image has nothing to build', async () => {
+    const res = await server.inject(
+      asOwner({ method: 'POST', url: `/api/v1/applications/${appId}/deploy`, payload: { confirmEnvironment: 'production', noCache: true } }),
+    )
+    expect(res.statusCode).toBe(400)
+    expect(res.json().error.code).toBe('nothing_to_build')
+  })
+
   it('deploys the configured tag, and the tag asked for when one is named', async () => {
     const plain = await server.inject(asOwner({ method: 'POST', url: `/api/v1/applications/${appId}/deploy`, payload: { confirmEnvironment: 'production' } }))
     expect(plain.statusCode, plain.body).toBe(202)

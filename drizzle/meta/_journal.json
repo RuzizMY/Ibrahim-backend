@@ -806,6 +806,13 @@
 			"when": 1792702800000,
 			"tag": "0114_platform_settings",
 			"breakpoints": true
+		},
+		{
+			"idx": 115,
+			"version": "7",
+			"when": 1792789200000,
+			"tag": "0115_telemetry_saved_views",
+			"breakpoints": true
 		}
 	]
 }
