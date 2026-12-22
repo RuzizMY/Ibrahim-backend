@@ -14,6 +14,7 @@ import { applications } from '../../db/schema/applications.js'
 // PLAN_6 A2 timeline seam — additive emits only; `timeline.ts` imports nothing
 // from this module, so there is no cycle and no control flow depends on it
 import { emitForProject, type AppEventPhase } from '../applications/timeline.js'
+import { keepNextBuildCache } from '../applications/next-cache.js'
 import { slimGeneratedImages } from '../applications/slim-image.js'
 import { runArchive } from '../../telemetry-store/index.js'
 import { maybeAutoRetry } from '../ci-insights/autoretry.js'
@@ -700,7 +701,9 @@ async function executeRun(data: QueuePayloads['pipeline-jobs']): Promise<void> {
         .where(and(eq(applications.projectId, project.id), eq(applications.workspaceId, project.workspaceId)))
         .limit(1)
         .then((rows) => (rows[0]?.config as { tryStandalone?: boolean } | undefined)?.tryStandalone === true)
-      stored = slimGeneratedImages(await resolvePipelineDef(project, driver, ref), { tryStandalone })
+      stored = keepNextBuildCache(slimGeneratedImages(await resolvePipelineDef(project, driver, ref), { tryStandalone }), {
+        defaultBranch: project.defaultBranch,
+      })
       // docs/CI_GAPS.md G5/G6 — matrix cells and parallel nodes become ordinary
       // jobs here; everything below this line only ever sees jobs
       def = expandJobs(stored)

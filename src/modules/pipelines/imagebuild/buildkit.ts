@@ -55,6 +55,10 @@ export const BUILDKIT_UNREACHABLE = 75
 
 const ROOT = '/ibrahim'
 
+const CACHE_EXPORT_PREFIX = 'type=registry,ref='
+/** how the registry cache is written; see `buildctlArgs` */
+export const CACHE_EXPORT_OPTS = 'mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true'
+
 /**
  * The registry cache BuildKit reads and writes. Its own tag, never the classic
  * `:buildcache`: the two formats differ (a cache manifest vs. an image), and
@@ -112,8 +116,13 @@ export function buildctlArgs(input: BuildctlArgsInput): string[] {
   if (input.cacheRef) {
     const ref = buildkitCacheRef(input.cacheRef)
     args.push('--import-cache', `type=registry,ref=${ref}`)
-    // a pull request reads the cache and never writes it (docs/CI_GAPS.md G2)
-    if (input.writesCache) args.push('--export-cache', `type=registry,ref=${ref},mode=max`)
+    // a pull request reads the cache and never writes it (docs/CI_GAPS.md G2).
+    // Written as an ordinary OCI image manifest (`image-manifest=true`): the
+    // default is an index whose config is a cache blob, which several registries
+    // accept on push and then refuse to serve, so every import read "not found".
+    // `ignore-error`: the cache is a speed-up — a registry that times out while
+    // it is being written must not fail a build whose image is already done.
+    if (input.writesCache) args.push('--export-cache', `${CACHE_EXPORT_PREFIX}${ref},${CACHE_EXPORT_OPTS}`)
   }
   // B4 — files, never values: a secret on the command line would be in `ps`
   for (const id of input.secretIds ?? []) args.push('--secret', `id=${id},src=${ROOT}/secrets/${id}`)

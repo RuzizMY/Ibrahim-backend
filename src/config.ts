@@ -434,6 +434,7 @@ export const envSchema = z.object({
    * safe. Applied per build, never stored. Off = the image step runs as written.
    */
   PIPELINE_SLIM_IMAGES: envFlag(true),
+  PIPELINE_NEXT_BUILD_CACHE: envFlag(true),
   /**
    * How many `docker-build` steps may use one Docker daemon at the same time,
    * across every worker that shares its `DOCKER_HOST` (see pipelines/buildlock.ts).

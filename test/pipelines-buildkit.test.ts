@@ -56,7 +56,7 @@ describe('buildctl arguments', () => {
     })
     expect(args).toContain('--import-cache')
     expect(args).toContain('type=registry,ref=reg.example.com/acme/web:buildcache-buildkit')
-    expect(args).toContain('type=registry,ref=reg.example.com/acme/web:buildcache-buildkit,mode=max')
+    expect(args).toContain('type=registry,ref=reg.example.com/acme/web:buildcache-buildkit,mode=max,image-manifest=true,oci-mediatypes=true,ignore-error=true')
     expect(args.slice(-2)).toEqual(['--output', 'type=docker,name=reg.example.com/acme/web:abc123'])
     expect(args).toContain('filename=Dockerfile')
   })

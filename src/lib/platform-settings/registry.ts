@@ -101,6 +101,14 @@ export const PLATFORM_SETTINGS: readonly SettingDef[] = [
     input: 'boolean',
   },
   {
+    key: 'PIPELINE_NEXT_BUILD_CACHE',
+    group: 'Builds',
+    label: 'Keep the Next.js build cache',
+    description: 'A Next.js app’s .next/cache is kept between builds in the project’s dependency cache, so next build starts warm. Pull requests get a throwaway copy. Needs the dependency cache on.',
+    apply: 'live',
+    input: 'boolean',
+  },
+  {
     key: 'PIPELINE_DEFAULT_IMAGE',
     group: 'Builds',
     label: 'Default job image',
