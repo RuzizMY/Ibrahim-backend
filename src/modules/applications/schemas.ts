@@ -148,6 +148,13 @@ export const appConfigSchema = z
     webRoot: z.string().max(512).nullable().optional(),
     /** `runtime: 'static'` only — the folder the build writes, relative to rootDir */
     outputDir: z.string().max(512).nullable().optional(),
+    /**
+     * slim-image.ts — a Next.js app whose next.config does not set
+     * `output: 'standalone'` builds as one anyway (NEXT_PRIVATE_STANDALONE on the
+     * Build step) and ships the standalone server when the build wrote one; when
+     * it did not, the usual image. Per app, turned on by a person ("Try standalone").
+     */
+    tryStandalone: z.boolean().optional(),
   })
   .passthrough()
 

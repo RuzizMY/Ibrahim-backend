@@ -428,6 +428,13 @@ export const envSchema = z.object({
    */
   PIPELINE_DOCKER_LAYER_CACHE: envFlag(true),
   /**
+   * applications/slim-image.ts — a generated Node image sends only the app's
+   * subfolder (outside workspace monorepos) and drops dev dependencies before
+   * `docker-build`, each skipped with a logged reason when it cannot be shown
+   * safe. Applied per build, never stored. Off = the image step runs as written.
+   */
+  PIPELINE_SLIM_IMAGES: envFlag(true),
+  /**
    * How many `docker-build` steps may use one Docker daemon at the same time,
    * across every worker that shares its `DOCKER_HOST` (see pipelines/buildlock.ts).
    * Parallel classic-builder builds restoring the same cached layer can corrupt

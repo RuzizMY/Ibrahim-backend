@@ -8,6 +8,9 @@ import { lineDiff, type DiffLine } from '../pipelines/library.js'
 import { normalizePipelineDef, SHIPPING_STEPS, type PipelineDef, type PipelineSource, type PipelineStep } from '../pipelines/schemas.js'
 import { driverForProject, type CommitRef, type ProjectRow } from '../pipelines/service.js'
 import { flattenExecutions, quantile, type RunLike } from './analysis.js'
+import { applications } from '../../db/schema/applications.js'
+import { IMAGE_STEP_NAME } from '../applications/templates.js'
+import { slimmable } from '../applications/slim-image.js'
 import { loadRuns } from './service.js'
 
 /**
@@ -35,6 +38,11 @@ import { loadRuns } from './service.js'
  *  - `split_tests` — ADVISORY ONLY: a reporting test job whose median is over 8
  *    minutes. Splitting needs the test command to read `$IBRAHIM_TEST_FILES`,
  *    which only a person can write, so there is no patch to apply.
+ *  - `next_standalone` — ADVISORY ONLY: a Next.js app packaged from the
+ *    generated image (`COPY . .` of the whole checkout) whose image step takes
+ *    over 90 s at the median, and Try standalone not already on. The app's
+ *    settings turn the trial on (`config.tryStandalone`, slim-image.ts); the
+ *    permanent fix is `output: 'standalone'` in next.config, which is the user's.
  */
 
 const HISTORY_DAYS = 30
@@ -44,6 +52,8 @@ const DOCS_MIN = 3
 const HANG_FACTOR = 10
 const HANG_MIN_MS = 10 * 60_000
 const SPLIT_MIN_MS = 8 * 60_000
+const PACKAGE_MIN_MS = 90_000
+const STANDALONE_MIN_RUNS = 3
 const DOC_FILE = /(\.(md|mdx|txt|rst|adoc)$)|(^|\/)docs?\/|(^|\/)(LICENSE|CHANGELOG|AUTHORS|CODEOWNERS)(\.[a-z]+)?$/i
 const DOCS_PATTERNS = ['**/*.md', 'docs/**']
 const RETRYABLE_USES = new Set(['checkout', 'install', 'test', 'build'])
@@ -55,7 +65,15 @@ export type SuggestionPatch =
   | { op: 'step_timeout'; jobId: string; stepIndex: number; timeoutSeconds: number }
   | { op: 'push_paths_ignore'; patterns: string[] }
 
-export type SuggestionKind = 'retry_flaky_step' | 'ignore_docs_pushes' | 'step_timeout' | 'split_tests'
+export type SuggestionKind = 'retry_flaky_step' | 'ignore_docs_pushes' | 'step_timeout' | 'split_tests' | 'next_standalone'
+
+/** What the application wrapping this pipeline says about itself — absent for a bare pipeline. */
+export interface SuggestContext {
+  framework?: string | null
+  nextStandalone?: boolean | null
+  /** Try standalone is already on — nothing left to suggest */
+  tryStandalone?: boolean | null
+}
 
 export interface PipelineSuggestion {
   id: string
@@ -98,7 +116,7 @@ const defJobOf = (stateJob: { id: string; group?: { of?: string } }) => stateJob
 
 type StateJob = RunLike['jobs'][number] & { group?: { of?: string } }
 
-export function suggest(def: PipelineDef, runs: RunLike[]): PipelineSuggestion[] {
+export function suggest(def: PipelineDef, runs: RunLike[], ctx: SuggestContext = {}): PipelineSuggestion[] {
   const out: PipelineSuggestion[] = []
   const execs = flattenExecutions(runs)
   const runMinutes = new Map<string, number>()
@@ -224,6 +242,38 @@ export function suggest(def: PipelineDef, runs: RunLike[]): PipelineSuggestion[]
     })
   }
 
+  // ---- 5. a Next.js image built from the whole checkout (advisory)
+  if (ctx.framework === 'nextjs' && ctx.nextStandalone !== true && ctx.tryStandalone !== true) {
+    for (const job of def.jobs) {
+      const image = job.steps.find((s) => s.name === IMAGE_STEP_NAME && typeof s.run === 'string')
+      const dockerfile = image ? /<<'IBRAHIM_EOF'\n([\s\S]*?)\nIBRAHIM_EOF/.exec(image.run as string)?.[1] : null
+      if (!dockerfile || !slimmable(dockerfile)) continue
+      const pack = job.steps.find((s) => s.uses === 'docker-build')
+      const packName = pack?.name ?? 'docker-build'
+      const took: number[] = []
+      for (const run of runs) {
+        if (run.status !== 'ready') continue
+        for (const j of (Array.isArray(run.jobs) ? run.jobs : []) as StateJob[]) {
+          if (defJobOf(j) !== job.id) continue
+          const st = (j.steps ?? []).find((x) => x.name === packName && x.status === 'success')
+          const d = ms(st?.finishedAt) - ms(st?.startedAt)
+          if (Number.isFinite(d) && d > 0) took.push(d)
+        }
+      }
+      const median = quantile(took, 0.5)
+      if (took.length < STANDALONE_MIN_RUNS || median === null || median < PACKAGE_MIN_MS) continue
+      out.push({
+        id: `next_standalone:${job.id}`,
+        kind: 'next_standalone',
+        title: 'Try a standalone Next.js server for a much smaller image',
+        why: `${packName} takes ${(median / 60_000).toFixed(1)} min at the median over ${took.length} green builds, because the image carries the whole checkout and its node_modules. Try standalone builds it as one folder holding only the files the server loads, and falls back to today's image if the build cannot make one. Check the pages that read files at runtime after the first deploy; once it works, add \`output: 'standalone'\` to next.config to make it permanent.`,
+        savesMinutes: null,
+        patch: null,
+        diff: null,
+      })
+    }
+  }
+
   return out.sort((a, b) => (b.savesMinutes ?? -1) - (a.savesMinutes ?? -1))
 }
 
@@ -336,7 +386,19 @@ export async function pipelineSuggestions(project: ProjectRow): Promise<Suggesti
   const base = { projectId: project.id, windowDays: HISTORY_DAYS, runsRead: window.runs.length }
   const found = await definitionOf(project)
   if (!found) return { ...base, hash: null, applicable: false, reason: 'The pipeline definition could not be read', items: [] }
-  const items = suggest(found.def, window.runs).map((s) => withDiff(found.def, s))
+  const app = await db
+    .select({ detected: applications.detected, config: applications.config })
+    .from(applications)
+    .where(and(eq(applications.projectId, project.id), eq(applications.workspaceId, project.workspaceId)))
+    .limit(1)
+    .then((rows) => rows[0])
+  const detected = app?.detected as { framework?: string | null; nextStandalone?: boolean | null } | undefined
+  const ctx: SuggestContext = {
+    framework: detected?.framework ?? null,
+    nextStandalone: detected?.nextStandalone ?? null,
+    tryStandalone: (app?.config as { tryStandalone?: boolean } | undefined)?.tryStandalone ?? null,
+  }
+  const items = suggest(found.def, window.runs, ctx).map((s) => withDiff(found.def, s))
   const source = project.pipelineSource as PipelineSource
   return {
     ...base,

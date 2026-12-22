@@ -3,16 +3,18 @@ import { Writable, type Readable } from 'node:stream'
 import { createGunzip } from 'node:zlib'
 import { pipeline as pump } from 'node:stream/promises'
 import type Docker from 'dockerode'
-import { eq } from 'drizzle-orm'
+import { and, eq } from 'drizzle-orm'
 import type { Job } from 'bullmq'
 import type { Redis } from 'ioredis'
 import { pino } from 'pino'
 import { config } from '../../config.js'
 import { db } from '../../db/index.js'
 import { pipelineRuns } from '../../db/schema/pipelines.js'
+import { applications } from '../../db/schema/applications.js'
 // PLAN_6 A2 timeline seam — additive emits only; `timeline.ts` imports nothing
 // from this module, so there is no cycle and no control flow depends on it
 import { emitForProject, type AppEventPhase } from '../applications/timeline.js'
+import { slimGeneratedImages } from '../applications/slim-image.js'
 import { runArchive } from '../../telemetry-store/index.js'
 import { maybeAutoRetry } from '../ci-insights/autoretry.js'
 import { autoRetriedFrom, publishPrSummary } from '../ci-insights/pr-comments.js'
@@ -690,7 +692,15 @@ async function executeRun(data: QueuePayloads['pipeline-jobs']): Promise<void> {
     let stored: PipelineDef
     let def: RunDef
     try {
-      stored = await resolvePipelineDef(project, driver, ref)
+      // applications/slim-image.ts — generated Node images, slimmed per build (never stored),
+      // and a standalone trial when the application wrapping this pipeline asked for one
+      const tryStandalone = await db
+        .select({ config: applications.config })
+        .from(applications)
+        .where(and(eq(applications.projectId, project.id), eq(applications.workspaceId, project.workspaceId)))
+        .limit(1)
+        .then((rows) => (rows[0]?.config as { tryStandalone?: boolean } | undefined)?.tryStandalone === true)
+      stored = slimGeneratedImages(await resolvePipelineDef(project, driver, ref), { tryStandalone })
       // docs/CI_GAPS.md G5/G6 — matrix cells and parallel nodes become ordinary
       // jobs here; everything below this line only ever sees jobs
       def = expandJobs(stored)

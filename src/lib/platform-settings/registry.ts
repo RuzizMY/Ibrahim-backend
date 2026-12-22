@@ -93,6 +93,14 @@ export const PLATFORM_SETTINGS: readonly SettingDef[] = [
     input: 'boolean',
   },
   {
+    key: 'PIPELINE_SLIM_IMAGES',
+    group: 'Builds',
+    label: 'Slim generated Node images',
+    description: 'Before packaging, a generated Node image sends only the app’s own folder (outside workspace monorepos) and drops dev dependencies. Each part is skipped, with the reason in the build log, when it cannot be shown safe.',
+    apply: 'live',
+    input: 'boolean',
+  },
+  {
     key: 'PIPELINE_DEFAULT_IMAGE',
     group: 'Builds',
     label: 'Default job image',

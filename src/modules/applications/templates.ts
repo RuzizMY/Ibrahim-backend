@@ -249,7 +249,7 @@ export function repairNextStandalone<J extends { steps?: PipelineStepDef[] }>(
 }
 
 /** The standalone version of a generated Node Dockerfile step, or null when it is not one. */
-function standaloneDockerfileFor(run: string): string | null {
+export function standaloneDockerfileFor(run: string): string | null {
   const body = /<<'IBRAHIM_EOF'\n([\s\S]*?)\nIBRAHIM_EOF/.exec(run)?.[1]
   if (!body) return null
   const from = /^FROM node:(\d+)-slim$/m.exec(body)
