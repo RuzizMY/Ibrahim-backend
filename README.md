@@ -6,6 +6,27 @@ and pipelines, application deploys, infrastructure and cloud-account management,
 AI assistant. TypeScript (Node 22, ESM, strict) on Fastify + Drizzle + BullMQ, plus a Go
 port of the hot telemetry path.
 
+## Self-host on one server — one command
+
+```sh
+# HTTPS: point example.com, api.example.com and storage.example.com at the server first
+curl -fsSL https://raw.githubusercontent.com/RuzizMY/Ibrahim-backend/main/install.sh \
+  | sudo sh -s -- --domain example.com --email you@example.com
+
+# trial on a private network: plain HTTP on the server's IP (UI :80, API :8080, storage :9000)
+curl -fsSL https://raw.githubusercontent.com/RuzizMY/Ibrahim-backend/main/install.sh | sudo sh
+```
+
+Installs Docker if missing, then runs Postgres (pgvector), Redis, Elasticsearch,
+SeaweedFS (S3), the API, the worker, the web UI and Caddy (automatic HTTPS) from
+`deploy/compose/` in `/opt/ibrahim`. Needs 4 GB RAM (8 GB recommended). Run it again to
+upgrade: images are pulled again, and generated secrets are kept. Then open
+`/register`, create your account, and close sign-up with `--signup off`.
+`sh install.sh --help` lists every option (`status`, `logs`, `uninstall [--purge]`,
+`--build` to build the images on the server, `GHCR_TOKEN` for private images).
+
+For Kubernetes, use `ibrahimctl` instead (`deploy/ibrahimctl/README.md`).
+
 ## Architecture
 
 One codebase, several processes. Each Node process has its own Postgres pool sized by

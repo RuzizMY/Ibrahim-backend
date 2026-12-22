@@ -20,7 +20,7 @@ Release files and images both need a GitHub login until the repositories are pub
 
 ```sh
 # 1. the installer — release assets of a private repository are not downloadable anonymously
-gh release download v1.2.0 -R nurhaqimkamaruddin/Ibrahim-backend -D ibrahimctl-dist
+gh release download v1.2.0 -R RuzizMY/Ibrahim-backend -D ibrahimctl-dist
 IBRAHIMCTL_DIST_DIR=ibrahimctl-dist sh ibrahimctl-dist/install.sh
 
 # 2. a pull secret for the images (a token with read:packages), in the install namespace

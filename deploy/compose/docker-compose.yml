@@ -1,0 +1,161 @@
+# Ibrahim on ONE server — Docker Compose. Written by install.sh into /opt/ibrahim; edit
+# .env, not this file (install.sh replaces this file on every upgrade).
+#
+#   docker compose up -d          start / apply changes
+#   docker compose logs -f api    follow a service
+#   docker compose ps             health of everything
+#
+# Topology (everything private except Caddy):
+#   caddy ── :80/:443 ── web (3003) · api (3000) · seaweedfs S3 (9000)
+#   api, worker ── postgres · redis · elasticsearch · seaweedfs
+#   migrate runs once per `up` before api/worker start (drizzle-kit, idempotent)
+#
+# Telemetry ingest and the public runtime (/x/*, /m/*) are served by the API process
+# (INGEST_INLINE=1, RUNTIME_INLINE=1) — one server does not need them split out.
+
+name: ibrahim
+
+x-backend: &backend
+  image: ${IBRAHIM_BACKEND_IMAGE:-ghcr.io/ruzizmy/ibrahim-backend}:${IBRAHIM_VERSION:-latest}
+  env_file: .env
+  restart: unless-stopped
+  depends_on:
+    migrate: { condition: service_completed_successfully }
+    redis: { condition: service_healthy }
+    elasticsearch: { condition: service_healthy }
+    seaweedfs-buckets: { condition: service_completed_successfully }
+  extra_hosts:
+    # the S3 endpoint is the PUBLIC storage name (browsers open presigned links to it);
+    # point it at this host so the backend reaches it through Caddy without hairpin NAT
+    - "${STORAGE_HOST:-storage.invalid}:host-gateway"
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ibrahim
+      POSTGRES_DB: ibrahim
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run install.sh — POSTGRES_PASSWORD is not set}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./postgres-init.sql:/docker-entrypoint-initdb.d/10-ibrahim.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ibrahim -d ibrahim"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    # queues and cache share one Redis here: noeviction, because an evicted BullMQ key
+    # is a lost job; appendonly so a restart keeps queued work and sessions
+    command: ["sh", "-c", "exec redis-server --requirepass \"$$REDIS_PASSWORD\" --appendonly yes --maxmemory-policy noeviction"]
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?run install.sh — REDIS_PASSWORD is not set}
+    volumes: [redisdata:/data]
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.15.0
+    restart: unless-stopped
+    # not published: only the backend talks to it, over the compose network
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "false"
+      ES_JAVA_OPTS: -Xms${ES_HEAP:-1g} -Xmx${ES_HEAP:-1g}
+    ulimits:
+      memlock: { soft: -1, hard: -1 }
+      nofile: { soft: 65536, hard: 65536 }
+    volumes: [esdata:/usr/share/elasticsearch/data]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://localhost:9200/_cluster/health | grep -qv '\"status\":\"red\"'"]
+      interval: 10s
+      timeout: 5s
+      retries: 60
+
+  seaweedfs:
+    image: chrislusf/seaweedfs:4.51
+    restart: unless-stopped
+    # -ip is the address the master hands clients and is stored with the data: the
+    # service name is resolvable on this network and survives a recreate
+    command: server -dir=/data -ip=seaweedfs -ip.bind=0.0.0.0 -s3 -s3.port=9000 -s3.config=/etc/seaweedfs/s3.json
+    volumes:
+      - s3data:/data
+      - ./seaweedfs-s3.json:/etc/seaweedfs/s3.json:ro
+
+  seaweedfs-buckets:
+    image: chrislusf/seaweedfs:4.51
+    depends_on: [seaweedfs]
+    restart: "no"
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        until echo 'cluster.check' | weed shell -master=seaweedfs:9333 >/dev/null 2>&1; do sleep 2; done
+        echo "s3.bucket.create -name $${S3_BUCKET:-ibrahim}" | weed shell -master=seaweedfs:9333 >/dev/null 2>&1 || true
+        echo 's3.bucket.list' | weed shell -master=seaweedfs:9333
+    environment:
+      S3_BUCKET: ${S3_BUCKET:-ibrahim}
+
+  migrate:
+    image: ${IBRAHIM_MIGRATE_IMAGE:-ghcr.io/ruzizmy/ibrahim-backend-migrate}:${IBRAHIM_VERSION:-latest}
+    env_file: .env
+    restart: "no"
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  api:
+    <<: *backend
+    command: ["node", "dist/server.js"]
+    environment:
+      PROCESS_ROLE: api
+
+  worker:
+    <<: *backend
+    command: ["node", "dist/worker.js"]
+    environment:
+      PROCESS_ROLE: worker
+      # jobs in flight get this long to finish before the hard exit
+      SHUTDOWN_TIMEOUT_MS: "55000"
+    stop_grace_period: 60s
+    # the image's HEALTHCHECK probes the API port; the worker does not listen there
+    healthcheck:
+      disable: true
+
+  web:
+    image: ${IBRAHIM_FRONTEND_IMAGE:-ghcr.io/ruzizmy/ibrahim-frontend}:${IBRAHIM_VERSION:-latest}
+    restart: unless-stopped
+    environment:
+      IBRAHIM_API_URL: ${API_URL:?run install.sh — API_URL is not set}
+      IBRAHIM_SITE_URL: ${APP_URL:?run install.sh — APP_URL is not set}
+    depends_on: [api]
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+      # used only without a domain (plain-HTTP mode): API and storage on their own ports
+      - "${HTTP_ONLY_BIND:-127.0.0.1}:${API_HTTP_PORT:-8080}:8080"
+      - "${HTTP_ONLY_BIND:-127.0.0.1}:${STORAGE_HTTP_PORT:-9000}:9000"
+    # Caddyfile is generated by install.sh from the domain (or the lack of one)
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddydata:/data
+      - caddyconfig:/config
+    depends_on: [web, api, seaweedfs]
+
+volumes:
+  pgdata:
+  redisdata:
+  esdata:
+  s3data:
+  caddydata:
+  caddyconfig:

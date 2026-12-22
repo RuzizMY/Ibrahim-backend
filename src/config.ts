@@ -1239,6 +1239,13 @@ export const envSchema = z.object({
    * forces `Secure`, because browsers refuse SameSite=None over plain http.
    */
   COOKIE_SAME_SITE: z.enum(['lax', 'strict', 'none']).default('lax'),
+  /**
+   * Force the session cookie's Secure flag. Unset = Secure in production. `0` is for a
+   * plain-HTTP self-hosted install (install.sh without a domain): browsers drop a Secure
+   * cookie sent over http://, so login would succeed and every next request 401. Ignored
+   * when COOKIE_SAME_SITE=none, which always needs Secure.
+   */
+  COOKIE_SECURE: z.enum(['0', '1']).optional(),
   /** Allowed browser origins for credentialed CORS (comma-separated). Exact origins only — no '*' with credentials. */
   CORS_ORIGINS: z
     .string()
@@ -1427,7 +1434,7 @@ export function sessionCookieOptions() {
     path: '/',
     httpOnly: true,
     sameSite,
-    secure: sameSite === 'none' ? true : isProd,
+    secure: sameSite === 'none' ? true : config.COOKIE_SECURE ? config.COOKIE_SECURE === '1' : isProd,
   } as const
 }
 
