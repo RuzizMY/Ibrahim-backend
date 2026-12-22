@@ -1,0 +1,160 @@
+# PLAN_7 T5 — the agent on every node.
+#
+# One container, one binary, two processes (see agent-go/Dockerfile): the agent, and the
+# same file re-exec'd as `ibrahim-agent pipeline` doing pod logs and OTLP receive
+# (DATADOG_IMPLT_2 A3). Splitting the pipeline into a sidecar would give it a lifecycle the
+# agent does not control, and "the agent supervises it" is the whole design (PLAN_7 D3).
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ include "ibrahim-agent.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "ibrahim-agent.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels: {{- include "ibrahim-agent.selectorLabels" . | nindent 6 }}
+  updateStrategy: {{- toYaml .Values.updateStrategy | nindent 4 }}
+  template:
+    metadata:
+      labels:
+        {{- include "ibrahim-agent.labels" . | nindent 8 }}
+        {{- with .Values.podLabels }}{{- toYaml . | nindent 8 }}{{- end }}
+      annotations:
+        # the config lives in the plane, so a ConfigMap change must still restart the
+        # pod that reads it at startup (the URL and cluster name, not the collectors)
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        # our pipeline excludes this pod by its log path; this keeps a Fluent Bit somebody
+        # else runs in the cluster from shipping our stdout as well
+        fluentbit.io/exclude: "true"
+        {{- with .Values.podAnnotations }}{{- toYaml . | nindent 8 }}{{- end }}
+    spec:
+      serviceAccountName: {{ include "ibrahim-agent.serviceAccountName" . }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: agent
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          envFrom:
+            - configMapRef:
+                name: {{ include "ibrahim-agent.fullname" . }}
+          env:
+            - name: IBRAHIM_JOIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "ibrahim-agent.secretName" . }}
+                  key: {{ .Values.ibrahim.existingSecretKey }}
+            # scopes the pipeline's k8sattributes processors to THIS node — without it
+            # every DaemonSet member lists every pod, and a big cluster melts its API server
+            - name: KUBE_NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: IBRAHIM_HOST_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: IBRAHIM_ALLOW_SCRIPT
+              value: {{ .Values.allowScript | ternary "1" "0" | quote }}
+            - name: IBRAHIM_ALLOW_TERMINAL
+              value: {{ .Values.allowTerminal | ternary "1" "0" | quote }}
+          {{- if .Values.ibrahim.otlp.enabled }}
+          ports:
+            # reachable at the node's IP so pods on this node can export to it. This is
+            # the one place the collector is not loopback-only — see values.yaml.
+            - name: otlp-grpc
+              containerPort: {{ .Values.ibrahim.otlp.grpcPort }}
+              hostPort: {{ .Values.ibrahim.otlp.grpcPort }}
+              protocol: TCP
+            - name: otlp-http
+              containerPort: {{ .Values.ibrahim.otlp.httpPort }}
+              hostPort: {{ .Values.ibrahim.otlp.httpPort }}
+              protocol: TCP
+          {{- end }}
+          resources: {{- toYaml .Values.resources | nindent 12 }}
+          {{- with .Values.livenessProbe }}
+          livenessProbe: {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.readinessProbe }}
+          readinessProbe: {{- toYaml . | nindent 12 }}
+          {{- end }}
+          securityContext:
+            # container logs are root-owned on most distributions, and this pod only
+            # ever READS them — no capabilities are added (values.yaml: why root at all)
+            runAsUser: 0
+            privileged: false
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - name: containerlogs
+              mountPath: {{ .Values.hostPaths.containerLogs }}
+              readOnly: true
+            # the pipeline tails /var/log/pods directly — that layout is where it reads the
+            # pod, namespace and container from. /var/log/containers is a tree of symlinks
+            # INTO it, so mounting only that one gives dangling links and no logs at all
+            - name: podlogs
+              mountPath: {{ .Values.hostPaths.podLogs }}
+              readOnly: true
+            - name: dockercontainers
+              mountPath: {{ .Values.hostPaths.dockerContainers }}
+              readOnly: true
+            - name: hostproc
+              mountPath: /host/proc
+              readOnly: true
+            - name: state
+              mountPath: /var/lib/ibrahim
+            - name: collectorconfig
+              mountPath: /etc/ibrahim/collectors
+            {{- if .Values.journald.enabled }}
+            # journalctl in the image, the node's journal underneath it (values.yaml `journald`)
+            - name: journal
+              mountPath: /var/log/journal
+              readOnly: true
+            - name: runjournal
+              mountPath: /run/log/journal
+              readOnly: true
+            - name: machineid
+              mountPath: /etc/machine-id
+              readOnly: true
+            {{- end }}
+      tolerations: {{- toYaml .Values.tolerations | nindent 8 }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      volumes:
+        - name: containerlogs
+          hostPath: { path: {{ .Values.hostPaths.containerLogs }} }
+        - name: podlogs
+          hostPath: { path: {{ .Values.hostPaths.podLogs }} }
+        - name: dockercontainers
+          hostPath: { path: {{ .Values.hostPaths.dockerContainers }}, type: DirectoryOrCreate }
+        - name: hostproc
+          hostPath: { path: /proc }
+        # the node's identity and its pipeline's checkpoints. A hostPath, not emptyDir:
+        # a restarted pod must resume where it stopped tailing instead of re-shipping
+        # every file it can see — and must keep the agent token it enrolled with.
+        - name: state
+          hostPath: { path: /var/lib/ibrahim, type: DirectoryOrCreate }
+        - name: collectorconfig
+          emptyDir: {}
+        {{- if .Values.journald.enabled }}
+        # no `type` on the two directories: a node keeps one or the other, and a check
+        # would refuse to schedule on the node that lacks it. The machine id always exists.
+        - name: journal
+          hostPath: { path: {{ .Values.hostPaths.journal }} }
+        - name: runjournal
+          hostPath: { path: {{ .Values.hostPaths.runJournal }} }
+        - name: machineid
+          hostPath: { path: {{ .Values.hostPaths.machineId }}, type: File }
+        {{- end }}

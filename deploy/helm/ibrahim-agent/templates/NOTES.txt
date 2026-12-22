@@ -1,0 +1,32 @@
+{{ include "ibrahim-agent.fullname" . }} is installing on every node of this cluster.
+
+  kubectl -n {{ .Release.Namespace }} rollout status ds/{{ include "ibrahim-agent.fullname" . }}
+
+Each pod enrolls as its own node in Ibrahim (platform: kubernetes, cluster:
+{{ .Values.ibrahim.clusterName }}) and starts tailing {{ .Values.hostPaths.podLogs }}.
+Pod logs should be searchable within a minute at:
+
+  /logs        — filter by k8s.namespace.name, k8s.pod.name, service.name
+  /observe     — workloads appear under "Detected" and promote in one click (T4)
+
+If nothing arrives:
+
+  1. kubectl -n {{ .Release.Namespace }} logs ds/{{ include "ibrahim-agent.fullname" . }} --tail=50
+     "enrolled as kubernetes in cluster …"  → enrollment worked.
+     "cluster … is not registered"          → logs ship, but they will not link to a
+                                              cluster page until a cluster of exactly
+                                              that name is connected under Kubernetes.
+  2. Infrastructure → the node → Collectors — shows the config version the plane wants
+     versus the one the Ibrahim pipeline is running, plus its buffer and last error.
+
+{{- if not .Values.ibrahim.otlp.enabled }}
+
+OTLP receive is off. Turn it on in Ibrahim (node → Collectors) and re-run helm with
+`--set ibrahim.otlp.enabled=true` to open the hostPort, then point applications at
+`http://$(NODE_IP):{{ .Values.ibrahim.otlp.httpPort }}`.
+{{- end }}
+{{- if not .Values.journald.enabled }}
+
+The node journal is not mounted. To collect kubelet / containerd logs with a journald
+source, re-run helm with `--set journald.enabled=true`.
+{{- end }}

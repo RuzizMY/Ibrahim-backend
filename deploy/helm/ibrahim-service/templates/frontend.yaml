@@ -1,0 +1,132 @@
+{{- /* The web UI: one Deployment + Service. Not a `role` — it reads no backend Secret. */ -}}
+{{- if .Values.frontend.enabled }}
+{{- $fullname := include "ibrahim-service.fullname" . -}}
+{{- $fe := .Values.frontend -}}
+{{- $siteUrl := include "ibrahim-service.frontendSiteUrl" . -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}-frontend
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ibrahim-service.labels" . | nindent 4 }}
+    app.kubernetes.io/component: frontend
+spec:
+  replicas: {{ $fe.replicas }}
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      {{- include "ibrahim-service.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: frontend
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxSurge: 1, maxUnavailable: 0 }
+  template:
+    metadata:
+      labels:
+        {{- include "ibrahim-service.labels" . | nindent 8 }}
+        app.kubernetes.io/component: frontend
+      {{- with $fe.podAnnotations }}
+      annotations: {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      terminationGracePeriodSeconds: {{ $fe.terminationGracePeriodSeconds }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+        runAsUser: 1000
+        runAsGroup: 1000
+      containers:
+        - name: frontend
+          image: {{ include "ibrahim-service.image" (dict "root" . "kind" "web") | quote }}
+          imagePullPolicy: {{ .Values.images.web.pullPolicy }}
+          env:
+            - name: PORT
+              value: {{ $fe.port | quote }}
+            - name: HOSTNAME
+              value: "0.0.0.0"
+            - name: IBRAHIM_API_URL
+              value: {{ include "ibrahim-service.frontendApiUrl" . | quote }}
+            {{- if $siteUrl }}
+            - name: IBRAHIM_SITE_URL
+              value: {{ $siteUrl | quote }}
+            {{- end }}
+            {{- range $k, $v := $fe.env }}
+            - name: {{ $k }}
+              value: {{ $v | quote }}
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: {{ $fe.port }}
+              protocol: TCP
+          # the entrypoint rewrites the build's placeholder origins before listening
+          startupProbe:
+            tcpSocket: { port: http }
+            periodSeconds: 3
+            failureThreshold: 40
+          livenessProbe:
+            tcpSocket: { port: http }
+            periodSeconds: 10
+            failureThreshold: 3
+          readinessProbe:
+            httpGet: { path: /favicon.ico, port: http }
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 2
+          resources:
+            {{- toYaml $fe.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            # writable on purpose: see values.yaml `frontend`
+            readOnlyRootFilesystem: false
+            capabilities:
+              drop: ["ALL"]
+      {{- with $fe.nodeSelector }}
+      nodeSelector: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $fe.tolerations }}
+      tolerations: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $fe.affinity }}
+      affinity: {{- toYaml . | nindent 8 }}
+      {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-frontend
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ibrahim-service.labels" . | nindent 4 }}
+    app.kubernetes.io/component: frontend
+spec:
+  type: {{ .Values.service.type }}
+  selector:
+    {{- include "ibrahim-service.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: frontend
+  ports:
+    - name: http
+      port: {{ $fe.port }}
+      targetPort: http
+      protocol: TCP
+{{- if and $fe.pdb $fe.pdb.enabled (gt (int $fe.replicas) 1) }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $fullname }}-frontend
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ibrahim-service.labels" . | nindent 4 }}
+    app.kubernetes.io/component: frontend
+spec:
+  minAvailable: {{ $fe.pdb.minAvailable }}
+  selector:
+    matchLabels:
+      {{- include "ibrahim-service.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: frontend
+{{- end }}
+{{- end }}

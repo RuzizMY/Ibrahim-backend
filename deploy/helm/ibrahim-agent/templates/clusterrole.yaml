@@ -1,0 +1,35 @@
+{{- if .Values.rbac.create }}
+# PLAN_7 T5 — READ ONLY, and only what pod enrichment actually reads.
+#
+# Fluent Bit's `kubernetes` filter resolves pod → namespace/labels; the collector's
+# `k8sattributes` processor additionally walks replicasets to name the owning
+# deployment. Events are included because the node drawer surfaces them beside the
+# logs. There is no verb here that can change anything in the cluster: the agent's
+# actuation path is the plane's signed command channel, not the Kubernetes API.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "ibrahim-agent.fullname" . }}
+  labels: {{- include "ibrahim-agent.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "namespaces", "nodes", "nodes/proxy", "events"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["apps"]
+    resources: ["replicasets"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "ibrahim-agent.fullname" . }}
+  labels: {{- include "ibrahim-agent.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "ibrahim-agent.fullname" . }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "ibrahim-agent.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}

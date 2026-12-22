@@ -1,0 +1,1 @@
+ALTER TABLE "ibrahim"."monitored_services" ADD COLUMN "dashboard" jsonb DEFAULT '{"panels":[],"defaultRange":"1h","refreshSeconds":null,"templateId":null}'::jsonb NOT NULL;

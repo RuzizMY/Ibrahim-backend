@@ -1,0 +1,1 @@
+ALTER TABLE "ibrahim"."support_settings" ADD COLUMN "support_model_id" uuid;

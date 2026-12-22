@@ -1,0 +1,18 @@
+# Non-secret agent settings. The COLLECTOR config is deliberately absent: the plane
+# renders the pipeline config per node and the agent writes it itself (PLAN_7 T1), so a
+# config change is a version bump on the next heartbeat rather than a chart upgrade and a
+# rolling restart of the fleet.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "ibrahim-agent.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{- include "ibrahim-agent.labels" . | nindent 4 }}
+data:
+  IBRAHIM_URL: {{ required "ibrahim.url is required, including the /api/v1 prefix" .Values.ibrahim.url | quote }}
+  {{- with .Values.ibrahim.wsUrl }}
+  IBRAHIM_WS_URL: {{ . | quote }}
+  {{- end }}
+  IBRAHIM_PLATFORM: "kubernetes"
+  IBRAHIM_CLUSTER_NAME: {{ required "ibrahim.clusterName is required — it is what joins these logs to the cluster page" .Values.ibrahim.clusterName | quote }}
+  IBRAHIM_ENVIRONMENT: {{ .Values.ibrahim.environment | quote }}

@@ -1,0 +1,27 @@
+{{- $specs := include "ibrahim-service.roleSpecs" . | fromYaml -}}
+{{- $fullname := include "ibrahim-service.fullname" . -}}
+{{- range $key := include "ibrahim-service.enabledRoles" . | fromJsonArray }}
+{{- $spec := index $specs $key }}
+{{- $role := index $.Values.roles $key }}
+{{- if and $role.pdb $role.pdb.enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $fullname }}-{{ $spec.name }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "ibrahim-service.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ $spec.name }}
+spec:
+  {{- if hasKey $role.pdb "minAvailable" }}
+  minAvailable: {{ $role.pdb.minAvailable }}
+  {{- else }}
+  maxUnavailable: {{ $role.pdb.maxUnavailable | default 1 }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "ibrahim-service.selectorLabels" $ | nindent 6 }}
+      app.kubernetes.io/component: {{ $spec.name }}
+{{- end }}
+{{- end }}

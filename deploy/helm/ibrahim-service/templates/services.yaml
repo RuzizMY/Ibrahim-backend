@@ -1,0 +1,35 @@
+{{- /* api, runtime and ingest take traffic; the workers do not. */ -}}
+{{- $specs := include "ibrahim-service.roleSpecs" . | fromYaml -}}
+{{- $fullname := include "ibrahim-service.fullname" . -}}
+{{- range $key := include "ibrahim-service.enabledRoles" . | fromJsonArray }}
+{{- $spec := index $specs $key }}
+{{- if $spec.service }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-{{ $spec.name }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "ibrahim-service.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ $spec.name }}
+  {{- with $.Values.service.annotations }}
+  annotations: {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ $.Values.service.type }}
+  selector:
+    {{- include "ibrahim-service.selectorLabels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ $spec.name }}
+  ports:
+    {{- range $spec.ports }}
+    - name: {{ .name }}
+      port: {{ .port }}
+      targetPort: {{ .name }}
+      protocol: TCP
+      {{- if eq .name "grpc" }}
+      appProtocol: grpc
+      {{- end }}
+    {{- end }}
+{{- end }}
+{{- end }}

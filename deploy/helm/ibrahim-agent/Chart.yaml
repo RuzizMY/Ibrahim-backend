@@ -1,0 +1,14 @@
+apiVersion: v2
+name: ibrahim-agent
+description: Ibrahim telemetry data plane — one agent binary per node as a DaemonSet, with log collection and OTLP receive compiled in (PLAN_7 T5, DATADOG_IMPLT_2 A3)
+type: application
+# 0.2.0 — A3: the image no longer carries Fluent Bit or otelcol; optional journald mounts
+version: 0.2.0
+# the first agent with the pipeline compiled in AND reporting a version that says so
+appVersion: "2.6.0"
+home: https://github.com/ibrahim
+keywords:
+  - logging
+  - tracing
+  - observability
+  - opentelemetry

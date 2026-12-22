@@ -1,0 +1,22 @@
+<!--
+  docs/CLICKHOUSE.md §3 — the one user defined in a file. `ibrahim_admin` is used only by the
+  schema bootstrap (src/clickhouse/bootstrap.ts), which creates ibrahim_writer / ibrahim_reader,
+  their settings profile and the row policy through SQL access management. The image's open
+  `default` user is removed so nothing reaches the store without a password.
+
+  Required server environment: CLICKHOUSE_ADMIN_PASSWORD
+-->
+<clickhouse>
+    <users>
+        <default remove="remove"/>
+        <ibrahim_admin>
+            <password from_env="CLICKHOUSE_ADMIN_PASSWORD"/>
+            <networks>
+                <ip>::/0</ip>
+            </networks>
+            <profile>default</profile>
+            <quota>default</quota>
+            <access_management>1</access_management>
+        </ibrahim_admin>
+    </users>
+</clickhouse>

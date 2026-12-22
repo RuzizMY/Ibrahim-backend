@@ -1,0 +1,132 @@
+# PLAN_7 T5 — one `helm install` with a join token, mirroring the Linux enrollment.
+#
+# What is deliberately NOT here: log sources, parsers, filters, exporters. The plane
+# owns the collector config and renders it per node (T1); this chart's job is to get an
+# enrolled agent onto every node with the permissions and mounts it needs. Anything you
+# would put in a collector config belongs in Ibrahim, not in these values.
+
+ibrahim:
+  # Base URL of the API, including the /api/v1 prefix.
+  url: ""
+  # Agent socket URL. Same host, wss://, no prefix. Empty = whatever the plane advertises.
+  wsUrl: ""
+  # Enrollment token from "+ Add data". Use a FLEET token (ibrfleet_…) here: a DaemonSet
+  # is N hosts, and the one-time join token (ibrjoin_…) is consumed by the first pod that
+  # uses it — the rest crash-loop on a 401. A fleet token mints a node row per pod, named
+  # from each node's own hostname, and a restarted pod that lost its hostPath state
+  # reclaims the row it already had instead of adding a duplicate.
+  #
+  # Same field for both: the plane routes on the prefix. Cap it with Max hosts above the
+  # node count so autoscaling can still join, and revoke it when the rollout is done.
+  joinToken: ""
+  # Reuse an existing Secret instead of templating the token into the release.
+  existingSecret: ""
+  existingSecretKey: joinToken
+
+  # MUST match the cluster's name in Ibrahim (Kubernetes → Clusters, PLAN_5 K0).
+  # A mismatch still ships logs — they carry k8s.cluster.name — but they will not join
+  # to the cluster page, and the agent says so at enrollment.
+  clusterName: ""
+
+  # Stamped on the auto-created log source; a pod label `environment`/`env` wins over it.
+  environment: production
+
+  # OTLP receive for apps in this cluster. Off by default: switching it on binds the
+  # collector to the node (hostPort) rather than loopback, which is a real widening of
+  # what can reach it. Turn it on from Ibrahim once you want in-cluster tracing.
+  #
+  # This is the one platform where Ibrahim does NOT turn OTLP on at enrollment (Linux,
+  # Windows and Docker hosts get it on loopback by default since agent 2.6.0).
+  otlp:
+    enabled: false
+    grpcPort: 4317
+    httpPort: 4318
+
+# Mount the node's systemd journal so a `journald` log source (kubelet, containerd, sshd)
+# can read it. Off by default: the auto-created source is pod logs, and the journal is
+# host-wide — it is a real widening of what this pod can read, so it is asked for.
+# The image carries `journalctl`; the journal itself comes from the node.
+journald:
+  enabled: false
+
+image:
+  repository: ghcr.io/ibrahim/agent
+  tag: ""            # defaults to .Chart.AppVersion
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+# The agent is a control plane as well as a supervisor: run-script and the browser
+# terminal stay OFF unless you opt in, independently of the plane's per-node allowlist.
+allowScript: false
+allowTerminal: false
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 192Mi
+  limits:
+    # a log burst on a busy node is exactly when an uncapped agent competes with the
+    # workloads it observes. Throttling only delays shipping (the pipeline checkpoints
+    # and catches up); raise it, don't remove it, if the node drawer shows lag.
+    cpu: 500m
+    memory: 512Mi
+
+# Probes. The agent has no listener of its own — it dials OUT to the plane — so there is
+# nothing to httpGet, and both processes are supervised already: the pipeline by the
+# agent, the agent by tini (PID 1), so a crash restarts the container without a probe.
+# What a probe could add is a check the plane does better: a node that stops
+# heartbeating shows as offline in Ibrahim within a minute. Hence empty by default.
+#
+# Set either to any probe spec to opt in, e.g. once OTLP receive is on (ibrahim.otlp
+# AND switched on in Ibrahim — the chart flag alone opens the port, not the receiver):
+#   readinessProbe: { tcpSocket: { port: otlp-http }, periodSeconds: 10 }
+# A readiness gate on a receiver that is not on yet would hold the rollout forever.
+livenessProbe: {}
+readinessProbe: {}
+
+# Runs as root (uid 0) with EVERY capability dropped: /var/log/pods files are 0640
+# root:root on containerd, and owning them — not CAP_DAC_* — is how it reads them.
+# A non-root user would need CAP_DAC_READ_SEARCH, which Kubernetes cannot grant to a
+# non-root process (no ambient capabilities), so "non-root" would really mean more
+# privilege, not less. No hostPID, no hostNetwork: host processes come from /host/proc.
+# The root filesystem stays writable only because an in-pod agent upgrade replaces its
+# own binary (reverted on the next pod restart); nothing else writes outside its mounts.
+
+# Control-plane nodes produce the logs you most want during an incident, so the
+# DaemonSet tolerates their taints by default.
+tolerations:
+  - key: node-role.kubernetes.io/control-plane
+    operator: Exists
+    effect: NoSchedule
+  - key: node-role.kubernetes.io/master
+    operator: Exists
+    effect: NoSchedule
+
+nodeSelector: {}
+affinity: {}
+priorityClassName: ""
+updateStrategy:
+  type: RollingUpdate
+
+rbac:
+  # The ClusterRole is read-only and covers exactly what pod enrichment reads.
+  create: true
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+# Host paths the collectors read. Overridable for CRI-O or a relocated kubelet root.
+hostPaths:
+  containerLogs: /var/log/containers
+  podLogs: /var/log/pods
+  dockerContainers: /var/lib/docker/containers
+  # journald only (see `journald.enabled`). The persistent journal, the volatile one a
+  # node without persistent storage writes instead, and the machine id journalctl uses to
+  # pick the node's own journal files out of the directory.
+  journal: /var/log/journal
+  runJournal: /run/log/journal
+  machineId: /etc/machine-id
+
+podAnnotations: {}
+podLabels: {}

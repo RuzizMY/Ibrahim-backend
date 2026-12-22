@@ -1,0 +1,25 @@
+{{ include "ibrahim-service.fullname" . }}: {{ include "ibrahim-service.enabledRoles" . }}
+Config Secret: {{ include "ibrahim-service.secretName" . }} (envFrom on every role)
+{{- if .Values.roles.api.enabled }}
+API: svc/{{ include "ibrahim-service.fullname" . }}-api:{{ .Values.roles.api.port }}
+{{- end }}
+{{- if not .Values.migrations.enabled }}
+Migrations are NOT run by this release (migrations.enabled=false) — apply them before
+rolling code that needs them.
+{{- end }}
+{{- if .Values.ingress.enabled }}
+{{- $s := include "ibrahim-service.scheme" . }}
+{{- with .Values.ingress.hosts }}
+{{- if .app }}
+Web UI:  {{ $s }}://{{ .app }}
+{{- end }}
+{{- if .api }}
+API:     {{ $s }}://{{ .api }}  (PUBLIC_URL, CORS_ORIGINS and WEB_URL are set from these hosts)
+{{- end }}
+{{- if .ingest }}
+Ingest:  {{ $s }}://{{ .ingest }}
+{{- else }}
+No ingest host: agents and OTLP senders have no public endpoint until ingress.hosts.ingest is set.
+{{- end }}
+{{- end }}
+{{- end }}

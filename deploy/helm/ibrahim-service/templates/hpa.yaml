@@ -1,0 +1,42 @@
+{{- /* api, runtime and ingest scale on load; workers scale on queue depth, which CPU does not measure — set their replicas. */ -}}
+{{- $specs := include "ibrahim-service.roleSpecs" . | fromYaml -}}
+{{- $fullname := include "ibrahim-service.fullname" . -}}
+{{- range $key := include "ibrahim-service.enabledRoles" . | fromJsonArray }}
+{{- $spec := index $specs $key }}
+{{- $role := index $.Values.roles $key }}
+{{- if and $role.hpa $role.hpa.enabled }}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ $fullname }}-{{ $spec.name }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "ibrahim-service.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ $spec.name }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ $fullname }}-{{ $spec.name }}
+  minReplicas: {{ $role.hpa.minReplicas }}
+  maxReplicas: {{ $role.hpa.maxReplicas }}
+  metrics:
+    {{- with $role.hpa.targetCPUUtilizationPercentage }}
+    - type: Resource
+      resource:
+        name: cpu
+        target: { type: Utilization, averageUtilization: {{ . }} }
+    {{- end }}
+    {{- with $role.hpa.targetMemoryUtilizationPercentage }}
+    - type: Resource
+      resource:
+        name: memory
+        target: { type: Utilization, averageUtilization: {{ . }} }
+    {{- end }}
+  behavior:
+    # a scale-down closes listeners mid-drain; don't flap on a short lull
+    scaleDown:
+      stabilizationWindowSeconds: 300
+{{- end }}
+{{- end }}

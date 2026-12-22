@@ -1,0 +1,10 @@
+{
+  // tsx resolves tsconfig `paths` at RUNTIME, so the `ws` -> @types/ws mapping in
+  // tsconfig.json makes it try to execute a .d.mts ("The constant WebSocketServer
+  // must be initialized"). Types-only mapping must not leak into module loading —
+  // drop it here and let node resolve `ws` to the real package.
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "paths": {}
+  }
+}

@@ -1,0 +1,1 @@
+ALTER TYPE "ibrahim"."deploy_target_type" ADD VALUE 'agent';

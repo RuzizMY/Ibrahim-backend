@@ -1,0 +1,58 @@
+{{- if .Values.migrations.enabled }}
+# drizzle-kit migrate from the `migrate` image target (drizzle-kit is a devDependency,
+# so the pruned runtime image cannot run it).
+#
+# pre-upgrade: the schema moves before new pods roll — old pods keep running against it,
+# which is why migrations must be backwards compatible (docs/MIGRATIONS.md, db:check).
+# post-install, not pre-install: on a first install the env Secret (often an
+# ExternalSecret in this same release) does not exist yet before the hook. Pods that
+# start first crash-loop on the missing schema until this lands, then recover.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "ibrahim-service.fullname" . }}-migrate
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ibrahim-service.labels" . | nindent 4 }}
+    app.kubernetes.io/component: migrate
+  annotations:
+    helm.sh/hook: post-install,pre-upgrade
+    helm.sh/hook-weight: "0"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  # a half-applied migration retried blindly can fail differently; one try, then a human
+  backoffLimit: {{ .Values.migrations.backoffLimit }}
+  activeDeadlineSeconds: {{ .Values.migrations.activeDeadlineSeconds }}
+  template:
+    metadata:
+      labels:
+        {{- include "ibrahim-service.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: migrate
+    spec:
+      restartPolicy: Never
+      serviceAccountName: {{ include "ibrahim-service.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+        runAsUser: 1000
+        runAsGroup: 1000
+      containers:
+        - name: migrate
+          image: {{ include "ibrahim-service.image" (dict "root" . "kind" "migrate") | quote }}
+          imagePullPolicy: {{ .Values.images.migrate.pullPolicy }}
+          command: ["node", "node_modules/drizzle-kit/bin.cjs", "migrate"]
+          envFrom:
+            - secretRef:
+                name: {{ include "ibrahim-service.secretName" . }}
+          resources: {{- toYaml .Values.migrations.resources | nindent 12 }}
+          securityContext: {{- toYaml .Values.securityContext | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+{{- end }}

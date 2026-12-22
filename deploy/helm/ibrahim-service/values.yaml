@@ -1,0 +1,397 @@
+# ibrahim-service — one Deployment per role, mirroring ecosystem.config.cjs.
+#
+# Config is environment only: every role reads the same Secret through envFrom (the
+# keys are .env.example's). Build that Secret with External Secrets (externalSecrets
+# below) or create it yourself and name it in existingSecret.
+
+nameOverride: ""
+fullnameOverride: ""
+
+images:
+  # root Dockerfile, target runtime: api, worker, runtime, Node ingest
+  node:
+    repository: ghcr.io/nurhaqimkamaruddin/ibrahim-backend
+    tag: ""            # defaults to .Chart.AppVersion
+    pullPolicy: IfNotPresent
+  # ibrahim-ingest-go/Dockerfile: ingest + telemetry worker
+  go:
+    repository: ghcr.io/nurhaqimkamaruddin/ibrahim-backend-ingest
+    tag: ""
+    pullPolicy: IfNotPresent
+  # root Dockerfile, target migrate: drizzle-kit is a devDependency, pruned from `node`
+  migrate:
+    repository: ghcr.io/nurhaqimkamaruddin/ibrahim-backend-migrate
+    tag: ""
+    pullPolicy: IfNotPresent
+  # website/ibrahim/Dockerfile: the web UI (frontend.enabled below)
+  web:
+    repository: ghcr.io/nurhaqimkamaruddin/ibrahim-frontend
+    tag: ""
+    pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+# Existing Secret with DATABASE_URL, REDIS_URL, ES_URL, S3_*, VAULT_MASTER_KEY, ... —
+# optionally QUEUE_REDIS_URL: BullMQ on its own Redis (blank/absent = REDIS_URL). Recommended
+# in production — the queue Redis on `maxmemory-policy noeviction`, REDIS_URL on `allkeys-lru`.
+# ignored when externalSecrets.enabled (the ExternalSecret's target is used instead).
+existingSecret: ibrahim-service-env
+
+externalSecrets:
+  enabled: false
+  # target Secret name; empty = the release fullname
+  targetName: ""
+  refreshInterval: 1h
+  secretStoreRef:
+    kind: ClusterSecretStore
+    name: ""
+  # whole-object pulls, e.g. every key of one Vault/ASM secret:
+  #   - extract: { key: ibrahim/prod }
+  dataFrom: []
+  # single keys:
+  #   - secretKey: DATABASE_URL
+  #     remoteRef: { key: ibrahim/prod, property: DATABASE_URL }
+  data: []
+
+# Plain (non-secret) env for every role. Role env below wins over this.
+env:
+  NODE_ENV: production
+  # the probes and Services need the pod IP, not loopback (production already defaults
+  # to 0.0.0.0; explicit so a NODE_ENV override cannot silently make pods unreachable)
+  HOST: 0.0.0.0
+  # INGEST_INLINE defaults off in production: the ingest role below takes ingest traffic.
+  # RUNTIME_INLINE defaults on: the api also serves /x/* and /m/* until the ingress sends
+  # them to the runtime Service — only then set RUNTIME_INLINE: "0".
+  # Product modules this deployment loads, schedules and exposes — set the SAME value on
+  # every role (api, worker, runtime). Blank/unset = all. Keys: apps, observe, alerts,
+  # remediation, fleet, kubernetes, cloud, cloudflare, workflows, data, dashboards, api,
+  # models, assistant, support, pages, security, testing. An unknown key fails startup.
+  # ENABLED_MODULES: "apps,observe,alerts,fleet"
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+  # the service talks to Kubernetes only through cluster credentials it stores itself
+  automountToken: false
+
+podSecurityContext:
+  runAsNonRoot: true
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  # nothing writes outside /tmp (an emptyDir): duckdb spill and helm renders go to
+  # os.tmpdir(), and duckdb extension autoinstall is off (analytics/duck.ts)
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: ["ALL"]
+
+# /tmp emptyDir on every pod
+tmp:
+  sizeLimit: 2Gi
+  # Memory = tmpfs, counted against the pod's memory limit
+  medium: ""
+
+# Per role. Shared keys:
+#   enabled, replicas, resources, env, terminationGracePeriodSeconds,
+#   hpa (api/runtime/ingest only), pdb, nodeSelector, tolerations, affinity, podAnnotations
+# terminationGracePeriodSeconds = ecosystem.config.cjs kill_timeout: the process's own
+# hard-exit (SHUTDOWN_TIMEOUT_MS) must land before the kubelet's SIGKILL.
+roles:
+  api:
+    enabled: true
+    replicas: 2
+    port: 3000
+    # SIGTERM → /readyz 503 → 5s drain → close (10s grace) → hard exit at 25s
+    terminationGracePeriodSeconds: 30
+    resources:
+      requests: { cpu: 250m, memory: 512Mi }
+      limits: { cpu: "2", memory: 1Gi }
+    env: {}
+    hpa:
+      enabled: true
+      minReplicas: 2
+      maxReplicas: 6
+      targetCPUUtilizationPercentage: 70
+      targetMemoryUtilizationPercentage: 0   # 0 = not a scaling signal
+    pdb:
+      enabled: true
+      minAvailable: 1
+    nodeSelector: {}
+    tolerations: []
+    affinity: {}
+    podAnnotations: {}
+
+  worker:
+    enabled: true
+    # BullMQ workers share queues safely; schedulers reconcile idempotently
+    replicas: 2
+    healthPort: 3001
+    terminationGracePeriodSeconds: 60
+    resources:
+      requests: { cpu: 250m, memory: 512Mi }
+      limits: { cpu: "2", memory: 1Gi }
+    env:
+      # jobs in flight get this long to finish before the hard exit (< grace above)
+      SHUTDOWN_TIMEOUT_MS: "55000"
+    pdb:
+      enabled: true
+      maxUnavailable: 1
+    nodeSelector: {}
+    tolerations: []
+    affinity: {}
+    podAnnotations: {}
+
+  runtime:
+    enabled: true
+    replicas: 2
+    port: 3004
+    terminationGracePeriodSeconds: 30
+    resources:
+      requests: { cpu: 100m, memory: 256Mi }
+      limits: { cpu: "1", memory: 1Gi }
+    env: {}
+    hpa:
+      enabled: true
+      minReplicas: 2
+      maxReplicas: 6
+      targetCPUUtilizationPercentage: 70
+      targetMemoryUtilizationPercentage: 0
+    pdb:
+      enabled: true
+      minAvailable: 1
+    nodeSelector: {}
+    tolerations: []
+    affinity: {}
+    podAnnotations: {}
+
+  # Go ingest (the pm2 default). Same ports, routes and queue as ingestNode — run ONE.
+  ingest:
+    enabled: true
+    replicas: 2
+    port: 4318
+    grpcPort: 4317     # 0 = no OTLP/gRPC port on the Service
+    terminationGracePeriodSeconds: 30
+    resources:
+      requests: { cpu: 100m, memory: 128Mi }
+      limits: { cpu: "1", memory: 512Mi }
+    env: {}
+    hpa:
+      enabled: true
+      minReplicas: 2
+      maxReplicas: 10
+      targetCPUUtilizationPercentage: 70
+      targetMemoryUtilizationPercentage: 0
+    pdb:
+      enabled: true
+      minAvailable: 1
+    nodeSelector: {}
+    tolerations: []
+    affinity: {}
+    podAnnotations: {}
+
+  # Node ingest (src/ingest.ts) — the fallback for roles.ingest. Same Service name.
+  ingestNode:
+    enabled: false
+    replicas: 2
+    port: 4318
+    grpcPort: 4317
+    terminationGracePeriodSeconds: 30
+    resources:
+      requests: { cpu: 250m, memory: 256Mi }
+      limits: { cpu: "1", memory: 1Gi }
+    env: {}
+    hpa:
+      enabled: true
+      minReplicas: 2
+      maxReplicas: 10
+      targetCPUUtilizationPercentage: 70
+      targetMemoryUtilizationPercentage: 0
+    pdb:
+      enabled: true
+      minAvailable: 1
+    nodeSelector: {}
+    tolerations: []
+    affinity: {}
+    podAnnotations: {}
+
+  # Go port of the worker's telemetry role: the only writer of telemetry to ES while
+  # enabled, and its being enabled is what adds `--exclude telemetry` to the worker.
+  # Disable it and the Node worker takes the role back.
+  telemetryWorker:
+    enabled: true
+    replicas: 2
+    healthPort: 3002
+    terminationGracePeriodSeconds: 30
+    resources:
+      requests: { cpu: 100m, memory: 128Mi }
+      limits: { cpu: "1", memory: 512Mi }
+    env: {}
+    pdb:
+      enabled: true
+      maxUnavailable: 1
+    nodeSelector: {}
+    tolerations: []
+    affinity: {}
+    podAnnotations: {}
+
+service:
+  type: ClusterIP
+  annotations: {}
+
+# The web UI. One prebuilt image serves any install: the container rewrites its baked
+# placeholder origins at start (website/ibrahim/docker/entrypoint.mjs), which is why its
+# root filesystem is writable where every other role's is read-only.
+frontend:
+  enabled: false
+  replicas: 2
+  port: 3003
+  # Backend origin the BROWSER calls. Blank = the ingress api host below.
+  apiUrl: ""
+  # Where the UI is served. Blank = the ingress app host below.
+  siteUrl: ""
+  terminationGracePeriodSeconds: 30
+  resources:
+    requests: { cpu: 100m, memory: 256Mi }
+    limits: { cpu: "1", memory: 512Mi }
+  env: {}
+  pdb:
+    enabled: true
+    minAvailable: 1
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  podAnnotations: {}
+
+# One Ingress for HTTP, plus a second one for OTLP/gRPC (it needs its own backend
+# protocol). Hosts left blank are not routed.
+#
+#   hosts.app      → frontend
+#   hosts.api      → api; /x and /m go to the runtime role while it is enabled
+#   hosts.ingest   → ingest (agents and OTLP/HTTP). Blank = nothing public takes
+#                    telemetry: production runs INGEST_INLINE off, so the api will not
+#   hosts.otlpGrpc → ingest :grpcPort
+#   hosts.storage  → bundled SeaweedFS (S3)
+#
+# Keep app and api under ONE registrable domain (app.example.com + api.example.com):
+# the session cookie is SameSite=Lax, and a browser drops it across sites.
+#
+# With hosts set, every role also gets PUBLIC_URL, WEB_URL, CORS_ORIGINS (and
+# TELEMETRY_INGEST_URL with an ingest host) derived from them — `env` above and the
+# role's own env still win. Remove those keys from the Secret or keep them equal: an
+# explicit env entry beats envFrom.
+ingress:
+  enabled: false
+  className: ""
+  annotations:
+    # ingress-nginx; other controllers ignore them. The agent command channel and the
+    # browser terminal are long-lived WebSockets, and SSE streams idle between events.
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+    # dataset uploads and 16 MB OTLP batches; chunked file transfer goes to S3 directly
+    nginx.ingress.kubernetes.io/proxy-body-size: 64m
+  hosts:
+    app: ""
+    api: ""
+    ingest: ""
+    otlpGrpc: ""
+    # → bundled SeaweedFS S3 port. Set S3_ENDPOINT to this host too: presigned URLs are
+    # followed from outside the cluster and carry S3_ENDPOINT's host
+    storage: ""
+  tls:
+    enabled: true
+    # blank = <fullname>-tls. One certificate for every host above.
+    secretName: ""
+    # cert-manager ClusterIssuer that should issue it; blank = you provide the Secret
+    clusterIssuer: ""
+  grpc:
+    annotations:
+      nginx.ingress.kubernetes.io/backend-protocol: GRPC
+  storage:
+    annotations:
+      # uploads are whole objects or multipart parts — no body cap, no buffering to disk
+      nginx.ingress.kubernetes.io/proxy-body-size: "0"
+      nginx.ingress.kubernetes.io/proxy-request-buffering: "off"
+
+# drizzle-kit migrate as a pre-install/pre-upgrade hook: the schema moves before any pod
+# runs the code that needs it. Off by default — a hook that fails blocks the release,
+# which is the point, but turn it on deliberately. Migrations must stay backwards
+# compatible with the previous release (npm run db:check enforces the lock rules).
+migrations:
+  enabled: false
+  backoffLimit: 0
+  activeDeadlineSeconds: 900
+  resources:
+    requests: { cpu: 100m, memory: 256Mi }
+    limits: { cpu: "1", memory: 512Mi }
+
+# Data stores run INSIDE this release — a quick start, not the production answer.
+# Each is ONE replica on one PersistentVolumeClaim: no failover, no backups, and
+# `helm uninstall` leaves the claims behind on purpose (delete them yourself). For data
+# you cannot lose, run the store elsewhere and put its URL in the env Secret instead.
+#
+# Nothing here writes the env Secret: whoever installs (ibrahimctl does) puts the
+# matching DATABASE_URL / REDIS_URL / ES_URL / CLICKHOUSE_* / S3_* in it, pointing at
+# <fullname>-postgres:5432, -redis:6379, -elasticsearch:9200, -clickhouse:8123 and
+# -seaweedfs:9000. Passwords are read from `existingSecret`, keys:
+#   POSTGRES_PASSWORD · REDIS_PASSWORD · CLICKHOUSE_ADMIN_PASSWORD ·
+#   CLICKHOUSE_COLD_S3_ACCESS_KEY_ID · CLICKHOUSE_COLD_S3_SECRET_ACCESS_KEY ·
+#   s3.json (SeaweedFS identities file, the shape of deploy/seaweedfs/s3.json)
+bundled:
+  existingSecret: ibrahim-bundled
+  # blank = the cluster's default StorageClass
+  storageClass: ""
+  postgres:
+    enabled: false
+    # pgvector: migrations run CREATE EXTENSION vector (and pg_trgm, which ships in contrib)
+    image: pgvector/pgvector:pg16
+    database: ibrahim
+    user: ibrahim
+    storage: 20Gi
+    resources:
+      requests: { cpu: 250m, memory: 512Mi }
+      limits: { memory: 2Gi }
+  redis:
+    enabled: false
+    image: redis:7-alpine
+    storage: 5Gi
+    # queues share this Redis, and an evicted BullMQ key is a lost job
+    maxmemoryPolicy: noeviction
+    resources:
+      requests: { cpu: 100m, memory: 256Mi }
+      limits: { memory: 1Gi }
+  elasticsearch:
+    enabled: false
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.15.0
+    storage: 50Gi
+    heap: 1g
+    resources:
+      requests: { cpu: 500m, memory: 2Gi }
+      limits: { memory: 2Gi }
+  clickhouse:
+    enabled: false
+    image: clickhouse/clickhouse-server:26.8.36.3
+    storage: 50Gi
+    # contents of deploy/clickhouse/config.d/ibrahim.xml and users.d/ibrahim.xml
+    # (helm --set-file); required when enabled
+    configXml: ""
+    usersXml: ""
+    cold:
+      # https://<host>/<bucket>/<prefix>/ — trailing slash; ClickHouse owns this prefix
+      endpoint: ""
+      region: us-east-1
+      cacheSize: 5Gi
+      # create this bucket in the bundled SeaweedFS before ClickHouse starts (blank = no)
+      seaweedBucket: ""
+    resources:
+      requests: { cpu: 500m, memory: 2Gi }
+      limits: { memory: 4Gi }
+  seaweedfs:
+    enabled: false
+    image: chrislusf/seaweedfs:4.51
+    storage: 50Gi
+    buckets: [ibrahim]
+    resources:
+      requests: { cpu: 100m, memory: 256Mi }
+      limits: { memory: 1Gi }

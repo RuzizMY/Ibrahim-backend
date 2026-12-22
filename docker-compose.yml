@@ -1,0 +1,95 @@
+services:
+  # postgres removed — database migrated to Supabase (see DATABASE_URL in .env)
+  # one Redis in dev: queues and cache share it (QUEUE_REDIS_URL blank). Production should
+  # split them — see QUEUE_REDIS_URL in .env.example.
+  redis:
+    image: redis:7-alpine
+    ports: ["6379:6379"]
+
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.15.0
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "false"
+      ES_JAVA_OPTS: -Xms512m -Xmx512m
+    ports: ["9200:9200"]
+    volumes: [esdata:/usr/share/elasticsearch/data]
+
+  # Dev S3. The service keeps the name `minio` and port 9000 so S3_ENDPOINT, the test env and
+  # the ClickHouse cold volume are unchanged — but the image is SeaweedFS: `minio/minio` was
+  # removed from Docker Hub (2026), so the old service could no longer be pulled at all.
+  # Same access key / secret as before (deploy/seaweedfs/s3.json). No web console.
+  minio:
+    image: chrislusf/seaweedfs:4.51
+    command: server -dir=/data -s3 -s3.port=9000 -s3.config=/etc/seaweedfs/s3.json
+    ports: ["9000:9000"]
+    volumes:
+      - miniodata:/data
+      - ./deploy/seaweedfs/s3.json:/etc/seaweedfs/s3.json:ro
+
+  # docs/CLICKHOUSE.md — the platform telemetry store. Pinned to 26.8 LTS (text index GA
+  # from 26.2, supported to 2027-08); bump CLICKHOUSE_IMAGE deliberately, never to :latest.
+  #
+  # Behind a profile: local dev reads/writes Elasticsearch (TELEMETRY_STORE=es), and an idle
+  # ClickHouse still costs ~1-2 GB of RAM. Start it with `docker compose --profile clickhouse up`
+  # or by naming it (`docker compose up -d clickhouse` — a named service ignores its profile).
+  # Run ONE telemetry store per environment; `dual` is a migration state, not a resting one.
+  clickhouse:
+    profiles: [clickhouse]
+    image: ${CLICKHOUSE_IMAGE:-clickhouse/clickhouse-server:26.8.36.3@sha256:d426d2f612e1e189c90f9a3f8dcd85a03c6851273833817a296bb327e63aa7a7}
+    depends_on:
+      minio-init: { condition: service_completed_successfully }
+    environment:
+      CLICKHOUSE_ADMIN_PASSWORD: ibrahim-ch-admin
+      # dev cold volume = the compose MinIO; production names its own dedicated bucket
+      CLICKHOUSE_COLD_S3_ENDPOINT: http://minio:9000/ibrahim-telemetry-cold/clickhouse/
+      CLICKHOUSE_COLD_S3_ACCESS_KEY_ID: ibrahim
+      CLICKHOUSE_COLD_S3_SECRET_ACCESS_KEY: ibrahim-secret
+      CLICKHOUSE_COLD_S3_REGION: us-east-1
+      CLICKHOUSE_COLD_CACHE_SIZE: 2Gi
+    ports: ["8123:8123", "9009:9000"]
+    ulimits:
+      nofile: { soft: 262144, hard: 262144 }
+    volumes:
+      - chdata:/var/lib/clickhouse
+      - ./deploy/clickhouse/config.d/ibrahim.xml:/etc/clickhouse-server/config.d/ibrahim.xml:ro
+      - ./deploy/clickhouse/users.d/ibrahim.xml:/etc/clickhouse-server/users.d/ibrahim.xml:ro
+
+  # creates the buckets the stack expects; the cold-volume disk refuses to start without its bucket
+  minio-init:
+    image: chrislusf/seaweedfs:4.51
+    depends_on: [minio]
+    entrypoint: >
+      sh -c "until echo 'cluster.check' | weed shell -master=minio:9333 >/dev/null 2>&1; do sleep 1; done;
+             for b in ibrahim-telemetry-cold ibrahim ibrahim-test; do
+               echo \"s3.bucket.create -name $$b\" | weed shell -master=minio:9333 >/dev/null 2>&1 || true;
+             done;
+             echo 's3.bucket.list' | weed shell -master=minio:9333"
+
+  # docs/BUILDKIT.md — the build engine for PIPELINE_IMAGE_BUILDER=buildkit. Opt-in:
+  # `docker compose --profile buildkit up -d buildkitd`, then set
+  #   PIPELINE_BUILDKIT_ADDR=tcp://buildkitd:1234
+  #   PIPELINE_BUILDKIT_NETWORK=ibrahim-build
+  # The pipeline's helper containers join `ibrahim-build` to reach it; the port is not
+  # published, because plain TCP to buildkitd means running builds as root on this host.
+  # Privileged is what the rootful image needs (the rootless one needs relaxed seccomp
+  # and apparmor instead). Keep the tag in step with PIPELINE_BUILDKIT_IMAGE.
+  buildkitd:
+    profiles: [buildkit]
+    image: moby/buildkit:v0.18.2
+    privileged: true
+    command: --addr tcp://0.0.0.0:1234 --config /etc/buildkit/buildkitd.toml
+    networks: [build]
+    volumes:
+      - buildkitdata:/var/lib/buildkit
+      - ./deploy/buildkit/buildkitd.toml:/etc/buildkit/buildkitd.toml:ro
+
+networks:
+  build:
+    name: ibrahim-build
+
+volumes:
+  buildkitdata:
+  esdata:
+  miniodata:
+  chdata:

@@ -1,0 +1,82 @@
+{
+  "$schema": "./node_modules/@biomejs/biome/configuration_schema.json",
+  "vcs": { "enabled": true, "clientKind": "git", "useIgnoreFile": true },
+  "files": {
+    "includes": [
+      "**",
+      "!**/node_modules",
+      "!**/dist",
+      "!**/coverage",
+      "!**/drizzle/meta",
+      "!**/ibrahim-ingest-go",
+      "!**/docs",
+      "!**/package-lock.json",
+      // Helm templates are Go-templated YAML, not valid YAML until rendered.
+      "!**/deploy/helm/**/templates"
+    ]
+  },
+  // Formatter is configured to match the existing style (2-space, single quotes,
+  // no semicolons) but disabled: CI gates `npm run lint` only, and the codebase
+  // has not been mass-reformatted. Enable once a one-shot `npm run format` lands.
+  "formatter": {
+    "enabled": false,
+    "indentStyle": "space",
+    "indentWidth": 2,
+    "lineWidth": 120
+  },
+  "javascript": {
+    "formatter": {
+      "quoteStyle": "single",
+      "semicolons": "asNeeded",
+      "trailingCommas": "all",
+      "arrowParentheses": "always"
+    }
+  },
+  "assist": { "enabled": false },
+  "linter": {
+    "enabled": true,
+    "rules": {
+      "preset": "recommended",
+      "style": {
+        // ~4000 hits; strict TS + Drizzle row access use `!` deliberately. Pure noise.
+        "noNonNullAssertion": "off"
+      },
+      "suspicious": {
+        // Existing violations are idiomatic, not bugs. Downgraded so they stay
+        // visible without failing CI; ratchet back to "error" as they are cleaned up.
+        // `while ((m = re.exec(s)))` loops (26)
+        "noAssignInExpressions": "warn",
+        // `arr.forEach((x) => set.add(x))` shorthand (17)
+        "useIterableCallbackReturn": "warn",
+        // `let x` assigned in try/branches; tsc strict already types these (12)
+        "noImplicitAnyLet": "warn",
+        // intentional control-char stripping regexes (6)
+        "noControlCharactersInRegex": "warn",
+        // local `escape` helpers shadowing the deprecated global (3)
+        "noShadowRestrictedNames": "warn"
+      }
+    }
+  },
+  "overrides": [
+    {
+      // Test-only patterns: `(await res.json())?.x` destructures and a
+      // constructor-returning mock class.
+      "includes": ["test/**"],
+      "linter": {
+        "rules": {
+          "correctness": { "noUnsafeOptionalChaining": "warn", "noConstructorReturn": "warn" }
+        }
+      }
+    },
+    {
+      // False positive: the `postgres` case returns from inside try/finally.
+      "includes": ["src/modules/data-sources/drivers.ts"],
+      "linter": { "rules": { "suspicious": { "noFallthroughSwitchClause": "warn" } } }
+    },
+    {
+      // `return visit(...)` inside a void walker — harmless.
+      "includes": ["src/modules/workflows/generate.ts"],
+      "linter": { "rules": { "correctness": { "noVoidTypeReturn": "warn" } } }
+    }
+  ]
+}

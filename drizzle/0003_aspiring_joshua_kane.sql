@@ -1,0 +1,1 @@
+ALTER TABLE "ibrahim"."api_collections" ADD COLUMN "app_install_id" uuid;

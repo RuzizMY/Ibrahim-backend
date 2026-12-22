@@ -1,0 +1,7 @@
+# context for ibrahim-ingest-go/Dockerfile
+bin
+.env
+.env.*
+*.log
+Dockerfile
+.dockerignore

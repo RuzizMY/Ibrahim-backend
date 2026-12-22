@@ -1,0 +1,25 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "lib": ["ES2022"],
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true,
+    // `ws` ships no "types" condition in its exports map, so NodeNext resolves it to
+    // wrapper.mjs and silently ignores @types/ws — every ws value degrades to the DOM
+    // WebSocket global (no .ping/.terminate/.bufferedAmount). Point it at the types.
+    // (index.d.mts is the ESM declaration — index.d.ts is `export =` CJS and its named
+    // exports do not resolve from an ESM import)
+    "paths": { "ws": ["./node_modules/@types/ws/index.d.mts"] },
+    "declaration": false,
+    "sourceMap": true,
+    "outDir": "dist",
+    "rootDir": "src"
+  },
+  "include": ["src"],
+  "exclude": ["node_modules", "dist", "test"]
+}

@@ -1,0 +1,1402 @@
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import type { FastifyInstance, InjectOptions } from 'fastify'
+import { buildApp } from '../src/app.js'
+import { config } from '../src/config.js'
+import { closeDb, db } from '../src/db/index.js'
+import { k8sClusters } from '../src/db/schema/k8s.js'
+import { bootstrapEventStore } from '../src/events/index.js'
+import { esClient } from '../src/telemetry-store/es/client.js'
+import type { Worker } from 'bullmq'
+import { closeQueues, createWorker, getQueue } from '../src/queue/index.js'
+import { processTelemetryIngest } from '../src/modules/telemetry/queue.js'
+import { LOG_INDEX, TRACE_INDEX } from '../src/modules/telemetry/store.js'
+import { parseLine } from '../src/modules/telemetry/parsers.js'
+import {
+  coerceTimestamp,
+  normalizeEnvironment,
+  normalizeId,
+  normalizeOtlpLogs,
+  normalizeOtlpMetrics,
+  normalizeOtlpTraces,
+  normalizeRawLog,
+  normalizeSeverity,
+} from '../src/modules/telemetry/normalize.js'
+import { renderCollectors } from '../src/modules/telemetry/collectors.js'
+import { runScrape } from '../src/modules/observe/drivers.js'
+import {
+  aggregateWindow,
+  closeTelemetryDiscovery,
+  drainDiscovery,
+  mergeDetected,
+  observedIdentity,
+  UNKNOWN_ENVIRONMENT,
+  type DetectedService,
+} from '../src/modules/telemetry/discovery.js'
+import { assembleTrace } from '../src/modules/telemetry/traces.js'
+
+/**
+ * PLAN_7 T0 + T1 acceptance. Postgres + Redis required; the assertions that read
+ * documents back self-skip when Elasticsearch is down, exactly like the shipped
+ * infra tests — normalization and rendering are pure and always run.
+ */
+
+const run = Date.now()
+const CTX = { workspaceId: 'ws-1', nodeId: 'node-1', receivedAt: Date.parse('2026-08-18T04:11:02.000Z') }
+
+let app: FastifyInstance
+let esUp = false
+
+interface Actor {
+  cookie: string
+  userId: string
+  workspaceId: string
+}
+let owner: Actor
+
+const asOwner = (opts: InjectOptions): InjectOptions => ({
+  ...opts,
+  headers: { cookie: owner.cookie, 'x-workspace-id': owner.workspaceId, ...(opts.headers ?? {}) },
+})
+
+async function register(who: string): Promise<Actor> {
+  const res = await app.inject({
+    method: 'POST',
+    url: '/api/v1/auth/register',
+    payload: { email: `t${run}-${who}@example.com`, password: 'correct-horse-battery', name: who },
+  })
+  expect(res.statusCode).toBe(201)
+  const cookie = res.headers['set-cookie'] as string
+  const me = await app.inject({ method: 'GET', url: '/api/v1/auth/me', headers: { cookie } })
+  const body = me.json()
+  return { cookie, userId: body.user.id, workspaceId: body.workspaces[0].id }
+}
+
+/**
+ * Ingest is a queue producer, so the durable half is a worker. The test runs a real
+ * BullMQ worker rather than draining jobs by hand: a `npm run dev:all` worker on the
+ * same Redis would otherwise process the same job in parallel and the document would
+ * land twice. BullMQ's own job locking is what makes exactly-once hold here.
+ */
+let ingestWorker: Worker | null = null
+
+/** Poll until the document is searchable. `refresh: false` on the durable path is the
+ *  whole reason this is eventual rather than immediate. */
+async function findDoc(
+  index: string,
+  query: Record<string, unknown>,
+  timeoutMs = 15_000,
+): Promise<Record<string, unknown> | null> {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    await esClient.indices.refresh({ index }).catch(() => {})
+    const hit = await esClient
+      .search<Record<string, unknown>>({ index, size: 1, query })
+      .then((r) => r.hits.hits[0]?._source ?? null)
+      // index_not_found: the datastream is created by its first write, which may not
+      // have landed yet — that is "not there yet", not a failure
+      .catch(() => null)
+    if (hit) return hit
+    if (Date.now() > deadline) return null
+    await new Promise((r) => setTimeout(r, 250))
+  }
+}
+
+/** Wait for the queue to drain, so a count assertion is not racing the worker. */
+async function settleIngest(timeoutMs = 15_000): Promise<void> {
+  const queue = getQueue('telemetry-ingest')
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    const [waiting, active, delayed] = await Promise.all([
+      queue.getWaitingCount(),
+      queue.getActiveCount(),
+      queue.getDelayedCount(),
+    ])
+    if (waiting + active + delayed === 0) break
+    if (Date.now() > deadline) break
+    await new Promise((r) => setTimeout(r, 200))
+  }
+  await esClient.indices.refresh({ index: `${LOG_INDEX},${TRACE_INDEX}` }).catch(() => {})
+}
+
+beforeAll(async () => {
+  app = await buildApp()
+  ingestWorker = createWorker('telemetry-ingest', processTelemetryIngest, { concurrency: 2 })
+  owner = await register('telemetry')
+  esUp = await fetch(`${config.ES_URL}/_cluster/health`)
+    .then((r) => r.ok)
+    .catch(() => false)
+  if (esUp) {
+    await bootstrapEventStore()
+    // a datastream created before the template keeps its dynamic mapping — roll it
+    // over so the keyword identity fields apply to what these tests write
+    for (const index of [LOG_INDEX, TRACE_INDEX]) {
+      await fetch(`${config.ES_URL}/${index}/_rollover`, { method: 'POST' }).catch(() => {})
+    }
+  }
+})
+
+afterAll(async () => {
+  await ingestWorker?.close()
+  closeTelemetryDiscovery()
+  await app?.close()
+  await closeQueues()
+  await closeDb()
+})
+
+// ---- normalization (T0) --------------------------------------------------------------
+
+describe('normalization', () => {
+  it('maps every severity dialect onto the OTel set and keeps the raw value', () => {
+    expect(normalizeSeverity('warning')).toBe('WARN')
+    expect(normalizeSeverity('CRITICAL')).toBe('FATAL')
+    expect(normalizeSeverity(17)).toBe('ERROR')
+    expect(normalizeSeverity('ERROR: boom')).toBe('ERROR')
+    expect(normalizeSeverity(undefined)).toBe('INFO')
+
+    const doc = normalizeRawLog({ log: 'boom', severity: 'warning' }, CTX)
+    expect(doc.severity).toBe('WARN')
+    expect(doc.attributes.rawSeverity).toBe('warning')
+  })
+
+  it('accepts every timestamp unit and flags skew instead of dropping', () => {
+    const now = CTX.receivedAt
+    expect(coerceTimestamp('2026-08-18T04:11:02.481Z', now).iso).toBe('2026-08-18T04:11:02.481Z')
+    expect(coerceTimestamp(1_755_490_262, now).iso).toBe(new Date(1_755_490_262_000).toISOString())
+    expect(coerceTimestamp(1_755_490_262_481, now).iso).toBe(new Date(1_755_490_262_481).toISOString())
+    expect(coerceTimestamp('1755490262481000000', now).iso).toBe(new Date(1_755_490_262_481).toISOString())
+
+    // a year-old line is legitimate backfill: kept at its own timestamp, flagged
+    const old = coerceTimestamp(now - 400 * 24 * 3600_000, now)
+    expect(old.late).toBe(true)
+    expect(Date.parse(old.iso)).toBeLessThan(now)
+
+    // a far-future line would push every "last 15 minutes" view past the real data
+    const future = coerceTimestamp(now + 400 * 24 * 3600_000, now)
+    expect(future.late).toBe(true)
+    expect(Date.parse(future.iso)).toBe(now)
+  })
+
+  it('parses docker, journald, syslog, nginx and json without ever losing the line', () => {
+    const docker = parseLine('{"log":"level=error boom\\n","stream":"stderr","time":"2026-08-18T04:11:02Z"}')
+    expect(docker.body).toBe('level=error boom')
+    expect(docker.fields.stream).toBe('stderr')
+
+    const journald = parseLine('{"MESSAGE":"started","PRIORITY":"3","_SYSTEMD_UNIT":"api.service"}')
+    expect(journald.body).toBe('started')
+    expect(journald.severity).toBe('ERROR')
+
+    const syslog = parseLine('<34>1 2026-08-18T04:11:02.481Z web app 1234 ID47 - disk full')
+    expect(syslog.body).toBe('disk full')
+    expect(syslog.severity).toBe('FATAL')
+    expect(syslog.fields['host.name']).toBe('web')
+
+    const nginx = parseLine('10.0.0.1 - - [18/Aug/2026:04:11:02 +0000] "GET /x HTTP/1.1" 503 12 "-" "curl/8"')
+    expect(nginx.severity).toBe('ERROR')
+    expect(nginx.fields['http.response.status_code']).toBe(503)
+    expect(nginx.timestamp).toBe('2026-08-18T04:11:02+00:00')
+
+    // garbage is still a searchable line, not a drop
+    expect(parseLine('  not json {').body).toBe('  not json {')
+  })
+
+  it('keeps unmapped fields in attributes and folds environment aliases', () => {
+    expect(normalizeEnvironment('prod')).toBe('production')
+    expect(normalizeEnvironment('bananas')).toBe('bananas')
+
+    const doc = normalizeRawLog(
+      { log: '{"msg":"hi","orderId":7,"service.name":"payments","deployment.environment":"prod"}' },
+      CTX,
+    )
+    expect(doc.body).toBe('hi')
+    expect(doc['service.name']).toBe('payments')
+    expect(doc.environment).toBe('production')
+    expect(doc.attributes.orderId).toBe(7)
+    expect(doc.attributes.rawEnvironment).toBe('prod')
+  })
+
+  it('reads OTLP ids as hex or base64 and assembles spans', () => {
+    const hex = 'a'.repeat(32)
+    expect(normalizeId(hex, 32)).toBe(hex)
+    expect(normalizeId(Buffer.from(hex, 'hex').toString('base64'), 32)).toBe(hex)
+    // an all-zero id means "unset" in OTLP, not "id zero"
+    expect(normalizeId('0'.repeat(32), 32)).toBeNull()
+
+    const spans = normalizeOtlpTraces(
+      {
+        resourceSpans: [
+          {
+            resource: { attributes: [{ key: 'service.name', value: { stringValue: 'checkout' } }] },
+            scopeSpans: [
+              {
+                spans: [
+                  {
+                    traceId: hex,
+                    spanId: 'b'.repeat(16),
+                    name: 'GET /pay',
+                    kind: 2,
+                    startTimeUnixNano: '1755490262000000000',
+                    endTimeUnixNano: '1755490262250000000',
+                    status: { code: 2, message: 'upstream 500' },
+                    attributes: [{ key: 'http.route', value: { stringValue: '/pay' } }],
+                  },
+                  // no span id — unfindable downstream, so this one IS dropped
+                  { traceId: hex, name: 'orphan' },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+      CTX,
+    )
+    expect(spans).toHaveLength(1)
+    expect(spans[0]!['service.name']).toBe('checkout')
+    expect(spans[0]!.kind).toBe('server')
+    expect(spans[0]!.durationMs).toBe(250)
+    expect(spans[0]!.status).toBe('error')
+    expect(spans[0]!.attributes['http.route']).toBe('/pay')
+  })
+
+  it('maps OTLP metric points onto the shipped ibrahim-metrics shape', () => {
+    const points = normalizeOtlpMetrics(
+      {
+        resourceMetrics: [
+          {
+            resource: { attributes: [{ key: 'service.name', value: { stringValue: 'checkout' } }] },
+            scopeMetrics: [
+              {
+                metrics: [
+                  { name: 'system.cpu.utilization', gauge: { dataPoints: [{ asDouble: 0.42, timeUnixNano: '1755490262000000000' }] } },
+                  { name: 'http.duration', histogram: { dataPoints: [{ count: 10, sum: 5 }] } },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+      CTX,
+    )
+    expect(points.map((p) => p.metric)).toEqual(['system.cpu.utilization', 'http.duration.count', 'http.duration.sum'])
+    // serviceId is the enrolled node — every shipped chart keys off it (D2)
+    expect(points[0]!.serviceId).toBe('node-1')
+    expect(points[0]!.value).toBe(0.42)
+    expect(points[0]!.labels.service).toBe('checkout')
+  })
+
+  it('discards client-supplied tenant fields', () => {
+    const doc = normalizeRawLog(
+      { log: 'hi', workspaceId: 'someone-elses-workspace', nodeId: 'someone-elses-node' } as never,
+      CTX,
+    )
+    expect(doc.workspaceId).toBe('ws-1')
+    expect(doc.nodeId).toBe('node-1')
+  })
+})
+
+// ---- ingest path (T0) -----------------------------------------------------------------
+
+describe('ingest', () => {
+  let agentToken = ''
+  let nodeId = ''
+
+  beforeAll(async () => {
+    const node = await app.inject(asOwner({ method: 'POST', url: '/api/v1/infra/nodes', payload: { name: `tnode-${run}` } }))
+    expect(node.statusCode, node.body).toBe(201)
+    nodeId = node.json().id
+    const reg = await app.inject({
+      method: 'POST',
+      url: '/api/v1/infra/agent/register',
+      payload: { joinToken: node.json().joinToken, agentVersion: '2.2.0' },
+    })
+    expect(reg.statusCode, reg.body).toBe(201)
+    agentToken = reg.json().agentToken
+  })
+
+  it('refuses an unauthenticated or unrecognised credential', async () => {
+    const anon = await app.inject({ method: 'POST', url: '/api/v1/telemetry/logs', payload: [{ log: 'x' }] })
+    expect(anon.statusCode).toBe(401)
+    const bogus = await app.inject({
+      method: 'POST',
+      url: '/api/v1/telemetry/logs',
+      headers: { authorization: 'Bearer ibragent_nope' },
+      payload: [{ log: 'x' }],
+    })
+    expect(bogus.statusCode).toBe(401)
+  })
+
+  // DATADOG_IMPLT_2 O1 accepts OTLP/protobuf — test/telemetry-otlp-proto.test.ts covers
+  // it end to end; what stays here is that a body which is not an OTLP message is named
+  it('refuses a protobuf body that is not an OTLP message', async () => {
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/otlp/v1/logs',
+      headers: { authorization: `Bearer ${agentToken}`, 'content-type': 'application/x-protobuf' },
+      // field 1, length-delimited, claims 5 bytes and carries 1
+      payload: Buffer.from([0x0a, 0x05, 0x01]),
+    })
+    expect(res.statusCode).toBe(400)
+    expect(res.json().error.code).toBe('invalid_protobuf')
+  })
+
+  it('accepts a batch and stamps the tenant fields server-side', async () => {
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/telemetry/logs',
+      headers: { authorization: `Bearer ${agentToken}` },
+      payload: [
+        {
+          log: `{"level":"error","msg":"payment failed ${run}","orderId":99}`,
+          ibr_service_name: 'payment-service',
+          ibr_environment: 'prod',
+          ibr_source_id: 'applog',
+          // a forged tenant id is not an error — it is simply never read
+          workspaceId: 'not-my-workspace',
+        },
+      ],
+    })
+    expect(res.statusCode, res.body).toBe(202)
+    expect(res.json()).toEqual({ accepted: 1, dropped: 0 })
+
+    if (!esUp) return
+    const doc = await findDoc(LOG_INDEX, {
+      bool: { filter: [{ term: { workspaceId: owner.workspaceId } }, { match: { body: `${run}` } }] },
+    })
+    expect(doc, 'log document should be searchable').toBeTruthy()
+    expect(doc!.workspaceId).toBe(owner.workspaceId)
+    expect(doc!.nodeId).toBe(nodeId)
+    expect(doc!.severity).toBe('ERROR')
+    expect(doc!['service.name']).toBe('payment-service')
+    expect(doc!.environment).toBe('production')
+    expect(doc!.sourceId).toBe('applog')
+  })
+
+  it('accepts NDJSON and gzip', async () => {
+    const { gzipSync } = await import('node:zlib')
+    const body = `{"log":"one ${run}"}\n{"log":"two ${run}"}\n`
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/telemetry/logs',
+      headers: {
+        authorization: `Bearer ${agentToken}`,
+        'content-type': 'application/x-ndjson',
+        'content-encoding': 'gzip',
+      },
+      payload: gzipSync(Buffer.from(body)),
+    })
+    expect(res.statusCode, res.body).toBe(202)
+    expect(res.json().accepted).toBe(2)
+  })
+
+  it('takes OTLP logs and traces on the standard paths', async () => {
+    const traceId = run.toString(16).padStart(32, 'c')
+    const logs = await app.inject({
+      method: 'POST',
+      url: '/api/v1/otlp/v1/logs',
+      headers: { authorization: `Bearer ${agentToken}` },
+      payload: {
+        resourceLogs: [
+          {
+            resource: { attributes: [{ key: 'service.name', value: { stringValue: 'checkout' } }] },
+            scopeLogs: [
+              {
+                logRecords: [
+                  { timeUnixNano: `${Date.now()}000000`, severityText: 'ERROR', body: { stringValue: `otlp ${run}` }, traceId },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    })
+    expect(logs.statusCode, logs.body).toBe(202)
+    expect(logs.json().accepted).toBe(1)
+
+    const traces = await app.inject({
+      method: 'POST',
+      url: '/api/v1/otlp/v1/traces',
+      headers: { authorization: `Bearer ${agentToken}` },
+      payload: {
+        resourceSpans: [
+          {
+            resource: { attributes: [{ key: 'service.name', value: { stringValue: 'checkout' } }] },
+            scopeSpans: [
+              {
+                spans: [
+                  {
+                    traceId,
+                    spanId: 'd'.repeat(16),
+                    name: 'POST /checkout',
+                    startTimeUnixNano: `${Date.now()}000000`,
+                    endTimeUnixNano: `${Date.now() + 5}000000`,
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    })
+    expect(traces.statusCode, traces.body).toBe(202)
+
+    if (!esUp) return
+    const span = await findDoc(TRACE_INDEX, {
+      bool: { filter: [{ term: { workspaceId: owner.workspaceId } }, { term: { trace_id: traceId } }] },
+    })
+    expect(span, 'span should be searchable').toBeTruthy()
+    expect(span!.name).toBe('POST /checkout')
+  })
+
+  it('does not disturb the shipped agent ingest endpoint', async () => {
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/infra/agent/ingest',
+      headers: { authorization: `Bearer ${agentToken}` },
+      payload: { status: 'online', metrics: { cpu: 12 }, containers: [] },
+    })
+    expect(res.statusCode, res.body).toBe(200)
+    expect(res.json()).toEqual({ ok: true })
+  })
+})
+
+// ---- collectors (T1) --------------------------------------------------------------------
+
+describe('collector desired state', () => {
+  let nodeId = ''
+  let agentToken = ''
+
+  beforeAll(async () => {
+    const node = await app.inject(asOwner({ method: 'POST', url: '/api/v1/infra/nodes', payload: { name: `cnode-${run}` } }))
+    nodeId = node.json().id
+    const reg = await app.inject({
+      method: 'POST',
+      url: '/api/v1/infra/agent/register',
+      payload: { joinToken: node.json().joinToken, agentVersion: '2.2.0' },
+    })
+    agentToken = reg.json().agentToken
+  })
+
+  // T6: the Direct OTLP panel cannot derive this — ingest is a separate entrypoint
+  // (D5), so in a split deployment it is a different origin from the API the UI calls.
+  it('publishes the OTLP ingest endpoints an agentless exporter needs', async () => {
+    const res = await app.inject(asOwner({ method: 'GET', url: '/api/v1/telemetry/ingest' }))
+    expect(res.statusCode, res.body).toBe(200)
+    const body = res.json()
+    expect(body.scope).toBe('ingest:telemetry')
+    expect(body.url.endsWith('/api/v1')).toBe(true)
+    expect(body.endpoints.traces).toBe(`${body.url}/otlp/v1/traces`)
+    expect(body.endpoints.logs).toBe(`${body.url}/otlp/v1/logs`)
+    expect(body.endpoints.metrics).toBe(`${body.url}/otlp/v1/metrics`)
+    // the endpoint is public by nature; the token is what authorises, and it is
+    // minted separately through /api-tokens
+    expect(JSON.stringify(body)).not.toContain('ibr_')
+  })
+
+  it('an unconfigured node still gets a valid empty desired state', async () => {
+    const res = await app.inject({
+      method: 'GET',
+      url: '/api/v1/infra/agent/telemetry-config',
+      headers: { authorization: `Bearer ${agentToken}` },
+    })
+    expect(res.statusCode, res.body).toBe(200)
+    expect(res.json().version).toBe(0)
+    expect(res.json().files).toEqual({})
+  })
+
+  it('renders fluent-bit and otelcol config without ever embedding the token', async () => {
+    const put = await app.inject(
+      asOwner({
+        method: 'PUT',
+        url: `/api/v1/telemetry/collectors/${nodeId}`,
+        payload: {
+          sources: [
+            { id: 'applog', kind: 'file', path: '/var/log/app.log', serviceName: 'payment-service', environment: 'production', format: 'auto' },
+          ],
+          otlp: { enabled: true, grpcPort: 4317, httpPort: 4318 },
+          resource: { 'deployment.environment': 'production' },
+        },
+      }),
+    )
+    expect(put.statusCode, put.body).toBe(200)
+    expect(put.json().version).toBe(1)
+    expect(put.json().status).toBe('pending')
+
+    const agentView = await app.inject({
+      method: 'GET',
+      url: '/api/v1/infra/agent/telemetry-config',
+      headers: { authorization: `Bearer ${agentToken}` },
+    })
+    const desired = agentView.json()
+    expect(Object.keys(desired.files).sort()).toEqual(['fluent-bit.conf', 'otelcol.yaml'])
+    expect(desired.files['fluent-bit.conf']).toContain('/var/log/app.log')
+    expect(desired.files['fluent-bit.conf']).toContain('URI /api/v1/telemetry/logs')
+    expect(desired.files['otelcol.yaml']).toContain('/otlp/v1/traces')
+    // the token is an environment reference on both sides, never a value in a file
+    expect(desired.files['fluent-bit.conf']).toContain('${IBRAHIM_AGENT_TOKEN}')
+    expect(desired.files['otelcol.yaml']).toContain('${env:IBRAHIM_AGENT_TOKEN}')
+    expect(desired.files['fluent-bit.conf']).not.toContain(agentToken)
+    expect(desired.files['otelcol.yaml']).not.toContain(agentToken)
+  })
+
+  it('re-saving an identical config does not bump the version', async () => {
+    const payload = {
+      sources: [
+        { id: 'applog', kind: 'file', path: '/var/log/app.log', serviceName: 'payment-service', environment: 'production', format: 'auto' },
+      ],
+      otlp: { enabled: true, grpcPort: 4317, httpPort: 4318 },
+      resource: { 'deployment.environment': 'production' },
+    }
+    const again = await app.inject(asOwner({ method: 'PUT', url: `/api/v1/telemetry/collectors/${nodeId}`, payload }))
+    expect(again.json().version).toBe(1)
+
+    const changed = await app.inject(
+      asOwner({
+        method: 'PUT',
+        url: `/api/v1/telemetry/collectors/${nodeId}`,
+        payload: { ...payload, sources: [{ ...payload.sources[0], path: '/var/log/other.log' }] },
+      }),
+    )
+    expect(changed.json().version).toBe(2)
+  })
+
+  it('rejects duplicate source ids', async () => {
+    const res = await app.inject(
+      asOwner({
+        method: 'PUT',
+        url: `/api/v1/telemetry/collectors/${nodeId}`,
+        payload: {
+          sources: [
+            { id: 'dup', kind: 'file', path: '/var/log/a.log', serviceName: 'a' },
+            { id: 'dup', kind: 'file', path: '/var/log/b.log', serviceName: 'b' },
+          ],
+        },
+      }),
+    )
+    expect(res.statusCode).toBe(400)
+    expect(res.json().error.code).toBe('duplicate_source_id')
+  })
+
+  it('folds the heartbeat collector report into the row', async () => {
+    const beat = await app.inject({
+      method: 'POST',
+      url: '/api/v1/infra/agent/ingest',
+      headers: { authorization: `Bearer ${agentToken}` },
+      payload: {
+        status: 'online',
+        metrics: { cpu: 3 },
+        containers: [],
+        collectors: [
+          { name: 'fluentbit', running: true, pid: 42, restarts: 0, configVersion: 2, bufferBytes: 1024, recordsShipped: 17 },
+          { name: 'otelcol', running: true, pid: 43, restarts: 0, configVersion: 2, bufferBytes: 0, recordsShipped: 3 },
+        ],
+      },
+    })
+    expect(beat.statusCode, beat.body).toBe(200)
+
+    const row = await app.inject(asOwner({ method: 'GET', url: `/api/v1/telemetry/collectors/${nodeId}` }))
+    expect(row.json().status).toBe('applied')
+    expect(row.json().appliedVersion).toBe(2)
+    expect(row.json().collectors).toHaveLength(2)
+    expect(row.json().collectors[0].recordsShipped).toBe(17)
+  })
+
+  it('a failed apply is reported, and the row says so', async () => {
+    await app.inject({
+      method: 'POST',
+      url: '/api/v1/infra/agent/ingest',
+      headers: { authorization: `Bearer ${agentToken}` },
+      payload: {
+        status: 'online',
+        metrics: { cpu: 3 },
+        containers: [],
+        collectors: [{ name: 'fluentbit', running: false, restarts: 3, configVersion: 1, lastError: 'config v2 rejected: bad Path' }],
+      },
+    })
+    const row = await app.inject(asOwner({ method: 'GET', url: `/api/v1/telemetry/collectors/${nodeId}` }))
+    expect(row.json().status).toBe('failed')
+    expect(row.json().lastError).toContain('bad Path')
+  })
+
+  it('gates the instant apply path on the node policy like every other action', async () => {
+    const denied = await app.inject(asOwner({ method: 'POST', url: `/api/v1/telemetry/collectors/${nodeId}/apply` }))
+    expect(denied.statusCode).toBe(403)
+
+    const policy = await app.inject(
+      asOwner({
+        method: 'PUT',
+        url: `/api/v1/infra/nodes/${nodeId}/policy`,
+        payload: { allowedActions: ['telemetry-apply'] },
+      }),
+    )
+    expect(policy.statusCode, policy.body).toBe(200)
+
+    const allowed = await app.inject(asOwner({ method: 'POST', url: `/api/v1/telemetry/collectors/${nodeId}/apply` }))
+    expect(allowed.statusCode, allowed.body).toBe(202)
+    expect(allowed.json().commandId).toBeTruthy()
+  })
+
+  it('another workspace cannot read or write this node', async () => {
+    const stranger = await register('telemetrystranger')
+    const res = await app.inject({
+      method: 'GET',
+      url: `/api/v1/telemetry/collectors/${nodeId}`,
+      headers: { cookie: stranger.cookie, 'x-workspace-id': stranger.workspaceId },
+    })
+    expect(res.statusCode).toBe(404)
+  })
+})
+
+describe('rendering is deterministic', () => {
+  it('hashes the rendered bytes, not the version', () => {
+    const cfg = {
+      sources: [
+        {
+          id: 'a',
+          kind: 'file' as const,
+          path: '/var/log/a.log',
+          serviceName: 'a',
+          environment: 'production',
+          format: 'auto' as const,
+        },
+      ],
+      otlp: { enabled: false, grpcPort: 4317, httpPort: 4318 },
+      resource: {},
+    }
+    // a version bump alone must not look like a config change, or every no-op write
+    // would restart both collectors on every host
+    expect(renderCollectors(cfg, 1).hash).toBe(renderCollectors(cfg, 2).hash)
+    expect(renderCollectors({ ...cfg, otlp: { ...cfg.otlp, enabled: true } }, 1).hash).not.toBe(
+      renderCollectors(cfg, 1).hash,
+    )
+  })
+})
+
+// ---- T5: kubernetes · docker · windows packaging -----------------------------------------
+
+describe('platform packaging', () => {
+  const k8sSource = {
+    id: 'kube-containers',
+    kind: 'kubernetes' as const,
+    format: 'cri' as const,
+    environment: 'production',
+    multiline: 'cri' as const,
+  }
+  const base = { otlp: { enabled: false, grpcPort: 4317, httpPort: 4318 }, resource: {} }
+
+  it('renders the tag and Kube_Tag_Prefix the kubernetes filter needs to agree on', () => {
+    const { files } = renderCollectors({ ...base, platform: 'kubernetes', sources: [k8sSource] }, 1)
+    const conf = files['fluent-bit.conf']!
+    // the filter reconstructs pod/namespace/container FROM the tag: mismatch these two
+    // and logs still arrive with no k8s.* facets at all, which is the T5 failure mode
+    expect(conf).toContain('Tag ibr.kube-containers.*')
+    expect(conf).toContain('Kube_Tag_Prefix ibr.kube-containers.var.log.containers.')
+    expect(conf).toContain('Name kubernetes')
+    expect(conf).toContain('Path /var/log/containers/*.log')
+    expect(conf).toContain('multiline.parser cri')
+    // our own pod's stdout would otherwise be log lines about shipping log lines
+    expect(conf).toContain('Exclude_Path *ibrahim-agent*')
+    // the plane parses the line (T1), so the collector must not
+    expect(conf).toContain('Merge_Log Off')
+    // no service name on a k8s source — the pod's labels name the workload per record
+    expect(conf).not.toContain('ibr_service_name')
+  })
+
+  it('adds k8sattributes to the collector only on kubernetes, scoped to this node', () => {
+    const otlp = { enabled: true, grpcPort: 4317, httpPort: 4318 }
+    const kube = renderCollectors({ ...base, otlp, platform: 'kubernetes', sources: [] }, 1).files['otelcol.yaml']!
+    expect(kube).toContain('k8sattributes')
+    expect(kube).toContain('node_from_env_var: KUBE_NODE_NAME')
+    // in-cluster senders are other pods, so loopback would mean nothing can export
+    expect(kube).toContain('0.0.0.0:4317')
+
+    const linux = renderCollectors({ ...base, otlp, platform: 'linux', sources: [] }, 1).files['otelcol.yaml']!
+    expect(linux).not.toContain('k8sattributes')
+    expect(linux).toContain('127.0.0.1:4317')
+  })
+
+  it('translates the kubernetes filter metadata into the §4 identity block', () => {
+    const doc = normalizeRawLog(
+      {
+        log: '2026-08-18T04:11:02.481Z stderr F level=error checkout failed',
+        ibr_source_id: 'kube-containers',
+        ibr_environment: 'production',
+        ibr_format: 'cri',
+        sourcePath: '/var/log/containers/checkout-7d9_shop_checkout-abc123.log',
+        kubernetes: {
+          namespace_name: 'shop',
+          pod_name: 'checkout-7d9',
+          container_name: 'checkout',
+          container_image: 'shop/checkout:1.4.2',
+          docker_id: 'abc123def4567890',
+          pod_id: 'uid-1',
+          host: 'node-3',
+          labels: { 'app.kubernetes.io/name': 'checkout', environment: 'staging', release: 'r7' },
+        },
+      },
+      CTX,
+    )
+    expect(doc['k8s.namespace.name']).toBe('shop')
+    expect(doc['k8s.pod.name']).toBe('checkout-7d9')
+    expect(doc['k8s.container.name']).toBe('checkout')
+    // a k8s user and a docker user filter on the same field name
+    expect(doc['container.name']).toBe('checkout')
+    expect(doc['host.name']).toBe('node-3')
+    // the pod label names the workload — this is what makes T4 discovery light up
+    expect(doc['service.name']).toBe('checkout')
+    // a pod label is more specific than the environment chosen at install time
+    expect(doc.environment).toBe('staging')
+    expect(doc.attributes['k8s.pod.label.release']).toBe('r7')
+    expect(doc.attributes['container.id']).toBe('abc123def4567890')
+    // the CRI envelope is unwrapped, not shipped as the body
+    expect(doc.body).toBe('level=error checkout failed')
+    expect(doc.severity).toBe('ERROR')
+    // the filter's own field names never leak through as unmapped noise
+    expect(doc.attributes.kubernetes).toBeUndefined()
+  })
+
+  it('reads a docker container id out of the json-file path', () => {
+    const doc = normalizeRawLog(
+      {
+        log: '{"log":"boom\n","stream":"stderr","time":"2026-08-18T04:11:02Z"}',
+        source: 'docker',
+        sourcePath: '/var/lib/docker/containers/9f2c1b3a4d5e6f708192a3b4c5d6e7f8/9f2c1b3a4d5e6f708192a3b4c5d6e7f8-json.log',
+        ibr_service_name: 'api',
+      },
+      CTX,
+    )
+    // the name and image are not on the line; the worker joins them from the heartbeat
+    expect(doc.attributes['container.id']).toBe('9f2c1b3a4d5e6f708192a3b4c5d6e7f8')
+    expect(doc['container.name']).toBeUndefined()
+  })
+
+  it('parses the CRI line format every containerd node writes', () => {
+    const full = parseLine('2026-08-18T04:11:02.481Z stdout F hello world', 'cri')
+    expect(full.body).toBe('hello world')
+    expect(full.timestamp).toBe('2026-08-18T04:11:02.481Z')
+
+    // a partial fragment is a line of its own rather than a drop
+    const partial = parseLine('2026-08-18T04:11:02.481Z stderr P half a line')
+    expect(partial.body).toBe('half a line')
+    expect(partial.severity).toBe('ERROR')
+    expect(partial.fields.partial).toBe(true)
+  })
+
+  it('renders the Event Log input for a windows source', () => {
+    const { files } = renderCollectors(
+      {
+        ...base,
+        platform: 'windows',
+        sources: [
+          {
+            id: 'winapp',
+            kind: 'windows_event' as const,
+            unit: 'Application',
+            serviceName: 'iis',
+            environment: 'production',
+            format: 'auto' as const,
+          },
+        ],
+      },
+      1,
+    )
+    expect(files['fluent-bit.conf']).toContain('Name winlog')
+    expect(files['fluent-bit.conf']).toContain('Channels Application')
+    // ProgramData, not /var/lib — Windows has no such tree
+    expect(files['fluent-bit.conf']).toContain('C:/ProgramData/ibrahim/collector-state')
+  })
+
+  it('refuses a windows enrollment while the feature flag is off', async () => {
+    const node = await app.inject(asOwner({ method: 'POST', url: '/api/v1/infra/nodes', payload: { name: `wnode-${run}` } }))
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/infra/agent/register',
+      payload: { joinToken: node.json().joinToken, agentVersion: '2.3.0', platform: 'windows' },
+    })
+    expect(res.statusCode).toBe(400)
+    expect(res.json().error.code).toBe('windows_agent_disabled')
+  })
+
+  it('binds a DaemonSet to the PLAN_5 cluster row of the same name', async () => {
+    // the log explorer and the cluster page have to agree on the identifier, or the
+    // correlation the whole phase exists for is worthless
+    const clusterName = `prod-eu-${run}`
+    const [cluster] = await db
+      .insert(k8sClusters)
+      .values({ workspaceId: owner.workspaceId, name: clusterName, connection: {} })
+      .returning()
+
+    const node = await app.inject(asOwner({ method: 'POST', url: '/api/v1/infra/nodes', payload: { name: `bnode-${run}` } }))
+    const reg = await app.inject({
+      method: 'POST',
+      url: '/api/v1/infra/agent/register',
+      payload: {
+        joinToken: node.json().joinToken,
+        agentVersion: '2.3.0',
+        platform: 'kubernetes',
+        // matched case-insensitively: a chart installed with the name in the wrong
+        // case is a typo, not a different cluster
+        clusterName: clusterName.toUpperCase(),
+      },
+    })
+    expect(reg.statusCode, reg.body).toBe(201)
+    expect(reg.json().clusterId).toBe(cluster!.id)
+    expect(reg.json().clusterUnbound).toBe(false)
+
+    const collectors = await app.inject(
+      asOwner({ method: 'GET', url: `/api/v1/telemetry/collectors/${node.json().id}` }),
+    )
+    expect(collectors.json().clusterId).toBe(cluster!.id)
+  })
+
+  it('binds the platform at enrollment and seeds one source, so helm install just works', async () => {
+    const node = await app.inject(asOwner({ method: 'POST', url: '/api/v1/infra/nodes', payload: { name: `knode-${run}` } }))
+    const nodeId = node.json().id as string
+    const reg = await app.inject({
+      method: 'POST',
+      url: '/api/v1/infra/agent/register',
+      payload: {
+        joinToken: node.json().joinToken,
+        agentVersion: '2.3.0',
+        platform: 'kubernetes',
+        clusterName: `no-such-cluster-${run}`,
+        environment: 'production',
+        resource: { 'k8s.node.name': 'node-3' },
+      },
+    })
+    expect(reg.statusCode, reg.body).toBe(201)
+    expect(reg.json().platform).toBe('kubernetes')
+    // the name matched no registered cluster: logs still ship, the agent is told why
+    expect(reg.json().clusterUnbound).toBe(true)
+    expect(reg.json().clusterId).toBeNull()
+
+    const collectors = await app.inject(asOwner({ method: 'GET', url: `/api/v1/telemetry/collectors/${nodeId}` }))
+    const body = collectors.json()
+    expect(body.platform).toBe('kubernetes')
+    expect(body.sources).toHaveLength(1)
+    expect(body.sources[0].kind).toBe('kubernetes')
+    // stamped on every signal, so a log line and a cluster page join on one string
+    expect(body.resource['k8s.cluster.name']).toBe(`no-such-cluster-${run}`)
+    expect(body.resource['k8s.node.name']).toBe('node-3')
+
+    // a PUT cannot change what a host IS — that would render pod enrichment for a VM
+    const put = await app.inject(
+      asOwner({
+        method: 'PUT',
+        url: `/api/v1/telemetry/collectors/${nodeId}`,
+        payload: { platform: 'linux', sources: body.sources, otlp: body.otlp, resource: body.resource },
+      }),
+    )
+    expect(put.statusCode, put.body).toBe(200)
+    expect(put.json().platform).toBe('kubernetes')
+  })
+})
+
+// ---- T2: log read API ---------------------------------------------------------------
+
+describe('log read API', () => {
+  let agentToken = ''
+  const marker = `readapi${run}`
+
+  beforeAll(async () => {
+    const node = await app.inject(asOwner({ method: 'POST', url: '/api/v1/infra/nodes', payload: { name: `rnode-${run}` } }))
+    const reg = await app.inject({
+      method: 'POST',
+      url: '/api/v1/infra/agent/register',
+      payload: { joinToken: node.json().joinToken, agentVersion: '2.2.0' },
+    })
+    agentToken = reg.json().agentToken
+
+    await app.inject({
+      method: 'POST',
+      url: '/api/v1/telemetry/logs',
+      headers: { authorization: `Bearer ${agentToken}` },
+      payload: [
+        {
+          log: `{"level":"error","msg":"${marker} db unreachable","attempt":3}`,
+          ibr_service_name: 'orders',
+          ibr_environment: 'production',
+        },
+        { log: `${marker} routine heartbeat`, ibr_service_name: 'orders', ibr_environment: 'production' },
+        { log: `${marker} other service`, ibr_service_name: 'billing', ibr_environment: 'staging' },
+      ],
+    })
+    if (esUp) await settleIngest()
+  })
+
+  it('lists fields from the mapping, not from sampled documents', async () => {
+    const res = await app.inject(asOwner({ method: 'GET', url: '/api/v1/telemetry/logs/fields' }))
+    expect(res.statusCode, res.body).toBe(200)
+    const names = res.json().items.map((f: { name: string }) => f.name)
+    // present because the datastream maps them — not because a document had a value
+    expect(names).toContain('@timestamp')
+    expect(names).toContain('severity')
+    expect(names).toContain('k8s.pod.name')
+    expect(names).toContain('trace_id')
+  })
+
+  it('searches, filters and facets — all workspace-scoped', async () => {
+    if (!esUp) return
+    const search = await app.inject(
+      asOwner({
+        method: 'POST',
+        url: '/api/v1/telemetry/logs/search',
+        payload: { q: marker, filters: [{ field: 'severity', op: 'eq', value: 'ERROR' }], from: 'now-1h', limit: 10 },
+      }),
+    )
+    expect(search.statusCode, search.body).toBe(200)
+    const hits = search.json().items as Array<{ source: Record<string, unknown> }>
+    expect(hits.length).toBe(1)
+    expect(hits[0]!.source['service.name']).toBe('orders')
+    expect(hits[0]!.source.attributes).toMatchObject({ attempt: 3 })
+
+    const facets = await app.inject(
+      asOwner({ method: 'POST', url: '/api/v1/telemetry/logs/facets', payload: { q: marker, from: 'now-1h' } }),
+    )
+    const services = facets.json().items['service.name'] as Array<{ value: string; count: number }>
+    expect(services.map((s) => s.value).sort()).toEqual(['billing', 'orders'])
+  })
+
+  it('histograms over the same query', async () => {
+    if (!esUp) return
+    const res = await app.inject(
+      asOwner({
+        method: 'POST',
+        url: '/api/v1/telemetry/logs/histogram',
+        payload: { q: marker, from: 'now-1h', to: 'now', interval: '5m' },
+      }),
+    )
+    expect(res.statusCode, res.body).toBe(200)
+    const buckets = res.json().items as Array<{ doc_count: number }>
+    expect(buckets.length).toBeGreaterThan(0)
+    expect(buckets.reduce((a, b) => a + b.doc_count, 0)).toBe(3)
+  })
+
+  it('never returns another workspace documents', async () => {
+    if (!esUp) return
+    const stranger = await register(`readstranger${run}`)
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/telemetry/logs/search',
+      headers: { cookie: stranger.cookie, 'x-workspace-id': stranger.workspaceId },
+      payload: { q: marker, from: 'now-1h', limit: 10 },
+    })
+    expect(res.statusCode, res.body).toBe(200)
+    expect(res.json().items).toHaveLength(0)
+  })
+
+  it('reports an unparseable query as a client error, not a 500', async () => {
+    if (!esUp) return
+    const res = await app.inject(
+      asOwner({ method: 'POST', url: '/api/v1/telemetry/logs/search', payload: { q: 'severity:(((', from: 'now-1h', limit: 5 } }),
+    )
+    // quietly returning zero hits would read as "no such logs" — the query bar has
+    // to be able to say the query itself is wrong
+    expect(res.statusCode, res.body).toBe(400)
+    expect(res.json().error.code).toBe('invalid_query')
+  })
+})
+
+// ---- T3: traces -----------------------------------------------------------------------
+
+describe('trace assembly', () => {
+  const span = (over: Partial<Record<string, unknown>> = {}) =>
+    ({
+      trace_id: 't',
+      span_id: 'a',
+      parent_span_id: null,
+      name: 'root',
+      kind: 'server',
+      startTime: '2026-08-18T04:00:00.000Z',
+      endTime: '2026-08-18T04:00:01.000Z',
+      durationMs: 1000,
+      status: 'unset',
+      '@timestamp': '2026-08-18T04:00:00.000Z',
+      ...over,
+    }) as never
+
+  it('nests children depth-first and stamps offsets', () => {
+    const trace = assembleTrace('t', [
+      span({ span_id: 'root', name: 'POST /checkout' }),
+      span({
+        span_id: 'child',
+        parent_span_id: 'root',
+        name: 'POST payments/charge',
+        startTime: '2026-08-18T04:00:00.200Z',
+        endTime: '2026-08-18T04:00:00.700Z',
+        durationMs: 500,
+        status: 'error',
+      }),
+    ])
+    expect(trace.spans.map((s) => s.span_id)).toEqual(['root', 'child'])
+    expect(trace.spans[1]!.depth).toBe(1)
+    expect(trace.spans[1]!.offsetMs).toBe(200)
+    expect(trace.errorCount).toBe(1)
+    expect(trace.durationMs).toBe(1000)
+  })
+
+  it('reparents an orphan rather than dropping it — a partial trace is normal', () => {
+    const trace = assembleTrace('t', [
+      span({ span_id: 'root' }),
+      // parent never arrived: the collector for that service is behind
+      span({ span_id: 'lost', parent_span_id: 'never-received', name: 'orphan' }),
+    ])
+    expect(trace.spanCount).toBe(2)
+    const orphan = trace.spans.find((s) => s.span_id === 'lost')
+    expect(orphan?.orphan).toBe(true)
+    expect(orphan?.depth).toBe(0)
+  })
+
+  it('survives a cyclic parent chain instead of recursing forever', () => {
+    const trace = assembleTrace('t', [
+      span({ span_id: 'a', parent_span_id: 'b' }),
+      span({ span_id: 'b', parent_span_id: 'a' }),
+    ])
+    expect(trace.spanCount).toBe(2)
+    expect(trace.spans.length).toBeLessThanOrEqual(2)
+  })
+})
+
+describe('traces API', () => {
+  let agentToken = ''
+  const traceId = `${run.toString(16)}`.padStart(32, 'e').slice(0, 32)
+  const rootSpan = 'a'.repeat(16)
+  const childSpan = 'b'.repeat(16)
+
+  beforeAll(async () => {
+    const node = await app.inject(asOwner({ method: 'POST', url: '/api/v1/infra/nodes', payload: { name: `tnode2-${run}` } }))
+    const reg = await app.inject({
+      method: 'POST',
+      url: '/api/v1/infra/agent/register',
+      payload: { joinToken: node.json().joinToken, agentVersion: '2.2.0' },
+    })
+    agentToken = reg.json().agentToken
+
+    const nanos = (offsetMs: number) => `${(BigInt(Date.now()) + BigInt(offsetMs)) * 1_000_000n}`
+    const resource = (service: string) => ({
+      attributes: [{ key: 'service.name', value: { stringValue: service } }],
+    })
+
+    await app.inject({
+      method: 'POST',
+      url: '/api/v1/otlp/v1/traces',
+      headers: { authorization: `Bearer ${agentToken}` },
+      payload: {
+        resourceSpans: [
+          {
+            resource: resource(`checkout-${run}`),
+            scopeSpans: [
+              {
+                spans: [
+                  {
+                    traceId,
+                    spanId: rootSpan,
+                    name: 'POST /checkout',
+                    kind: 2,
+                    startTimeUnixNano: nanos(0),
+                    endTimeUnixNano: nanos(500),
+                  },
+                ],
+              },
+            ],
+          },
+          {
+            resource: resource(`payments-${run}`),
+            scopeSpans: [
+              {
+                spans: [
+                  {
+                    traceId,
+                    spanId: childSpan,
+                    parentSpanId: rootSpan,
+                    name: 'POST /charge',
+                    kind: 2,
+                    startTimeUnixNano: nanos(100),
+                    endTimeUnixNano: nanos(400),
+                    status: { code: 2, message: 'card processor timeout' },
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    })
+
+    // a log line inside the child span — the correlation the whole plan is for
+    await app.inject({
+      method: 'POST',
+      url: '/api/v1/telemetry/logs',
+      headers: { authorization: `Bearer ${agentToken}` },
+      payload: [
+        {
+          log: `charge failed ${run}`,
+          severity: 'ERROR',
+          trace_id: traceId,
+          span_id: childSpan,
+          ibr_service_name: `payments-${run}`,
+        },
+      ],
+    })
+
+    if (esUp) {
+      await settleIngest()
+      await findDoc(TRACE_INDEX, { bool: { filter: [{ term: { trace_id: traceId } }] } })
+    }
+  })
+
+  it('assembles the waterfall across two services', async () => {
+    if (!esUp) return
+    const res = await app.inject(asOwner({ method: 'GET', url: `/api/v1/telemetry/traces/${traceId}` }))
+    expect(res.statusCode, res.body).toBe(200)
+    const trace = res.json()
+    expect(trace.spanCount).toBe(2)
+    expect(trace.errorCount).toBe(1)
+    expect(trace.services.sort()).toEqual([`checkout-${run}`, `payments-${run}`].sort())
+    expect(trace.spans[0].span_id).toBe(rootSpan)
+    expect(trace.spans[1].depth).toBe(1)
+    expect(trace.spans[1].statusMessage).toBe('card processor timeout')
+  })
+
+  it('lists the trace with its root operation and error count', async () => {
+    if (!esUp) return
+    const res = await app.inject(
+      asOwner({ method: 'POST', url: '/api/v1/telemetry/traces/search', payload: { from: 'now-1h', limit: 50 } }),
+    )
+    expect(res.statusCode, res.body).toBe(200)
+    const found = (res.json().items as Array<{ traceId: string }>).find((t) => t.traceId === traceId)
+    expect(found, 'the trace should appear in the list').toBeTruthy()
+    expect(found).toMatchObject({ rootOperation: 'POST /checkout', spanCount: 2, errorCount: 1 })
+  })
+
+  it('errorsOnly and minDuration filter the TRACE, not individual spans', async () => {
+    if (!esUp) return
+    const res = await app.inject(
+      asOwner({
+        method: 'POST',
+        url: '/api/v1/telemetry/traces/search',
+        payload: { from: 'now-1h', errorsOnly: true, minDurationMs: 100, limit: 50 },
+      }),
+    )
+    const ids = (res.json().items as Array<{ traceId: string }>).map((t) => t.traceId)
+    expect(ids).toContain(traceId)
+
+    const impossible = await app.inject(
+      asOwner({
+        method: 'POST',
+        url: '/api/v1/telemetry/traces/search',
+        payload: { from: 'now-1h', minDurationMs: 3_000_000, limit: 50 },
+      }),
+    )
+    expect((impossible.json().items as unknown[]).length).toBe(0)
+  })
+
+  it('links a span to the log lines emitted inside it', async () => {
+    if (!esUp) return
+    const res = await app.inject(
+      asOwner({ method: 'GET', url: `/api/v1/telemetry/traces/${traceId}/logs?spanId=${childSpan}` }),
+    )
+    expect(res.statusCode, res.body).toBe(200)
+    const items = res.json().items as Array<{ source: Record<string, unknown> }>
+    expect(items.length).toBe(1)
+    expect(items[0]!.source.body).toContain(`charge failed ${run}`)
+  })
+
+  it('builds a service edge from the parent span service to the child', async () => {
+    if (!esUp) return
+    const res = await app.inject(asOwner({ method: 'GET', url: '/api/v1/telemetry/traces/service-edges?from=now-1h' }))
+    expect(res.statusCode, res.body).toBe(200)
+    const graph = res.json()
+    const edge = (graph.edges as Array<{ source: string; target: string }>).find(
+      (e) => e.source === `checkout-${run}` && e.target === `payments-${run}`,
+    )
+    expect(edge, 'checkout → payments should be an edge').toBeTruthy()
+    // the response says what it actually read rather than implying full coverage
+    expect(typeof graph.sampled).toBe('number')
+  })
+
+  it('404s a trace that belongs to another workspace', async () => {
+    const stranger = await register(`tracestranger${run}`)
+    const res = await app.inject({
+      method: 'GET',
+      url: `/api/v1/telemetry/traces/${traceId}`,
+      headers: { cookie: stranger.cookie, 'x-workspace-id': stranger.workspaceId },
+    })
+    expect(res.statusCode).toBe(404)
+  })
+})
+
+// ---- T4: service discovery + Observe integration ---------------------------------------
+
+describe('service discovery', () => {
+  let agentToken = ''
+  let nodeId = ''
+  const serviceName = `discovered-${run}`
+
+  beforeAll(async () => {
+    const node = await app.inject(
+      asOwner({ method: 'POST', url: '/api/v1/infra/nodes', payload: { name: `dnode-${run}` } }),
+    )
+    nodeId = node.json().id
+    const reg = await app.inject({
+      method: 'POST',
+      url: '/api/v1/infra/agent/register',
+      payload: { joinToken: node.json().joinToken, agentVersion: '2.2.0' },
+    })
+    agentToken = reg.json().agentToken
+  })
+
+  it('reads the identity out of every signal shape, including the metric label form', () => {
+    expect(observedIdentity('logs', { 'service.name': 'api', environment: 'production', nodeId: 'n1' })).toEqual({
+      name: 'api',
+      environment: 'production',
+      nodeId: 'n1',
+    })
+    // metric points keep the SHIPPED shape, so the service is a label, not a field
+    expect(
+      observedIdentity('metrics', {
+        serviceId: '018f0000-0000-7000-8000-000000000000',
+        labels: { service: 'api', environment: 'staging' },
+      }),
+    ).toEqual({ name: 'api', environment: 'staging', nodeId: '018f0000-0000-7000-8000-000000000000' })
+    // a host metric with no service is a host's fact, not a service's
+    expect(observedIdentity('metrics', { serviceId: 'node-1', labels: {} })).toBeNull()
+    expect(observedIdentity('logs', { body: 'orphan' })).toBeNull()
+    // no environment is recorded honestly rather than guessed as production
+    expect(observedIdentity('traces', { 'service.name': 'api' })?.environment).toBe(UNKNOWN_ENVIRONMENT)
+  })
+
+  it('folds a window into one entry per service and keeps the newest per signal', () => {
+    const sep = String.fromCharCode(0)
+    const field = (name: string, env: string, signal: string, node: string) =>
+      ['ws-1', name, env, signal, node].join(sep)
+    const entries = aggregateWindow({
+      [field('api', 'production', 'logs', 'n1')]: '2026-08-18T04:00:00.000Z',
+      [field('api', 'production', 'logs', 'n2')]: '2026-08-18T04:05:00.000Z',
+      [field('api', 'production', 'traces', 'n1')]: '2026-08-18T04:02:00.000Z',
+      [field('api', 'staging', 'logs', 'n3')]: '2026-08-18T04:01:00.000Z',
+    })
+    expect(entries.length).toBe(2)
+    const production = entries.find((e) => e.environment === 'production')!
+    expect(production.signals).toEqual({ logs: '2026-08-18T04:05:00.000Z', traces: '2026-08-18T04:02:00.000Z' })
+    expect([...production.nodeIds].sort()).toEqual(['n1', 'n2'])
+    expect(production.lastSeenAt).toBe('2026-08-18T04:05:00.000Z')
+  })
+
+  it('merges a window onto an existing row without losing a signal it no longer sends', () => {
+    const merged = mergeDetected(
+      { signals: { logs: '2026-08-18T03:00:00.000Z', traces: '2026-08-18T03:00:00.000Z' }, nodeIds: ['n9'] },
+      {
+        workspaceId: 'ws-1',
+        name: 'api',
+        environment: 'production',
+        signals: { logs: '2026-08-18T04:00:00.000Z' },
+        nodeIds: new Set(['n1']),
+        lastSeenAt: '2026-08-18T04:00:00.000Z',
+      },
+    )
+    // traces keeps its older timestamp: "stopped an hour ago" is a fact worth showing
+    expect(merged.signals).toEqual({ logs: '2026-08-18T04:00:00.000Z', traces: '2026-08-18T03:00:00.000Z' })
+    expect(merged.nodeIds).toEqual(['n1', 'n9'])
+  })
+
+  it('detects a service from telemetry alone and promotes it in one call', async () => {
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/v1/telemetry/logs',
+      headers: { authorization: `Bearer ${agentToken}` },
+      payload: [
+        { log: `{"level":"error","msg":"boom ${run}"}`, ibr_service_name: serviceName, ibr_environment: 'dev' },
+        { log: `{"level":"info","msg":"ok ${run}"}`, ibr_service_name: serviceName, ibr_environment: 'dev' },
+      ],
+    })
+    expect(res.statusCode, res.body).toBe(202)
+    await settleIngest()
+    await drainDiscovery()
+
+    const list = await app.inject(asOwner({ method: 'GET', url: '/api/v1/telemetry/services?status=unmonitored' }))
+    expect(list.statusCode, list.body).toBe(200)
+    const detected = (list.json().items as DetectedService[]).find((s) => s.name === serviceName)
+    expect(detected, 'the service should be detected from its logs alone').toBeTruthy()
+    // `dev` is folded to `development` at ingest, so the rollup groups both spellings
+    expect(detected!.environment).toBe('development')
+    expect(detected!.signals.logs).toBeTruthy()
+    expect(detected!.signals.traces).toBeUndefined()
+    expect(detected!.nodeIds).toContain(nodeId)
+    expect(detected!.monitoredServiceId).toBeNull()
+
+    const promoted = await app.inject(
+      asOwner({ method: 'POST', url: `/api/v1/telemetry/services/${detected!.id}/monitor`, payload: {} }),
+    )
+    expect(promoted.statusCode, promoted.body).toBe(201)
+    const serviceId = promoted.json().serviceId as string
+
+    // the shipped observe API now serves it — no new monitoring UI was built (T4)
+    const service = await app.inject(asOwner({ method: 'GET', url: `/api/v1/services/${serviceId}` }))
+    expect(service.statusCode, service.body).toBe(200)
+    const body = service.json()
+    expect(body.scrape.type).toBe('telemetry')
+    expect(body.scrape.service).toBe(serviceName)
+    expect(body.scrape.environment).toBe('development')
+    // widened enum (D8): `development` is stored as itself, not mislabelled as staging
+    expect(body.env).toBe('development')
+    // a logs-only service measures log volume — a traces default would write no
+    // `requests` points at all and the uptime denominator would read as downtime
+    expect(body.scrape.mapping.requests.from).toBe('logs')
+    expect(body.scrape.mapping.errors.expr).toBe('count(severity>=ERROR)')
+    expect(body.dashboard.panels.length).toBeGreaterThan(0)
+
+    // a second promotion would leave two services scraping the identical signal
+    const again = await app.inject(
+      asOwner({ method: 'POST', url: `/api/v1/telemetry/services/${detected!.id}/monitor`, payload: {} }),
+    )
+    expect(again.statusCode).toBe(409)
+  })
+
+  it('scrapes our own datastreams and returns the shipped MetricPoint shape', async () => {
+    if (!esUp) return
+    // the point of T4: the driver answers with exactly what every other driver
+    // answers with, which is why nothing downstream needed a change
+    const points = await runScrape(
+      { workspaceId: owner.workspaceId, serviceId: 'unused' },
+      {
+        type: 'telemetry',
+        service: serviceName,
+        environment: 'development',
+        intervalSeconds: 3600,
+        mapping: {
+          requests: { expr: 'count()', from: 'logs', unit: 'count', agg: 'sum' },
+          errors: { expr: 'count(severity>=ERROR)', from: 'logs', unit: 'count', agg: 'sum' },
+          error_rate: { expr: 'rate(severity>=ERROR)', from: 'logs', unit: 'percent', agg: 'avg' },
+        },
+      },
+    )
+    const value = (metric: string) => points.find((p) => p.metric === metric)?.value
+    expect(value('requests')).toBe(2)
+    expect(value('errors')).toBe(1)
+    expect(value('error_rate')).toBe(50)
+  })
+
+  it('rejects a mapping whose expression cannot be parsed', async () => {
+    const list = await app.inject(asOwner({ method: 'GET', url: '/api/v1/telemetry/services' }))
+    const row = (list.json().items as DetectedService[])[0]
+    if (!row) return
+    const res = await app.inject(
+      asOwner({
+        method: 'POST',
+        url: `/api/v1/telemetry/services/${row.id}/monitor`,
+        payload: { mapping: { latency: { from: 'traces', expr: 'p95(' } } },
+      }),
+    )
+    expect(res.statusCode).toBe(400)
+  })
+
+  it('hides detections belonging to another workspace', async () => {
+    const stranger = await register(`detectstranger${run}`)
+    const res = await app.inject({
+      method: 'GET',
+      url: '/api/v1/telemetry/services',
+      headers: { cookie: stranger.cookie, 'x-workspace-id': stranger.workspaceId },
+    })
+    expect(res.statusCode).toBe(200)
+    expect((res.json().items as DetectedService[]).some((s) => s.name === serviceName)).toBe(false)
+  })
+})

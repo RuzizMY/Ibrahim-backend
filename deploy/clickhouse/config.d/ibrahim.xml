@@ -1,0 +1,62 @@
+<!--
+  docs/CLICKHOUSE.md §3 + §8.2 — server configuration for Ibrahim's telemetry store.
+  Mounted at /etc/clickhouse-server/config.d/ibrahim.xml. Every deployment-specific value is
+  read from the server's environment (`from_env`), so this one file serves dev and production.
+
+  Required server environment:
+    CLICKHOUSE_COLD_S3_ENDPOINT        https://<host>/<bucket>/<prefix>/  (trailing slash; a DEDICATED
+                                       bucket or prefix — never the backup bucket, never a bucket with
+                                       an expiring lifecycle rule: ClickHouse owns deletion via TTL)
+    CLICKHOUSE_COLD_S3_ACCESS_KEY_ID
+    CLICKHOUSE_COLD_S3_SECRET_ACCESS_KEY
+    CLICKHOUSE_COLD_S3_REGION          region of the bucket (any value for MinIO)
+    CLICKHOUSE_COLD_CACHE_SIZE         local cache in front of the cold volume, e.g. 10Gi
+-->
+<clickhouse>
+    <logger>
+        <level>warning</level>
+        <console>1</console>
+    </logger>
+
+    <!-- §3: the store sets SQL_workspace_id on every query; the row policy reads it -->
+    <custom_settings_prefixes>SQL_</custom_settings_prefixes>
+
+    <max_server_memory_usage_to_ram_ratio>0.8</max_server_memory_usage_to_ram_ratio>
+
+    <storage_configuration>
+        <disks>
+            <!-- §8.2: the S3 cold volume. Metadata stays on the local disk. -->
+            <s3_cold>
+                <type>s3</type>
+                <endpoint from_env="CLICKHOUSE_COLD_S3_ENDPOINT"/>
+                <access_key_id from_env="CLICKHOUSE_COLD_S3_ACCESS_KEY_ID"/>
+                <secret_access_key from_env="CLICKHOUSE_COLD_S3_SECRET_ACCESS_KEY"/>
+                <region from_env="CLICKHOUSE_COLD_S3_REGION"/>
+                <metadata_path>/var/lib/clickhouse/disks/s3_cold/</metadata_path>
+            </s3_cold>
+            <!-- reads of cold parts go through a local cache, so a repeated week-old query is not an S3 round trip per granule -->
+            <s3_cold_cache>
+                <type>cache</type>
+                <disk>s3_cold</disk>
+                <path>/var/lib/clickhouse/disks/s3_cold_cache/</path>
+                <max_size from_env="CLICKHOUSE_COLD_CACHE_SIZE"/>
+            </s3_cold_cache>
+        </disks>
+        <policies>
+            <tiered>
+                <volumes>
+                    <hot>
+                        <disk>default</disk>
+                    </hot>
+                    <cold>
+                        <disk>s3_cold_cache</disk>
+                        <!-- §8.2: merges must not pull cold parts back onto the SSD -->
+                        <prefer_not_to_merge>true</prefer_not_to_merge>
+                    </cold>
+                </volumes>
+                <!-- parts move by TTL, not by disk pressure; 0 = never move early because hot is "full" -->
+                <move_factor>0</move_factor>
+            </tiered>
+        </policies>
+    </storage_configuration>
+</clickhouse>
