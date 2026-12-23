@@ -2,10 +2,11 @@ import { and, desc, eq, inArray } from 'drizzle-orm'
 import { db } from '../../db/index.js'
 import { appDeployApprovals, appEnvironments, applications } from '../../db/schema/applications.js'
 import { servicesDeploy } from '../../db/schema/deployments.js'
+import { pipelineRuns } from '../../db/schema/pipelines.js'
 import { errors } from '../../lib/errors.js'
 import { registerDeployGate } from '../deployments/runner.js'
 import { triggerDeployment } from '../deployments/service.js'
-import { deployApplication } from './provision.js'
+import { deployApplication, type DeployResult } from './provision.js'
 import { releaseForRun } from '../pipelines/releases.js'
 import type { ApplicationRow, AppEnvironmentRow } from './service.js'
 import { emitAppEvent } from './timeline.js'
@@ -159,6 +160,83 @@ export async function consumeApproval(id: string, deploymentId?: string | null):
     .where(eq(appDeployApprovals.id, id))
 }
 
+/**
+ * After an allowed deploy, spend the approval at the right moment. A deploy that
+ * made a deployment is done with it. A deploy that only QUEUED a build has not
+ * released anything yet: its pipeline's deploy step passes the same gate later,
+ * so the approval is handed to that run (and pinned to the commit it builds)
+ * and the gate spends it there. Spending it now made the deploy step ask for a
+ * second approval of the release the first one already allowed.
+ */
+export async function settleApproval(
+  approval: ApprovalRow,
+  result: { runId: string | null; deploymentId: string | null },
+): Promise<void> {
+  if (result.deploymentId || !result.runId) {
+    await consumeApproval(approval.id, result.deploymentId)
+    return
+  }
+  let commitSha = approval.commitSha
+  if (!commitSha) {
+    const [run] = await db
+      .select({ commit: pipelineRuns.commit })
+      .from(pipelineRuns)
+      .where(eq(pipelineRuns.id, result.runId))
+      .limit(1)
+    const sha = (run?.commit as { sha?: unknown } | null)?.sha
+    if (typeof sha === 'string') commitSha = sha
+  }
+  await db
+    .update(appDeployApprovals)
+    .set({ runId: result.runId, commitSha })
+    .where(and(eq(appDeployApprovals.id, approval.id), eq(appDeployApprovals.status, 'approved')))
+}
+
+export type GatedDeployResult =
+  | DeployResult
+  | {
+      runId: null
+      deploymentId: null
+      environmentId: string
+      phase: 'awaiting_approval'
+      approval: ReturnType<typeof serializeApproval> | null
+      message: string
+    }
+
+/**
+ * Every deploy that does not come from the Deploy route itself (a redeploy after
+ * a settings change, an auto-fix retry) goes through here, so a gated
+ * environment turns it into an approval request exactly like the Deploy button.
+ * Without it an image-only application deployed straight past the gate, because
+ * only the pipeline's deploy step consulted it.
+ */
+export async function gatedDeploy(
+  app: ApplicationRow,
+  environment: AppEnvironmentRow,
+  opts: Parameters<typeof deployApplication>[2],
+): Promise<GatedDeployResult> {
+  const verdict = await checkApproval({
+    app,
+    environment,
+    sha: opts.sha,
+    branch: opts.branch,
+    actorId: opts.actorId,
+  })
+  if (!verdict.allow) {
+    return {
+      runId: null,
+      deploymentId: null,
+      environmentId: environment.id,
+      phase: 'awaiting_approval',
+      approval: verdict.approval ? serializeApproval(verdict.approval) : null,
+      message: verdict.reason,
+    }
+  }
+  const result = await deployApplication(app, environment, opts)
+  if (verdict.approval) await settleApproval(verdict.approval, result)
+  return result
+}
+
 export interface DecisionResult {
   approval: ApprovalRow
   deploy: { runId: string | null; deploymentId: string | null } | null
@@ -255,7 +333,7 @@ async function releaseApproved(
     sha: approval.commitSha || undefined,
     branch: approval.branch || undefined,
   }).catch(() => null)
-  if (result) await consumeApproval(approval.id, result.deploymentId)
+  if (result) await settleApproval(approval, result)
   return result ? { runId: result.runId, deploymentId: result.deploymentId } : null
 }
 

@@ -14,11 +14,12 @@ import { decodeCursor, toPage } from '../../lib/pagination.js'
 import {
   approveDeploy,
   checkApproval,
-  consumeApproval,
+  gatedDeploy,
   listApprovals,
   loadApproval,
   rejectDeploy,
   serializeApproval,
+  settleApproval,
 } from './approvals.js'
 import { loadTarget, resolveDefaultTargetId } from '../deployments/service.js'
 import { loadAccount } from '../cloud-accounts/service.js'
@@ -871,7 +872,7 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
       release,
       noCache: body.noCache,
     })
-    if (verdict.approval) await consumeApproval(verdict.approval.id, result.deploymentId)
+    if (verdict.approval) await settleApproval(verdict.approval, result)
     await audit(req, release ? 'application.promote' : 'application.deploy', row.id, {
       environment: environment.slot,
       releaseId: release?.id,
@@ -1204,7 +1205,7 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
     // §16 — a var change without a deploy is stored but not running; the caller
     // either takes the redeploy now or gets the badge that says so
     const deployed = body.redeploy
-      ? await deployApplication(row, environment, { actorId: req.auth!.userId })
+      ? await gatedDeploy(row, environment, { actorId: req.auth!.userId })
       : null
     const pending = await pendingRestart(row, environment.slot)
     return { ...result, ...pending, deploy: deployed }
@@ -1267,7 +1268,7 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
       updated: result.updated.length,
       removed: result.removed.length,
     })
-    const deployed = body.redeploy ? await deployApplication(row, to, { actorId: req.auth!.userId }) : null
+    const deployed = body.redeploy ? await gatedDeploy(row, to, { actorId: req.auth!.userId }) : null
     const pending = await pendingRestart(row, to.slot)
     return { ...result, ...pending, deploy: deployed }
   })
