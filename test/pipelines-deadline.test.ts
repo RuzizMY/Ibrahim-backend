@@ -63,3 +63,26 @@ test('clear stops it for good', () => {
   vi.advanceTimersByTime(5000)
   expect(fired).not.toHaveBeenCalled()
 })
+
+test('whenExpired resolves when the deadline fires, and at once after it has', async () => {
+  const d = new JobDeadline(1000, () => {})
+  let woke = false
+  void d.whenExpired().then(() => (woke = true))
+  await vi.advanceTimersByTimeAsync(999)
+  expect(woke).toBe(false)
+  await vi.advanceTimersByTimeAsync(1)
+  expect(woke).toBe(true)
+  let late = false
+  void d.whenExpired().then(() => (late = true))
+  await vi.advanceTimersByTimeAsync(0)
+  expect(late).toBe(true)
+})
+
+test('whenExpired never resolves for a job that finished in time', async () => {
+  const d = new JobDeadline(1000, () => {})
+  let woke = false
+  void d.whenExpired().then(() => (woke = true))
+  d.clear()
+  await vi.advanceTimersByTimeAsync(5000)
+  expect(woke).toBe(false)
+})

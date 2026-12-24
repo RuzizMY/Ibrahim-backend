@@ -115,6 +115,17 @@ export const COMMAND_ACTIONS = [
    * Issued only by the restore routes.
    */
   'host-restore',
+  /**
+   * One-click databases — create one database from the agent's closed catalog as a Docker
+   * container with its own volume. The plane NAMES an engine, a version, a name, a port, who
+   * may reach it and a memory cap; the image, its environment and its health check live in
+   * the agent (agent-go/database.go), and the password is fetched by the agent, never sent
+   * here. Typed, so not dual control. Issued only by the node's Databases routes; the agent
+   * also needs --allow-database.
+   */
+  'host-database',
+  /** start · stop · restart · remove (container and data) · logs, for a database Ibrahim made. */
+  'host-database-control',
 ] as const
 export type CommandAction = (typeof COMMAND_ACTIONS)[number]
 
@@ -188,6 +199,25 @@ export const HOST_HARDEN_ACTION: CommandAction = 'host-harden'
 
 /** docs/BARE_HOST.md BK — issued only by the backup module, never the generic command route. */
 export const BACKUP_ACTIONS: readonly CommandAction[] = ['host-backup', 'host-restore']
+/** One-click databases — issued only by the node's Databases routes. */
+export const DATABASE_ACTIONS: readonly CommandAction[] = ['host-database', 'host-database-control']
+/**
+ * The engines and versions `host-database` accepts, newest first (agent-go/database.go holds
+ * the image behind each). A version here the agent does not know is refused by the agent.
+ */
+export const DATABASE_ENGINES = {
+  postgres: ['17', '16', '15'],
+  mysql: ['8.4', '8.0'],
+  mariadb: ['11.4', '10.11'],
+  mongodb: ['8.0', '7.0'],
+  redis: ['8.0', '7.4'],
+  elasticsearch: ['9', '8'],
+  clickhouse: ['25.8', '25.3', '24.8'],
+} as const
+export type DatabaseEngine = keyof typeof DATABASE_ENGINES
+export const DATABASE_ENGINE_IDS = Object.keys(DATABASE_ENGINES) as [DatabaseEngine, ...DatabaseEngine[]]
+export const DATABASE_NAME_RE = /^[a-z][a-z0-9-]{0,27}$/
+
 export const BACKUP_KINDS = ['mysql', 'postgres', 'files'] as const
 export type BackupKind = (typeof BACKUP_KINDS)[number]
 /** an age X25519 recipient (public key) */
@@ -482,6 +512,25 @@ export const commandParamsByAction = {
     url: z.string().url().max(8192).optional(),
     sha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
     encrypted: z.boolean().optional(),
+  }),
+  'host-database': z
+    .object({
+      id: z.string().uuid(),
+      name: z.string().regex(DATABASE_NAME_RE),
+      engine: z.enum(DATABASE_ENGINE_IDS),
+      version: z.string().max(16),
+      port: z.number().int().min(1024).max(65535),
+      /** ClickHouse's native protocol, beside its HTTP port */
+      secondaryPort: z.number().int().min(1024).max(65535).optional(),
+      access: z.enum(['local', 'public']),
+      memoryMb: z.number().int().min(128).max(1_048_576).optional(),
+    })
+    .refine((p) => (DATABASE_ENGINES[p.engine] as readonly string[]).includes(p.version), 'not a version of that engine'),
+  'host-database-control': z.object({
+    id: z.string().uuid(),
+    name: z.string().regex(DATABASE_NAME_RE),
+    op: z.enum(['start', 'stop', 'restart', 'remove', 'logs']),
+    tail: z.number().int().min(1).max(1000).optional(),
   }),
   'host-harden': z.object({
     items: z.array(z.enum(HARDEN_ITEMS)).min(1).max(HARDEN_ITEMS.length),

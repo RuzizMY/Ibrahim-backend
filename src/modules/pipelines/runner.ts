@@ -1233,6 +1233,18 @@ async function runJob(ctx: JobContext, jobDef: RunJob, state: JobState): Promise
     // still run — a report step that is skipped exactly when the tests broke is
     // a report step that does not do its job. `failed` latches; it never clears.
     let failed = false
+    const timedOut = (index: number) => {
+      const step = state.steps[index]!
+      if (step.status === 'running') {
+        step.status = 'error'
+        step.finishedAt = nowIso()
+        logger.write(jobDef.id, step.name, 'stderr', `stopped — the job ran past its timeout (${config.PIPELINE_JOB_TIMEOUT_MS}ms of work)`)
+      } else {
+        step.status = 'skipped'
+      }
+      state.steps.slice(index + 1).forEach((s) => (s.status = 'skipped'))
+      state.status = 'error'
+    }
     const jobEnv = Object.fromEntries(env.map((e) => [e.slice(0, e.indexOf('=')), e.slice(e.indexOf('=') + 1)]))
     for (const [index, stepDef] of jobDef.steps.entries()) {
       const step = state.steps[index]!
@@ -1256,6 +1268,13 @@ async function runJob(ctx: JobContext, jobDef: RunJob, state: JobState): Promise
         state.status = 'canceled'
         return
       }
+      // the job's container was killed at the timeout; a step that runs on the
+      // worker (scan, push, deploy) would otherwise carry on as if nothing
+      // happened — and `always` steps are no exception, there is no job left
+      if (deadline.expired) {
+        timedOut(index)
+        return
+      }
       // G3 — from the first deploy on, this run finishes even if a newer one lands
       if (stepDef.uses === 'deploy') ctx.markShipping()
       step.status = 'running'
@@ -1270,7 +1289,22 @@ async function runJob(ctx: JobContext, jobDef: RunJob, state: JobState): Promise
         return true
       }
       try {
-        const ok = await runStepWithPolicy(ctx, jobDef, container, stepDef, stepId, step)
+        const work = runStepWithPolicy(ctx, jobDef, container, stepDef, stepId, step)
+        // A step working on the worker can hang on a Docker host that has stopped
+        // answering; at the timeout it is abandoned rather than awaited, so the
+        // run finishes and its build-host slot comes back. `deploy` is the one
+        // exception: it has its own rollout timeout, and a half-watched rollout
+        // reported as done would be worse than a late answer.
+        const raced =
+          stepDef.uses === 'deploy'
+            ? await work
+            : await Promise.race([work, deadline.whenExpired().then(() => 'timeout' as const)])
+        if (raced === 'timeout') {
+          work.catch(() => {})
+          timedOut(index)
+          return
+        }
+        const ok = raced
         step.finishedAt = nowIso()
         if (!ok) {
           step.status = (await ctx.isCanceled()) ? 'canceled' : 'error'

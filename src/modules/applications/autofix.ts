@@ -8,7 +8,8 @@ import { loadTarget } from '../deployments/service.js'
 // A4 owns the production guard and the "is there anywhere to write" check now —
 // one implementation, so a new write path cannot forget either one
 import { assertEnvironmentConfirmed, serviceIdOrThrow } from './environments.js'
-import { deployApplication, resolveEnvironment } from './provision.js'
+import { gatedDeploy } from './approvals.js'
+import { resolveEnvironment } from './provision.js'
 import type { AppFailureRow } from './explain.js'
 import type { FixAction } from './explain.rules.js'
 import { credentialsFor, ensurePullSecret, registryConfiguredFor } from './registry.js'
@@ -212,7 +213,11 @@ async function setRegistryCredentials(input: AutofixInput, environment: AppEnvir
 }
 
 async function retry(input: AutofixInput, environment: AppEnvironmentRow) {
-  const result = await deployApplication(input.app, environment, { actorId: input.actorId })
+  const result = await gatedDeploy(input.app, environment, { actorId: input.actorId })
+  if (result.phase === 'awaiting_approval') {
+    // a gated environment: the retry became an approval request, nothing deployed yet
+    return { applied: false, redeployRequired: false, message: result.message, deploymentId: null, runId: null }
+  }
   return {
     applied: true,
     redeployRequired: false,

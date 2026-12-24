@@ -813,6 +813,13 @@
 			"when": 1792789200000,
 			"tag": "0115_telemetry_saved_views",
 			"breakpoints": true
+		},
+		{
+			"idx": 116,
+			"version": "7",
+			"when": 1792875600000,
+			"tag": "0116_host_databases",
+			"breakpoints": true
 		}
 	]
 }

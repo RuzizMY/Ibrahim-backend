@@ -1,7 +1,12 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import type { FastifyInstance, InjectOptions } from 'fastify'
 import { buildApp } from '../src/app.js'
-import { closeDb } from '../src/db/index.js'
+import { closeDb, db } from '../src/db/index.js'
+import { and, eq } from 'drizzle-orm'
+import { appDeployApprovals, appEnvironments, applications } from '../src/db/schema/applications.js'
+import { pipelineRuns } from '../src/db/schema/pipelines.js'
+import { checkApproval, settleApproval } from '../src/modules/applications/approvals.js'
+import { newId } from '../src/lib/ids.js'
 import { closeQueues } from '../src/queue/index.js'
 
 /**
@@ -212,6 +217,20 @@ describe('the approval gate', () => {
     expect(deployments.json().items.every((d: { commitSha: string }) => d.commitSha !== 'feed0000cafe')).toBe(true)
   })
 
+  it('a redeploy after a settings change asks for approval too', async () => {
+    const res = await app.inject(
+      asOwner({
+        method: 'PUT',
+        url: `/api/v1/applications/${appId}/environments/${productionId}/vars`,
+        payload: { vars: [{ key: 'GATED_FLAG', value: 'on' }], redeploy: true, confirmEnvironment: 'production' },
+      }),
+    )
+    expect(res.statusCode, res.body).toBe(200)
+    expect(res.json().deploy.phase).toBe('awaiting_approval')
+    expect(res.json().deploy.deploymentId).toBeNull()
+    expect(res.json().deploy.approval.status).toBe('pending')
+  })
+
   it('deploys without a request once the gate is off again', async () => {
     const off = await app.inject(
       asOwner({
@@ -243,5 +262,61 @@ describe('pipeline view (§10)', () => {
     expect(body.templates.find((t: { current: boolean }) => t.current).id).toBe('safe')
     // no repository bound → nothing to edit, and the view says so instead of 500ing
     expect(body.sourceType).toBe('none')
+  })
+})
+
+describe('an approval for a deploy that only queued a build', () => {
+  async function rows() {
+    const [appRow] = await db.select().from(applications).where(eq(applications.id, appId)).limit(1)
+    const [env] = await db.select().from(appEnvironments).where(eq(appEnvironments.id, productionId)).limit(1)
+    return { appRow: appRow!, env: { ...env!, requiresApproval: true } }
+  }
+
+  async function approvedRow(commitSha: string) {
+    const [row] = await db
+      .insert(appDeployApprovals)
+      .values({ workspaceId, appId, environmentId: productionId, commitSha, branch: 'main', status: 'approved' })
+      .returning()
+    return row!
+  }
+
+  it('is handed to the run and spent by its deploy step, not asked for twice', async () => {
+    const { appRow, env } = await rows()
+    const approval = await approvedRow('')
+    const runId = newId()
+    await db.insert(pipelineRuns).values({
+      id: runId,
+      projectId: newId(),
+      workspaceId,
+      number: 1,
+      trigger: 'manual',
+      commit: { sha: 'b0b0b0b0c0ffee' },
+    })
+
+    await settleApproval(approval, { runId, deploymentId: null })
+    const [after] = await db.select().from(appDeployApprovals).where(eq(appDeployApprovals.id, approval.id))
+    expect(after!.status).toBe('approved')
+    expect(after!.runId).toBe(runId)
+    // a blank "next commit" approval is pinned to the commit the run builds
+    expect(after!.commitSha).toBe('b0b0b0b0c0ffee')
+
+    // the run's deploy step consults the gate with that commit: allowed, no new request
+    const verdict = await checkApproval({ app: appRow, environment: env, runId, sha: 'b0b0b0b0c0ffee' })
+    expect(verdict.allow).toBe(true)
+    expect(verdict.approval?.id).toBe(approval.id)
+
+    // and it cannot release a different commit
+    const other = await checkApproval({ app: appRow, environment: env, sha: 'dddddddddddd' })
+    expect(other.allow).toBe(false)
+    await db
+      .delete(appDeployApprovals)
+      .where(and(eq(appDeployApprovals.environmentId, productionId), eq(appDeployApprovals.commitSha, 'dddddddddddd')))
+  })
+
+  it('is spent at once when the deploy made a deployment', async () => {
+    const approval = await approvedRow('1111aaaa2222')
+    await settleApproval(approval, { runId: null, deploymentId: null })
+    const [after] = await db.select().from(appDeployApprovals).where(eq(appDeployApprovals.id, approval.id))
+    expect(after!.status).toBe('consumed')
   })
 })
