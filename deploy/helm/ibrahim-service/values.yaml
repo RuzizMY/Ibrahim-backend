@@ -10,22 +10,22 @@ fullnameOverride: ""
 images:
   # root Dockerfile, target runtime: api, worker, runtime, Node ingest
   node:
-    repository: ghcr.io/nurhaqimkamaruddin/ibrahim-backend
+    repository: ghcr.io/ruzizmy/ibrahim-backend
     tag: ""            # defaults to .Chart.AppVersion
     pullPolicy: IfNotPresent
   # ibrahim-ingest-go/Dockerfile: ingest + telemetry worker
   go:
-    repository: ghcr.io/nurhaqimkamaruddin/ibrahim-backend-ingest
+    repository: ghcr.io/ruzizmy/ibrahim-backend-ingest
     tag: ""
     pullPolicy: IfNotPresent
   # root Dockerfile, target migrate: drizzle-kit is a devDependency, pruned from `node`
   migrate:
-    repository: ghcr.io/nurhaqimkamaruddin/ibrahim-backend-migrate
+    repository: ghcr.io/ruzizmy/ibrahim-backend-migrate
     tag: ""
     pullPolicy: IfNotPresent
   # website/ibrahim/Dockerfile: the web UI (frontend.enabled below)
   web:
-    repository: ghcr.io/nurhaqimkamaruddin/ibrahim-frontend
+    repository: ghcr.io/ruzizmy/ibrahim-frontend
     tag: ""
     pullPolicy: IfNotPresent
 imagePullSecrets: []
