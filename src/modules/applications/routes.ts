@@ -2,7 +2,7 @@ import type { FastifyInstance, preHandlerHookHandler } from 'fastify'
 import { listScope } from '../teams/list-scope.js'
 import { assertObjectAccess } from '../teams/gate.js'
 import { syncEnvironmentBranches } from './branch-sync.js'
-import { and, desc, eq, ilike, isNull, lt, or, sql } from 'drizzle-orm'
+import { and, desc, eq, ilike, isNull, lt, ne, or, sql } from 'drizzle-orm'
 import { z } from 'zod'
 import { db } from '../../db/index.js'
 import { appEnvironments, applications } from '../../db/schema/applications.js'
@@ -747,26 +747,46 @@ export async function applicationRoutes(app: FastifyInstance): Promise<void> {
    * app is a build nobody can see. The deploy service, the deployments and what is
    * already running are untouched: deleting must never take a live app offline.
    * A pipeline another application still wraps is kept.
+   *
+   * The pipeline goes FIRST: its unfinished builds are stopped (a build of a
+   * deleted app must not go on to deploy) and its rows removed, and only then is
+   * the application row deleted. A failure on the way therefore leaves the app in
+   * place — visible, and the delete can be pressed again — instead of an app-less
+   * pipeline that no screen lists and that keeps building on every push.
    */
   app.delete('/applications/:id', { preHandler: write }, async (req, reply) => {
     const { id } = req.params as { id: string }
     const row = await loadApplication(req.workspaceId!, id)
-    await db.delete(appEnvironments).where(eq(appEnvironments.appId, id))
-    await db.delete(applications).where(and(eq(applications.id, id), eq(applications.workspaceId, req.workspaceId!)))
-    await discardPendingVars(id)
     let pipelineDeleted = false
     if (row.projectId) {
       const [other] = await db
         .select({ id: applications.id })
         .from(applications)
-        .where(and(eq(applications.workspaceId, req.workspaceId!), eq(applications.projectId, row.projectId)))
+        .where(
+          and(
+            eq(applications.workspaceId, req.workspaceId!),
+            eq(applications.projectId, row.projectId),
+            ne(applications.id, id),
+          ),
+        )
         .limit(1)
-      const project = other ? null : await loadProject(req.workspaceId!, row.projectId).catch(() => null)
-      if (project) {
-        await deleteProject(project)
-        pipelineDeleted = true
+      if (!other) {
+        // only "already gone" is tolerated; any other read failure must stop the delete
+        const project = await loadProject(req.workspaceId!, row.projectId).catch((err: unknown) => {
+          if ((err as { statusCode?: number }).statusCode === 404) return null
+          throw err
+        })
+        if (project) {
+          await deleteProject(project, app.redis)
+          pipelineDeleted = true
+        }
       }
     }
+    await db.transaction(async (tx) => {
+      await tx.delete(appEnvironments).where(eq(appEnvironments.appId, id))
+      await tx.delete(applications).where(and(eq(applications.id, id), eq(applications.workspaceId, req.workspaceId!)))
+    })
+    await discardPendingVars(id)
     await audit(req, 'application.delete', id, {
       name: row.name,
       projectId: row.projectId,

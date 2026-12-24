@@ -484,3 +484,42 @@ export const hostProcesses = dbSchema.table(
   },
   (t) => [uniqueIndex('host_processes_node_name_idx').on(t.nodeId, t.name)],
 )
+
+/**
+ * One-click databases on a Fleet Agent host: one row per database Ibrahim created as a
+ * Docker container (`ibr-db-<name>`) with its own volume. The row is the INTENT plus what
+ * the agent last answered; whether it is running right now is read from the node's
+ * heartbeat. The password lives in the vault (owner `host_database`), never here and never
+ * in a command row. `commandId` is the create command while it is still in flight, so a
+ * slow image pull is settled on the next read instead of holding a request open.
+ */
+export const hostDatabases = dbSchema.table(
+  'host_databases',
+  {
+    id: id(),
+    workspaceId: uuid('workspace_id').notNull(),
+    nodeId: uuid('node_id').notNull(),
+    name: text('name').notNull(),
+    engine: text('engine').notNull(),
+    version: text('version').notNull(),
+    port: integer('port').notNull(),
+    /** ClickHouse's native protocol port; null for every other engine */
+    secondaryPort: integer('secondary_port'),
+    /** local (127.0.0.1 on the host) · public (every interface) */
+    access: text('access').notNull().default('local'),
+    memoryMb: integer('memory_mb'),
+    username: text('username').notNull(),
+    database: text('database').notNull(),
+    /** creating · running · stopped · failed */
+    status: text('status').notNull().default('creating'),
+    lastError: text('last_error'),
+    commandId: uuid('command_id'),
+    createdBy: uuid('created_by'),
+    createdAt: createdAt(),
+    updatedAt: updatedAt(),
+  },
+  (t) => [
+    uniqueIndex('host_databases_node_name_idx').on(t.nodeId, t.name),
+    index('host_databases_ws_idx').on(t.workspaceId),
+  ],
+)

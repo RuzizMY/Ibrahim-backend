@@ -4,6 +4,7 @@ import { completeOnboarding, onboardingOf } from './onboarding.js'
 import { registerHostRoutes } from './host.js'
 import { registerWebRoutes } from './host-web.js'
 import { registerProcessRoutes } from './host-processes.js'
+import { registerDatabaseRoutes } from './host-databases.js'
 import { registerBackupRoutes } from '../backups/routes.js'
 import { listScope } from '../teams/list-scope.js'
 import { and, desc, eq, lt, or } from 'drizzle-orm'
@@ -755,6 +756,8 @@ export async function infraRoutes(app: FastifyInstance): Promise<void> {
   // ---- web hosting (docs/BARE_HOST.md W1 + W2) ---------------------------------------------
   registerWebRoutes(app, { read, write, admin })
   registerProcessRoutes(app, { read, write, admin })
+  // ---- one-click databases (agent-go/database.go) -----------------------------------------
+  registerDatabaseRoutes(app, { read, write, admin }, authAgent)
   // ---- backups to the customer's own storage (docs/BARE_HOST.md BK) ----------------------
   registerBackupRoutes(app, { read, write, admin }, authAgent)
 

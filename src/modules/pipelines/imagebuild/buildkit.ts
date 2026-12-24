@@ -54,6 +54,8 @@ export function buildsToArchive(tag: string): boolean {
 export const BUILDKIT_UNREACHABLE = 75
 
 const ROOT = '/ibrahim'
+/** how long a stopped buildctl helper gets to exit before the step gives up waiting on the daemon */
+export const STOP_GRACE_MS = 30_000
 
 const CACHE_EXPORT_PREFIX = 'type=registry,ref='
 /** how the registry cache is written; see `buildctlArgs` */
@@ -575,29 +577,62 @@ async function runHelper(
 
     await helper.start()
     const startedAt = Date.now()
-    watch = setInterval(() => {
-      const stop = (reason: string) => {
-        if (stopReason) return
+    // Stopping the build = ending the buildctl client: buildkitd cancels a solve
+    // whose session went away. The kill is RETRIED every tick until the helper is
+    // gone — on a starved Docker host one kill can fail or time out, and a single
+    // swallowed attempt is how a build kept running 35 minutes past its timeout
+    // while holding a build-host slot. And once stopped, the wait below is
+    // bounded: a daemon that will not report the container's exit must not keep
+    // this step (and the run) `building` forever.
+    let stoppedAt = 0
+    let wakeStopped: () => void = () => {}
+    const stopped = new Promise<void>((resolve) => (wakeStopped = resolve))
+    const stop = (reason: string) => {
+      if (!stopReason) {
         stopReason = reason
-        void helper.kill().catch(() => {})
+        stoppedAt = Date.now()
+        io.log('stderr', `${reason} — stopping BuildKit`)
+        wakeStopped()
       }
+      void helper.kill().catch((err: { statusCode?: number }) => {
+        // 304/404/409: already stopped or gone — nothing left to kill
+        if (err?.statusCode && [304, 404, 409].includes(err.statusCode)) return
+        void helper.remove({ force: true }).catch(() => {})
+      })
+    }
+    const check = () => {
+      if (stopReason) return stop(stopReason)
       if (io.jobClock ? io.jobClock.remaining() <= 0 : Date.now() - startedAt > config.PIPELINE_JOB_TIMEOUT_MS) {
         return stop(`docker build stopped — past the job timeout (${config.PIPELINE_JOB_TIMEOUT_MS}ms)`)
       }
       void io.isCanceled().then((canceled) => {
         if (canceled) stop('docker build stopped — the run was canceled')
       })
-    }, 10_000)
+    }
+    watch = setInterval(check, 10_000)
+    // the job deadline is acted on the moment it fires, not up to a tick later
+    void io.jobClock?.whenExpired().then(() => stop(`docker build stopped — past the job timeout (${config.PIPELINE_JOB_TIMEOUT_MS}ms)`))
 
-    const [{ StatusCode }] = await Promise.all([helper.wait() as Promise<{ StatusCode: number }>, demuxed])
+    const finished = Promise.all([helper.wait() as Promise<{ StatusCode: number }>, demuxed]).then(([w]) => w)
+    finished.catch(() => {})
+    const abandoned = stopped.then(
+      () => new Promise<'abandoned'>((resolve) => setTimeout(() => resolve('abandoned'), STOP_GRACE_MS)),
+    )
+    const settled = await Promise.race([finished, abandoned])
     progress.end()
     const loading = load as { pass: PassThrough; done: Promise<void> } | null
     loading?.pass.end()
 
-    if (stopReason) {
-      io.log('stderr', stopReason)
+    if (settled === 'abandoned') {
+      attached.destroy()
+      io.log(
+        'stderr',
+        `BuildKit did not stop within ${Math.round(STOP_GRACE_MS / 1000)}s of being told to (${Math.round((Date.now() - stoppedAt) / 1000)}s) — giving up on it; the Docker host is not answering`,
+      )
       return 'failed'
     }
+    const { StatusCode } = settled
+    if (stopReason) return 'failed'
     if (StatusCode === BUILDKIT_UNREACHABLE) return 'unreachable'
     if (StatusCode !== 0) {
       io.log('stderr', `buildctl exited ${StatusCode}`)
@@ -622,6 +657,10 @@ async function runHelper(
     return 'built'
   } finally {
     if (watch) clearInterval(watch)
-    await helper.remove({ force: true }).catch(() => {})
+    // bounded for the same reason as the wait: the run's reaper removes it later by label
+    await Promise.race([
+      helper.remove({ force: true }).catch(() => {}),
+      new Promise<void>((resolve) => setTimeout(resolve, STOP_GRACE_MS).unref()),
+    ])
   }
 }

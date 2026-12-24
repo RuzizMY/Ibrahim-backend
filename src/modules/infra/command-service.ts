@@ -15,6 +15,7 @@ import {
   AGENT_UPGRADE_ACTION,
   ALWAYS_DUAL_ACTIONS,
   BACKUP_ACTIONS,
+  DATABASE_ACTIONS,
   HOST_HARDEN_ACTION,
   ALWAYS_ALLOWED_ACTIONS,
   DUAL_CONTROL_ACTIONS,
@@ -212,6 +213,9 @@ export async function issueCommand(args: IssueCommandArgs): Promise<IssuedComman
   }
   if (BACKUP_ACTIONS.includes(args.action) && !args.fromHostRoute) {
     throw errors.badRequest('backup_via_backups', `"${args.action}" is run from the node's Backups page`)
+  }
+  if (DATABASE_ACTIONS.includes(args.action) && !args.fromHostRoute) {
+    throw errors.badRequest('database_via_databases', `"${args.action}" is run from the node's Databases page`)
   }
   if (ALWAYS_DUAL_ACTIONS.includes(args.action) && !args.fromHostRoute) {
     throw errors.badRequest('host_action_via_approval', `"${args.action}" is applied through its approval on the node's Web or Processes page`)

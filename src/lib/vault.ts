@@ -124,6 +124,8 @@ export type SecretOwnerType =
   | 'application'
   /** docs/BARE_HOST.md BK — the customer's S3 key for a backup destination; never sent to a host */
   | 'backup_destination'
+  /** a one-click database's generated password (infra/host-databases.ts) */
+  | 'host_database'
 
 export const vault = {
   async put(workspaceId: string, ownerType: SecretOwnerType, ownerId: string, key: string, plaintext: string): Promise<void> {

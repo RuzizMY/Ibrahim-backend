@@ -309,7 +309,7 @@ export async function pipelineRoutes(app: FastifyInstance): Promise<void> {
   app.delete('/projects/:id', { preHandler: write }, async (req, reply) => {
     const { id } = req.params as { id: string }
     const project = await loadProject(req.workspaceId!, id)
-    await deleteProject(project)
+    await deleteProject(project, app.redis)
     await audit(req, 'project.delete', id, { name: project.name })
     return reply.status(204).send()
   })
