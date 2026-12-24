@@ -10,6 +10,7 @@ import { newId } from '../../lib/ids.js'
 import { vault } from '../../lib/vault.js'
 import { awaitCommandResult, getNodePolicy, issueCommand, putNodePolicy } from './command-service.js'
 import { DATABASE_ACTIONS, DATABASE_ENGINE_IDS, DATABASE_ENGINES, DATABASE_NAME_RE, type CommandAction, type DatabaseEngine } from './protocol.js'
+import { connectionUrls, databaseName, ENGINE_META } from './database-engines.js'
 import { versionAtLeast } from './releases.js'
 import type { ContainerStat, HostReport } from './schemas.js'
 import { effectiveStatus, loadNode, type InfraNodeRow } from './service.js'
@@ -40,44 +41,6 @@ const CREATE_TIMEOUT_MS = 600_000
 const CREATE_WAIT_SECONDS = 20
 const CONTROL_WAIT_SECONDS = 90
 
-interface EngineMeta {
-  label: string
-  blurb: string
-  port: number
-  secondaryPort?: number
-  /** the account the generated password belongs to */
-  username: (name: string) => string
-  /** engines with no database to name (Redis, Elasticsearch) say so */
-  hasDatabase: boolean
-  minMemoryMb?: number
-  defaultMemoryMb?: number
-}
-
-export const ENGINE_META: Record<DatabaseEngine, EngineMeta> = {
-  postgres: { label: 'PostgreSQL', blurb: 'Relational database. The usual choice for an application.', port: 5432, username: () => 'postgres', hasDatabase: true },
-  mysql: { label: 'MySQL', blurb: 'Relational database, common with PHP and WordPress.', port: 3306, username: () => 'app', hasDatabase: true },
-  mariadb: { label: 'MariaDB', blurb: 'MySQL-compatible relational database.', port: 3306, username: () => 'app', hasDatabase: true },
-  mongodb: { label: 'MongoDB', blurb: 'Document database.', port: 27017, username: () => 'root', hasDatabase: false },
-  redis: { label: 'Redis', blurb: 'In-memory key-value store for caches, queues and sessions.', port: 6379, username: () => 'default', hasDatabase: false },
-  elasticsearch: {
-    label: 'Elasticsearch',
-    blurb: 'Search and log analytics. One node, password on. Needs at least 1 GB of memory.',
-    port: 9200,
-    username: () => 'elastic',
-    hasDatabase: false,
-    minMemoryMb: 1024,
-    defaultMemoryMb: 2048,
-  },
-  clickhouse: {
-    label: 'ClickHouse',
-    blurb: 'Column store for analytics over large tables. HTTP and native ports.',
-    port: 8123,
-    secondaryPort: 9000,
-    username: () => 'app',
-    hasDatabase: true,
-  },
-}
-
 const createSchema = z
   .object({
     name: z.string().regex(DATABASE_NAME_RE, 'lowercase letters, digits and -, starting with a letter, up to 28'),
@@ -97,7 +60,24 @@ const ALNUM = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789'
 /** letters and digits only: safe in a URL, an env file and a shell without quoting */
 export const generatePassword = (length = 32): string => Array.from({ length }, () => ALNUM[randomInt(ALNUM.length)]).join('')
 
-const databaseName = (name: string) => name.replace(/-/g, '_')
+
+/** The catalog a picker draws: what can be created, in which versions, on which ports. */
+export const engineCatalog = () =>
+  DATABASE_ENGINE_IDS.map((engine) => {
+    const m = ENGINE_META[engine]
+    return {
+      id: engine,
+      label: m.label,
+      blurb: m.blurb,
+      versions: [...DATABASE_ENGINES[engine]],
+      defaultPort: m.port,
+      secondaryPort: m.secondaryPort ?? null,
+      minMemoryMb: m.minMemoryMb ?? null,
+      defaultMemoryMb: m.defaultMemoryMb ?? null,
+    }
+  })
+
+export { connectionUrls, databaseName, ENGINE_META } from './database-engines.js'
 
 // ---- what this node can do ---------------------------------------------------------------
 
@@ -169,12 +149,12 @@ function liveState(row: Row, node: InfraNodeRow): { state: string; stale: boolea
   return { state: fresh ? row.status : 'missing', stale: false }
 }
 
-function serialize(row: Row, node: InfraNodeRow) {
+export function serializeHostDatabase(row: Row, node: InfraNodeRow) {
   const meta = ENGINE_META[row.engine as DatabaseEngine]
   const live = liveState(row, node)
   return {
     id: row.id,
-    nodeId: row.nodeId,
+    nodeId: row.nodeId!,
     name: row.name,
     engine: row.engine,
     engineLabel: meta?.label ?? row.engine,
@@ -193,33 +173,6 @@ function serialize(row: Row, node: InfraNodeRow) {
     lastError: row.lastError,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
-  }
-}
-
-/** Connection strings, per engine. `host` is where the caller says the client runs. */
-export function connectionUrls(row: Pick<Row, 'engine' | 'name' | 'port' | 'secondaryPort' | 'username' | 'database'>, password: string, host: string, internal: boolean) {
-  const meta = ENGINE_META[row.engine as DatabaseEngine]
-  const u = encodeURIComponent(row.username)
-  const p = encodeURIComponent(password)
-  const port = internal ? meta.port : row.port
-  const second = internal ? meta.secondaryPort : row.secondaryPort
-  switch (row.engine as DatabaseEngine) {
-    case 'postgres':
-      return [{ label: 'PostgreSQL', url: `postgresql://${u}:${p}@${host}:${port}/${row.database}` }]
-    case 'mysql':
-    case 'mariadb':
-      return [{ label: meta.label, url: `mysql://${u}:${p}@${host}:${port}/${row.database}` }]
-    case 'mongodb':
-      return [{ label: 'MongoDB', url: `mongodb://${u}:${p}@${host}:${port}/?authSource=admin` }]
-    case 'redis':
-      return [{ label: 'Redis', url: `redis://${u}:${p}@${host}:${port}/0` }]
-    case 'elasticsearch':
-      return [{ label: 'Elasticsearch (HTTP)', url: `http://${u}:${p}@${host}:${port}` }]
-    case 'clickhouse':
-      return [
-        { label: 'ClickHouse (HTTP)', url: `http://${u}:${p}@${host}:${port}/?database=${row.database}` },
-        { label: 'ClickHouse (native)', url: `clickhouse://${u}:${p}@${host}:${second}/${row.database}` },
-      ]
   }
 }
 
@@ -262,7 +215,7 @@ function failureText(stderr: string | null | undefined, answer: AgentAnswer, fal
  * arrives later overwrites that — so only the RESULT row, or the command's own time budget
  * running out, ends a create.
  */
-async function settleCreate(row: Row): Promise<Row> {
+export async function settleCreate(row: Row): Promise<Row> {
   if (row.status !== 'creating' || !row.commandId) return row
   const [found] = await db
     .select({ cmd: infraCommands, res: infraCommandResults })
@@ -308,7 +261,7 @@ export function registerDatabaseRoutes(
     const { row: cmd } = await issueCommand({
       redis: app.redis,
       workspaceId: req.workspaceId!,
-      nodeId: row.nodeId,
+      nodeId: row.nodeId!,
       action: 'host-database-control',
       params: { id: row.id, name: row.name, op, ...(tail ? { tail } : {}) },
       actor: { type: 'user', id: req.auth!.userId },
@@ -325,7 +278,7 @@ export function registerDatabaseRoutes(
     const { row: cmd } = await issueCommand({
       redis: app.redis,
       workspaceId: req.workspaceId!,
-      nodeId: row.nodeId,
+      nodeId: row.nodeId!,
       action: 'host-database',
       params: {
         id: row.id,
@@ -366,20 +319,8 @@ export function registerDatabaseRoutes(
     return {
       support: databaseSupport(node, policy.allowedActions),
       host: { memTotalMb: host?.memTotalMb ?? null, publicAddress: node.publicAddress ?? null },
-      engines: DATABASE_ENGINE_IDS.map((engine) => {
-        const m = ENGINE_META[engine]
-        return {
-          id: engine,
-          label: m.label,
-          blurb: m.blurb,
-          versions: [...DATABASE_ENGINES[engine]],
-          defaultPort: m.port,
-          secondaryPort: m.secondaryPort ?? null,
-          minMemoryMb: m.minMemoryMb ?? null,
-          defaultMemoryMb: m.defaultMemoryMb ?? null,
-        }
-      }),
-      items: settled.map((r) => serialize(r, node)),
+      engines: engineCatalog(),
+      items: settled.map((r) => serializeHostDatabase(r, node)),
     }
   })
 
@@ -469,7 +410,7 @@ export function registerDatabaseRoutes(
       throw err
     }
     await audit(req, 'node.database_create', id, { database: body.name, engine: body.engine, version, port, access: body.access, status: row.status })
-    return reply.status(201).send(serialize(row, node))
+    return reply.status(201).send(serializeHostDatabase(row, node))
   })
 
   /** A failed create, sent again as it was. */
@@ -481,7 +422,7 @@ export function registerDatabaseRoutes(
     if (current.status !== 'failed') throw errors.conflict('not_failed', 'Only a database whose create failed can be tried again')
     const row = await sendCreate(req, current)
     await audit(req, 'node.database_retry', id, { database: current.name, status: row.status })
-    return serialize(row, node)
+    return serializeHostDatabase(row, node)
   })
 
   /** The password and ready-to-paste connection strings. Audited per reveal. */
@@ -543,7 +484,7 @@ export function registerDatabaseRoutes(
       .set({ status: body.op === 'stop' ? 'stopped' : 'running', lastError: null, updatedAt: new Date().toISOString() })
       .where(eq(hostDatabases.id, current.id))
       .returning()
-    return serialize(row!, node)
+    return serializeHostDatabase(row!, node)
   })
 
   /** The container's last lines — what the database itself printed. */

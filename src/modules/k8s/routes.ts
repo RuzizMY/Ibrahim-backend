@@ -13,6 +13,7 @@ import { K8S_ALERT_CHECKS } from '../alerts/schemas.js'
 import { installK8sAlertPack } from './alert-pack.js'
 import { openStream } from '../realtime/routes.js'
 import { editableManifest, runApply } from './apply.js'
+import { registerClusterDatabaseRoutes } from './databases.js'
 import { execWsUrl, storeExecSession } from './exec.js'
 import {
   createRepo,
@@ -181,6 +182,8 @@ export async function k8sRoutes(app: FastifyInstance): Promise<void> {
     const { id } = req.params as { id: string }
     return loadCluster(req.workspaceId!, id)
   }
+
+  registerClusterDatabaseRoutes(app, { read, write, admin })
 
   // ---- capability discovery ------------------------------------------------------------
 

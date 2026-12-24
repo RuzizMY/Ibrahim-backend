@@ -66,6 +66,7 @@ export const apiPlugins: PluginEntry[] = [
   lazy('remediationRoutes', 'remediation', () => import('./remediation/routes.js'), (m) => m.remediationRoutes),
   lazy('sheddingRoutes', 'fleet', () => import('./shedding/routes.js'), (m) => m.sheddingRoutes),
   lazy('apiCatalogRoutes', 'api', () => import('./api-catalog/routes.js'), (m) => m.apiCatalogRoutes),
+  lazy('databaseRoutes', null, () => import('./databases/routes.js'), (m) => m.databaseRoutes),
   lazy('k8sRoutes', 'kubernetes', () => import('./k8s/routes.js'), (m) => m.k8sRoutes),
   lazy('applicationRoutes', 'apps', () => import('./applications/routes.js'), (m) => m.applicationRoutes),
   lazy('previewRoutes', 'apps', () => import('./applications/preview-routes.js'), (m) => m.previewRoutes),

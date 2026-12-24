@@ -498,7 +498,13 @@ export const hostDatabases = dbSchema.table(
   {
     id: id(),
     workspaceId: uuid('workspace_id').notNull(),
-    nodeId: uuid('node_id').notNull(),
+    /** a Fleet Agent host (Docker) — or null when it runs in a cluster */
+    nodeId: uuid('node_id'),
+    /** a Kubernetes cluster + namespace (k8s/databases.ts) — or null when it runs on a host */
+    clusterId: uuid('cluster_id'),
+    namespace: text('namespace'),
+    /** the disk asked for, Kubernetes only (a Docker volume has no size) */
+    storageGb: integer('storage_gb'),
     name: text('name').notNull(),
     engine: text('engine').notNull(),
     version: text('version').notNull(),
@@ -520,6 +526,9 @@ export const hostDatabases = dbSchema.table(
   },
   (t) => [
     uniqueIndex('host_databases_node_name_idx').on(t.nodeId, t.name),
+    uniqueIndex('host_databases_cluster_name_idx')
+      .on(t.clusterId, t.namespace, t.name)
+      .where(sql`${t.clusterId} IS NOT NULL`),
     index('host_databases_ws_idx').on(t.workspaceId),
   ],
 )
